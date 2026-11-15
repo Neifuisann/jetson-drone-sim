@@ -1,8 +1,41 @@
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
-index 3ef65e1..be83031 100644
+index 3ef65e1..08df6e8 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.cpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
-@@ -458,6 +458,45 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+@@ -422,6 +422,32 @@ void GZBridge::airPressureCallback(const gz::msgs::FluidPressure &msg)
+ 	report.device_id = id.devid;
+ 	report.pressure = msg.pressure();
+ 	report.temperature = this->_temperature;
++
++	// Pressure drift while the motors run, as on the real drone (log sess014, Nov 2026): the
++	// reading falls by about 5 hPa within seconds of take-off and by another ~10 hPa over the
++	// next minute or two, then recovers once the motors stop. Two first-order lags, each heading
++	// for its SIM_BARO_DRF_* value scaled by mean motor command / 0.5 (about hover).
++	if (fabsf(_sim_baro_drf_f.get()) > 0.f || fabsf(_sim_baro_drf_s.get()) > 0.f) {
++		actuator_motors_s motors;
++
++		if (_baro_motors_sub.update(&motors)) {
++			float sum = 0.f;
++
++			for (int i = 0; i < 4; i++) {
++				sum += PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++
++			_baro_u = sum / 4.f;
++		}
++
++		const float dt = (_baro_last > 0) ? math::constrain((timestamp - _baro_last) * 1e-6f, 0.f, 0.5f) : 0.f;
++		_baro_last = timestamp;
++		const float load = _baro_u / 0.5f;
++		_baro_drift_fast += (load * 100.f * _sim_baro_drf_f.get() - _baro_drift_fast) * math::min(dt / 3.f, 1.f);
++		_baro_drift_slow += (load * 100.f * _sim_baro_drf_s.get() - _baro_drift_slow) * math::min(dt / 40.f, 1.f);
++		report.pressure += _baro_drift_fast + _baro_drift_slow;
++	}
++
+ 	_sensor_baro_pub.publish(report);
+ }
+ 
+@@ -458,6 +484,50 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
  					     msg.linear_acceleration().y(),
  					     msg.linear_acceleration().z()));
  
@@ -26,15 +59,20 @@ index 3ef65e1..be83031 100644
 +		_vib_last = timestamp;
 +		const float w_min = _sim_gz_ec_min.get();
 +		const float w_max = _sim_gz_ec_max.get();
++		// SIM_VIB_FSCL moves the tones to the real motors' frequency (the sim's motor speed is set
++		// for thrust, not to match the real rpm); SIM_VIB_H2 adds a tone at twice rotation (blade
++		// pass of a 2-blade prop), relative to the first.
++		const float fscale = _sim_vib_fscl.get();
++		const float h2 = _sim_vib_h2.get();
 +		float v[3] {};
 +
 +		for (int i = 0; i < 4; i++) {
 +			const float w = (_vib_u[i] > 0.f) ? w_min + _vib_u[i] * (w_max - w_min) : 0.f; // rad/s
-+			_vib_phase[i] = fmodf(_vib_phase[i] + w * dt, 2.f * M_PI_F);
++			_vib_phase[i] = fmodf(_vib_phase[i] + fscale * w * dt, 2.f * M_PI_F);
 +			const float scale = (w / 700.f) * (w / 700.f);
 +
 +			for (int k = 0; k < 3; k++) {
-+				v[k] += scale * sinf(_vib_phase[i] + 1.1f * k);
++				v[k] += scale * (sinf(_vib_phase[i] + 1.1f * k) + h2 * sinf(2.f * _vib_phase[i] + 0.7f * k));
 +			}
 +		}
 +
@@ -48,7 +86,7 @@ index 3ef65e1..be83031 100644
  	device::Device::DeviceId id{};
  	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;
  	id.devid_s.devtype = DRV_IMU_DEVTYPE_SIM;
-@@ -478,11 +517,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+@@ -478,11 +548,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
  	accel.samples = 1;
  	_sensor_accel_pub.publish(accel);
  
@@ -61,7 +99,7 @@ index 3ef65e1..be83031 100644
  	sensor_gyro_s gyro{};
  	gyro.timestamp_sample = timestamp;
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
-index 9f90f4d..992267b 100644
+index 9f90f4d..9940713 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.hpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
 @@ -51,6 +51,7 @@
@@ -72,7 +110,7 @@ index 9f90f4d..992267b 100644
  #include <uORB/topics/differential_pressure.h>
  #include <uORB/topics/distance_sensor.h>
  #include <uORB/topics/sensor_accel.h>
-@@ -171,6 +172,12 @@ private:
+@@ -171,6 +172,19 @@ private:
  	matrix::Vector3f _euler_prev{};
  	hrt_abstime _timestamp_prev{};
  
@@ -82,10 +120,17 @@ index 9f90f4d..992267b 100644
 +	float _vib_phase[4] {0.f, 1.3f, 2.9f, 4.4f};
 +	hrt_abstime _vib_last{};
 +
++	// Barometer pressure drift while the motors run (SIM_BARO_DRF_F / SIM_BARO_DRF_S)
++	uORB::Subscription _baro_motors_sub{ORB_ID(actuator_motors)};
++	float _baro_u{0.f};           // mean motor command
++	float _baro_drift_fast{0.f};  // Pa
++	float _baro_drift_slow{0.f};  // Pa
++	hrt_abstime _baro_last{};
++
  	const std::string _world_name;
  	const std::string _model_name;
  
-@@ -200,6 +207,10 @@ private:
+@@ -200,6 +214,14 @@ private:
  		(ParamInt<px4::params::SIM_GZ_EN_ASPD>) _sim_gz_en_aspd,
  		(ParamInt<px4::params::SIM_GZ_EN_BARO>) _sim_gz_en_baro,
  		(ParamInt<px4::params::SIM_GZ_EN_ODOM>) _sim_gz_en_odom,
@@ -93,15 +138,19 @@ index 9f90f4d..992267b 100644
 +		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps,
 +		(ParamFloat<px4::params::SIM_VIB_ACC>) _sim_vib_acc,
 +		(ParamFloat<px4::params::SIM_VIB_GYR>) _sim_vib_gyr,
++		(ParamFloat<px4::params::SIM_VIB_FSCL>) _sim_vib_fscl,
++		(ParamFloat<px4::params::SIM_VIB_H2>) _sim_vib_h2,
 +		(ParamInt<px4::params::SIM_GZ_EC_MIN1>) _sim_gz_ec_min,
-+		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max
++		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max,
++		(ParamFloat<px4::params::SIM_BARO_DRF_F>) _sim_baro_drf_f,
++		(ParamFloat<px4::params::SIM_BARO_DRF_S>) _sim_baro_drf_s
  	)
  };
 diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
-index 0616da5..042553d 100644
+index 0616da5..779a319 100644
 --- a/src/modules/simulation/gz_bridge/parameters.c
 +++ b/src/modules/simulation/gz_bridge/parameters.c
-@@ -105,3 +105,31 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+@@ -105,3 +105,87 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
   * @value 1 Enabled
   */
  PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
@@ -133,3 +182,59 @@ index 0616da5..042553d 100644
 + * @group Simulation
 + */
 +PARAM_DEFINE_FLOAT(SIM_VIB_GYR, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, fast part
++ *
++ * Pressure offset the barometer heads for within about 3 s at hover throttle (scaled by mean
++ * motor command / 0.5). Negative reads as higher altitude. 0 disables. The real drone's
++ * barometer (Nov 2026 logs) drops about 5 hPa right after take-off.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_F, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, slow part
++ *
++ * Pressure offset the barometer heads for with a 40 s time constant at hover throttle (scaled
++ * by mean motor command / 0.5). 0 disables. The real drone's barometer drifts about another
++ * 10 hPa over the first two minutes of a hover.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_S, 0.0f);
++
++/**
++ * Simulated propeller vibration: frequency scale
++ *
++ * Multiplies the vibration tone frequency (normally the sim motor's rotation rate). The sim's
++ * motor speeds are chosen for thrust, so this moves the tones to the real motors' frequency.
++ *
++ * @min 0.2
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_FSCL, 1.0f);
++
++/**
++ * Simulated propeller vibration: second harmonic
++ *
++ * Amplitude of a tone at twice the rotation rate (blade pass of a 2-blade prop), relative to
++ * the rotation-rate tone. 0 disables.
++ *
++ * @min 0
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_H2, 0.0f);

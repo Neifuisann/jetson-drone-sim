@@ -1,0 +1,21 @@
+# Onboard parameters for Vehicle 1
+#
+# Real drone, fixes from log sess014 (Nov 15 2026), in one file:
+#   height_rangefinder_only.params  baro no longer fused, height from the rangefinder only
+#   imu_notch.params                two gyro notches on the measured prop vibration
+# Same values as those two files; see real/README.md for why each one.
+# Load in QGroundControl: Vehicle Setup > Parameters > Tools > Load from file, then REBOOT.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_BARO_CTRL	0	6
+1	1	EKF2_BARO_NOISE	15	9
+1	1	EKF2_HGT_REF	2	6
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_MIN_RNG	0.19	9
+1	1	IMU_GYRO_NF0_FRQ	115	9
+1	1	IMU_GYRO_NF0_BW	40	9
+1	1	IMU_GYRO_NF1_FRQ	215	9
+1	1	IMU_GYRO_NF1_BW	60	9
+1	1	IMU_GYRO_CUTOFF	40	9
+1	1	IMU_DGYRO_CUTOFF	20	9
+1	1	MPC_THR_HOVER	0.53	9

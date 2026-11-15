@@ -1,0 +1,20 @@
+# Onboard parameters for Vehicle 1
+#
+# Real drone, step 2 of the vibration fix: two static gyro notches on the measured peaks.
+# From the raw 8.4 kHz gyro in log sess014 (Nov 15, hover motor command ~0.53):
+#   peak 1  100-130 Hz  motor rotation (prop/motor imbalance), all three axes
+#   peak 2  190-245 Hz  twice rotation (2-blade props); two humps (204, 229 Hz) because
+#                       motors 1+2 spin faster than 3+4
+# Run through PX4's own filter chain, these cut the vibration reaching the rate controller by
+# about 45% on roll and yaw (25% on pitch) for 2.5 degrees more lag at 10 Hz.
+# Load in QGroundControl: Vehicle Setup > Parameters > Tools > Load from file, then REBOOT.
+# Why each value: see real/README.md, "IMU: notch filters".
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	IMU_GYRO_NF0_FRQ	115	9
+1	1	IMU_GYRO_NF0_BW	40	9
+1	1	IMU_GYRO_NF1_FRQ	215	9
+1	1	IMU_GYRO_NF1_BW	60	9
+1	1	IMU_GYRO_CUTOFF	40	9
+1	1	IMU_DGYRO_CUTOFF	20	9
+1	1	MPC_THR_HOVER	0.53	9

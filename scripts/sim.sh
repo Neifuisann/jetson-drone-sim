@@ -12,6 +12,12 @@
 #   scripts/sim.sh x500_full --vibration real
 #                                     prop vibration as strong as the real drone's today (needs
 #                                     sim/patches/px4-gz_bridge-vibration.patch, see README)
+#   scripts/sim.sh x500_full --world indoor_1k --vibration sess014
+#                                     vibration fitted to the real drone's raw gyro (log sess014):
+#                                     tones at ~109 Hz and ~218 Hz; needs the 1 kHz world to show
+#   scripts/sim.sh x500_full --baro real
+#                                     barometer drifts while flying like the real drone's
+#                                     (-5 hPa fast, -10.5 hPa slow; same patch)
 #
 # Ctrl-C stops everything. ROS 2 nodes go in another shell after:  source scripts/env.sh
 set -euo pipefail
@@ -24,7 +30,11 @@ NAV_DLL_ACT=2
 # Simulated propeller vibration (SIM_VIB_ACC m/s2, SIM_VIB_GYR rad/s per motor), off by default.
 # "real": gyro tone at the real drone's level (Nov 2026 logs); accel lower than real, because the
 # sim's 250 Hz IMU folds an 88 Hz tone into a slow wobble that a real kHz IMU averages away.
-VIB_ACC=0 VIB_GYR=0
+VIB_ACC=0 VIB_GYR=0 VIB_FSCL=1 VIB_H2=0
+# Simulated barometer drift while the motors run (SIM_BARO_DRF_F / _S, hPa), off by default.
+# "real": fitted to the real drone's log sess014 (Nov 15 2026): -5 hPa within ~3 s of take-off,
+# another -10.5 hPa with a 40 s time constant (about 130 m of false climb in total).
+BARO_F=0 BARO_S=0
 while [[ $# -gt 0 ]]; do
 	arg="$1"; shift
 	case "$arg" in
@@ -33,14 +43,25 @@ while [[ $# -gt 0 ]]; do
 		--no-gcs) NAV_DLL_ACT=0 ;;
 		--vibration)
 			case "${1:-}" in
-				real) VIB_ACC=8 VIB_GYR=0.7 ;;
-				none) VIB_ACC=0 VIB_GYR=0 ;;
-				*) echo "--vibration needs real or none" >&2; exit 1 ;;
+				real) VIB_ACC=8 VIB_GYR=0.7 VIB_FSCL=1 VIB_H2=0 ;;
+				# sess014 (Nov 15): raw 8.4 kHz gyro peaks at 100-130 Hz (rotation) and 190-245 Hz
+				# (twice rotation, ~1.5x the power), 0.19 rad/s roll/pitch. Sim hover is 87 Hz, so
+				# x1.25 puts the tones at ~109 and ~218 Hz. Use with --world indoor_1k.
+				sess014) VIB_ACC=4.4 VIB_GYR=0.14 VIB_FSCL=1.25 VIB_H2=1.2 ;;
+				none) VIB_ACC=0 VIB_GYR=0 VIB_FSCL=1 VIB_H2=0 ;;
+				*) echo "--vibration needs real, sess014 or none" >&2; exit 1 ;;
+			esac
+			shift ;;
+		--baro)
+			case "${1:-}" in
+				real) BARO_F=-5 BARO_S=-10.5 ;;
+				none) BARO_F=0 BARO_S=0 ;;
+				*) echo "--baro needs real or none" >&2; exit 1 ;;
 			esac
 			shift ;;
 		gz_*) MODEL="$arg" ;;
 		x500*) MODEL="gz_$arg" ;;
-		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|none]" >&2; exit 1 ;;
+		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|sess014|none] [--baro real|none]" >&2; exit 1 ;;
 	esac
 done
 
@@ -84,16 +105,17 @@ PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
 		if "$PX4_BIN/px4-param" show -q NAV_DLL_ACT >/dev/null 2>&1; then
 			# Re-check for a while: a value set before the model defaults load gets overwritten.
 			for _ in $(seq 1 15); do
-				for kv in "NAV_DLL_ACT $NAV_DLL_ACT" "SIM_VIB_ACC $VIB_ACC" "SIM_VIB_GYR $VIB_GYR"; do
+				for kv in "NAV_DLL_ACT $NAV_DLL_ACT" "SIM_VIB_ACC $VIB_ACC" "SIM_VIB_GYR $VIB_GYR" "SIM_VIB_FSCL $VIB_FSCL" "SIM_VIB_H2 $VIB_H2" "SIM_BARO_DRF_F $BARO_F" "SIM_BARO_DRF_S $BARO_S"; do
 					set -- $kv
-					"$PX4_BIN/px4-param" show -q "$1" >/dev/null 2>&1 || continue  # vibration patch not applied
+					"$PX4_BIN/px4-param" show -q "$1" >/dev/null 2>&1 || continue  # sim patch not applied
 					"$PX4_BIN/px4-param" compare -s "$1" "$2" >/dev/null 2>&1 \
 						|| "$PX4_BIN/px4-param" set "$1" "$2" >/dev/null 2>&1 || true
 				done
 				sleep 2
 			done
 			echo "[sim] NAV_DLL_ACT=$NAV_DLL_ACT (ground station $([[ $NAV_DLL_ACT == 0 ]] && echo 'not required' || echo 'required') to arm)"
-			echo "[sim] vibration: accel $VIB_ACC m/s2, gyro $VIB_GYR rad/s per motor"
+			echo "[sim] vibration: accel $VIB_ACC m/s2, gyro $VIB_GYR rad/s per motor, freq x$VIB_FSCL, 2nd harmonic $VIB_H2"
+			echo "[sim] baro drift: fast $BARO_F hPa, slow $BARO_S hPa"
 			exit 0
 		fi
 		sleep 1

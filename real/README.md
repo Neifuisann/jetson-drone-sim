@@ -70,6 +70,79 @@ Send me the log path: the raw gyro gives the true peak, and from it the static n
 
 Target before re-tuning: vibration metric below 10, motors within 0.03 of each other.
 
+### Result of that flight (log sess014, Nov 15; copy in `~/Documents/log_bay/log/sess014/`)
+
+107 s in the air, flow + rangefinder module now 10 cm behind the centre (`EKF2_OF_POS_X` and
+`EKF2_RNG_POS_X` = -0.10). Hover thrust has gone up to 0.53 (was 0.43): the drone is heavier.
+
+- **Rangefinder: fine.** Fused all flight, innovations under 0.1 m, reads 0.19 m on the ground.
+  What looked odd was the barometer, below.
+- **Barometer: drifts badly.** Pressure fell 1340 Pa during the flight (looks like 110 m of
+  climb): about 5 hPa within seconds of take-off, then another 10 hPa over two minutes, and it did
+  not come back after landing. Every log so far shows 4-15 hPa per flight, on both boards, so it
+  is the mounting (airflow / temperature), not one bad chip. Because the baro is fused, it pulled
+  the height estimate 0.27 m away from the rangefinder and tripped EKF instance 0's "bad vertical
+  accel" check (7.4 s), which made PX4 switch to instance 1 (the noisier IMU).
+- **Vibration peaks, from the raw 8.4 kHz gyro:** 100-130 Hz (motor rotation, all three axes)
+  and 190-245 Hz (twice rotation, two humps at 204 and 229 Hz because motors 1+2 spin faster
+  than 3+4). Raw level 0.19 rad/s roll/pitch. The 40 Hz low-pass already cuts what reaches the
+  controller to about 0.02 rad/s (it was 0.05-0.06 at the old 80 Hz).
+- **Motors 1+2 run 0.13 above 3+4** (was 0.05-0.1): the yaw controller holds +0.06 torque all
+  flight against it. Twisted motor mounts or mismatched props; worse than before.
+- **Roll tracks poorly, but not because of vibration.** The roll rate error is as big as the
+  roll rate command (0.31 rad/s RMS against 0.05 on pitch), and it is slow (about 1 Hz). The roll
+  gains are very low (P 0.027, I 0.022 against pitch 0.099 / 0.109), from an autotune done while
+  the vibration was bad. Step 4 fixes that.
+
+### Height: rangefinder only (`params/height_rangefinder_only.params`)
+
+| Parameter | Old | New | Why |
+|---|---|---|---|
+| `EKF2_BARO_CTRL` | 1 | 0 | Stop fusing the drifting baro. Height comes only from the rangefinder. |
+| `EKF2_BARO_NOISE` | 3.5 | 15 | The least trust PX4 allows, in case baro fusion is turned back on. |
+| `EKF2_HGT_REF` | 2 | 2 | Unchanged: the rangefinder is the height reference. |
+| `EKF2_RNG_CTRL` | 2 | 2 | Unchanged: use the rangefinder at every height and speed. |
+| `EKF2_MIN_RNG` | 0.01 | 0.19 | What it really reads on the ground; used if it gives no reading while landed. |
+
+Sim check (`scripts/sim.sh x500_full --world indoor --baro real`, same Position-mode flight as
+the real one): with the drift and the baro fused, the height estimate slid 0.06 m further from the
+truth over the flight and PX4 reported "height estimate not stable" after landing. With
+`EKF2_BARO_CTRL 0` it stayed flat, the same as a run with no drift at all.
+
+Limits that come with it: with no baro there is no height source the rangefinder cannot see.
+Stay below about 10 m (the MTF-01P's limit is 12 m), and over a floor it can read (very dark or
+shiny floors can make it drop out). A short dropout is bridged by the IMU; a long one leaves the
+height estimate unaided and drifting, and PX4 goes to its failsafe. Keep the RC in hand. The proper fix is in hardware: cover the
+baro with open-cell foam and shield the flight controller from prop wash, then the baro can be
+fused again as a backup.
+
+### IMU: notch filters (`params/imu_notch.params`)
+
+| Parameter | Old | New | Why |
+|---|---|---|---|
+| `IMU_GYRO_NF0_FRQ` / `_BW` | 0 / 20 | 115 / 40 | First notch over the rotation peak (95-135 Hz). |
+| `IMU_GYRO_NF1_FRQ` / `_BW` | 0 / 20 | 215 / 60 | Second notch over the twice-rotation peak (185-245 Hz). |
+| `IMU_GYRO_CUTOFF` | 40 | 40 | Unchanged. Raising it gives the noise back (checked: at 60 Hz the notches only break even). |
+| `MPC_THR_HOVER` | 0.43 | 0.53 | The new measured hover thrust. |
+
+Checks:
+- PX4's own filter chain run over the real raw gyro: noise reaching the rate controller drops by
+  about 45% on roll and yaw and 25% on pitch, for 2.5 degrees more lag at 10 Hz.
+- Sim with the real vibration (`scripts/sim.sh x500_full --world indoor_1k --vibration sess014`:
+  1 kHz IMU, tones at 109 and 218 Hz at the real gyro's level, baro fix on), four flights each:
+  hover position wobble (true position) x/y/z 6 / 7.6 / 7.3 cm without the notches, 1.6 / 1.9 /
+  0.6 cm with them, against 0.6 / 1.5 / 0.2 cm with no vibration at all. All eight flights passed.
+  Without notches the sim's gyro noise at the controller matched the real-data number (0.015 /
+  0.021 rad/s roll / pitch), so the sim vibration is a fair copy.
+
+The notches are static: they fit the hover speed (motor command ~0.53). A much heavier or
+lighter drone, or flying with a lot more throttle, moves the peaks; re-check from a new raw-gyro
+log after any change of props, motors, battery or payload.
+
+To load: `params/sess014_fix.params` holds both sets in one file (or load
+`height_rangefinder_only.params` and `imu_notch.params` separately, any order). Reboot, then a
+short hover to confirm before Step 4.
+
 ## Step 4: re-tune
 
 Autotune (`MC_AT_EN` is already 1) in Altitude or Position mode, in calm air, with space around.

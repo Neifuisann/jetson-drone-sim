@@ -86,8 +86,39 @@ the why is in `real/README.md`). To fly with prop vibration as strong as the rea
 scripts/sim.sh x500_full --world indoor --no-gcs --vibration real
 ```
 
-That needs `sim/patches/px4-gz_bridge-vibration.patch` in the PX4 tree (`scripts/install_model.sh`
-applies it; rebuild PX4 after). Without the flag, or with `--vibration none`, there is none.
+To fly with a barometer that drifts like the real drone's (about -15 hPa, i.e. 130 m of false
+climb, over a two-minute flight; see `real/README.md`):
+
+```bash
+scripts/sim.sh x500_full --world indoor --no-gcs --baro real
+```
+
+The real drone's prop vibration sits at 100-250 Hz, which a 250 Hz IMU cannot carry. For filter
+tests use the 1 kHz copy of the room (about 4x slower) with vibration fitted to the raw gyro of
+log sess014:
+
+```bash
+scripts/sim.sh x500_full --world indoor_1k --no-gcs --vibration sess014
+```
+
+These flags need `sim/patches/px4-gz_bridge-vibration.patch` in the PX4 tree
+(`scripts/install_model.sh` applies it; rebuild PX4 after). Without them, or with `none`, the
+IMU and barometer are clean.
+
+`scripts/posctl_flight_test.py` flies the real drone's kind of test flight in Position mode over
+MAVLink sticks (take-off to 2.3 m, hover, forward/back moves, step down, land), against a running
+sim started with `--no-gcs`.
+
+To compare settings, fly many headless cases at once, each in its own PX4 instance and Gazebo
+partition with fresh parameters (`max_parallel` defaults to 4; one 1 kHz run uses 2-3 cores):
+
+```bash
+scripts/sim_batch.sh <out_dir> <cases_file> [max_parallel]
+```
+
+Each line of the cases file is `<name> <world> PARAM=value ...`; `SIM_VIB_*` and
+`SIM_BARO_DRF_*` set the vibration and baro drift directly (see `scripts/sim.sh` for the presets).
+Each case leaves `<name>.ulg` in `<out_dir>`.
 
 Edit the sensors in `sim/models/x500_full/model.sdf`; changes apply on the next start. Re-run
 `scripts/install_model.sh` only after adding a new model, world or airframe, or after

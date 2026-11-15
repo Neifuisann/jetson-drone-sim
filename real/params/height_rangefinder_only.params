@@ -1,0 +1,14 @@
+# Onboard parameters for Vehicle 1
+#
+# Real drone: height from the rangefinder only; the barometer is no longer fused.
+# The baro drifts 4-15 hPa per flight (30-130 m of false climb) on both boards so far, and
+# pulled the height estimate 0.3 m off the rangefinder in log sess014 (Nov 15).
+# Load in QGroundControl: Vehicle Setup > Parameters > Tools > Load from file, then REBOOT.
+# Why each value: see real/README.md, "Height: rangefinder only".
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_BARO_CTRL	0	6
+1	1	EKF2_BARO_NOISE	15	9
+1	1	EKF2_HGT_REF	2	6
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_MIN_RNG	0.19	9

@@ -61,3 +61,9 @@ param set-default IMU_DGYRO_CUTOFF 20
 param set-default IMU_ACCEL_CUTOFF 30
 param set-default IMU_GYRO_FFT_EN 0
 param set-default IMU_GYRO_DNF_EN 0
+
+# Flow + rangefinder module 10 cm behind the centre (real drone since Nov 15), and the real
+# drone's altitude mode: hold the rangefinder height when stationary, altitude when moving.
+param set-default EKF2_OF_POS_X -0.10
+param set-default EKF2_RNG_POS_X -0.10
+param set-default MPC_ALT_MODE 2
