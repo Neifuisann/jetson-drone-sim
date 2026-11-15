@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  x500 quad carrying simulated stand-ins for the real drone's sensors:
+  The real drone (frame: model://quad_frame, see sim/tools/make_frame.py) carrying simulated stand-ins for the real drone's sensors:
 
     MicoAir MTF-01P   -> optical flow camera + single-beam rangefinder, both facing down
     RealSense D430    -> depth camera + left/right IR cameras (50 mm baseline), facing forward
@@ -14,8 +14,9 @@
 <sdf version='1.9'>
   <model name='x500_full'>
     <self_collide>false</self_collide>
+    <!-- Real drone's airframe (2.8 kg, 30 cm square, 3115 motors), see sim/tools/make_frame.py -->
     <include merge='true'>
-      <uri>model://x500</uri>
+      <uri>model://quad_frame</uri>
     </include>
 
     <!-- ===== MTF-01P: optical flow (PMW3901-class, 42 deg FOV, 50 Hz) ===== -->
@@ -67,7 +68,7 @@
             </vertical>
           </scan>
           <range>
-            <min>0.05</min>
+            <min>0.02</min> <!-- real MTF-01P reports 0.02-12 m -->
             <max>12.0</max> <!-- ASSUMED: MTF-01P rated range -->
             <resolution>0.01</resolution>
           </range>

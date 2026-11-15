@@ -22,3 +22,33 @@ param set-default EKF2_GPS_CTRL 0
 # flying over a table or crate.
 param set-default EKF2_HGT_REF 2
 param set-default EKF2_RNG_CTRL 2
+
+# ---- Match the real drone (sim/tools/make_frame.py, real logs in ~/Documents/log_bay) ----
+# Motor positions of the 30 x 30 cm square (front-right, rear-left, front-left, rear-right).
+param set-default CA_ROTOR0_PX 0.15
+param set-default CA_ROTOR0_PY 0.15
+param set-default CA_ROTOR1_PX -0.15
+param set-default CA_ROTOR1_PY -0.15
+param set-default CA_ROTOR2_PX 0.15
+param set-default CA_ROTOR2_PY -0.15
+param set-default CA_ROTOR3_PX -0.15
+param set-default CA_ROTOR3_PY 0.15
+
+# Full command = 1100 rad/s, the top speed the frame's thrust numbers assume.
+param set-default SIM_GZ_EC_MAX1 1100
+param set-default SIM_GZ_EC_MAX2 1100
+param set-default SIM_GZ_EC_MAX3 1100
+param set-default SIM_GZ_EC_MAX4 1100
+
+# Simulated thrust grows with speed squared; the real ESC+motor is close to linear in command
+# (real hover setpoint 0.43 = weight / max thrust). 0.75 makes PX4's thrust setpoint mean the
+# same fraction of max thrust in both, so logged hover thrust compares directly.
+param set-default THR_MDL_FAC 0.75
+param set-default MPC_THR_HOVER 0.43
+
+# 4S 6200 mAh at ~10.5 A in hover (real logs) -> about 35 min to empty.
+param set-default BAT1_N_CELLS 4
+param set-default BAT1_CAPACITY 6200
+param set-default BAT1_V_CHARGED 4.2
+param set-default BAT1_V_EMPTY 3.2
+param set-default SIM_BAT_DRAIN 2100
