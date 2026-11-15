@@ -52,3 +52,12 @@ param set-default BAT1_CAPACITY 6200
 param set-default BAT1_V_CHARGED 4.2
 param set-default BAT1_V_EMPTY 3.2
 param set-default SIM_BAT_DRAIN 2100
+
+# Gyro/accel filters: same as real/params/vibration_pretune.params, so the sim flies with the
+# filter set the real drone is being re-tuned on. The real firmware has no gyro FFT; keep it off
+# here too so nothing in the sim depends on it.
+param set-default IMU_GYRO_CUTOFF 40
+param set-default IMU_DGYRO_CUTOFF 20
+param set-default IMU_ACCEL_CUTOFF 30
+param set-default IMU_GYRO_FFT_EN 0
+param set-default IMU_GYRO_DNF_EN 0

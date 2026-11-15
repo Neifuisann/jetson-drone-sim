@@ -16,8 +16,10 @@ x500 motor plugins and rewrites the numbers that matter for flight to the real d
 
 Run after changing any number here, then restart the sim (no PX4 rebuild needed):
     python3 sim/tools/make_frame.py
+
+Propeller vibration is not modelled here (Gazebo's IMU noise is random, not a tone); it is added
+inside PX4's sim bridge instead: scripts/sim.sh --vibration real.
 """
-import math
 import pathlib
 import re
 

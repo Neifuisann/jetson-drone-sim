@@ -1,0 +1,135 @@
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
+index 3ef65e1..be83031 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.cpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
+@@ -458,6 +458,45 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 					     msg.linear_acceleration().y(),
+ 					     msg.linear_acceleration().z()));
+ 
++	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
++					    msg.angular_velocity().x(),
++					    msg.angular_velocity().y(),
++					    msg.angular_velocity().z()));
++
++	// Propeller-imbalance vibration: one tone per motor at its rotation rate, amplitude growing
++	// with speed squared like an imbalance force. SIM_VIB_* are per-motor amplitudes at 700 rad/s.
++	if (_sim_vib_acc.get() > 0.f || _sim_vib_gyr.get() > 0.f) {
++		actuator_motors_s motors;
++
++		if (_actuator_motors_sub.update(&motors)) {
++			for (int i = 0; i < 4; i++) {
++				_vib_u[i] = PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++		}
++
++		const float dt = (_vib_last > 0) ? math::constrain((timestamp - _vib_last) * 1e-6f, 0.f, 0.02f) : 0.f;
++		_vib_last = timestamp;
++		const float w_min = _sim_gz_ec_min.get();
++		const float w_max = _sim_gz_ec_max.get();
++		float v[3] {};
++
++		for (int i = 0; i < 4; i++) {
++			const float w = (_vib_u[i] > 0.f) ? w_min + _vib_u[i] * (w_max - w_min) : 0.f; // rad/s
++			_vib_phase[i] = fmodf(_vib_phase[i] + w * dt, 2.f * M_PI_F);
++			const float scale = (w / 700.f) * (w / 700.f);
++
++			for (int k = 0; k < 3; k++) {
++				v[k] += scale * sinf(_vib_phase[i] + 1.1f * k);
++			}
++		}
++
++		const float a = _sim_vib_acc.get();
++		const float g = _sim_vib_gyr.get();
++		// axis weights from the real drone's logs: accel strongest in z, gyro weakest in yaw
++		accel_b += gz::math::Vector3d(0.7f * a * v[0], 0.8f * a * v[1], a * v[2]);
++		gyro_b += gz::math::Vector3d(g * v[1], g * v[2], 0.4f * g * v[0]);
++	}
++
+ 	device::Device::DeviceId id{};
+ 	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;
+ 	id.devid_s.devtype = DRV_IMU_DEVTYPE_SIM;
+@@ -478,11 +517,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 	accel.samples = 1;
+ 	_sensor_accel_pub.publish(accel);
+ 
+-	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
+-					    msg.angular_velocity().x(),
+-					    msg.angular_velocity().y(),
+-					    msg.angular_velocity().z()));
+-
+ 	// publish gyro
+ 	sensor_gyro_s gyro{};
+ 	gyro.timestamp_sample = timestamp;
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
+index 9f90f4d..992267b 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.hpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
+@@ -51,6 +51,7 @@
+ #include <uORB/Subscription.hpp>
+ #include <uORB/SubscriptionInterval.hpp>
+ #include <uORB/topics/parameter_update.h>
++#include <uORB/topics/actuator_motors.h>
+ #include <uORB/topics/differential_pressure.h>
+ #include <uORB/topics/distance_sensor.h>
+ #include <uORB/topics/sensor_accel.h>
+@@ -171,6 +172,12 @@ private:
+ 	matrix::Vector3f _euler_prev{};
+ 	hrt_abstime _timestamp_prev{};
+ 
++	// Propeller-imbalance vibration added to the IMU (SIM_VIB_ACC / SIM_VIB_GYR)
++	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
++	float _vib_u[4] {};
++	float _vib_phase[4] {0.f, 1.3f, 2.9f, 4.4f};
++	hrt_abstime _vib_last{};
++
+ 	const std::string _world_name;
+ 	const std::string _model_name;
+ 
+@@ -200,6 +207,10 @@ private:
+ 		(ParamInt<px4::params::SIM_GZ_EN_ASPD>) _sim_gz_en_aspd,
+ 		(ParamInt<px4::params::SIM_GZ_EN_BARO>) _sim_gz_en_baro,
+ 		(ParamInt<px4::params::SIM_GZ_EN_ODOM>) _sim_gz_en_odom,
+-		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps
++		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps,
++		(ParamFloat<px4::params::SIM_VIB_ACC>) _sim_vib_acc,
++		(ParamFloat<px4::params::SIM_VIB_GYR>) _sim_vib_gyr,
++		(ParamInt<px4::params::SIM_GZ_EC_MIN1>) _sim_gz_ec_min,
++		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max
+ 	)
+ };
+diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
+index 0616da5..042553d 100644
+--- a/src/modules/simulation/gz_bridge/parameters.c
++++ b/src/modules/simulation/gz_bridge/parameters.c
+@@ -105,3 +105,31 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+  * @value 1 Enabled
+  */
+ PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
++
++/**
++ * Simulated propeller vibration on the accelerometer
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables. Added for matching the sim to a real drone's vibration.
++ *
++ * @unit m/s^2
++ * @min 0
++ * @max 30
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_ACC, 0.0f);
++
++/**
++ * Simulated propeller vibration on the gyro
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables.
++ *
++ * @unit rad/s
++ * @min 0
++ * @max 2
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GYR, 0.0f);

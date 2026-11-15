@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Link the custom drone model, world and PX4 settings file from sim/ into the PX4 tree, then
-# rebuild so PX4 picks them up. Safe to re-run (for example after re-cloning or updating PX4).
+# Link the custom drone model, world and PX4 settings file from sim/ into the PX4 tree, apply
+# the PX4 patches in sim/patches, then rebuild so PX4 picks them up. Safe to re-run (for example after re-cloning or updating PX4).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -32,6 +32,16 @@ for airframe in "$ROOT"/sim/airframes/*_gz_*; do
 		grep -qx "[[:space:]]*$name" "$AIRFRAMES/CMakeLists.txt" \
 			|| { echo "could not add $name to airframes/CMakeLists.txt" >&2; exit 1; }
 		echo "registered $name in airframes/CMakeLists.txt"
+	fi
+done
+
+for patch in "$ROOT"/sim/patches/px4-*.patch; do
+	[[ -e "$patch" ]] || continue
+	if git -C "$PX4" apply --reverse --check "$patch" 2>/dev/null; then
+		echo "patch already applied: ${patch#"$ROOT"/}"
+	else
+		git -C "$PX4" apply "$patch"
+		echo "applied ${patch#"$ROOT"/}"
 	fi
 done
 

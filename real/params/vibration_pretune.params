@@ -1,0 +1,11 @@
+# Onboard parameters for Vehicle 1
+#
+# Real drone, step 1 of the re-tune: filter settings for the vibration, plus raw gyro logging.
+# Load in QGroundControl: Vehicle Setup > Parameters > Tools > Load from file, then REBOOT.
+# Why each value, and the old values to go back to: see real/README.md.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	IMU_GYRO_CUTOFF	40	9
+1	1	IMU_DGYRO_CUTOFF	20	9
+1	1	SDLOG_PROFILE	257	6
+1	1	MPC_THR_HOVER	0.43	9

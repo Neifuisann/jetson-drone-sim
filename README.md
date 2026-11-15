@@ -79,9 +79,20 @@ Compare any real or sim log with:
 python3 scripts/flight_summary.py <log.ulg> [more.ulg ...]
 ```
 
+The gyro filters match the real drone's re-tune settings (`real/params/vibration_pretune.params`;
+the why is in `real/README.md`). To fly with prop vibration as strong as the real drone's today:
+
+```bash
+scripts/sim.sh x500_full --world indoor --no-gcs --vibration real
+```
+
+That needs `sim/patches/px4-gz_bridge-vibration.patch` in the PX4 tree (`scripts/install_model.sh`
+applies it; rebuild PX4 after). Without the flag, or with `--vibration none`, there is none.
+
 Edit the sensors in `sim/models/x500_full/model.sdf`; changes apply on the next start. Re-run
 `scripts/install_model.sh` only after adding a new model, world or airframe, or after
-re-cloning PX4. It links `sim/` into the PX4 tree and adds one line to PX4's airframe list.
+re-cloning PX4. It links `sim/` into the PX4 tree, adds one line to PX4's airframe list and
+applies the PX4 patches in `sim/patches/`.
 
 Ranges marked `ASSUMED` in the model (MTF-01P 12 m, S2 Pro 0.12-8 m) are from memory of the
 datasheets, not measured. The lidar uses 360 points per turn instead of the real 300 because

@@ -9,6 +9,9 @@
 #                                     all of the above on one quad, in the indoor test room
 #   scripts/sim.sh x500 --headless    no window (faster; use for automated tests)
 #   scripts/sim.sh x500 --no-gcs      allow arming without QGroundControl connected
+#   scripts/sim.sh x500_full --vibration real
+#                                     prop vibration as strong as the real drone's today (needs
+#                                     sim/patches/px4-gz_bridge-vibration.patch, see README)
 #
 # Ctrl-C stops everything. ROS 2 nodes go in another shell after:  source scripts/env.sh
 set -euo pipefail
@@ -18,15 +21,26 @@ MODEL="gz_x500"
 # PX4 refuses to arm without a ground station (QGroundControl) connected: NAV_DLL_ACT=2.
 # --no-gcs turns that check off for ROS-only runs.
 NAV_DLL_ACT=2
+# Simulated propeller vibration (SIM_VIB_ACC m/s2, SIM_VIB_GYR rad/s per motor), off by default.
+# "real": gyro tone at the real drone's level (Nov 2026 logs); accel lower than real, because the
+# sim's 250 Hz IMU folds an 88 Hz tone into a slow wobble that a real kHz IMU averages away.
+VIB_ACC=0 VIB_GYR=0
 while [[ $# -gt 0 ]]; do
 	arg="$1"; shift
 	case "$arg" in
 		--headless) export HEADLESS=1 ;;
 		--world) export PX4_GZ_WORLD="${1:?--world needs a name, e.g. indoor}"; shift ;;
 		--no-gcs) NAV_DLL_ACT=0 ;;
+		--vibration)
+			case "${1:-}" in
+				real) VIB_ACC=8 VIB_GYR=0.7 ;;
+				none) VIB_ACC=0 VIB_GYR=0 ;;
+				*) echo "--vibration needs real or none" >&2; exit 1 ;;
+			esac
+			shift ;;
 		gz_*) MODEL="$arg" ;;
 		x500*) MODEL="gz_$arg" ;;
-		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs]" >&2; exit 1 ;;
+		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|none]" >&2; exit 1 ;;
 	esac
 done
 
@@ -61,7 +75,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# Apply the ground-station setting once PX4 is up. It is set on every start (both ways) because
+# Apply the ground-station and vibration settings once PX4 is up. They are set on every start (both ways) because
 # PX4 saves parameter changes between runs. An environment override (PX4_PARAM_...) does not
 # work for this one: the model's own defaults are loaded after it and win.
 PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
@@ -70,11 +84,16 @@ PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
 		if "$PX4_BIN/px4-param" show -q NAV_DLL_ACT >/dev/null 2>&1; then
 			# Re-check for a while: a value set before the model defaults load gets overwritten.
 			for _ in $(seq 1 15); do
-				"$PX4_BIN/px4-param" compare -s NAV_DLL_ACT "$NAV_DLL_ACT" >/dev/null 2>&1 \
-					|| "$PX4_BIN/px4-param" set NAV_DLL_ACT "$NAV_DLL_ACT" >/dev/null 2>&1 || true
+				for kv in "NAV_DLL_ACT $NAV_DLL_ACT" "SIM_VIB_ACC $VIB_ACC" "SIM_VIB_GYR $VIB_GYR"; do
+					set -- $kv
+					"$PX4_BIN/px4-param" show -q "$1" >/dev/null 2>&1 || continue  # vibration patch not applied
+					"$PX4_BIN/px4-param" compare -s "$1" "$2" >/dev/null 2>&1 \
+						|| "$PX4_BIN/px4-param" set "$1" "$2" >/dev/null 2>&1 || true
+				done
 				sleep 2
 			done
 			echo "[sim] NAV_DLL_ACT=$NAV_DLL_ACT (ground station $([[ $NAV_DLL_ACT == 0 ]] && echo 'not required' || echo 'required') to arm)"
+			echo "[sim] vibration: accel $VIB_ACC m/s2, gyro $VIB_GYR rad/s per motor"
 			exit 0
 		fi
 		sleep 1
