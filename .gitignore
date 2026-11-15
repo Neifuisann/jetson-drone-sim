@@ -1,0 +1,17 @@
+# Upstream source trees: cloned at pinned versions, see "Fresh clone" in README.md
+/PX4-Autopilot/
+/Micro-XRCE-DDS-Agent/
+/ros2_ws/src/px4_msgs/
+
+# Build output
+/install/
+/ros2_ws/build/
+/ros2_ws/install/
+/ros2_ws/log/
+
+# Run output (build/run logs, sensor snapshots)
+/logs/
+/wget-log
+__pycache__/
+*.pyc
+*.ulg

@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# @name Gazebo x500 with optical flow, rangefinder, depth/stereo camera and 2D lidar
+#
+# @type Quadrotor
+#
+
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=x500_full}
+
+. ${R}etc/init.d-posix/airframes/4001_gz_x500
+
+# The real drone has no GPS: position comes from optical flow (and later vision / SLAM).
+echo "Disabling Sim GPS"
+param set-default SYS_HAS_GPS 0
+param set-default SIM_GPS_USED 0
+param set-default EKF2_GPS_CTRL 0
+
+# Height comes from the downward rangefinder, always. With the stock setting (GPS reference,
+# which falls back to the barometer when there is no GPS) the height estimate wandered by about
+# 1 m within minutes, so a commanded 1.5 m was really 0.3-0.9 m above the floor.
+# Side effect: height is measured above whatever is under the drone, so it steps up when
+# flying over a table or crate.
+param set-default EKF2_HGT_REF 2
+param set-default EKF2_RNG_CTRL 2
