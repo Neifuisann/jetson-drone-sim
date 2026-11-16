@@ -241,6 +241,41 @@
         <visualize>false</visualize>
         <topic>camera/infra2/image</topic>
       </sensor>
+      <!-- External IMU bolted to the camera bracket for VIO (OpenVINS): a BMI088 breakout on
+           the real drone. Axes = camera_link (x forward, y left, z up), origin at the bracket
+           centre. Runs at the world physics rate (250 Hz in indoor.sdf). Noise is the BMI088
+           datasheet density x sqrt(250 Hz): gyro 0.014 deg/s/rtHz, accel 175 ug/rtHz.
+           PX4's --vibration presets do not reach this IMU (they are added in PX4's bridge),
+           so this is a well-damped bracket. -->
+      <sensor name="camera_imu" type="imu">
+        <gz_frame_id>camera_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>250</update_rate>
+        <topic>camera/imu</topic>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
     </link>
+
+    <!-- Ground-truth pose of the model origin for scoring estimators (scripts/vio_eval.py).
+         Not on /model/<name>/odometry_with_covariance: PX4's gz_bridge reads that topic as
+         external vision and would feed perfect positions into EKF2. -->
+    <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
+      <dimensions>3</dimensions>
+      <odom_publish_frequency>100</odom_publish_frequency>
+      <odom_topic>/sim/ground_truth/odom</odom_topic>
+      <odom_covariance_topic>/sim/ground_truth/odom_cov</odom_covariance_topic>
+      <tf_topic>/sim/ground_truth/tf</tf_topic>
+    </plugin>
   </model>
 </sdf>

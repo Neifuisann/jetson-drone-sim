@@ -9,6 +9,14 @@
   gz_type_name: gz.msgs.Clock
   direction: GZ_TO_ROS
 
+# Ground truth: pose and velocity of the drone's origin, 100 Hz (OdometryPublisher in
+# sim/models/x500_full/model.sdf). Simulator-only; used by scripts/vio_eval.py.
+- ros_topic_name: /sim/ground_truth/odom
+  gz_topic_name: /sim/ground_truth/odom
+  ros_type_name: nav_msgs/msg/Odometry
+  gz_type_name: gz.msgs.Odometry
+  direction: GZ_TO_ROS
+
 - ros_topic_name: /scan
   gz_topic_name: /world/@WORLD@/model/x500_full_0/link/link/sensor/lidar_2d_v2/scan
   ros_type_name: sensor_msgs/msg/LaserScan
@@ -43,6 +51,12 @@
   gz_topic_name: /camera/infra2/image
   ros_type_name: sensor_msgs/msg/Image
   gz_type_name: gz.msgs.Image
+  direction: GZ_TO_ROS
+
+- ros_topic_name: /camera/imu
+  gz_topic_name: /camera/imu
+  ros_type_name: sensor_msgs/msg/Imu
+  gz_type_name: gz.msgs.IMU
   direction: GZ_TO_ROS
 
 - ros_topic_name: /camera/infra2/camera_info

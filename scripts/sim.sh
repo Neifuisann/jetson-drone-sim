@@ -48,8 +48,11 @@ while [[ $# -gt 0 ]]; do
 				# (twice rotation, ~1.5x the power), 0.19 rad/s roll/pitch. Sim hover is 87 Hz, so
 				# x1.25 puts the tones at ~109 and ~218 Hz. Use with --world indoor_1k.
 				sess014) VIB_ACC=4.4 VIB_GYR=0.14 VIB_FSCL=1.25 VIB_H2=1.2 ;;
+				# sess014 tones x1.7: matches the z accel of the high-rate log (log_bay/2, Nov 16:
+				# sensor_combined z std 4.1 m/s2 in hover vs 2.4 with sess014; x/y end up above real).
+				strong) VIB_ACC=7.5 VIB_GYR=0.24 VIB_FSCL=1.25 VIB_H2=1.2 ;;
 				none) VIB_ACC=0 VIB_GYR=0 VIB_FSCL=1 VIB_H2=0 ;;
-				*) echo "--vibration needs real, sess014 or none" >&2; exit 1 ;;
+				*) echo "--vibration needs real, sess014, strong or none" >&2; exit 1 ;;
 			esac
 			shift ;;
 		--baro)
@@ -61,7 +64,7 @@ while [[ $# -gt 0 ]]; do
 			shift ;;
 		gz_*) MODEL="$arg" ;;
 		x500*) MODEL="gz_$arg" ;;
-		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|sess014|none] [--baro real|none]" >&2; exit 1 ;;
+		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|sess014|strong|none] [--baro real|none]" >&2; exit 1 ;;
 	esac
 done
 

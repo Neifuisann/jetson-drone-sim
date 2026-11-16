@@ -101,6 +101,10 @@ log sess014:
 scripts/sim.sh x500_full --world indoor_1k --no-gcs --vibration sess014
 ```
 
+`--vibration strong` is the same tones x1.7, matching the z accel of the high-rate log
+`log_bay/2` (Nov 16): `sensor_combined` accel std 2.7 / 3.1 / 3.8 m/s2 (x/y/z) in the sim vs
+1.7 / 2.1 / 4.1 on the real drone. `real` is the older Nov 12-13 state (88 Hz tone).
+
 These flags need `sim/patches/px4-gz_bridge-vibration.patch` in the PX4 tree
 (`scripts/install_model.sh` applies it; rebuild PX4 after). Without them, or with `none`, the
 IMU and barometer are clean.
@@ -136,6 +140,90 @@ python3 sim/tools/make_textures.py --floor dark
 ```
 
 (`dark` is near-black with very low contrast, `plain` has no features, default is `concrete`.)
+
+### Visual-inertial odometry (OpenVINS)
+
+Stereo VIO on the D430 IR pair (no RGB on the D430) plus one of two IMUs:
+
+- **bracket**: an IMU bolted to the camera bracket (`/camera/imu`, 250 Hz, BMI088-like noise; a
+  BMI088 breakout read by the Jetson on the real drone). Config `sim/openvins/`.
+- **fc**: the flight controller's IMU, turned into `/fmu_imu` by `scripts/px4_imu_to_ros.py`.
+  Config `sim/openvins_fc/`. PX4's `--vibration` presets act on this IMU, not on the bracket
+  one. Two sources (`--fc-source`):
+  - `filtered` (default): PX4's own filtered gyro (`vehicle_angular_velocity`: notches + 40 Hz
+    low-pass) and accel (`vehicle_acceleration`: 30 Hz low-pass). PX4 filters at the IMU's full
+    rate (800 Hz+) and only then are samples dropped to ~200 Hz. Needs both topics in PX4's DDS
+    list: `sim/patches/px4-dds-filtered-imu.patch` (applied by `scripts/install_model.sh`).
+  - `combined`: `sensor_combined`, a plain average of the raw samples over each 5 ms. That
+    average is a poor anti-alias filter: the 100-130 Hz motor tone folds to 70-100 Hz and the
+    190-245 Hz one to 0-45 Hz. On the real drone that is 2-4 m/s2 of accel vibration
+    (log_bay/2), which OpenVINS takes as motion, and it diverges.
+
+Both configs share `sim/openvins/estimator_config.yaml`, sized for the Jetson Nano: 15 Hz,
+100 features per camera, 8-frame window, 2 threads.
+
+One command starts the sim headless, the bridge and OpenVINS, waits for OpenVINS to initialise,
+flies the square, scores OpenVINS against the simulator's ground truth
+(`/sim/ground_truth/odom`) and stops everything (`--help`-style list at the top of the script):
+
+```bash
+scripts/vio_test.sh [--imu bracket|fc] [--fc-source filtered|combined] [--speed 1.5] [--vib-acc 3 --vib-gyr 0.15] [--light 0.1] [--wall painted] [--vibration sess014 --world indoor_1k]
+```
+
+Results, 3 m square at 1.5 m (about 25 m flown), position error RMSE after a yaw + offset
+alignment (2026-11-16):
+
+| Case | bracket IMU | fc IMU |
+|---|---|---|
+| clean, 0.7 m/s | 0.055 m | 0.06-0.11 m |
+| 1.5 m/s / 2.5 m/s | 0.069 / 0.083 m | 0.085 m / - |
+| vibration on the bracket IMU, 1 / 3 / 6 m/s2 (std up to 4.7 m/s2) | 0.075 / 0.064 / 0.088 m | - |
+| IMU stamped 20 ms late | 0.064 m (OpenVINS estimates the offset) | - |
+| painted walls / dark walls | 0.086 / 0.092 m | - |
+| painted walls + plain floor | PX4's optical flow fails first; VIO drifts 15 % | - |
+| dim IR (`--light`) 0.3 / 0.1 / 0.05 / 0.02 of the room light | 0.089 / 0.105 / 0.48 m / diverges | - |
+| clean, 1 kHz world | - | 0.062 m |
+| PX4 vibration `sess014` (1 kHz), `sensor_combined` | - | **diverges** (59-90 m) |
+| PX4 vibration `sess014` (1 kHz), filtered (default) | - | 0.080 m |
+| PX4 vibration `strong` (1 kHz, at or above the real drone), filtered | - | 0.093 m |
+| PX4 vibration `real` (older 88 Hz state), filtered | - | **diverges** |
+
+OpenVINS used 13-20 % of one laptop core: roughly one of the Nano's four cores.
+
+What this means for the real drone:
+
+- **Start OpenVINS before arming, drone still.** It initialises from about 1.5 s of stillness
+  (`try_zupt` + `zupt_only_at_beginning`). Prop vibration from arming makes it refuse
+  (`platform moving too much`); without ZUPT it waits for a take-off jerk and then refuses for
+  the same reason.
+- **The FC IMU works at today's vibration only through PX4's filtered topics.** Plain
+  `sensor_combined` (and MAVLink `HIGHRES_IMU` / `SCALED_IMU`, built from the same 5 ms
+  averages) carries the vibration aliased into VIO's band and diverges. The filtered pair held
+  0.09 m in the sim at vibration at or above the real drone's. Keep the gyro notches
+  (`real/params/imu_notch.params`) loaded: they clean `vehicle_angular_velocity` too. They do
+  not touch the accel, whose only filter is `IMU_ACCEL_CUTOFF` (30 Hz; do not raise it).
+  If the vibration drops back to the lower, stronger 88 Hz tone of the Nov 12-13 logs, the
+  filtered stream fails as well: re-measure after any prop or motor change.
+- **The real firmware has to be changed to send the filtered pair.** No stock MAVLink message
+  carries PX4's filtered accel. The custom 1.18 build has no uXRCE-DDS, and its Jetson link is
+  1500 B/s of MAVLink on TELEM2. Chosen route: build it with `uxrce_dds_client` and the two topics, DDS on TELEM2 at 921600
+  (about 20 kB/s for the pair at 200 Hz). Patch, parameters and Jetson steps:
+  `real/firmware/README.md`.
+- **VIO needs an IR image signal-to-noise of about 10 or better** (mid-grey over noise, emitter
+  off). In the `--light` runs it held at SNR 10 (gain x10), degraded at 5.7 (gain maxed at x16)
+  and failed at 2.4. On the real D430, measure that in the rooms it will fly in; an 850 nm IR
+  flood light on the drone raises it without adding a dot pattern.
+- In SITL the airframe sets `UXRCE_DDS_SYNCT 0` so PX4's timestamps stay on simulation time;
+  with the default the FC-IMU stamps run away from the cameras' and VIO diverges.
+
+Limits of these tests: perfect pinhole cameras, exact camera-IMU sync on the bracket, no motion
+blur (Gazebo cameras cannot blur), and the bracket vibration is a two-tone model, cleaner than
+PX4's four-motor one. PX4's vibration is added to the IMU readings only, so the sim's camera
+does not shake against a soft-mounted FC the way the real one can.
+
+By hand, after `scripts/sim.sh` and `scripts/bridge.sh`: `scripts/vio.sh` runs OpenVINS
+(output on `/ov_msckf/odomimu`), and `python3 scripts/vio_eval.py` scores it until Ctrl-C.
+`scripts/imu_degrade.py` and `scripts/ir_degrade.py` make the camera IMU and IR images worse.
 
 ## Stock PX4 models
 
@@ -180,6 +268,12 @@ git clone --branch v2.4.3 https://github.com/eProsima/Micro-XRCE-DDS-Agent.git
 
 ```bash
 git clone --branch release/1.17 https://github.com/PX4/px4_msgs.git ros2_ws/src/px4_msgs
+```
+
+OpenVINS (stereo VIO, pinned commit; the patch makes it build against Jazzy, which ships several headers (`cv_bridge`, `image_transport`, `tf2_geometry_msgs`, ...) only as `.hpp`):
+
+```bash
+git clone https://github.com/rpng/open_vins.git ros2_ws/src/open_vins && git -C ros2_ws/src/open_vins checkout 69488123ed93 && git -C ros2_ws/src/open_vins apply ../../../sim/patches/open_vins-jazzy-headers.patch
 ```
 
 ```bash

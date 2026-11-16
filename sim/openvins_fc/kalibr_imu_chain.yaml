@@ -1,0 +1,43 @@
+%YAML:1.0
+# Flight controller IMU (/fmu_imu from scripts/px4_imu_to_ros.py, ~200 Hz). Default source is
+# PX4's filtered gyro (vehicle_angular_velocity: notches + 40 Hz low-pass) and accel
+# (vehicle_acceleration: 30 Hz low-pass), filtered at the IMU's full rate before decimation.
+# Not sensor_combined: that is a plain 5 ms average, which folds the 100-250 Hz prop vibration
+# into 0-100 Hz (2-4 m/s2 on the real drone) and makes OpenVINS diverge.
+# Noise is the camera-bracket config's BMI088-like values: conservative for the sim's
+# IIM42653-like flight IMU.
+# Real drone: Allan-variance the FC sitting still with motors off, then inflate (x2 / x10).
+imu0:
+  T_i_b:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  accelerometer_noise_density: 0.0026
+  accelerometer_random_walk: 0.0004
+  gyroscope_noise_density: 0.00037
+  gyroscope_random_walk: 0.00002
+  rostopic: /fmu_imu
+  time_offset: 0.0
+  update_rate: 200
+  model: "kalibr"
+  Tw:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoGYRO:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Ta:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoACC:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Tg:
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]

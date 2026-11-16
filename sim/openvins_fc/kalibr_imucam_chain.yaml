@@ -1,0 +1,35 @@
+%YAML:1.0
+# D430 IR pair against the flight controller's IMU (/fmu_imu from scripts/px4_imu_to_ros.py).
+# IMU axes = base_link FLU at the frame centre (where PX4's IMU sits in the sim). camera_link is
+# at (0.14, 0, 0.10) in base_link with no rotation; infra1 is +25 mm left of it, infra2 -25 mm.
+# T_cam_imu maps IMU-frame points into the camera optical frame (x right, y down, z forward):
+# t = -R * p_cam_in_imu with R = [[0,-1,0],[0,0,-1],[1,0,0]].
+# Real drone: Kalibr calibration of the D430 against the FC (soft-mounted FCs move a little).
+cam0:
+  T_cam_imu:
+    - [0.0, -1.0,  0.0,  0.025]
+    - [0.0,  0.0, -1.0,  0.10]
+    - [1.0,  0.0,  0.0, -0.14]
+    - [0.0,  0.0,  0.0,  1.0]
+  cam_overlaps: [1]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [207.5518, 207.5518, 212.0, 120.0]
+  resolution: [424, 240]
+  rostopic: /camera/infra1/image_rect_raw
+  timeshift_cam_imu: 0.0
+cam1:
+  T_cam_imu:
+    - [0.0, -1.0,  0.0, -0.025]
+    - [0.0,  0.0, -1.0,  0.10]
+    - [1.0,  0.0,  0.0, -0.14]
+    - [0.0,  0.0,  0.0,  1.0]
+  cam_overlaps: [0]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [207.5518, 207.5518, 212.0, 120.0]
+  resolution: [424, 240]
+  rostopic: /camera/infra2/image_rect_raw
+  timeshift_cam_imu: 0.0

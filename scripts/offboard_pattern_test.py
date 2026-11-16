@@ -20,6 +20,7 @@ import sys
 
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 from px4_msgs.msg import (
@@ -42,8 +43,10 @@ def wrap(a):
 
 
 class PatternTest(Node):
-    def __init__(self, alt, side, speed, timeout_s):
-        super().__init__("offboard_pattern_test")
+    def __init__(self, alt, side, speed, timeout_s, sim_time=False):
+        # sim_time: run the 20 Hz loop on /clock, so setpoints move at the right speed in worlds
+        # slower than real time (indoor_1k runs at about 0.25x)
+        super().__init__("offboard_pattern_test", parameter_overrides=[Parameter("use_sim_time", value=sim_time)])
         self.alt, self.side, self.speed, self.timeout_s = alt, side, speed, timeout_s
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -239,10 +242,11 @@ def main():
     ap.add_argument("--side", type=float, default=3.0, help="side of the square in metres")
     ap.add_argument("--speed", type=float, default=0.7, help="speed along each leg in m/s")
     ap.add_argument("--timeout", type=float, default=180.0, help="overall time limit in seconds")
+    ap.add_argument("--sim-time", action="store_true", help="time the loop on /clock (needed for indoor_1k)")
     args = ap.parse_args()
 
     rclpy.init()
-    node = PatternTest(args.alt, args.side, args.speed, args.timeout)
+    node = PatternTest(args.alt, args.side, args.speed, args.timeout, args.sim_time)
     while rclpy.ok() and node.result is None:
         rclpy.spin_once(node, timeout_sec=0.2)
     ok, msg = node.result if node.result else (False, "interrupted")

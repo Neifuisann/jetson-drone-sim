@@ -1,0 +1,39 @@
+%YAML:1.0
+# Camera-bracket IMU (sim stand-in for a BMI088), /camera/imu at 250 Hz.
+# White noise = sim stddev / sqrt(250 Hz), x1.5 margin: gyro 0.0039 -> 2.5e-4, accel 0.027 -> 1.7e-3.
+# The sim bias is constant; the random walks are BMI088-like so the filter can still track it.
+# Real drone: take these from an Allan-variance run of the actual IMU, then inflate (x2 / x10).
+imu0:
+  T_i_b:
+    - [1.0, 0.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  accelerometer_noise_density: 0.0026
+  accelerometer_random_walk: 0.0004
+  gyroscope_noise_density: 0.00037
+  gyroscope_random_walk: 0.00002
+  rostopic: /camera/imu
+  time_offset: 0.0
+  update_rate: 250
+  model: "kalibr"
+  Tw:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoGYRO:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Ta:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  R_IMUtoACC:
+    - [1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+    - [0.0, 0.0, 1.0]
+  Tg:
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]
+    - [0.0, 0.0, 0.0]

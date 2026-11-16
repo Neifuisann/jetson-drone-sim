@@ -38,7 +38,8 @@ if ! dpkg -s ros2-apt-source >/dev/null 2>&1; then
 fi
 sudo apt-get update -y
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-	ros-jazzy-desktop ros-dev-tools ros-jazzy-ros-gz
+	ros-jazzy-desktop ros-dev-tools ros-jazzy-ros-gz \
+	libceres-dev # OpenVINS (ros2_ws/src/open_vins)
 
 step "3/3 PX4 dependencies + Gazebo Harmonic"
 # Installed after ROS so pip keeps Ubuntu's numpy/empy instead of pulling newer ones.

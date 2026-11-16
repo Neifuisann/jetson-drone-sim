@@ -7,6 +7,7 @@ quality 0. Re-run with a different --floor style to test hard surfaces:
     python3 sim/tools/make_textures.py                 # textured concrete (default)
     python3 sim/tools/make_textures.py --floor dark    # near-black, very low contrast
     python3 sim/tools/make_textures.py --floor plain   # uniform grey, no features at all
+    python3 sim/tools/make_textures.py --wall painted  # near-featureless walls (what the D430 sees)
 """
 import argparse
 from pathlib import Path
@@ -40,8 +41,13 @@ def floor(style, rng, size=2048):
     return out.clip(0, 255).astype(np.uint8)
 
 
-def wall(rng, w=2048, h=512):
+def wall(style, rng, w=2048, h=512):
+    # Walls, pillars and boxes all use this texture; it is what the forward D430 sees.
     img = 0.5 * noise(rng, (h, w), 32) + 0.3 * noise(rng, (h, w), 8) + 0.2 * rng.random((h, w)).astype(np.float32)
+    if style == "painted":  # smooth painted plaster: a few grey levels of blotchiness, no edges
+        return (165 + 8 * noise(rng, (h, w), 128)).astype(np.uint8)
+    if style == "dark":  # dim, low-contrast brick (unlit corner, dark paint)
+        return (12 + 16 * (img - img.min()) / (img.max() - img.min())).astype(np.uint8)
     out = 90 + 130 * (img - img.min()) / (img.max() - img.min())
     for row in range(0, h, 32):  # brick courses
         out[row : row + 2, :] *= 0.55
@@ -54,12 +60,13 @@ def wall(rng, w=2048, h=512):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--floor", choices=["concrete", "dark", "plain"], default="concrete")
+    ap.add_argument("--wall", choices=["brick", "painted", "dark"], default="brick")
     args = ap.parse_args()
     rng = np.random.default_rng(7)
     OUT.mkdir(parents=True, exist_ok=True)
     Image.fromarray(floor(args.floor, rng)).convert("RGB").save(OUT / "floor.png")
-    Image.fromarray(wall(rng)).convert("RGB").save(OUT / "wall.png")
-    print(f"wrote {OUT}/floor.png ({args.floor}) and wall.png")
+    Image.fromarray(wall(args.wall, rng)).convert("RGB").save(OUT / "wall.png")
+    print(f"wrote {OUT}/floor.png ({args.floor}) and wall.png ({args.wall})")
 
 
 if __name__ == "__main__":

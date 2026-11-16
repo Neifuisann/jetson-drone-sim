@@ -67,3 +67,10 @@ param set-default IMU_GYRO_DNF_EN 0
 param set-default EKF2_OF_POS_X -0.10
 param set-default EKF2_RNG_POS_X -0.10
 param set-default MPC_ALT_MODE 2
+
+# Sim only: leave PX4's DDS timestamps on PX4 (= simulation) time. With the default (1) the DDS
+# client moves them onto the agent's wall clock, which runs away from the cameras' /clock
+# whenever the sim is not exactly real time (indoor_1k runs at ~0.25x), and VIO on the
+# flight-controller IMU (scripts/px4_imu_to_ros.py) diverges. Keep 1 on the real drone, where
+# the Jetson's clock is shared by PX4's messages and the RealSense.
+param set-default UXRCE_DDS_SYNCT 0
