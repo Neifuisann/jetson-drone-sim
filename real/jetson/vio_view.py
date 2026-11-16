@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Live browser view of the bench VIO (no rviz): what OpenVINS sees and where it thinks it is.
+
+Started by vio_bench.sh inside the drone-ros-vio container. Listens on 127.0.0.1 only; from the
+laptop:  ssh -N -L 8091:localhost:8091 jetson-wifi   then open http://localhost:8091
+
+  left   /ov_msckf/trackhist: both IR images with OpenVINS's feature tracks (MJPEG, ~7 fps);
+         before OpenVINS publishes it, the raw left IR image
+  right  top-down path from /ov_msckf/poseimu (VIO world frame: z up, x = heading at start),
+         height plot, position/speed, camera and VIO update rates
+"""
+import argparse
+import json
+import socketserver
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import cv2
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from rclpy.serialization import deserialize_message
+from sensor_msgs.msg import Image
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Bench VIO</title>
+<style>
+:root{--bg:#0f1115;--panel:#161a21;--fg:#d8dee9;--dim:#7b8494;--grid:#262c37;--path:#88c0d0;--me:#ebcb8b;--ok:#a3be8c;--bad:#bf616a;--z:#b48ead}
+@media (prefers-color-scheme: light){:root{--bg:#f6f7f9;--panel:#ffffff;--fg:#1f2328;--dim:#6b7380;--grid:#e3e6ea;--path:#1f6feb;--me:#9a6700;--ok:#1a7f37;--bad:#cf222e;--z:#8250df}}
+*{box-sizing:border-box} html,body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
+header{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:10px 16px}
+header b{font-size:15px} .pill{padding:2px 9px;border-radius:999px;border:1px solid var(--dim);color:var(--dim)}
+.pill.ok{border-color:var(--ok);color:var(--ok)} .pill.bad{border-color:var(--bad);color:var(--bad)}
+main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:12px;padding:0 16px 16px}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--panel);border-radius:10px;padding:10px;min-width:0}
+.card h2{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--dim)}
+img{width:100%;display:block;border-radius:6px;background:#000;aspect-ratio:8/3;object-fit:contain}
+canvas{width:100%;display:block} #path{aspect-ratio:1/1} #z{height:90px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td{padding:3px 4px} td:first-child{color:var(--dim)} td.n{text-align:right;font-family:ui-monospace,monospace}
+button{background:none;color:var(--fg);border:1px solid var(--dim);border-radius:6px;padding:3px 10px;cursor:pointer}
+button.on{border-color:var(--path);color:var(--path)} .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+</style></head><body>
+<header><b>Bench VIO</b><span id="st" class="pill">waiting...</span><span id="rates" style="color:var(--dim)"></span></header>
+<main>
+<div class="card"><h2>What OpenVINS sees (left | right IR, tracked features)</h2><img src="/stream.mjpg" alt="tracks"></div>
+<div class="card"><h2>Path from above (VIO world frame, start at the cross)</h2>
+<div class="row">scale <button data-r="0.5">0.5 m</button><button data-r="1">1 m</button><button data-r="2">2 m</button><button data-r="5">5 m</button><button data-r="20">20 m</button><button id="clr">clear trail</button></div>
+<canvas id="path"></canvas><h2 style="margin-top:8px">Height z (last 60 s)</h2><canvas id="z"></canvas>
+<table>
+<tr><td>position x y z</td><td class="n" id="pos">-</td></tr>
+<tr><td>speed</td><td class="n" id="spd">-</td></tr>
+<tr><td>distance travelled</td><td class="n" id="dist">-</td></tr>
+<tr><td>distance from start</td><td class="n" id="home">-</td></tr>
+<tr><td>yaw</td><td class="n" id="yaw">-</td></tr>
+</table></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let R=1, S=null, clearAt=0;
+document.querySelectorAll('button[data-r]').forEach(b=>b.onclick=()=>{R=+b.dataset.r;mark();draw()});
+$('clr').onclick=()=>{clearAt=S?S.path.length?S.path[S.path.length-1][0]:0:0;draw()};
+function mark(){document.querySelectorAll('button[data-r]').forEach(b=>b.classList.toggle('on',+b.dataset.r===R))}
+function sizeC(c){const d=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*d;c.height=h*d;const g=c.getContext('2d');g.setTransform(d,0,0,d,0,0);return [g,w,h]}
+function draw(){
+  if(!S)return; const [g,W,H]=sizeC($('path')); g.fillStyle=css('--panel');g.fillRect(0,0,W,H);
+  const cx=W/2,cy=H/2,s=(Math.min(W,H)/2-10)/R; g.strokeStyle=css('--grid');g.lineWidth=1;
+  const step=R<=1?0.25:R<=2?0.5:R<=5?1:5;
+  for(let v=-R;v<=R+1e-9;v+=step){const p=Math.round(v/step)*step; g.beginPath();g.moveTo(cx+p*s,0);g.lineTo(cx+p*s,H);g.moveTo(0,cy-p*s);g.lineTo(W,cy-p*s);g.stroke()}
+  g.fillStyle=css('--dim');g.font='11px system-ui';g.fillText(step+' m grid',8,H-8);g.fillText('+x',W-20,cy-4);g.fillText('+y',cx+4,12);
+  g.strokeStyle=css('--dim');g.beginPath();g.moveTo(cx-6,cy);g.lineTo(cx+6,cy);g.moveTo(cx,cy-6);g.lineTo(cx,cy+6);g.stroke();
+  const P=S.path.filter(p=>p[0]>=clearAt);
+  if(P.length){g.strokeStyle=css('--path');g.lineWidth=2;g.beginPath();P.forEach((p,i)=>{const x=cx+p[1]*s,y=cy-p[2]*s;i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke()}
+  if(S.pos){const x=cx+S.pos[0]*s,y=cy-S.pos[1]*s,a=S.yaw;g.fillStyle=css('--me');g.beginPath();
+    g.moveTo(x+12*Math.cos(a),y-12*Math.sin(a));g.lineTo(x+6*Math.cos(a+2.5),y-6*Math.sin(a+2.5));g.lineTo(x+6*Math.cos(a-2.5),y-6*Math.sin(a-2.5));g.closePath();g.fill()}
+  const [z,ZW,ZH]=sizeC($('z')); z.fillStyle=css('--panel');z.fillRect(0,0,ZW,ZH);
+  const t1=S.t, Z=S.path.filter(p=>p[0]>t1-60); if(Z.length>1){let lo=Math.min(...Z.map(p=>p[3])),hi=Math.max(...Z.map(p=>p[3]));if(hi-lo<0.2){const m=(hi+lo)/2;lo=m-0.1;hi=m+0.1}
+    z.strokeStyle=css('--z');z.lineWidth=2;z.beginPath();Z.forEach((p,i)=>{const x=(p[0]-(t1-60))/60*ZW,y=ZH-6-(p[3]-lo)/(hi-lo)*(ZH-12);i?z.lineTo(x,y):z.moveTo(x,y)});z.stroke();
+    z.fillStyle=css('--dim');z.font='11px system-ui';z.fillText(hi.toFixed(2)+' m',4,12);z.fillText(lo.toFixed(2)+' m',4,ZH-4)}
+}
+async function tick(){
+  try{S=await (await fetch('/state.json')).json()}catch(e){$('st').textContent='viewer offline';$('st').className='pill bad';return}
+  const st=$('st'); if(S.odom_age<1){st.textContent='tracking';st.className='pill ok'}else if(S.odom_age<1e9){st.textContent='VIO stopped '+S.odom_age.toFixed(0)+' s ago';st.className='pill bad'}else{st.textContent='initialising - keep still';st.className='pill'}
+  $('rates').textContent='camera '+S.rates.cam.toFixed(1)+' Hz · VIO updates '+S.rates.odom.toFixed(1)+' Hz';
+  if(S.pos){$('pos').textContent=S.pos.map(v=>(v>=0?'+':'')+v.toFixed(3)).join('  ')+' m';$('spd').textContent=S.speed.toFixed(2)+' m/s';
+    $('dist').textContent=S.dist.toFixed(2)+' m';$('home').textContent=Math.hypot(...S.pos).toFixed(3)+' m';$('yaw').textContent=(S.yaw*57.2958).toFixed(1)+'°'}
+  draw();
+}
+mark(); setInterval(tick,200); addEventListener('resize',draw);
+</script></body></html>"""
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jpeg = None
+        self.jpeg_seq = 0
+        self.jpeg_src = None
+        self.path = deque(maxlen=20000)  # (t, x, y, z)
+        self.pos = self.vel = None
+        self.yaw = 0.0
+        self.dist = 0.0
+        self.t_odom = None
+        self.t_pose = None
+        self.counts = {"cam": 0, "odom": 0}
+        self.rates = {"cam": 0.0, "odom": 0.0}
+        self.t_rate = time.time()
+        self.t_img = 0.0
+
+
+def make_node(st, fps):
+    node = rclpy.create_node("vio_view")
+
+    def encode(raw, src):
+        # Images arrive still serialized (raw=True): turning a 1.8 MB trackhist into a Python
+        # message costs ~a full Nano core at 15 Hz, so only the frames shown get deserialized.
+        now = time.time()
+        if src == "raw" and (st.jpeg_src == "tracks" and now - st.t_img < 2):
+            return  # trackhist is flowing: don't overwrite it with the raw image
+        if now - st.t_img < 1.0 / fps:
+            return
+        msg = deserialize_message(raw, Image)
+        ch = 3 if msg.encoding in ("bgr8", "rgb8") else 1
+        img = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width, ch) if ch == 3 \
+            else np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width)
+        if msg.encoding == "rgb8":
+            img = img[:, :, ::-1]
+        if src == "raw":  # dark IR: stretch for display only
+            img = cv2.equalizeHist(img)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if ok:
+            with st.lock:
+                st.jpeg, st.jpeg_src, st.t_img = buf.tobytes(), src, now
+                st.jpeg_seq += 1
+
+    # Only ~15 Hz topics: rclpy's Python executor costs ~1.6 ms per message on the Nano, so the
+    # 190 Hz /ov_msckf/odomimu plus the 200 Hz /fmu_imu kept a whole core busy (2026-11-17).
+    # poseimu comes once per camera update; speed is differenced from it.
+    def on_pose(raw):
+        m = deserialize_message(raw, PoseWithCovarianceStamped)
+        p, q = m.pose.pose.position, m.pose.pose.orientation
+        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        yaw = np.arctan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        with st.lock:
+            st.counts["odom"] += 1
+            st.t_odom = time.time()
+            if st.pos is not None and st.t_pose is not None and t > st.t_pose:
+                d = np.subtract((p.x, p.y, p.z), st.pos)
+                st.dist += float(np.linalg.norm(d))
+                st.vel = tuple(d / (t - st.t_pose))
+            st.pos, st.yaw, st.t_pose = (p.x, p.y, p.z), float(yaw), t
+            st.path.append((t, p.x, p.y, p.z))
+
+    def on_cam(m):
+        with st.lock:
+            st.counts["cam"] += 1
+        encode(m, "raw")
+
+    node.create_subscription(Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
+    node.create_subscription(Image, "/camera/infra1/image_rect_raw", on_cam, 2, raw=True)
+    node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 20, raw=True)
+    return node
+
+
+def make_handler(st):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/":
+                body = PAGE.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/state.json":
+                now = time.time()
+                with st.lock:
+                    dt = now - st.t_rate
+                    if dt >= 1.0:
+                        st.rates = {k: v / dt for k, v in st.counts.items()}
+                        st.counts = {k: 0 for k in st.counts}
+                        st.t_rate = now
+                    path = list(st.path)
+                    s = {
+                        "t": path[-1][0] if path else 0,
+                        "path": [[round(a, 3) for a in p] for p in path[::max(1, len(path) // 4000)]],
+                        "pos": st.pos, "yaw": st.yaw, "dist": st.dist,
+                        "speed": float(np.linalg.norm(st.vel)) if st.vel else 0.0,
+                        "rates": st.rates,
+                        "odom_age": (now - st.t_odom) if st.t_odom else 1e10,
+                    }
+                body = json.dumps(s).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/stream.mjpg":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                seq = -1
+                try:
+                    while True:
+                        with st.lock:
+                            jpg, s2 = st.jpeg, st.jpeg_seq
+                        if jpg is None or s2 == seq:
+                            time.sleep(0.03)
+                            continue
+                        seq = s2
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
+                        self.wfile.write(jpg + b"\r\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_error(404)
+    return H
+
+
+class Server(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=8091)
+    ap.add_argument("--fps", type=float, default=7.0, help="image rate sent to the browser")
+    a = ap.parse_args()
+    rclpy.init()
+    st = State()
+    node = make_node(st, a.fps)
+    srv = Server(("127.0.0.1", a.port), make_handler(st))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("vio_view on http://127.0.0.1:%d (ssh -N -L %d:localhost:%d jetson-wifi)" % (a.port, a.port, a.port), flush=True)
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, Exception):
+        pass
+    finally:
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

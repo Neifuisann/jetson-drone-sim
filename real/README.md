@@ -151,6 +151,164 @@ autotune to land on higher, more even values once it is gone. Then set `SDLOG_PR
 
 ## Later: firmware with a dynamic notch
 
-When the firmware is rebuilt (see the main README, phase 2), include the `gyro_fft` module and,
+When the firmware is rebuilt (for the DDS link to the Jetson: `firmware/README.md`), include the `gyro_fft` module and,
 if the ESCs support it (BLHeli32/AM32/Bluejay), bidirectional DShot. Then `IMU_GYRO_DNF_EN`
 follows the vibration as the motors speed up, which a static notch cannot.
+
+## Jetson: lidar (YDLIDAR S2 Pro) on ROS 2
+
+Wiring on the Jetson Nano 40-pin header (the lidar has no RX and takes no commands):
+
+| Lidar | Connect to | |
+|---|---|---|
+| V5.0 | its own 5 V buck converter (not the Jetson) | ~300 mA at start-up |
+| GND | buck GND **and** Jetson pin 9 (GND), that wire twisted with TX | see below |
+| TX | Jetson pin 10 (UART1 RX, `/dev/ttyTHS1`) | 3.3 V, 115200 8N1, ~40 cm |
+| M-C | Jetson pin 33 (PWM2, `/sys/class/pwm/pwmchip0/pwm2`) | motor speed |
+
+The direct GND wire matters: with the lidar's ground reaching the Jetson only through the
+buck's supply, every motor current surge (M-C low = full drive) shifted the TX level the Jetson
+sees and 87-100 % of the packets were corrupted. With a GND wire from the lidar connector to
+pin 9, twisted with TX, the data is 95-100 % clean at every motor setting.
+
+One-time pin setup (from the laptop, `real/jetson/sync.sh` copies the files), then on the Jetson:
+
+```bash
+sudo bash ~/drone_ws/setup_lidar_pins.sh && sudo reboot
+```
+
+It turns off `nvgetty` (L4T's login console on ttyTHS1) and has jetson-io set pin 33 to `pwm2` (moved there from pin 32 / `pwm0` on Nov 16)
+(a new device tree in `extlinux.conf`). This Nano is an A02 carrier board; L4T only ships the
+B00 board's DTB in `/boot/dtb`, so the script first copies the A02 one there (otherwise
+jetson-io stops with "No DTB found").
+
+Run (in the container; `/scripts` is `~/drone_ws/scripts`):
+
+```bash
+~/drone_ws/run.sh python3 /scripts/ydlidar_s2.py
+```
+
+`/scan` (`sensor_msgs/LaserScan`, frame `laser`, 360 bins of 1 degree, nearest echo per bin,
+`inf` = no echo), one message per revolution, like the sim's `/scan`. The node also publishes a
+static TF `base_link -> laser` from `mount_x/y/z`, `mount_yaw` (degrees) and `upside_down`.
+Options and protocol notes are at the top of `real/jetson/ydlidar_s2.py`.
+
+Live view in a browser (no rviz): `real/jetson/scan_view.py` serves a top-down plot of `/scan`
+(front up, nearest echo circled) on the Jetson's localhost:8090. Lidar + viewer in one
+container, then a tunnel from the laptop and open http://localhost:8090:
+
+```bash
+ssh jetson 'docker run -d --rm --name lidar-view --privileged -v /dev:/dev -v ~/drone_ws/scripts:/scripts --network host --ipc host drone-ros:humble bash -c "python3 /scripts/ydlidar_s2.py & python3 /scripts/scan_view.py; wait"'
+```
+```bash
+ssh -N -L 8090:localhost:8090 jetson
+```
+
+Stop it with `ssh jetson docker rm -f lidar-view`.
+
+Checked on the Jetson (Nov 16): 3-byte samples with intensity; default 6.05 Hz with ~290-330 points
+per revolution, or 18.5 Hz with ~70 (`-p duty:=50`); 0 bad packets.
+
+### Motor speed: two speeds only, 10 Hz needs a buffer on M-C
+
+The Jetson's PWM is right (registers: 9.87 kHz, duty as set), but straight from the header pin
+the lidar does not follow the duty (measured Nov 16, direct GND wire in place):
+
+| M-C (pin 33) | Motor | Data |
+|---|---|---|
+| steady high (duty 100 %) | ~6 Hz | clean |
+| PWM 2-99.6 % at 10 kHz, 1 kHz or 100 Hz | 16-18.6 Hz, barely changing with duty | 95-100 % clean (10 kHz near 98 % / 5-20 %: 72-77 %) |
+| steady low | fast | |
+
+The ESP32 in `lidar.cpp` got 30 % = 6 Hz and 80 % = 17 Hz from the same lidar, so the duty is
+not reaching it: the dev kit's header pins go through TXB0108 auto-direction level shifters,
+which cannot hold a level into a loaded input (likely an RC filter on M-C). `scan_hz` control
+therefore cannot settle at 10 Hz. The node's default is M-C held high (`duty 100`, `scan_hz 0`): ~6 Hz,
+~330 points per turn. Fast option: `-p duty:=50` (with the default `pwm_hz 100`): measured
+18.5 Hz, 0-1 bad packets per 10 s, but only ~70 valid points per turn (~5 degrees apart; the
+lidar returns fewer usable echoes at that speed: ~1350 valid points/s against ~2000 at 6 Hz),
+and above the 12.7 Hz its own rate field can report. Chosen: 6 Hz (Nov 16) - thin obstacles
+(poles, cables) can fall between points at 18.5 Hz; the fast mode only pays off flying fast in
+open space. The node leaves M-C high (~6 Hz) when it exits.
+
+For 10 Hz: give M-C a real push-pull or open-drain driver, e.g. an N-MOSFET (2N7000 / BSS138:
+gate to pin 33 through 100 ohm plus 100k to GND, source to GND, drain to M-C, 10k from M-C to
+3.3 V; inverts, the node measures the direction itself) or a 74LVC1G17 buffer on 3.3 V. Then:
+
+```bash
+~/drone_ws/run.sh python3 /scripts/ydlidar_s2.py --ros-args -p scan_hz:=10
+```
+
+and check the status line for "0 bad" and ~10 Hz.
+
+Earlier software-only attempts (before the GND wire, when M-C low also corrupted the data):
+slow PWM and one low pulse per revolution reached 9-12 Hz but lost 30-45 % of the points.
+
+Gotcha: ttyTHS1 comes up 7-bit after boot (`AA 55` arrives as `2A 55`); the node sets 8N1
+itself, but any other tool reading the port must too (`stty -F /dev/ttyTHS1 115200 cs8 raw`).
+
+Conflict: `real/firmware/README.md` puts the flight controller's DDS link on ttyTHS1 too (pins
+8/10). One UART cannot do both: the FC needs pin 10 for its TX. Move one of them to a USB-serial
+adapter (`/dev/ttyUSB0`).
+
+## Jetson test bench: Wi-Fi, FC IMU, RealSense, OpenVINS (Nov 16-17)
+
+Bench, not the drone: Jetson Nano + D430 on top (USB 3) + a standalone FC on USB. The bench FC
+runs **ArduPilot 4.8.0** (MicoAir743v2), not the drone's PX4.
+
+**Wi-Fi + SSH.** USB dongle = Realtek RTL8821CU (Wi-Fi + BT). `ssh jetson-wifi` from the laptop
+(mDNS `neifui-desktop.local`); the micro-USB cable (`ssh jetson`) is only a fallback.
+
+- The dongle starts as a "driver CD-ROM" (0bda:1a2b) and must be ejected into Wi-Fi mode
+  (0bda:c820). If usb-storage touches it first it hangs until replugged:
+  `sudo sh scripts/setup_wifi_dongle.sh` (udev eject rule + `usb-storage.quirks=0bda:1a2b:i`
+  on the kernel command line).
+- L4T's built-in `rtl8821cu` v5.8.1.5 never associated with the lab router (ASSOC-REJECT
+  status 1 on both bands, with NetworkManager, plain nl80211 and wext). morrownr's `8821cu`
+  v5.12.0.4 connected first try: clone https://github.com/morrownr/8821cu-20210916 on the laptop,
+  rsync to `~/drv/8821cu`, `make -j3 KVER=$(uname -r)` on the Jetson, then
+  `sudo bash scripts/install_8821cu.sh` (installs, blacklists the old driver, power saving off,
+  country VN, connects). Redo after an L4T kernel update. `btusb` is blacklisted (the dongle's
+  BT half fails its firmware download).
+- **40 MHz, not 80**: at the driver's default 80 MHz any sustained upload (viewer stream, copying a
+  recording) stalled after 20-40 MB and the link came back only a minute later, with nothing logged.
+  150 MB upload test: 80 MHz stalled with and without AMPDU, 40 MHz 10.8 MB/s, 20 MHz 6.0 MB/s.
+  `install_8821cu.sh` sets `rtw_bw_mode=0x11`. Copy big recordings over the USB cable anyway (~36 MB/s).
+- Saved networks (autoconnect priority): `B4-520 5G` 10, `Mikudayo` (phone hotspot) 5, `B4-520` 1.
+- Laptop desktop icon **Bench VIO** (`real/jetson/bench-vio-laptop.sh`): starts VIO, tunnels and opens
+  the browser viewer (`vio_view.py`, http://localhost:8091: tracked features, path from above,
+  height); closing its window stops VIO and restarts the Jetson's depth service.
+
+**FC IMU.** `scripts/fc_mavlink_imu.py` (standard library only; pymavlink no longer runs on
+Python 3.6): plays ground station over USB MAVLink and asks for HIGHRES_IMU at 200 Hz (every
+sample unique; 400 Hz is refused at SCHED_LOOP_RATE 400). `--ros` publishes `/fmu_imu` (FLU),
+plain run prints rates and values. ArduPilot already filters it (INS_GYRO/ACCEL_FILTER 20 Hz).
+
+**OpenVINS.** Image `drone-ros:vio` = `drone-ros:humble` + Ceres 2.0.0 (miniglog) + OpenVINS
+(pinned commit, Jazzy header patch reversed): `real/jetson/sync.sh --vio` (~45 min on the Nano).
+Run on the Jetson: `cd ~/drone_ws && ./vio_bench.sh` (stops the depth supervisor, writes the
+camera file from the D430's factory calibration, starts the IMU and IR publishers and OpenVINS;
+config `real/openvins_bench/`). Keep the bench still for the first 2 s.
+
+- `--imu-rot right` (default): the FC's arrow points to the camera's right on this bench.
+- Light: at night under room light the IR pair is nearly black at the daylight 4 ms / gain 64
+  (mean 17/255) and OpenVINS tracks noise ("platform moving too much"), so the default is auto
+  exposure (went to 30 ms / gain 200, mean 80). In daylight try `--rs "--exposure 8000 --gain 64"`.
+- The D430 needs a hardware reset after the depth supervisor (opens, then no frames):
+  `rs_ir_pub.py` does it on start.
+- First run (Nov 17, still bench, night): initialised at once, 3 mm drift in 20 s, pose at
+  ~184 Hz; CPU: OpenVINS 60 % of a core, IMU reader 23 %, camera 12 %.
+- **Diverged as soon as the bench was moved** (100+ m) with the first config. Debugged offline:
+  `./vio_bench.sh --record 90` on the Jetson (IMU + IR pair only, ~9 MB/s; never record open-ended
+  next to live OpenVINS: 5 GB in 10 min stalled the Jetson), copy to `data_bench/`, then
+  `python3 real/jetson/cam_imu_check.py data_bench/rec_<time> --plot out.png` (Jazzy sourced):
+  camera vs gyro rotation correlate 0.8-0.9 per axis with slope ~1 and the IMU 5 ms ahead, i.e.
+  mounting rotation, gyro signs and timestamps are right. Replaying the recording through the
+  laptop's OpenVINS reproduced the divergence; the sim's tracker settings diverged too. Fixed by
+  turning off online camera-IMU extrinsic and time-offset calibration and tripling the IMU noise:
+  bounded, ends 0.15 m from the start after ~90 s of hand motion, still periods within 2-9 mm.
+- **Jumped to kilometres when the micro-USB cable was unplugged mid-run** (live test 2026-11-17,
+  bounded within 0.5 m for the first 93 s). Cyclone DDS had bound to the USB link (l4tbr0); with it
+  gone every IMU/image message failed to send (`ddsi_udp_conn_write ... failed` in the log) and
+  OpenVINS starved. `vio_bench.sh` now runs the container with `ROS_LOCALHOST_ONLY=1`, so
+  plugging or unplugging the cable (or Wi-Fi dropping) no longer touches VIO.

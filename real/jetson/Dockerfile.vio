@@ -1,0 +1,44 @@
+# OpenVINS on top of drone-ros:humble (Jetson Nano, L4T R32.7.1):
+#   docker build -f Dockerfile.vio -t drone-ros:vio .      (sync.sh --vio does all of it)
+#
+# Build context ~/drone_ws on the Jetson, filled by sync.sh --vio:
+#   ceres-solver-2.0.0.tar.gz    Ceres 2.0.0 source (GitHub tag 2.0.0); ov_init needs Ceres
+#   ov_src/open_vins             the repo's pinned OpenVINS commit 69488123ed93 *without*
+#                                sim/patches/open_vins-jazzy-headers.patch: this Humble build
+#                                has cv_bridge.h only, no cv_bridge.hpp
+#
+# Ceres: miniglog instead of glog/gflags and no sparse/LAPACK backends, so no apt packages
+# (18.04's libceres-dev is 1.13). OpenVINS only uses its dense solvers.
+# Schur specialisations off: about half the compile time, irrelevant at OpenVINS's problem sizes.
+FROM drone-ros:humble
+SHELL ["/bin/bash", "-c"]
+
+COPY ceres-solver-2.0.0.tar.gz /tmp/
+RUN cd /tmp && tar xzf ceres-solver-2.0.0.tar.gz \
+ && cmake -S ceres-solver-2.0.0 -B ceres-build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local -DMINIGLOG=ON -DGFLAGS=OFF \
+      -DSUITESPARSE=OFF -DCXSPARSE=OFF -DLAPACK=OFF -DEIGENSPARSE=ON \
+      -DSCHUR_SPECIALIZATIONS=OFF -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF \
+ && make -C ceres-build -j3 install && ldconfig \
+ && rm -rf /tmp/ceres-*
+
+# The base image has Boost headers only; OpenVINS links system/filesystem/thread/date_time.
+# This is the one step that needs internet (Jetson on Wi-Fi, or the laptop's shared over USB).
+# packages.ros.org's bionic repo is no longer signed (apt update fails), and only Ubuntu's own
+# ports archive is needed here, so drop the ROS source list first.
+RUN grep -l packages.ros.org /etc/apt/sources.list.d/* | xargs -r rm -f \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-date-time-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# OpenVINS: ov_core, ov_init, ov_msckf only (ov_eval/ov_data are left out of the context).
+# No aruco: the container's OpenCV 4.5 has no contrib modules. -j2: ov_msckf units need
+# ~1.2 GB each and the Nano has 4 GB.
+COPY ov_src /ov_ws/src
+RUN source /opt/ros/humble/install/setup.bash && source /ws/install/setup.bash && cd /ov_ws \
+ && MAKEFLAGS=-j2 colcon build --parallel-workers 1 --packages-up-to ov_msckf \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DENABLE_ARUCO_TAGS=OFF -DBUILD_TESTING=OFF \
+ && rm -rf build log
+
+RUN sed -i 's|^exec "\$@"|source /ov_ws/install/setup.bash\nexec "$@"|' /ros_entrypoint.sh \
+ && echo 'source /ov_ws/install/setup.bash' >> /root/.bashrc

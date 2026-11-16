@@ -2,6 +2,7 @@
 /PX4-Autopilot/
 /Micro-XRCE-DDS-Agent/
 /ros2_ws/src/px4_msgs/
+/ros2_ws/src/open_vins/
 
 # Build output
 /install/
@@ -15,3 +16,4 @@
 __pycache__/
 *.pyc
 *.ulg
+data_bench/
