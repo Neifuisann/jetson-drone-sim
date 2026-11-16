@@ -70,7 +70,13 @@ if [ "$REC" -gt 0 ]; then
 	echo "RECORDING DONE: $out"
 	exit 0
 fi
-ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
-	-p config_path:=/config/estimator_config.yaml -p verbosity:=INFO \
-	-p use_stereo:=true -p max_cameras:=2
+# in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
+# re-initialises once the bench is held still
+while true; do
+	ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+		-p config_path:=/config/estimator_config.yaml -p verbosity:=INFO \
+		-p use_stereo:=true -p max_cameras:=2 || true
+	echo "OPENVINS EXITED - restarting (hold the bench still)"
+	sleep 1
+done
 '

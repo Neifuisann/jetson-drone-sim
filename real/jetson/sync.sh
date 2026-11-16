@@ -10,7 +10,7 @@ rsync -a real/jetson/Dockerfile real/jetson/run.sh real/jetson/setup_lidar_pins.
 ssh jetson 'mkdir -p ~/drone_ws/scripts'
 rsync -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_view.py jetson:~/drone_ws/scripts/
 rsync -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/vio_view.py jetson:~/drone_ws/scripts/
-rsync -a real/jetson/vio_bench.sh jetson:~/drone_ws/
+rsync -a real/jetson/vio_bench.sh real/jetson/replay_jetson.sh jetson:~/drone_ws/
 rsync -a --exclude kalibr_imucam_chain.yaml real/openvins_bench jetson:~/drone_ws/
 if [ "$1" = "--build" ]; then
 	ssh jetson 'cd ~/drone_ws && docker build -t drone-ros:humble .'

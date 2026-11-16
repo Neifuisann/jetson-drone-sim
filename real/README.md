@@ -278,6 +278,10 @@ runs **ArduPilot 4.8.0** (MicoAir743v2), not the drone's PX4.
 - Laptop desktop icon **Bench VIO** (`real/jetson/bench-vio-laptop.sh`): starts VIO, tunnels and opens
   the browser viewer (`vio_view.py`, http://localhost:8091: tracked features, path from above,
   height); closing its window stops VIO and restarts the Jetson's depth service.
+  The tunnel goes over the Jetson's Wi-Fi IP (asked from the Jetson, cached in ~/.cache/bench-vio)
+  and re-opens itself if it drops; the USB cable is only the fallback. Not via
+  `neifui-desktop.local`: the Jetson announces that name on the cable too, and with the cable in
+  it resolves to 192.168.55.1, so the "Wi-Fi" tunnel died when the cable was pulled.
 
 **FC IMU.** `scripts/fc_mavlink_imu.py` (standard library only; pymavlink no longer runs on
 Python 3.6): plays ground station over USB MAVLink and asks for HIGHRES_IMU at 200 Hz (every
@@ -312,3 +316,12 @@ config `real/openvins_bench/`). Keep the bench still for the first 2 s.
   gone every IMU/image message failed to send (`ddsi_udp_conn_write ... failed` in the log) and
   OpenVINS starved. `vio_bench.sh` now runs the container with `ROS_LOCALHOST_ONLY=1`, so
   plugging or unplugging the cable (or Wi-Fi dropping) no longer touches VIO.
+- **Lost track during fast moves** (live, 2026-11-17: fine for 100 s, then ran off to 1 km).
+  OpenVINS needs ~31 ms per frame still and 45-55 ms moving on the Nano (budget 66 ms at
+  15 Hz), with spikes to 130 ms in fast motion; the 30 ms indoor exposure also blurs fast moves.
+  A 60 s recording of similar motion replays fine on both the laptop (ends 0.71 m from the
+  start) and the Jetson (0.55 m), so it is a margin problem, not a wrong setting. Once lost,
+  OpenVINS never recovers: `vio_view.py` now restarts it when the pose moves faster than 5 m/s
+  for 0.5 s or gets 30 m from the start (`--reset-speed`, `--reset-dist`); hold the bench still
+  and it re-initialises. `replay_jetson.sh <rec> <cfg dir> <log>` replays a recording on the
+  Jetson to test configs at the Nano's real speed.

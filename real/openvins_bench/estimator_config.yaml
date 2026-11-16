@@ -102,7 +102,11 @@ grid_y: 3 # extraction sub-grid count for vertical direction (uniform tracking)
 min_px_dist: 15 # distance between features (features near each other provide less information)
 knn_ratio: 0.70 # descriptor knn threshold for the top two descriptor matches
 track_frequency: 15.0 # frequency we will perform feature tracking at (in frames per second / hertz)
-downsample_cameras: false # will downsample image in half if true
+# Half resolution (320x240) for tracking: on the Nano full-res took 45-55 ms per frame moving (budget
+# 66 ms at 15 Hz) with spikes to 130 ms in fast motion, and the live bench then lost track. Replaying
+# the 2026-11-17 recording on the Jetson: 25 ms/frame, same end error (0.53 vs 0.55 m); cutting
+# features instead (num_pts 100, max_slam 15) lost track (19 m).
+downsample_cameras: true # will downsample image in half if true
 num_opencv_threads: 2 # -1: auto, 0-1: serial, >1: number of threads
 histogram_method: "CLAHE" # NONE, HISTOGRAM, CLAHE
 

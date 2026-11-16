@@ -8,10 +8,16 @@ laptop:  ssh -N -L 8091:localhost:8091 jetson-wifi   then open http://localhost:
          before OpenVINS publishes it, the raw left IR image
   right  top-down path from /ov_msckf/poseimu (VIO world frame: z up, x = heading at start),
          height plot, position/speed, camera and VIO update rates
+
+Divergence watchdog: OpenVINS never recovers once it has lost track (it then integrates the IMU
+alone and runs away at tens of m/s). If the pose moves faster than --reset-speed for half a second,
+or ends up more than --reset-dist from the start, this kills the OpenVINS node; vio_bench.sh
+starts it again, and it re-initialises as soon as the bench is held still.
 """
 import argparse
 import json
 import socketserver
+import subprocess
 import threading
 import time
 from collections import deque
@@ -44,7 +50,7 @@ td{padding:3px 4px} td:first-child{color:var(--dim)} td.n{text-align:right;font-
 button{background:none;color:var(--fg);border:1px solid var(--dim);border-radius:6px;padding:3px 10px;cursor:pointer}
 button.on{border-color:var(--path);color:var(--path)} .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
 </style></head><body>
-<header><b>Bench VIO</b><span id="st" class="pill">waiting...</span><span id="rates" style="color:var(--dim)"></span></header>
+<header><b>Bench VIO</b><span id="st" class="pill">waiting...</span><span id="rates" style="color:var(--dim)"></span><span id="rst" class="pill bad" hidden></span></header>
 <main>
 <div class="card"><h2>What OpenVINS sees (left | right IR, tracked features)</h2><img src="/stream.mjpg" alt="tracks"></div>
 <div class="card"><h2>Path from above (VIO world frame, start at the cross)</h2>
@@ -81,9 +87,18 @@ function draw(){
     z.strokeStyle=css('--z');z.lineWidth=2;z.beginPath();Z.forEach((p,i)=>{const x=(p[0]-(t1-60))/60*ZW,y=ZH-6-(p[3]-lo)/(hi-lo)*(ZH-12);i?z.lineTo(x,y):z.moveTo(x,y)});z.stroke();
     z.fillStyle=css('--dim');z.font='11px system-ui';z.fillText(hi.toFixed(2)+' m',4,12);z.fillText(lo.toFixed(2)+' m',4,ZH-4)}
 }
+// The laptop reaches this page through an SSH tunnel that the launcher re-opens if the link drops
+// (e.g. the USB cable is unplugged): time out stuck requests, and restart the image stream once
+// state comes back, since a broken MJPEG <img> never recovers by itself.
+let busy=false, lost=false, resets=0;
 async function tick(){
-  try{S=await (await fetch('/state.json')).json()}catch(e){$('st').textContent='viewer offline';$('st').className='pill bad';return}
-  const st=$('st'); if(S.odom_age<1){st.textContent='tracking';st.className='pill ok'}else if(S.odom_age<1e9){st.textContent='VIO stopped '+S.odom_age.toFixed(0)+' s ago';st.className='pill bad'}else{st.textContent='initialising - keep still';st.className='pill'}
+  if(busy)return; busy=true;
+  try{S=await (await fetch('/state.json',{signal:AbortSignal.timeout(1500),cache:'no-store'})).json()}
+  catch(e){$('st').textContent='link lost - reconnecting';$('st').className='pill bad';lost=true;busy=false;return}
+  busy=false;
+  if(lost){lost=false;document.querySelector('img').src='/stream.mjpg?'+Date.now()}
+  if(S.resets>resets){resets=S.resets;clearAt=S.t;const r=$('rst');r.hidden=false;r.textContent='VIO lost track and restarted ('+S.reset_reason+'), x'+resets}
+  const st=$('st'); if(S.odom_age<1){st.textContent='tracking';st.className='pill ok'}else if(S.odom_age<1e9){st.textContent='VIO stopped '+S.odom_age.toFixed(0)+' s ago';st.className='pill bad'}else{st.textContent='initialising - hold the bench still';st.className='pill'}
   $('rates').textContent='camera '+S.rates.cam.toFixed(1)+' Hz · VIO updates '+S.rates.odom.toFixed(1)+' Hz';
   if(S.pos){$('pos').textContent=S.pos.map(v=>(v>=0?'+':'')+v.toFixed(3)).join('  ')+' m';$('spd').textContent=S.speed.toFixed(2)+' m/s';
     $('dist').textContent=S.dist.toFixed(2)+' m';$('home').textContent=Math.hypot(...S.pos).toFixed(3)+' m';$('yaw').textContent=(S.yaw*57.2958).toFixed(1)+'°'}
@@ -109,9 +124,33 @@ class State:
         self.rates = {"cam": 0.0, "odom": 0.0}
         self.t_rate = time.time()
         self.t_img = 0.0
+        self.fast = 0          # consecutive poses above the reset speed
+        self.resets = 0
+        self.reset_reason = ""
+        self.t_reset = 0.0
 
 
-def make_node(st, fps):
+def reset_openvins(st, reason):
+    """Kill the OpenVINS node (vio_bench.sh's loop restarts it). Caller holds st.lock."""
+    st.resets += 1
+    st.reset_reason = reason
+    st.t_reset = time.time()
+    st.pos = st.vel = st.t_pose = None
+    st.fast = 0
+    print("VIO RESET %d: %s" % (st.resets, reason), flush=True)
+
+    # anchored to the executable path: vio_bench.sh's own `bash -c '...'` command line contains
+    # the word run_subscribe_msckf too, and killing that shell would stop the whole container
+    pat = "^[^ ]*/run_subscribe_msckf( |$)"
+
+    def kill():
+        subprocess.call(["pkill", "-INT", "-f", pat])
+        time.sleep(3)  # it does not always exit on SIGINT
+        subprocess.call(["pkill", "-KILL", "-f", pat])
+    threading.Thread(target=kill, daemon=True).start()
+
+
+def make_node(st, fps, reset_speed, reset_dist):
     node = rclpy.create_node("vio_view")
 
     def encode(raw, src):
@@ -145,6 +184,8 @@ def make_node(st, fps):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         yaw = np.arctan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         with st.lock:
+            if time.time() - st.t_reset < 4:
+                return  # poses from the node being killed
             st.counts["odom"] += 1
             st.t_odom = time.time()
             if st.pos is not None and st.t_pose is not None and t > st.t_pose:
@@ -153,6 +194,12 @@ def make_node(st, fps):
                 st.vel = tuple(d / (t - st.t_pose))
             st.pos, st.yaw, st.t_pose = (p.x, p.y, p.z), float(yaw), t
             st.path.append((t, p.x, p.y, p.z))
+            speed = float(np.linalg.norm(st.vel)) if st.vel else 0.0
+            st.fast = st.fast + 1 if reset_speed > 0 and speed > reset_speed else 0
+            if st.fast >= 8:  # ~0.5 s at 15 Hz
+                reset_openvins(st, "speed %.0f m/s" % speed)
+            elif reset_dist > 0 and float(np.linalg.norm((p.x, p.y, p.z))) > reset_dist:
+                reset_openvins(st, "%.0f m from start" % np.linalg.norm((p.x, p.y, p.z)))
 
     def on_cam(m):
         with st.lock:
@@ -171,14 +218,15 @@ def make_handler(st):
             pass
 
         def do_GET(self):
-            if self.path == "/":
+            path = self.path.split("?")[0]  # the page re-opens the stream as /stream.mjpg?<time>
+            if path == "/":
                 body = PAGE.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/state.json":
+            elif path == "/state.json":
                 now = time.time()
                 with st.lock:
                     dt = now - st.t_rate
@@ -193,7 +241,8 @@ def make_handler(st):
                         "pos": st.pos, "yaw": st.yaw, "dist": st.dist,
                         "speed": float(np.linalg.norm(st.vel)) if st.vel else 0.0,
                         "rates": st.rates,
-                        "odom_age": (now - st.t_odom) if st.t_odom else 1e10,
+                        "odom_age": (now - st.t_odom) if st.t_odom and st.t_odom > st.t_reset else 1e10,
+                        "resets": st.resets, "reset_reason": st.reset_reason,
                     }
                 body = json.dumps(s).encode()
                 self.send_response(200)
@@ -202,7 +251,7 @@ def make_handler(st):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/stream.mjpg":
+            elif path == "/stream.mjpg":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
@@ -234,10 +283,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--fps", type=float, default=7.0, help="image rate sent to the browser")
+    ap.add_argument("--reset-speed", type=float, default=5.0,
+                    help="restart OpenVINS above this speed (m/s) for 0.5 s; 0 = never (hand-held bench: <2 m/s)")
+    ap.add_argument("--reset-dist", type=float, default=30.0,
+                    help="restart OpenVINS this far (m) from the start; 0 = never")
     a = ap.parse_args()
     rclpy.init()
     st = State()
-    node = make_node(st, a.fps)
+    node = make_node(st, a.fps, a.reset_speed, a.reset_dist)
     srv = Server(("127.0.0.1", a.port), make_handler(st))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print("vio_view on http://127.0.0.1:%d (ssh -N -L %d:localhost:%d jetson-wifi)" % (a.port, a.port, a.port), flush=True)
