@@ -1,0 +1,23 @@
+# D430 IR pair for Kalibr, from the camera's factory calibration (rs_ir_pub.py --write-calib,
+# 2026-11-18): the IR streams come out rectified, so pinhole with zero distortion, same intrinsics,
+# right camera 49.94 mm along +x of the left. Kalibr keeps these fixed in the camera-IMU run.
+# Topics are the ones kalibr_bagcreater writes.
+cam0:
+  camera_model: pinhole
+  intrinsics: [384.9584, 384.9584, 316.3720, 237.9373]
+  distortion_model: radtan
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [640, 480]
+  rostopic: /cam0/image_raw
+cam1:
+  camera_model: pinhole
+  intrinsics: [384.9584, 384.9584, 316.3720, 237.9373]
+  distortion_model: radtan
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  resolution: [640, 480]
+  rostopic: /cam1/image_raw
+  T_cn_cnm1:
+  - [1.0, 0.0, 0.0, -0.04994]
+  - [0.0, 1.0, 0.0, 0.0]
+  - [0.0, 0.0, 1.0, 0.0]
+  - [0.0, 0.0, 0.0, 1.0]

@@ -1,6 +1,8 @@
 %YAML:1.0
-# Bench flight controller (MicoAir743v2, ArduPilot 4.8) IMU over USB MAVLink:
-# /fmu_imu from real/jetson/fc_mavlink_imu.py --ros, HIGHRES_IMU at 200 Hz, ROS FLU axes.
+# Bench flight controller IMU over USB MAVLink: /fmu_imu from real/jetson/fc_mavlink_imu.py --ros, 200 Hz,
+# ROS FLU axes. Since 2026-11-18 an Omnibus F4 Pro (MPU6000, RAW_IMU: gyro rounded to 1 mrad/s, accel
+# to 1 mg, accelerometer not calibrated on the FC yet); the noise values below were tuned on the
+# previous FC (MicoAir743v2, HIGHRES_IMU) and are not re-tuned for this one (README: VIO diverges).
 # ArduPilot fills HIGHRES_IMU from AP_InertialSensor after its own filters (INS_GYRO_FILTER /
 # INS_ACCEL_FILTER = 20 Hz low-pass on this board, harmonic notch off), so no raw-average aliasing,
 # but ~8 ms of filter delay: OpenVINS estimates it (calib_cam_timeoffset).

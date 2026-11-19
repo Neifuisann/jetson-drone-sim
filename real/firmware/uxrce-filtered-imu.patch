@@ -1,0 +1,24 @@
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index 40ab2b7..01261ee 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -55,8 +55,17 @@ publications:
+   - topic: /fmu/out/transponder_report
+     type: px4_msgs::msg::TransponderReport
+ 
+-  # - topic: /fmu/out/vehicle_angular_velocity
+-  #   type: px4_msgs::msg::VehicleAngularVelocity
++  # Filtered IMU for VIO on the companion computer (OpenVINS): PX4's notch + low-pass filtered
++  # gyro and low-pass filtered accel, both filtered at the IMU's full rate. sensor_combined is a
++  # plain 5 ms average of the raw samples, which folds prop vibration (100-250 Hz) into the band
++  # VIO uses. rate_limit 250 takes every 4th of the 800 Hz samples (~200 Hz, ~20 kB/s for both).
++  - topic: /fmu/out/vehicle_angular_velocity
++    type: px4_msgs::msg::VehicleAngularVelocity
++    rate_limit: 250.
++
++  - topic: /fmu/out/vehicle_acceleration
++    type: px4_msgs::msg::VehicleAcceleration
++    rate_limit: 250.
+ 
+   - topic: /fmu/out/vehicle_land_detected
+     type: px4_msgs::msg::VehicleLandDetected

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read the IMU of an ArduPilot flight controller over MAVLink (USB), for the Jetson test bench.
 
-The bench FC (MicoAir743v2 running ArduPilot, /dev/serial/by-id/usb-ArduPilot_MicoAir743v2_*)
-only sends a 1 Hz HEARTBEAT on USB until a ground station asks for data, so this script plays
+The bench FC (ArduPilot 4.8.0: since 2026-11-18 an Omnibus F4 Pro, MPU6000, which sends no
+HIGHRES_IMU, so RAW_IMU is used; before that a MicoAir743v2) only sends a 1 Hz HEARTBEAT on USB until a ground station asks for data, so this script plays
 ground station: it sends a GCS heartbeat and asks for RAW_IMU, SCALED_IMU2, HIGHRES_IMU and
 ATTITUDE with MAV_CMD_SET_MESSAGE_INTERVAL, then re-asks every few seconds (the request is lost
 when the FC reboots).
@@ -220,8 +220,10 @@ def main():
     ap.add_argument("--dev", default=DEV_DEFAULT)
     ap.add_argument("--rate", type=float, default=200.0,
                     help="requested IMU message rate, Hz (ArduPilot refuses >= SCHED_LOOP_RATE; 200 gives every sample unique)")
-    ap.add_argument("--source", default="HIGHRES_IMU", choices=["RAW_IMU", "HIGHRES_IMU", "SCALED_IMU2"],
-                    help="which message feeds --csv/--ros (default HIGHRES_IMU: SI floats; RAW_IMU rounds gyro to 1 mrad/s)")
+    ap.add_argument("--source", default="auto", choices=["auto", "RAW_IMU", "HIGHRES_IMU", "SCALED_IMU2"],
+                    help="which message feeds --csv/--ros. auto (default): HIGHRES_IMU (SI floats) if the firmware "
+                         "sends it within 3 s, else RAW_IMU (gyro rounded to 1 mrad/s, accel to 1 mg). The F4 "
+                         "build on the Omnibus F4 Pro bench FC has no HIGHRES_IMU (2026-11-18)")
     ap.add_argument("--ros", action="store_true", help="publish sensor_msgs/Imu (needs rclpy)")
     ap.add_argument("--topic", default="/fmu_imu")
     ap.add_argument("--csv", help="write unique samples of --source here")
@@ -238,8 +240,10 @@ def main():
     if csv:
         csv.write("host_s,stamp_s,fc_us,ax,ay,az,gx,gy,gz\n")  # FRD, m/s2, rad/s
 
+    auto = a.source == "auto"
     want = {"RAW_IMU": a.rate, "SCALED_IMU2": a.rate if a.source == "SCALED_IMU2" else 50,
-            "HIGHRES_IMU": a.rate if a.source == "HIGHRES_IMU" else 50, "ATTITUDE": 20}
+            "HIGHRES_IMU": a.rate if a.source in ("HIGHRES_IMU", "auto") else 50, "ATTITUDE": 20}
+    t_first_imu = None
     clock = ClockMap()
     counts, uniq, last_t, latest = {}, 0, None, {}
     got_fc = False
@@ -289,7 +293,18 @@ def main():
                         print("param %s = %g" % (pid, m["param_value"]), flush=True)
                 elif name == "COMMAND_ACK" and m["result"] != 0 and m["command"] == MAV_CMD_SET_MESSAGE_INTERVAL:
                     pass  # unsupported message ids are refused; the rate table shows what arrives
-                elif name == a.source:
+                elif auto and name in ("HIGHRES_IMU", "RAW_IMU"):
+                    # decide once: never switch mid-stream (the two messages' stamps differ slightly)
+                    if name == "HIGHRES_IMU":
+                        a.source = name
+                    elif t_first_imu is None:
+                        t_first_imu = host
+                    elif host - t_first_imu > 3.0:
+                        a.source = name
+                    if a.source != "auto":
+                        auto = False
+                        print("IMU source: %s" % a.source, flush=True)
+                if name == a.source:
                     t_us, acc, gyr = imu_si(name, m)
                     if t_us == last_t:
                         continue  # stream faster than the FC's IMU update: same sample again

@@ -1,0 +1,13 @@
+# Bench FC IMU for Kalibr: Omnibus F4 Pro (MPU6000 on SPI), ArduPilot 4.8.0, RAW_IMU at 200 Hz over
+# USB MAVLink (this F4 build sends no HIGHRES_IMU), as /fmu_imu in ROS FLU axes, from
+# real/jetson/fc_mavlink_imu.py. ArduPilot's 20 Hz INS_GYRO/ACCEL_FILTER low-pass is applied
+# before sending, and RAW_IMU rounds gyro to 1 mrad/s and accel to 1 mg.
+# Noise from 8 s of the bench sitting still (2026-11-18): per-sample sd gyro 0.4-0.9 mrad/s,
+# accel 0.008-0.016 m/s2 -> density = sd / sqrt(200 Hz), then x2 for the filter's correlation and
+# the rounding. Random walks are typical MEMS values (no Allan run yet), inflated likewise.
+rostopic: /imu0
+update_rate: 200.0
+accelerometer_noise_density: 1.7e-3   # m/s^2/sqrt(Hz)
+accelerometer_random_walk: 4.0e-4     # m/s^3/sqrt(Hz)
+gyroscope_noise_density: 1.2e-4       # rad/s/sqrt(Hz)
+gyroscope_random_walk: 4.0e-5         # rad/s^2/sqrt(Hz)

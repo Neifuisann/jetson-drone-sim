@@ -254,7 +254,8 @@ adapter (`/dev/ttyUSB0`).
 ## Jetson test bench: Wi-Fi, FC IMU, RealSense, OpenVINS (Nov 16-17)
 
 Bench, not the drone: Jetson Nano + D430 on top (USB 3) + a standalone FC on USB. The bench FC
-runs **ArduPilot 4.8.0** (MicoAir743v2), not the drone's PX4.
+runs **ArduPilot 4.8.0**, not the drone's PX4: a MicoAir743v2 until Nov 17, an **Omnibus F4 Pro**
+(MPU6000) since Nov 18 (see "New FC, fixed exposure, camera-IMU time offset" below).
 
 **Wi-Fi + SSH.** USB dongle = Realtek RTL8821CU (Wi-Fi + BT). `ssh jetson-wifi` from the laptop
 (mDNS `neifui-desktop.local`); the micro-USB cable (`ssh jetson`) is only a fallback.
@@ -275,6 +276,30 @@ runs **ArduPilot 4.8.0** (MicoAir743v2), not the drone's PX4.
   150 MB upload test: 80 MHz stalled with and without AMPDU, 40 MHz 10.8 MB/s, 20 MHz 6.0 MB/s.
   `install_8821cu.sh` sets `rtw_bw_mode=0x11`. Copy big recordings over the USB cable anyway (~36 MB/s).
 - Saved networks (autoconnect priority): `B4-520 5G` 10, `Mikudayo` (phone hotspot) 5, `B4-520` 1.
+
+**RTL8812EU (the wfb-ng card, 0bda:a81a) as the Wi-Fi adapter** (Nov 18). One driver for both jobs:
+svpcom's `rtl8812eu` (laptop clone `~/rtl8812eu`):
+`git archive --prefix=8812eu/ HEAD | ssh jetson 'cd ~/drv && tar x'`, then on the Jetson
+`cd ~/drv/8812eu && make -j4 ARCH=arm64 KSRC=/lib/modules/$(uname -r)/build` (~15 min), then
+`sudo bash scripts/install_8812eu.sh`. Switch jobs with `sudo bash scripts/wifi_mode.sh wifi|wfb|status`
+(reloads the driver; `wfb` refuses when your ssh comes in over this card, `--force` to override).
+- **5 GHz only in practice**: it hears 37 APs on 5 GHz (best 77 %) and 1 on 2.4 GHz (9 %), so the
+  Mikudayo hotspot runs on 5 GHz now (-33 dBm, 650 Mbit/s VHT80 2x2 next to the bench). Its USB is 2.0.
+- **80 MHz is fine on this card** (the 8821cu stalled there): Jetson -> laptop over ssh, both on the
+  hotspot, 300 MB at 10.8 MB/s and 1 GB at 13.6 MB/s (seconds between 7.6 and 22.8), no stall, link
+  at 866 Mbit/s VHT80 throughout. Every byte crosses the air twice through the phone, so the
+  hotspot sets that number; it already beats the 8821cu's best (10.8 MB/s at 40 MHz).
+- svpcom builds with wfb-ng's power options as the default (`rtw_tx_pwr_by_rate=0`,
+  `rtw_tx_pwr_lmt_enable=0`: flat power per rate, no limit table). `/etc/modprobe.d/8812eu.conf`
+  sets both to 1 for Wi-Fi; `wifi_mode.sh wfb` loads with 0/0.
+- Auto connect/retry/startup: the driver loads at boot by USB ID; all Wi-Fi profiles are
+  autoconnect with unlimited retries and no band lock (Mikudayo was saved as 2.4 GHz-only); and
+  `wifi-watchdog.service` (`real/jetson/wifi_watchdog.sh`, enabled at boot) runs `nmcli dev connect`
+  whenever the card sits disconnected with APs in view. NetworkManager alone is not enough: after an
+  association timeout (weak signal, hotspot off) it decides the password is wrong and blocks that
+  profile until someone activates it by hand. The watchdog also loads/reloads the driver or
+  re-plugs the USB device when the card hangs, and leaves wfb mode alone. Logs:
+  `journalctl -u wifi-watchdog`. To keep the card off: `sudo systemctl stop wifi-watchdog` first.
 - Laptop desktop icon **Bench VIO** (`real/jetson/bench-vio-laptop.sh`): starts VIO, tunnels and opens
   the browser viewer (`vio_view.py`, http://localhost:8091: tracked features, path from above,
   height); closing its window stops VIO and restarts the Jetson's depth service.
@@ -296,8 +321,9 @@ config `real/openvins_bench/`). Keep the bench still for the first 2 s.
 
 - `--imu-rot right` (default): the FC's arrow points to the camera's right on this bench.
 - Light: at night under room light the IR pair is nearly black at the daylight 4 ms / gain 64
-  (mean 17/255) and OpenVINS tracks noise ("platform moving too much"), so the default is auto
-  exposure (went to 30 ms / gain 200, mean 80). In daylight try `--rs "--exposure 8000 --gain 64"`.
+  (mean 17/255) and OpenVINS tracks noise ("platform moving too much"); auto exposure went to
+  30 ms / gain 200 (mean 80). Since Nov 18 the default is a fixed exposure for the hall in daytime
+  (below); at night use `--rs "--exposure 0"` or sweep again.
 - The D430 needs a hardware reset after the depth supervisor (opens, then no frames):
   `rs_ir_pub.py` does it on start.
 - First run (Nov 17, still bench, night): initialised at once, 3 mm drift in 20 s, pose at
@@ -325,3 +351,144 @@ config `real/openvins_bench/`). Keep the bench still for the first 2 s.
   for 0.5 s or gets 30 m from the start (`--reset-speed`, `--reset-dist`); hold the bench still
   and it re-initialises. `replay_jetson.sh <rec> <cfg dir> <log>` replays a recording on the
   Jetson to test configs at the Nano's real speed.
+
+### New FC, fixed exposure, camera-IMU time offset (Nov 18)
+
+**FC IMU.** The bench FC is now an Omnibus F4 Pro (ArduPilot 4.8.0, `usb-ArduPilot_omnibusf4pro_*`,
+MPU6000 on SPI, INS_GYRO/ACCEL_FILTER 20 Hz, SCHED_LOOP_RATE 400, FC arrow still to the camera's
+right). Its F4 build sends no HIGHRES_IMU, so `fc_mavlink_imu.py` now picks the message itself
+(`--source auto`: HIGHRES_IMU if it shows up within 3 s, else RAW_IMU). RAW_IMU arrives at 200 Hz,
+every sample unique, gyro rounded to 1 mrad/s and accel to 1 mg. Still: gyro bias 2-6 mrad/s
+(the FC does not remove it), |accel| 9.91-9.96 m/s2; the FC reports "3D Accel calibration needed".
+
+**Exposure: fixed 3000 us, gain 160** (`vio_bench.sh` default). Sweep with the bench on its spot
+facing the hall, daytime, projector off (`scripts/realsense_ir_check.py --reset --width 640 --height
+480 --exposures ... --gains ...`, now takes lists): 3000/160 gives mean grey 69 with only the doorway
+and ceiling lamp clipping (3 %), 1.8 px blur at 90 deg/s; 4000/128 is as bright and as clean but
+blurs 2.4 px. Fixed rather than auto: the camera's frame stamp sits at a fixed point of the exposure,
+so a changing exposure would move the camera-IMU time offset under OpenVINS. Re-sweep at night or
+in a different place (facing the windows, 4000/128 saturated most of the image).
+
+**Camera-IMU time offset: +13.3 ms** (IMU stamps lag the camera's; `timeshift_cam_imu` /
+OpenVINS `calib_cam_timeoffset`, t_imu = t_cam + 13.3 ms), plus the measured camera-IMU rotation.
+Kalibr was the plan, but its target cannot be shown on the laptop screen: the D430's IR cameras see
+the LCD at almost no contrast (LCD pixels do not block near-infrared and the backlight has none).
+Kalibr needs a laser-printed AprilGrid (toner is black in IR); the pieces are in `real/kalibr/`
+(slim Noetic Dockerfile, `rec_to_kalibr.py` to turn a recording into Kalibr's input folder, camera
+and IMU yamls), not run yet. Measured targetless instead:
+
+1. `./vio_bench.sh --record 75` on the Jetson, bench still for 3 s, then turned by hand around all
+   three axes for a minute while it keeps seeing the hall. Copy to `data_bench/`.
+2. `python3 real/jetson/cam_imu_check.py data_bench/rec_<time> --solve-rotation --plot out.png`
+   (Jazzy sourced): camera rotation per frame pair from KLT tracks (now a pure-rotation fit, half the
+   noise of the old essential matrix; `--essential` for near scenes), gyro bias from the still start,
+   then the time shift (0.5 ms grid + parabola) and the rotation (Kabsch) that best map the gyro onto
+   the camera.
+
+| Recording | Shift | Each half | Camera vs gyro | Rotation vs nominal "right" |
+|---|---|---|---|---|
+| rec_20261118_070331 (75 s) | +13.3 ms | +13.1 / +13.5 ms | r = 1.00, rms 0.013 rad/s | 4.3 deg |
+| rec_20261118_070935 (45 s, fresh start) | +13.3 ms | +13.3 / +13.2 ms | r = 1.00, rms 0.017 rad/s | 4.4 deg (0.4 deg from the first) |
+
+OpenVINS run with online offset estimation from 0 settled at +11 to +12 ms on the first recording,
+which agrees. Likely makeup: ~8 ms of ArduPilot's 20 Hz low-pass plus USB/MAVLink delay that the
+least-delay clock mapping does not remove. The mean rotation is `--imu-rot bench` in
+`rs_ir_pub.py` (`ROTATIONS_FLU`); `vio_bench.sh` passes it and `--timeshift 0.0133` by default.
+Translation FC-camera is still unmeasured (0). Re-measure after changing the FC, its filters, the
+IMU message or the exposure.
+
+**Open: VIO diverges with this FC.** Replaying both recordings through OpenVINS (laptop, one at a
+time) ends hundreds of metres to kilometres off with the measured calibration, and also with the old
+settings (offset 0, nominal rotation) in 3 of 4 runs; the drift grows smoothly from ~5 s into the
+motion, like an IMU the filter believes too much. Runs are chaotic (the same config gave 0.6 m and
+22 m), so single replays prove little: a 2.5 % gyro scale change or a faster accel bias walk once
+stayed within 3 m. Suspects: the uncalibrated accelerometer (do the FC's accelerometer calibration
+first), the camera seeing 2-3 % more rotation than this gyro (MPU6000 scale tolerance), and IMU
+noise values that were tuned for the previous FC.
+
+
+### RealSense on USB 2 for the drone (Nov 19)
+
+USB 3 is not trusted on the drone (link stability under vibration), so the D430 now runs on a USB 2
+link. On the Nano all four USB-A ports sit behind one onboard hub, and its USB 2 side
+(bus 1, 480 Mbit/s) also carries the Wi-Fi radio (RTL8812EU) and the FC's USB serial: the camera
+shares one USB 2 bus with Wi-Fi. Firmware 5.17 on USB 2.1 offers the IR pair and depth at 640x480 @
+6/15/30, 480x270 @ up to 60, 848x480 @ up to 10. IR and depth come from one sensor, so they must use
+the same resolution and rate.
+
+Measured with `real/jetson/rs_usb_check.py` (it counts gaps in the camera's own frame counter, the
+longest gap between frames, left/right pairs out of step, and stalls). Fixed exposure 3000 us,
+projector off:
+
+| Camera streams (640x480) | Camera MB/s | Other load | Result |
+|---|---|---|---|
+| IR pair @ 15 | 9.2 | none | clean, 2 % CPU |
+| IR pair + depth @ 15 | 18.4 | none / 19 MB/s Wi-Fi upload, 120 s | clean |
+| IR pair + depth @ 15 | 18.4 | 2-way Wi-Fi (16 + 3 MB/s) + all 4 cores busy, 300 s | **clean, 0 drops, max gap 70 ms** |
+| IR pair + depth @ 15, through `rs_ir_pub.py` into ROS | 18.4 | same, 15 min | **clean: every 5 s report 15.0 Hz, 0 drops, 0 stalls**, publisher ~6 % of a core |
+| IR pair @ 30 | 18.4 | 18 MB/s Wi-Fi upload, 90 s | clean (same traffic as IR + depth @ 15) |
+| IR pair + depth @ 30 | 36.9 | none | clean |
+| IR pair + depth @ 30 | 36.9 | 19 MB/s Wi-Fi upload | **camera starved: 17 s gaps, 133 stalls**; Wi-Fi kept its rate |
+
+(Depth is 2 bytes per pixel: IR pair + depth at 640x480 @ 15 = 4.6 + 4.6 + 9.2 MB/s.) The bus
+gives out between ~37 MB/s in total (camera 18.4 + Wi-Fi 19: clean for 20 min) and ~43 MB/s (see the
+projector rows below), and when it is oversubscribed the camera loses, not Wi-Fi. Hence **640x480 @
+15 fps native, IR pair + depth** (`rs_ir_pub.py` defaults now: `--fps 15`, depth on, `--no-depth` for
+IR only). The old setup (30 fps, every other frame published) would double the camera's USB traffic
+for the same 15 Hz. Without a limit, the most Wi-Fi this radio carried already put the bus right at
+the clean edge, so Wi-Fi is now capped (`wifi_cap.sh`, below). The camera's frame
+stamp is its own clock (global time domain), so the extra transfer time on USB 2 (stamp lag 62 ms at
+15 fps, which is one frame period: the camera spreads each frame over the whole period) does not move
+the stamps. It does make the VIO output about 30 ms later than at 30 fps. The +13.3 ms camera-IMU
+offset was measured at 30 fps on USB 3; re-measure it at 15 fps (steps above) before trusting it.
+
+Depth: `/camera/depth/image_rect_raw` (16UC1, mm, left-IR frame, same stamp as the IR pair). Passive
+stereo, because the projector stays off for VIO (its dots move with the camera). It works on textured
+surfaces and is weak on blank walls. **Projector alternating** (dots for depth, clean IR for VIO: `emitter_on_off`, every other frame
+lit, each frame's metadata says which, as the boot depth service does) needs 30 fps of all three
+streams to keep 15 Hz of clean IR. Measured with `rs_usb_check.py --alternate` next to two-way Wi-Fi
+(~9 MB/s out + ~6 MB/s in) and all cores busy, 120 s each:
+
+| 30 fps, alternating | Camera MB/s | Clean IR pairs (VIO) | Lit depth |
+|---|---|---|---|
+| 480x270 | 15.6 | 15.0 Hz, max gap 82 ms | 15.0 Hz |
+| 640x360 | 27.6 | 2.4 Hz, gaps 2.6 s | 1.5 Hz |
+| 640x480 | 36.9 | **0 Hz for 106 s** | 0 Hz |
+
+Only 480x270 fits, and that would cut the VIO's images to fewer pixels (fx ~240 vs 385, 270 rows vs
+480). VIO comes first, so it stays 640x480 clean IR + passive depth.
+
+**Self-recovery in `rs_ir_pub.py`** (all tested on the Jetson, 2026-11-19):
+- No frameset for `--stall` s (default 1): reopen the pipeline, then hardware-reset, then retry with
+  backoff, forever, until frames flow. Camera hardware-reset from outside mid-stream: back in ~4.5 s.
+  Bus overloaded on purpose (30 fps + Wi-Fi): reopened/reset until the Wi-Fi load ended, then back at
+  full rate by itself.
+- librealsense also reconnects by itself after the camera drops off the bus, and the frames simply
+  resume, but the **camera comes back with its defaults: projector on, auto exposure** (seen: 8.5 ms /
+  gain 16, dots in the IR). So the publisher checks projector/exposure/gain every 2 s, and right away
+  when the frame counter restarts, re-applies them and skips 0.3 s of frames. Projector switched on
+  from outside: fixed within 2 s.
+- The log line every 5 s: rate (IR and depth), stamp lag, dropped frames (counter gaps), split
+  pairs (skipped), stalls, reopens, restarts, settings fixes. Any non-zero count is worth a look.
+- Kernel side already in place: USB autosuspend off for every device (`99-usb-always-on.rules`).
+
+Hardware notes: short cable, a strain relief or glue on both plugs (a micro-disconnect costs
+~4.5 s without images), and no big file copies over Wi-Fi while flying. The tests used the most traffic this
+radio carried here (~19 MB/s).
+
+**Wi-Fi cap** (`real/jetson/wifi_cap.sh`, installed in /usr/local/sbin, re-applied every 20 s by
+`wifi-watchdog`, so it survives reconnects, driver reloads and reboots): out 64 Mbit/s (HTB, packets
+under 512 B in their own priority class: SSH, MAVLink, ACKs), in 40 Mbit/s (this kernel has no
+ingress qdisc or policer: iptables `hashlimit` drops TCP segments of 1000 B and up above the rate and the
+sender's TCP slows down). Wi-Fi then stays at or below ~13 MB/s, and camera + Wi-Fi at ~31 MB/s,
+under the ~37 MB/s that was clean for 20 min. For big copies on the ground: `sudo wifi_cap.sh off`
+(until reboot or `on`); `wifi_cap.sh status` shows the counters. Install/update:
+`sudo install -m 755 wifi_cap.sh wifi_watchdog.sh /usr/local/sbin/ && sudo systemctl restart wifi-watchdog && sudo wifi_cap.sh on`.
+Gotcha: in byte mode `hashlimit` refuses a burst smaller than one second of its rate.
+
+**wfb-ng in flight:** no cap needed, and this one stands aside (it skips monitor mode; the
+mode switch reloads the driver, which drops the qdisc). wfb's USB traffic is its configured video
+bitrate plus FEC, a few MB/s. In monitor mode the card also hands the Jetson every frame it hears on its
+channel, including other networks' traffic, which no cap can stop because it has already crossed USB. Pick
+a quiet channel and check once with wfb running: `rs_usb_check.py --streams ir:640x480@15,depth:640x480@15
+--seconds 120` (not measured yet).

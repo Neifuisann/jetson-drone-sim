@@ -49,7 +49,20 @@ def main():
     p.add_argument('--frames', type=int, default=8, help='frames scored per setting')
     p.add_argument('--emitter', type=int, default=0, help='1 = projector on (to compare)')
     p.add_argument('--out', default=os.path.expanduser('~/ir_check'))
+    p.add_argument('--exposures', default=','.join(map(str, EXPOSURES)), help='us, comma separated')
+    p.add_argument('--gains', default=','.join(map(str, GAINS)), help='comma separated')
+    p.add_argument('--reset', action='store_true',
+                   help='hardware-reset the D430 first (needed after the depth supervisor: opens, then no frames)')
     args = p.parse_args()
+    exposures = [int(x) for x in args.exposures.split(',')]
+    gains = [int(x) for x in args.gains.split(',')]
+    if args.reset:
+        rs.context().devices[0].hardware_reset()
+        for _ in range(30):
+            time.sleep(0.5)
+            if len(rs.context().devices):
+                break
+        time.sleep(1)
     os.makedirs(args.out, exist_ok=True)
 
     pipe, cfg = rs.pipeline(), rs.config()
@@ -66,8 +79,8 @@ def main():
     rows = []
     print('{:>6} {:>4} {:>6} {:>5} {:>6} {:>5} {:>5}'.format('exp_us', 'gain', 'mean', 'sat%', 'snr', 'fast', 'blur'))
     try:
-        for exposure in EXPOSURES:
-            for gain in GAINS:
+        for exposure in exposures:
+            for gain in gains:
                 sensor.set_option(rs.option.exposure, float(exposure))
                 sensor.set_option(rs.option.gain, float(gain))
                 for _ in range(6):  # settings take a couple of frames to apply

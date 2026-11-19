@@ -1,0 +1,26 @@
+# Drone camera stream, started at boot on the Raspberry Pi 5.
+# Settings are cam_stream.py's defaults: 1536x864 @ 120 fps capture, 1 ms exposure, gain 8,
+# autofocus off with the lens at 2 m, the sharpest 1 of every 4 frames sent (30 fps MJPEG, port 8000).
+# Install: see real/camera/README.md, "Start at boot".
+[Unit]
+Description=Drone camera stream (Camera Module 3, 120 fps capture, MJPEG on port 8000)
+After=network.target
+# These two also open the camera; only one can have it. Starting either stops this one, and
+# starting this one stops them.
+Conflicts=aruco-mission.service aruco-recorder.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+User=duonganthinh
+Group=duonganthinh
+SupplementaryGroups=video render
+WorkingDirectory=/home/duonganthinh/drone_cam
+Environment=LIBCAMERA_LOG_LEVELS=*:ERROR
+ExecStart=/usr/bin/python3 -u /home/duonganthinh/drone_cam/cam_stream.py --status-every 60
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

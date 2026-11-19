@@ -1,0 +1,21 @@
+# Onboard parameters for Vehicle 1
+#
+# Real drone: uXRCE-DDS to the Jetson on TELEM2 (/dev/ttyS2 on the FC, /dev/ttyTHS1 on the Jetson),
+# for the filtered IMU that OpenVINS needs (real/firmware/README.md).
+# Needs firmware built with uxrce_dds_client; on firmware without it these names do not exist.
+# TELEM2 stops carrying MAVLink: one UART, one protocol. The FC's USB port still starts MAVLink
+# by itself (cdcacm_autostart), so a MAVLink user on the Jetson can move to /dev/ttyACM0.
+#   MAV_1_CONFIG      0       MAVLink instance 1 off (was 102 = TELEM2, 460800, 1500 B/s)
+#   UXRCE_DDS_CFG     102     DDS client on TELEM2
+#   SER_TEL2_BAUD     921600  ~90 kB/s; the filtered IMU pair alone is ~20 kB/s at 200 Hz
+#   UXRCE_DDS_SYNCT   1       PX4 stamps moved onto the agent's (Jetson's) clock, as the RealSense uses
+# Keep IMU_ACCEL_CUTOFF at 30 or lower and the gyro notches (imu_notch.params): they are the
+# only filters on the stream VIO gets.
+# Load in QGroundControl: Vehicle Setup > Parameters > Tools > Load from file, then REBOOT.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MAV_1_CONFIG	0	6
+1	1	UXRCE_DDS_CFG	102	6
+1	1	SER_TEL2_BAUD	921600	6
+1	1	UXRCE_DDS_SYNCT	1	6
+1	1	UXRCE_DDS_DOM_ID	0	6

@@ -79,6 +79,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bag")
     ap.add_argument("--plot", help="write a PNG of the rotation rates")
+    ap.add_argument("--solve-rotation", action="store_true",
+                    help="also solve the camera-IMU rotation (Kabsch on the rotation rates) with the time shift: "
+                         "a targetless stand-in for Kalibr's rotation + timeshift_cam_imu (no translation)")
+    ap.add_argument("--essential", dest="rotation_only", action="store_false",
+                    help="camera rotation from an essential matrix (handles near scenes) instead of the "
+                         "default pure-rotation fit")
+    ap.add_argument("--min-rate", type=float, default=0.05, help="rad/s; slower frame pairs are not used")
     a = ap.parse_args()
 
     imu, left = read_bag(a.bag)
@@ -90,6 +97,13 @@ def main():
 
     # --- IMU alone: gyro-propagated gravity vs measured accel (sign/scale of the gyro)
     g0 = imu[:20, 4:7].mean(0)
+    # gyro bias from the still start (the first 1 s), else a few mrad/s integrate to 10-20 deg
+    # over a minute and look like a sign error (Omnibus F4 bench FC: ~4 mrad/s, 2026-11-18)
+    still = imu[:, 0] < imu[0, 0] + 1.0
+    bias = imu[still, 1:4].mean(0)
+    print("gyro bias over the first 1 s (bench must be still): %+.4f %+.4f %+.4f rad/s, removed" % tuple(bias))
+    imu = imu.copy()
+    imu[:, 1:4] -= bias
     R = np.eye(3)
     errs, t_err = [], []
     for k in range(1, len(imu)):
@@ -123,7 +137,27 @@ def main():
         p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, cur, p0, None, winSize=(21, 21), maxLevel=3)
         good = st.ravel() == 1
         n_tracked.append(int(good.sum()))
-        if good.sum() >= 30:
+        if good.sum() >= 30 and a.rotation_only:
+            # pure-rotation fit on bearing vectors (b_cur = Rc b_prev), robust IRLS: the hall is
+            # metres deep and the bench moves centimetres between frames, so parallax is small,
+            # and this is far less noisy than an essential matrix at 15 Hz
+            Kinv = np.linalg.inv(K)
+            def bear(p):
+                b = np.hstack([p.reshape(-1, 2), np.ones((len(p), 1))]) @ Kinv.T
+                return b / np.linalg.norm(b, axis=1, keepdims=True)
+            b0, b1 = bear(p0[good]), bear(p1[good])
+            wts = np.ones(len(b0))
+            for _ in range(5):
+                U, _, Vt = np.linalg.svd((b0 * wts[:, None]).T @ b1)
+                D = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
+                Rc = Vt.T @ D @ U.T
+                res = np.linalg.norm(b1 - b0 @ Rc.T, axis=1) * K[0, 0]  # pixels
+                wts = np.where(res < 1.0, 1.0, 1.0 / np.maximum(res, 1e-9))  # Huber, 1 px
+            n_in = int((res < 2.0).sum())
+            if n_in >= 25:
+                w_cam = rotvec(Rc.T) / (t - prev_t)
+                rows.append((0.5 * (t + prev_t), prev_t, t, *w_cam, n_in))
+        elif good.sum() >= 30:
             E, inl = cv2.findEssentialMat(p0[good], p1[good], K, cv2.RANSAC, 0.999, 1.0)
             if E is not None and E.shape == (3, 3):
                 n_in, Rc, _, _ = cv2.recoverPose(E, p0[good], p1[good], K, mask=inl)
@@ -144,17 +178,66 @@ def main():
         return np.array(out)
 
     cam = rows[:, 3:6]
-    moving = np.linalg.norm(cam, axis=1) > 0.05
-    best = None
-    for off in np.arange(-0.15, 0.1501, 0.005):
-        g = imu_in_cam(off)
-        err = np.median(np.linalg.norm(g[moving] - cam[moving], axis=1)) if moving.any() else 0
-        if best is None or err < best[1]:
-            best = (off, err, g)
-    off, err, g = best
+    moving = np.linalg.norm(cam, axis=1) > a.min_rate
+
+    def kabsch(G, C):
+        """Rotation R minimising |C - R G| (rows are vectors)."""
+        U, _, Vt = np.linalg.svd(G.T @ C)
+        D = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
+        return Vt.T @ D @ U.T
+
+    def gyro_rates(offset):  # IMU-frame rotation rate over each frame interval, shifted by offset
+        return np.array([gyro_rotation(imu, t0 + offset, t1 + offset) / (t1 - t0) for _, t0, t1 in rows[:, :3]])
+
+    def fit(offset, solve_rot):
+        G = gyro_rates(offset)
+        R = kabsch(G[moving], cam[moving]) if solve_rot else R_ci
+        g = G @ R.T
+        return np.mean(np.linalg.norm(g[moving] - cam[moving], axis=1) ** 2), R, g
+
+    def best_offset(solve_rot):
+        coarse = np.arange(-0.15, 0.1501, 0.005)
+        e = [fit(o, solve_rot)[0] for o in coarse]
+        o0 = coarse[int(np.argmin(e))]
+        fine = np.arange(o0 - 0.006, o0 + 0.00601, 0.0005)
+        e = np.array([fit(o, solve_rot)[0] for o in fine])
+        k = int(np.argmin(e))
+        if 0 < k < len(fine) - 1:  # parabola through the minimum and its neighbours
+            d = e[k - 1] - 2 * e[k] + e[k + 1]
+            o = fine[k] + (0.5 * 0.0005 * (e[k - 1] - e[k + 1]) / d if d > 0 else 0)
+        else:
+            o = fine[k]
+        return (o,) + fit(o, solve_rot)
+
     print("\nCamera vs gyro (rotation rates in the camera frame, %d moving frame pairs):" % moving.sum())
-    print("  best time shift of the IMU: %+.0f ms (IMU stamps %s the camera's)" % (
-        off * 1e3, "behind" if off > 0 else "ahead of"))
+    off, err, R_used, g = best_offset(False)
+    print("  with the recording's T_cam_imu rotation: IMU time shift %+.1f ms, rms mismatch %.3f rad/s" % (
+        off * 1e3, err ** 0.5))
+    if a.solve_rotation:
+        off, err, R_used, g = best_offset(True)
+        dang = np.degrees(np.linalg.norm(rotvec(R_used @ R_ci.T)))
+        print("  rotation solved too:             IMU time shift %+.1f ms, rms mismatch %.3f rad/s" % (
+            off * 1e3, err ** 0.5))
+        print("  solved T_cam_imu rotation (camera from /fmu_imu FLU), %.1f deg from the recording's:" % dang)
+        for r in R_used:
+            print("    - [%s]" % ", ".join("%+.4f" % v for v in r))
+        # half-width of the residual bowl: how well the shift is pinned
+        e0 = err
+        for d in np.arange(0.0005, 0.03, 0.0005):
+            if min(fit(off - d, True)[0], fit(off + d, True)[0]) > 1.1 * e0:
+                print("  shift pinned to about +-%.1f ms (residual +10 %%)" % (d * 1e3))
+                break
+    if a.solve_rotation:
+        full = moving.copy()
+        halves = []
+        for h in (0, 1):
+            moving[:] = full
+            idx = np.flatnonzero(full)
+            moving[idx[:len(idx) // 2] if h else idx[len(idx) // 2:]] = False
+            halves.append(best_offset(True)[0])
+        moving[:] = full
+        print("  each half of the recording alone: %+.1f / %+.1f ms" % (halves[0] * 1e3, halves[1] * 1e3))
+    print("  => timeshift_cam_imu / calib_cam_timeoffset (t_imu = t_cam + shift): %+.4f s" % off)
     for i, ax in enumerate("xyz"):
         c = cam[moving, i]
         gi = g[moving, i]
@@ -162,8 +245,7 @@ def main():
         r = np.corrcoef(c, gi)[0, 1] if moving.sum() > 3 else float("nan")
         print("  cam %s (%s): correlation %+.2f, camera = %.2f x gyro" % (
             ax, ["right", "down", "forward"][i], r, slope))
-    print("  median mismatch %.3f rad/s (camera rate magnitude median %.3f rad/s)" % (
-        err, np.median(np.linalg.norm(cam[moving], axis=1)) if moving.any() else 0))
+    print("  camera rate magnitude median %.3f rad/s" % np.median(np.linalg.norm(cam[moving], axis=1)))
 
     if a.plot:
         import matplotlib
@@ -173,7 +255,7 @@ def main():
         t0 = rows[0, 0]
         for i, name in enumerate(["x (right)", "y (down)", "z (forward)"]):
             axs[i].plot(rows[:, 0] - t0, g[:, i], label="gyro, rotated into camera frame, shifted %+.0f ms" % (off * 1e3))
-            axs[i].plot(rows[:, 0] - t0, cam[:, i], ".", ms=3, label="camera (essential matrix)")
+            axs[i].plot(rows[:, 0] - t0, cam[:, i], ".", ms=3, label="camera (%s)" % ("rotation-only fit" if a.rotation_only else "essential matrix"))
             axs[i].set_ylabel("rate %s\nrad/s" % name)
             axs[i].grid(alpha=0.3)
         axs[0].legend(loc="upper right", fontsize=8)
