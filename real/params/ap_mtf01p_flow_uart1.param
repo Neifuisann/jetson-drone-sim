@@ -1,0 +1,33 @@
+# ArduPilot 4.8.0, MicoAir743v2: MicoAir MTF-01P (optical flow + 12 m ToF) on UART1 (SERIAL1),
+# flow as the only horizontal source (no GPS), SD-card logging with fast IMU. 2026-11-19.
+# Backup of every param before this change: fc_backup/micoair743v2_ap480_20261119_1842.param
+# Sensor side (MicoAssistant): protocol "mav-apm" (OPTICAL_FLOW msg 100; ArduPilot ignores the
+# PX4 mode's OPTICAL_FLOW_RAD), 115200 baud, mav_id 200 (not 1 = the FC's own SYSID).
+#
+# --- serial: sensor on UART1, MAVLink1 115200, no forwarding (MAV2 = 2nd MAVLink port = SERIAL1)
+SERIAL1_PROTOCOL,1
+SERIAL1_BAUD,115
+MAV2_OPTIONS,2
+# --- sensors
+FLOW_TYPE,5
+RNGFND1_TYPE,10
+# needs a reboot after RNGFND1_TYPE before these exist
+RNGFND1_ORIENT,25
+RNGFND1_MIN,0.02
+RNGFND1_MAX,12
+# --- EKF3: flow velocity, no GPS; baro height, rangefinder height below 70 % of RNGFND1_MAX
+EK3_SRC1_POSXY,0
+EK3_SRC1_VELXY,5
+# POSZ was 1 (baro); the SPL06 baro died 2026-11-19, firmware now boots without it -> rangefinder
+EK3_SRC1_POSZ,2
+EK3_SRC1_VELZ,0
+EK3_SRC1_YAW,1
+EK3_SRC_OPTIONS,0
+EK3_RNG_USE_HGT,70
+# --- logging to SD: file backend, default bits + IMU_FAST (bit 18), also while disarmed
+LOG_BACKEND_TYPE,1
+LOG_BITMASK,442366
+LOG_DISARMED,1
+# Not set yet (need the mounting / a test): FLOW_ORIENT_YAW (0 or 18000, check with the props-off
+# roll/pitch test BEFORE flying, a wrong value flies away), FLOW_FXSCALER/FYSCALER, FLOW_POS_*,
+# RNGFND1_POS_*, RNGFND1_GNDCLR (what it reads on the ground), EK3_FLOW_DELAY.

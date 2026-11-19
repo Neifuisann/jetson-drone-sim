@@ -1,0 +1,6 @@
+# Extra hwdef for MicoAir743v2 (waf configure --extra-hwdef=<this file>).
+# This board's SPL06 baro (I2C2 0x77) is dead, and stock firmware stops at
+# "Config Error: Baro: unable to initialise driver". Allow booting without a baro; the
+# SPL06 probe stays, so a working baro is still used. With this, AP_Arming skips the baro
+# pre-arm check, so height must come from elsewhere: EK3_SRC1_POSZ 2 (rangefinder).
+define HAL_BARO_ALLOW_INIT_NO_BARO 1
