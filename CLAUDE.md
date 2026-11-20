@@ -34,6 +34,8 @@ real/laptop/record_loop.sh                   # closed-loop recording with spoken
 real/laptop/replay_laptop.sh data_bench/rec_<t> <cfg dir> <out dir> <domain>
 python3 real/laptop/ov_loop_score.py <out dir>               # drift of a closed loop
 scripts/sim.sh x500_full --world indoor --no-gcs             # simulator; scripts/vio_test.sh for VIO tests
+ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'          # on the drone: VIO + depth into the FC (docs/vio-flow-fusion.md)
+python3 real/laptop/sitl_vio_test.py                         # ArduCopter SITL test of the VIO + flow hold
 ```
 
 Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.

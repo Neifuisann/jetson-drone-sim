@@ -1,0 +1,47 @@
+# ArduPilot 4.8.0, MicoAir743v2 drone: OpenVINS on the Jetson (vio_mavlink.py, USB MAVLink) as
+# ExtNav, fused WITH the MTF-01P flow, for position hold without drift. 2026-11-20.
+# Apply on top of ap_mtf01p_flow_uart1.param with real/params/ap_set_params.py (twice: the VISO_*
+# params exist only after VISO_TYPE is set and the FC rebooted). Design: docs/vio-flow-fusion.md.
+#
+# --- external navigation from the companion over the FC's USB (SERIAL0, MAVLink2)
+#     VISO_TYPE 1 (plain MAVLink): the Jetson aligns each VIO session to the EKF itself, so
+#     ArduPilot's T265/VOXL re-alignment is not needed (and T265 drops 1 s after each reset).
+VISO_TYPE,1
+# reboot here
+# OpenVINS reports the pose of the FC's own IMU (the /fmu_imu it fuses), so no lever arm
+VISO_POS_X,0
+VISO_POS_Y,0
+VISO_POS_Z,0
+VISO_ORIENT,0
+# pose stamp -> FC: set to the "lag min" vio_mavlink.py prints every 5 s (+2 ms for USB). 80 is a
+# first guess for 15 fps on the Nano (image transfer + OpenVINS update), not a measurement.
+VISO_DELAY_MS,80
+# floors on the noise the EKF assumes (OpenVINS's own covariance is far smaller and over-confident)
+VISO_POS_M_NSE,0.1
+VISO_VEL_M_NSE,0.15
+# vio_mavlink.py sends quality 1..100 (features, covariance, flow cross-check) or -1 when diverged;
+# below 50 the FC ignores the sample and flies on flow
+VISO_QUAL_MIN,50
+#
+# --- EKF3 sources. One set does it all: ExtNav position + velocity, and with FuseAllVelocities
+#     (EK3_SRC_OPTIONS bit 0) the flow velocity of set 2 is fused at the same time. When VIO is
+#     missing or bad, the EKF keeps going on flow alone; when it comes back, it pins the
+#     position again. Set 2 = flow only, for a manual RCx_OPTION 90 switch if ever needed.
+#     Bit 1 keeps ArduPilot's copy of the VIO position aligned while set 2 is active.
+#     Height: rangefinder (no baro on this board; VIO height drifts ~1.3 cm per metre walked).
+#     Yaw: compass (the Jetson aligns VIO to the EKF's yaw, so VIO yaw never fights it).
+EK3_SRC1_POSXY,6
+EK3_SRC1_VELXY,6
+EK3_SRC1_POSZ,2
+EK3_SRC1_VELZ,0
+EK3_SRC1_YAW,1
+EK3_SRC2_POSXY,0
+EK3_SRC2_VELXY,5
+EK3_SRC2_POSZ,2
+EK3_SRC2_VELZ,0
+EK3_SRC2_YAW,1
+EK3_SRC_OPTIONS,3
+#
+# --- DataFlash log over MAVLink to the Jetson (fc_mavlink_imu.py --dflog): the SD card is dead
+LOG_BACKEND_TYPE,2
+LOG_DISARMED,1

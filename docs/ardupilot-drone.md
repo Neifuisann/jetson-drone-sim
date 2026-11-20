@@ -33,6 +33,14 @@ kept next to the binaries (git-ignored).
 - Bench tool for the sensor alone: `real/mtf01/mtf01_tool.py`.
 - `SET_MESSAGE_INTERVAL` for flow is not persistent across reboots.
 
+## VIO + depth from the Jetson (2026-11-20)
+
+The Jetson rides on the drone (D430 forward, level; FC on the Jetson's USB) and feeds OpenVINS as
+ExtNav, fused together with the flow, and the depth as a proximity sensor:
+[vio-flow-fusion.md](vio-flow-fusion.md). Params: `real/params/ap_vio_flow.param`,
+`real/params/ap_depth_avoid.param`. The FC's DataFlash log now goes over MAVLink to the Jetson
+(`LOG_BACKEND_TYPE 2`, `data/fclog/`), which replaces the dead SD card.
+
 ## Open (as of 2026-11-19)
 
 - SD card dead (no logging), user said skip it.

@@ -1,8 +1,16 @@
 #!/bin/bash
 # Test-bench VIO on the Jetson: bench FC's IMU (ArduPilot, USB MAVLink) + D430 IR pair -> OpenVINS,
 # all in the drone-ros:vio container. Run on the Jetson from ~/drone_ws (sync.sh --vio puts it there):
-#   ./vio_bench.sh [--calib kalibr|factory] [--imu-rot ...] [--timeshift S] [--rs "..."] [--record SECONDS]
+#   ./vio_bench.sh [--calib kalibr|factory] [--imu-rot ...] [--timeshift S] [--rs "..."] [--record SECONDS] [--to-fc]
 #
+# --to-fc     the drone (MicoAir743v2 on the Jetson's USB, 2026-11-20; docs/vio-flow-fusion.md): also
+#             feed the FC. fc_mavlink_imu.py becomes the MAVLink router (UDP 14600, on all
+#             interfaces so a GCS on the laptop can connect over Wi-Fi) and records the FC's
+#             DataFlash log to data/fclog/ (SD card dead); vio_mavlink.py sends the VIO pose as
+#             ODOMETRY with a quality score (CSV in data/vio_fc/); depth_obstacle.py sends the depth
+#             as OBSTACLE_DISTANCE (not with --rs "--no-depth"). FC side: real/params/ap_vio_flow.param.
+#             Implies --calib factory --imu-rot fwd unless given: the Kalibr file is the bench's
+#             (Omnibus F4 Pro, camera on top), not the drone's. Re-run Kalibr on the drone.
 # --calib     kalibr (default): camera intrinsics + distortion and the camera-IMU rotation AND
 #             translation from Kalibr, 2026-11-20 (openvins_bench/imucam_kalibr_20261120.yaml; fx ~394
 #             where the factory says 385). 640x480 only. Replays: bounded on the recent recordings,
@@ -48,16 +56,24 @@ CALIB=kalibr
 TIMESHIFT=
 REC=0
 RS_ARGS="--exposure 8000 --gain 160"
+TOFC=0
+CALIB_SET=0
+ROT_SET=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--calib) CALIB=$2; shift 2 ;;
-	--imu-rot) ROT=$2; shift 2 ;;
+	--calib) CALIB=$2; CALIB_SET=1; shift 2 ;;
+	--imu-rot) ROT=$2; ROT_SET=1; shift 2 ;;
+	--to-fc) TOFC=1; shift ;;
 	--timeshift) TIMESHIFT=$2; shift 2 ;;
 	--record) REC=$2; shift 2 ;;
 	--rs) RS_ARGS=$2; shift 2 ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
+if [ "$TOFC" = 1 ]; then
+	[ "$CALIB_SET" = 1 ] || CALIB=factory
+	[ "$ROT_SET" = 1 ] || ROT=fwd
+fi
 KALIBR_FILE=imucam_kalibr_20261120.yaml
 case "$CALIB" in
 kalibr)
@@ -94,7 +110,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio \
 	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" -e PYTHONPATH=/opt/rs \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" \
-	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" \
+	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" \
 	drone-ros:vio bash -c '
 set -e
 # always: resets the camera and checks it; writes the factory calibration file
@@ -105,9 +121,17 @@ if [ "$CALIB" = kalibr ]; then
 else
 	echo "calibration: factory, --imu-rot $ROT, timeshift $TIMESHIFT s"
 fi
-python3 /scripts/fc_mavlink_imu.py --ros --quiet &
+if [ "$TOFC" = 1 ]; then
+	python3 /scripts/fc_mavlink_imu.py --ros --quiet --udp 14600 --udp-bind 0.0.0.0 --dflog /data/fclog &
+else
+	python3 /scripts/fc_mavlink_imu.py --ros --quiet &
+fi
 python3 /scripts/rs_ir_pub.py --no-reset $RS_ARGS &
 python3 /scripts/vio_view.py &
+if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
+	python3 /scripts/vio_mavlink.py --log /data/vio_fc &
+	case " $RS_ARGS " in *" --no-depth "*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
+fi
 trap "kill 0" EXIT
 sleep 3
 if [ "$REC" -gt 0 ]; then

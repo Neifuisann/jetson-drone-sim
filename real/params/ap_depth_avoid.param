@@ -1,0 +1,17 @@
+# ArduPilot 4.8.0, MicoAir743v2 drone: D430 depth as a forward proximity sensor
+# (depth_obstacle.py -> OBSTACLE_DISTANCE over the Jetson's USB link), simple avoidance in
+# Loiter / AltHold. 2026-11-20. Apply only after checking the sensor props-off: PROXIMITY in the
+# GCS (or `depth_obstacle:` lines in the Jetson log) must show a hand held 1 m in front as ~100 cm.
+#
+PRX1_TYPE,2
+# reboot here
+PRX1_ORIENT,0
+PRX1_YAW_CORR,0
+# bit 1 = use proximity sensors (no fence on this indoor drone)
+AVOID_ENABLE,2
+# stop this far from a wall (m); indoor rooms are small, ArduPilot's default 2 m is for outdoors
+AVOID_MARGIN,1.0
+# 1 = stop (don't slide along the wall)
+AVOID_BEHAVE,1
+# back away at most this fast (m/s) when something comes closer than the margin
+AVOID_BACKUP_SPD,0.5

@@ -14,6 +14,19 @@ or pyserial to install. MAVLink v1/v2 frames, CRC checked, signing ignored.
   ./fc_mavlink_imu.py --csv /data/imu.csv   also log every unique IMU sample
   ./fc_mavlink_imu.py --ros                 publish sensor_msgs/Imu on /fmu_imu (in the container)
   ./fc_mavlink_imu.py --param INS_GYRO_FILTER --param SCHED_LOOP_RATE   read FC parameters
+  ./fc_mavlink_imu.py --ros --udp 14600     also act as the MAVLink router for the companion
+  ./fc_mavlink_imu.py --ros --udp 14600 --dflog /data/fclog   also record the FC's DataFlash log
+
+--udp PORT (the drone, 2026-11-20): this script owns the FC's USB serial port, so everything else
+that talks to the FC goes through it. Every frame from the FC is copied to each UDP peer, every
+datagram from a peer is written to the FC. A peer is whoever sent us a datagram in the last 10 s
+(vio_mavlink.py, depth_obstacle.py, a ground station), plus --udp-peer host:port ones. --udp-bind
+0.0.0.0 lets a GCS on the laptop connect over Wi-Fi ("UDP client" to <Jetson Wi-Fi IP>:PORT).
+
+--dflog DIR: the MicoAir743v2's SD card is dead (2026-11-19), so the FC streams its DataFlash log
+over MAVLink instead (LOG_BACKEND_TYPE 2, real/params/ap_vio_flow.param): this script starts the
+stream, acks every 200-byte block and writes DIR/fc_<UTC time>.bin, a normal .bin log for
+MAVExplorer / Mission Planner. A new file per FC boot. Blocks are not forwarded to UDP peers.
 
 What the FC sends (ArduPilot): RAW_IMU / SCALED_IMU2 carry the primary / second IMU's accel in
 milli-g and gyro in mrad/s, taken from AP_InertialSensor *after* its low-pass and notch filters
@@ -30,6 +43,7 @@ calib_cam_timeoffset.
 import argparse
 import os
 import select
+import socket
 import struct
 import sys
 import termios
@@ -46,9 +60,16 @@ MSGS = {
     26: ("SCALED_IMU", 170, "<Ihhhhhhhhhh", "time_boot_ms xacc yacc zacc xgyro ygyro zgyro xmag ymag zmag temperature"),
     27: ("RAW_IMU", 144, "<QhhhhhhhhhBh", "time_usec xacc yacc zacc xgyro ygyro zgyro xmag ymag zmag id temperature"),
     30: ("ATTITUDE", 39, "<Iffffff", "time_boot_ms roll pitch yaw rollspeed pitchspeed yawspeed"),
+    32: ("LOCAL_POSITION_NED", 185, "<Iffffff", "time_boot_ms x y z vx vy vz"),
+    49: ("GPS_GLOBAL_ORIGIN", 39, "<iiiQ", "latitude longitude altitude time_usec"),
     77: ("COMMAND_ACK", 143, "<HBBiBB", "command result progress result_param2 target_system target_component"),
+    100: ("OPTICAL_FLOW", 175, "<QfffhhBBff",
+          "time_usec flow_comp_m_x flow_comp_m_y ground_distance flow_x flow_y sensor_id quality flow_rate_x flow_rate_y"),
     105: ("HIGHRES_IMU", 93, "<QfffffffffffffHB",
           "time_usec xacc yacc zacc xgyro ygyro zgyro xmag ymag zmag abs_pressure diff_pressure pressure_alt temperature fields_updated id"),
+    184: ("REMOTE_LOG_DATA_BLOCK", 159, "<IBB200s", "seqno target_system target_component data"),
+    193: ("EKF_STATUS_REPORT", 71, "<fffffHf",
+          "velocity_variance pos_horiz_variance pos_vert_variance compass_variance terrain_alt_variance flags airspeed_variance"),
     116: ("SCALED_IMU2", 76, "<Ihhhhhhhhhh", "time_boot_ms xacc yacc zacc xgyro ygyro zgyro xmag ymag zmag temperature"),
     129: ("SCALED_IMU3", 46, "<Ihhhhhhhhhh", "time_boot_ms xacc yacc zacc xgyro ygyro zgyro xmag ymag zmag temperature"),
     148: ("AUTOPILOT_VERSION", 178, "<QQIIII", "capabilities uid flight_sw_version middleware_sw_version os_sw_version board_version"),
@@ -68,61 +89,25 @@ def x25(data, crc=0xFFFF):
     return crc
 
 
-class Mav:
-    """Minimal MAVLink v1/v2 reader/writer on a raw serial fd."""
+def frame_v2(msgid, crc_extra, payload, seq, sysid, compid):
+    """One MAVLink v2 frame (unsigned)."""
+    hdr = struct.pack("<BBBBBBBHB", 0xFD, len(payload), 0, 0, seq & 0xFF, sysid, compid,
+                      msgid & 0xFFFF, msgid >> 16)
+    crc = x25(bytes([crc_extra]), x25(hdr[1:] + payload))
+    return hdr + payload + struct.pack("<H", crc)
 
-    def __init__(self, dev):
-        self.fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        attr = termios.tcgetattr(self.fd)
-        attr[0] = 0  # iflag
-        attr[1] = 0  # oflag
-        attr[2] = termios.CS8 | termios.CREAD | termios.CLOCAL  # cflag
-        attr[3] = 0  # lflag
-        attr[4] = attr[5] = termios.B115200  # USB CDC ignores the rate
-        attr[6][termios.VMIN] = 0
-        attr[6][termios.VTIME] = 0
-        termios.tcsetattr(self.fd, termios.TCSANOW, attr)
-        termios.tcflush(self.fd, termios.TCIOFLUSH)
+
+class Parser:
+    """MAVLink v1/v2 byte stream -> frames. feed() yields (name, sysid, compid, fields, raw frame);
+    name and fields are None for message ids not in MSGS (their CRC can't be checked)."""
+
+    def __init__(self):
         self.buf = bytearray()
-        self.seq = 0
         self.crc_errors = 0
-        self.target = (1, 1)
 
-    def send(self, msgid, crc_extra, payload, sysid=255, compid=190):
-        hdr = struct.pack("<BBBBBBBHB", 0xFD, len(payload), 0, 0, self.seq & 0xFF, sysid, compid,
-                          msgid & 0xFFFF, msgid >> 16)
-        self.seq += 1
-        crc = x25(bytes([crc_extra]), x25(hdr[1:] + payload))
-        os.write(self.fd, hdr + payload + struct.pack("<H", crc))
-
-    def heartbeat(self):
-        # MAV_TYPE_GCS=6, MAV_AUTOPILOT_INVALID=8
-        self.send(0, CRC_HEARTBEAT, struct.pack("<IBBBBB", 0, 6, 8, 0, 0, 3))
-
-    def command_long(self, command, *params):
-        p = list(params) + [0.0] * (7 - len(params))
-        payload = struct.pack("<fffffffHBBB", *p, command, self.target[0], self.target[1], 0)
-        self.send(76, CRC_COMMAND_LONG, payload)
-
-    def set_interval(self, msgid, hz):
-        self.command_long(MAV_CMD_SET_MESSAGE_INTERVAL, float(msgid), 1e6 / hz if hz > 0 else -1.0)
-
-    def param_read(self, name):
-        payload = struct.pack("<hBB16s", -1, self.target[0], self.target[1], name.encode())
-        self.send(20, CRC_PARAM_REQUEST_READ, payload)
-
-    def read(self, timeout):
-        """Yield (name, sysid, compid, fields dict) for every complete, valid frame."""
-        r, _, _ = select.select([self.fd], [], [], timeout)
-        if r:
-            try:
-                chunk = os.read(self.fd, 4096)
-            except BlockingIOError:
-                chunk = b""
-            if not chunk and r:
-                raise IOError("serial device closed (FC unplugged or rebooted?)")
-            self.buf += chunk
+    def feed(self, chunk):
         buf = self.buf
+        buf += chunk
         while True:
             i = next((k for k, b in enumerate(buf) if b in (0xFD, 0xFE)), -1)
             if i < 0:
@@ -145,8 +130,10 @@ class Mav:
             else:
                 sysid, compid, msgid = buf[3], buf[4], buf[5]
             info = MSGS.get(msgid)
-            if info is None:  # unknown id: CRC can't be checked, skip the frame
+            if info is None:
+                raw = bytes(buf[:flen])
                 del buf[:flen]
+                yield None, sysid, compid, None, raw
                 continue
             name, crc_extra, fmt, fields = info
             crc = struct.unpack_from("<H", buf, hlen + plen)[0]
@@ -155,10 +142,172 @@ class Mav:
                 del buf[:1]  # resync
                 continue
             payload = bytes(buf[hlen:hlen + plen])
+            raw = bytes(buf[:flen])
             del buf[:flen]
             size = struct.calcsize(fmt)
             payload = (payload + bytes(size))[:size]  # v2 trims trailing zeros
-            yield name, sysid, compid, dict(zip(fields.split(), struct.unpack(fmt, payload)))
+            yield name, sysid, compid, dict(zip(fields.split(), struct.unpack(fmt, payload))), raw
+
+
+class Mav:
+    """Minimal MAVLink v1/v2 reader/writer on a raw serial fd."""
+
+    def __init__(self, dev):
+        self.fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        attr = termios.tcgetattr(self.fd)
+        attr[0] = 0  # iflag
+        attr[1] = 0  # oflag
+        attr[2] = termios.CS8 | termios.CREAD | termios.CLOCAL  # cflag
+        attr[3] = 0  # lflag
+        attr[4] = attr[5] = termios.B115200  # USB CDC ignores the rate
+        attr[6][termios.VMIN] = 0
+        attr[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, attr)
+        termios.tcflush(self.fd, termios.TCIOFLUSH)
+        self.parser = Parser()
+        self.seq = 0
+        self.target = (1, 1)
+        self.router = None  # Router: gets every raw frame, and its socket is polled in read()
+
+    @property
+    def crc_errors(self):
+        return self.parser.crc_errors
+
+    def write(self, data):
+        try:
+            os.write(self.fd, data)
+        except (BlockingIOError, InterruptedError):
+            pass  # USB buffer full: drop rather than stall the IMU loop
+
+    def send(self, msgid, crc_extra, payload, sysid=255, compid=190):
+        self.write(frame_v2(msgid, crc_extra, payload, self.seq, sysid, compid))
+        self.seq += 1
+
+    def heartbeat(self):
+        # MAV_TYPE_GCS=6, MAV_AUTOPILOT_INVALID=8
+        self.send(0, CRC_HEARTBEAT, struct.pack("<IBBBBB", 0, 6, 8, 0, 0, 3))
+
+    def command_long(self, command, *params):
+        p = list(params) + [0.0] * (7 - len(params))
+        payload = struct.pack("<fffffffHBBB", *p, command, self.target[0], self.target[1], 0)
+        self.send(76, CRC_COMMAND_LONG, payload)
+
+    def set_interval(self, msgid, hz):
+        self.command_long(MAV_CMD_SET_MESSAGE_INTERVAL, float(msgid), 1e6 / hz if hz > 0 else -1.0)
+
+    def param_read(self, name):
+        payload = struct.pack("<hBB16s", -1, self.target[0], self.target[1], name.encode())
+        self.send(20, CRC_PARAM_REQUEST_READ, payload)
+
+    def read(self, timeout):
+        """Yield (name, sysid, compid, fields dict) for every complete, valid frame."""
+        fds = [self.fd] + ([self.router.sock] if self.router else [])
+        r, _, _ = select.select(fds, [], [], timeout)
+        if self.router and self.router.sock in r:
+            self.router.pump()
+        if self.fd in r:
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                chunk = b""
+            if not chunk:
+                raise IOError("serial device closed (FC unplugged or rebooted?)")
+            for name, sysid, compid, m, raw in self.parser.feed(chunk):
+                if self.router and name != "REMOTE_LOG_DATA_BLOCK":
+                    self.router.from_fc(raw)
+                if name is not None:
+                    yield name, sysid, compid, m
+
+
+class Router:
+    """UDP side of the router: FC frames out to every live peer, peer datagrams in to the FC."""
+
+    def __init__(self, mav, port, bind="127.0.0.1", static=(), peer_timeout=10.0):
+        self.mav = mav
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((bind, port))
+        self.sock.setblocking(False)
+        self.peers = {}  # addr -> last datagram time (inf for --udp-peer)
+        for addr in static:
+            self.peers[addr] = float("inf")
+        self.timeout = peer_timeout
+        self.n_in = self.n_out = 0
+        mav.router = self
+
+    def pump(self):
+        now = time.time()
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                break
+            if addr not in self.peers:
+                print("router: new peer %s:%d" % addr, flush=True)
+            if self.peers.get(addr) != float("inf"):
+                self.peers[addr] = now
+            self.mav.write(data)
+            self.n_in += 1
+
+    def from_fc(self, raw):
+        now = time.time()
+        for addr, t in list(self.peers.items()):
+            if now - t > self.timeout:
+                print("router: peer %s:%d gone" % addr, flush=True)
+                del self.peers[addr]
+                continue
+            try:
+                self.sock.sendto(raw, addr)
+                self.n_out += 1
+            except OSError:
+                pass
+
+
+class DfLog:
+    """The FC's DataFlash log over MAVLink (REMOTE_LOG_DATA_BLOCK), written to a .bin file."""
+    START, STOP, ACK = 2147483646, 2147483645, 1
+
+    def __init__(self, mav, outdir):
+        self.mav = mav
+        self.dir = outdir
+        os.makedirs(outdir, exist_ok=True)
+        self.f = None
+        self.path = None
+        self.t_block = 0.0
+        self.t_start = 0.0
+        self.max_seq = -1
+        self.blocks = 0
+
+    def status(self, seqno, ack=True):
+        payload = struct.pack("<IBBB", seqno, self.mav.target[0], self.mav.target[1], self.ACK if ack else 0)
+        self.mav.send(185, 186, payload)
+
+    def tick(self, now):
+        # (re)start the stream while no blocks arrive: the request is lost when the FC reboots
+        if now - self.t_block > 3.0 and now - self.t_start > 3.0:
+            self.status(self.START)
+            self.t_start = now
+
+    def on_block(self, m, now):
+        seq = m["seqno"]
+        if self.f is None or seq + 1000 < self.max_seq:  # first block, or FC rebooted: new log
+            if self.f:
+                self.f.close()
+                print("dflog: closed %s (%d blocks)" % (self.path, self.blocks), flush=True)
+            self.path = os.path.join(self.dir, "fc_%s.bin" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
+            self.f = open(self.path, "wb")
+            self.max_seq, self.blocks = -1, 0
+            print("dflog: writing %s" % self.path, flush=True)
+        self.f.seek(seq * 200)
+        self.f.write(m["data"])
+        self.max_seq = max(self.max_seq, seq)
+        self.blocks += 1
+        self.t_block = now
+        self.status(seq)
+
+    def close(self):
+        if self.f:
+            self.f.close()
 
 
 class ClockMap:
@@ -230,9 +379,20 @@ def main():
     ap.add_argument("--param", action="append", default=[], help="read and print this FC parameter")
     ap.add_argument("--duration", type=float, default=0, help="stop after N seconds (0 = run until Ctrl-C)")
     ap.add_argument("--quiet", action="store_true", help="no 1 Hz status lines")
+    ap.add_argument("--udp", type=int, default=0, help="router: UDP port for companion processes / a GCS (0 = off)")
+    ap.add_argument("--udp-bind", default="127.0.0.1", help="router bind address (0.0.0.0 = also over Wi-Fi)")
+    ap.add_argument("--udp-peer", action="append", default=[], help="host:port that always gets the FC's frames")
+    ap.add_argument("--dflog", help="record the FC's DataFlash log (MAVLink backend) into this directory")
     a = ap.parse_args()
 
     mav = Mav(a.dev)
+    router = dflog = None
+    if a.udp:
+        peers = [(h, int(p)) for h, p in (x.rsplit(":", 1) for x in a.udp_peer)]
+        router = Router(mav, a.udp, a.udp_bind, peers)
+        print("router: UDP %s:%d" % (a.udp_bind, a.udp), flush=True)
+    if a.dflog:
+        dflog = DfLog(mav, a.dflog)
     publish = node = None
     if a.ros:
         publish, node = make_ros(a.topic)
@@ -257,6 +417,8 @@ def main():
             if now - t_hb >= 1.0:
                 mav.heartbeat()
                 t_hb = now
+            if dflog and got_fc:
+                dflog.tick(now)
             if got_fc and now - t_req >= 3.0:
                 for name, hz in want.items():
                     if counts.get(name, 0) < 0.5 * min(hz, 50) * (now - t_print + 1e-9) or now - t0 < 4:
@@ -286,6 +448,10 @@ def main():
                         v >> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255, m["board_version"]), flush=True)
                 elif name == "STATUSTEXT":
                     print("FC: %s" % m["text"].split(b"\0")[0].decode(errors="replace"), flush=True)
+                elif name == "REMOTE_LOG_DATA_BLOCK":
+                    if dflog:
+                        dflog.on_block(m, host)
+                    continue
                 elif name == "PARAM_VALUE":
                     pid = m["param_id"].split(b"\0")[0].decode()
                     if pid in params_left:
@@ -337,6 +503,8 @@ def main():
     finally:
         if csv:
             csv.close()
+        if dflog:
+            dflog.close()
         if node is not None:
             node.destroy_node()
 
