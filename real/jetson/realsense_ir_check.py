@@ -10,7 +10,7 @@ Per setting, on the left/right IR images at the VIO resolution (424x240 by defau
   mean   mean grey level (0-255)
   sat%   share of pixels at 250 or more
   snr    mean / temporal noise (noise from frame-to-frame differences, median-based);
-         the sim's OpenVINS held at ~10, degraded at ~6, failed at ~2.4 (README)
+         the sim's OpenVINS held at ~10, degraded at ~6, failed at ~2.4 (docs/sim.md, VIO section)
   fast   FAST corners (threshold 20, after histogram equalisation, as OpenVINS does),
          mean of left and right
   blur   pixels smeared at a 90 deg/s yaw during the exposure, at this resolution

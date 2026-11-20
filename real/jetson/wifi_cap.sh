@@ -12,7 +12,7 @@
 #   in   (network -> Jetson)  $DOWN_MBIT Mbit/s, iptables byte-rate limit on big TCP segments
 #                              (>= 1000 B; this kernel has no ingress qdisc/policer): the packets
 #                              above the rate are dropped and the sender's TCP slows down to it
-# Only normal Wi-Fi mode: wfb-ng's rate is set by its own config (README).
+# Only normal Wi-Fi mode: wfb-ng's rate is set by its own config (docs/jetson.md).
 #
 #   sudo wifi_cap.sh on|off|status [IF]   (off lasts until reboot or `on`: flag in /run)
 #   wifi_cap.sh ensure [IF]               (wifi-watchdog runs this every 20 s: puts it back after a

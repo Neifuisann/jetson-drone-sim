@@ -11,7 +11,7 @@
 # (2026-11-17; camera-IMU rotation verified by a tilt test, so not that). Changed for noisy,
 # dim images: num_pts 100->150, fast_threshold 20->10, histogram CLAHE, up_*_sigma_px 1->1.5.
 # That was not the cause: replaying a 90 s hand-moved recording on the laptop (data_bench/,
-# real/jetson/cam_imu_check.py: gyro vs camera rotation correlate 0.8-0.9, slope ~1, IMU 5 ms
+# real/laptop/cam_imu_check.py: gyro vs camera rotation correlate 0.8-0.9, slope ~1, IMU 5 ms
 # ahead) diverged to 200 m with the sim's tracker settings too. What fixed it: online camera-IMU
 # extrinsic + time-offset calibration OFF (both verified correct, the extra freedom let it
 # wander) and IMU noise x3 (kalibr_imu_chain.yaml). Result: bounded, ends 0.15 m from start,

@@ -235,7 +235,7 @@ def main():
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--fps", type=int, default=15,
-                    help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (README)")
+                    help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (docs/jetson.md)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
                     help="IR pair only (default also publishes depth from the same frames)")
     ap.add_argument("--exposure", type=float, default=4000, help="us; 0 = auto exposure")

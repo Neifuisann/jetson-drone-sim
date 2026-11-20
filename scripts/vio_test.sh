@@ -10,7 +10,7 @@
 #     --vib-freq Hz --imu-noise K --imu-delay s
 #     --light k                        dim IR images: k = fraction of the room light, with
 #                                      sensor noise and capped auto-gain (scripts/ir_degrade.py)
-#     --vibration p --baro p           PX4 presets (flight IMU / baro only, see README)
+#     --vibration p --baro p           PX4 presets (flight IMU / baro only, see docs/sim.md)
 #     --world indoor|indoor_1k         indoor_1k: 1 kHz flight IMU (needed for --vibration sess014),
 #                                      about 4x slower than real time
 #     --imu bracket|fc                 bracket: IMU on the camera bracket (sim/openvins)

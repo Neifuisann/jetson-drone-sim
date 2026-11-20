@@ -1,7 +1,7 @@
 #!/bin/bash
 # Laptop side: record a hand-carried VIO test loop on the bench with spoken cues and a big countdown page,
 # so the person carrying the bench never has to read instructions or watch a clock.
-#   real/jetson/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 8000 --gain 160"] [--timeshift 0.0108]
+#   real/laptop/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 8000 --gain 160"] [--timeshift 0.0108]
 # Before running: put the bench on its mark (tape at two corners / along the back edge), facing the way
 # it will face at the end. The script:
 #   1. starts ./vio_bench.sh --record on the Jetson (USB cable if present, else Wi-Fi) and waits until

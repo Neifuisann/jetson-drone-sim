@@ -1,0 +1,67 @@
+# Gotchas (things that already cost time)
+
+Grouped by where they bite. Each was hit at least once in this project.
+
+## Shell, SSH, processes
+
+- **`pkill -f <pattern>` kills your own shell** when the pattern is also in your command line (the
+  Bash tool's `bash -c`, or `ssh host 'pkill -f ...'`). Use a bracket pattern
+  (`pgrep -f "[r]ecord_loop.sh" | xargs -r kill`) or anchor it (`pkill -f "^/usr/bin/python3.6 -u ..."`).
+- **sudo needs a password** on the laptop, Jetson and Pi: hand the user a one-line command.
+- Jetson 18.04: `setsid -f` silently does nothing; use `(setsid sh -c "..." </dev/null >/dev/null 2>&1 &)`.
+- `timeout ... ros2 bag record` started from `ssh -t` stops on SIGTTIN and writes nothing: give it
+  `< /dev/null`.
+- Over `ssh -t` in the app's terminal panel, Enter may not end a `read`/`nmcli --ask` prompt:
+  `stty sane icrnl` first.
+- `neifui-desktop.local` resolves to the USB cable's 192.168.55.1 while the cable is in: for
+  anything that must survive unplugging, use the Jetson's Wi-Fi IP with
+  `-o HostKeyAlias=neifui-desktop.local` (see [systems.md](systems.md)).
+- Files the containers write in `~/drone_ws/data` are root-owned: the user deletes them (sudo).
+- Recording folder names (`rec_YYYYMMDD_HHMMSS`) are UTC (container clock); the Jetson's `date`
+  prints local time (UTC+7).
+
+## Jetson / ROS 2 / camera
+
+- **Never record open-ended next to live OpenVINS**: 5 GB in 10 min stalled the Jetson. Always
+  `vio_bench.sh --record <seconds>`.
+- **Only one process can own the D430.** Live VIO, recording, `realsense_ir_check.py` and the boot
+  depth supervisor exclude each other. After the supervisor the camera needs a hardware reset.
+- Cyclone DDS binds to one interface at start: use `ROS_LOCALHOST_ONLY=1` for single-container
+  setups, or pulling the USB cable starves every topic.
+- Copy recordings over the USB cable (~36 MB/s); Wi-Fi is capped (~7 MB/s through the hotspot).
+- `/dev/ttyTHS1` comes up 7-bit after boot: `stty -F /dev/ttyTHS1 115200 cs8 raw` before raw reads.
+- Fixed exposure only for VIO: the camera-IMU time shift moves with the exposure (14.8 ms - E/2).
+
+## OpenVINS / evaluation
+
+- `save_total_state` / `filepath_est` work only as ROS parameters (`-p ...:=...`), not from the yaml.
+- OpenVINS initialises from stillness: a recording that starts in motion initialises only when the
+  bench stops (often at the very end). Check before replaying.
+- Same config, same bag, different result (threads): compare on 2+ runs, ignore differences below
+  the spread (~0.15 m on a 56 m loop).
+- `est.txt` quaternion is JPL `q_GtoI` (x y z w); as a Hamilton xyzw quaternion it is R_ItoG.
+- OpenCV 4.6 on the laptop segfaults in `cv2.aruco` with the AprilTag dictionary: detect AprilGrid
+  corners with Kalibr's detector (`real/kalibr/export_corners.py`) instead.
+
+## Kalibr
+
+- Run tools as `kalibr.sh rosrun kalibr <tool>`: the bare names are not on PATH in this image.
+- cam1's focal-length auto-init fails: pipe `printf '385\n385\n' |` into `kalibr_calibrate_cameras`.
+- A dim target (25..44 grey) gives zero detections: `rec_to_kalibr.py --stretch`.
+- A creased or curled print silently biases focal length and distortion (fx 403 instead of 394).
+
+## Simulator (laptop)
+
+- Do not build or start PX4 from a shell with ROS sourced (two Gazebo copies); `scripts/sim.sh`
+  strips the ROS paths.
+- Keep NumPy < 2 in `~/.local` (pinned `pandas<2.3`); NumPy 2 breaks ROS's `cv_bridge`.
+- PX4 topics carry a version suffix (`/fmu/out/vehicle_status_v1`).
+- Without `--no-gcs` PX4 will not arm unless QGroundControl is connected.
+- SITL needs `UXRCE_DDS_SYNCT 0` (set by the airframe) or FC-IMU stamps drift from the cameras'.
+
+## Working with the user
+
+- Hand-carried tests: one short spoken cue at a time (`real/laptop/record_loop.sh`), a taped mark
+  agreed beforehand. Long written instructions and clock times failed three recordings.
+- Messages are terse; if one is ambiguous mid-run ("retry, i make camera moved"), ask before
+  stopping a recording.

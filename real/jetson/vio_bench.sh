@@ -6,7 +6,7 @@
 # --calib     kalibr (default): camera intrinsics + distortion and the camera-IMU rotation AND
 #             translation from Kalibr, 2026-11-20 (openvins_bench/imucam_kalibr_20261120.yaml; fx ~394
 #             where the factory says 385). 640x480 only. Replays: bounded on the recent recordings,
-#             in-place run ended 0.07 m from the start vs 0.29 m with factory (README).
+#             in-place run ended 0.07 m from the start vs 0.29 m with factory (docs/calibration.md).
 #             factory: the D430's factory intrinsics (no distortion) + --imu-rot rotation + zero
 #             translation, written by rs_ir_pub.py. Do not mix the two (Kalibr's intrinsics with the
 #             old rotation replayed worse than either).
@@ -19,17 +19,17 @@
 #             0.0148 - E/2 (the D430 stamps at the end of the exposure; 15 fps on USB 2, 2026-11-20:
 #             Kalibr +13.8 ms and targetless +13.3/13.4 ms at 3000 us, +3.4 ms at 20000 us), so 0.0108 at
 #             the default 8000 us. Auto exposure (--exposure 0) or no --exposure: 0.0133. OpenVINS uses it
-#             fixed (calib_cam_timeoffset false). Re-measure (README) after changing the FC, its filters or
+#             fixed (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its filters or
 #             the IMU message.
 # --rs "..."  extra rs_ir_pub.py options; default fixed "--exposure 8000 --gain 160" (2026-11-20, school
 #             work area, big dim room): 3000 us there gave mean grey 24, KLT kept a median of 78 corners
 #             while walking and VIO climbed ~2.5 m per loop; 8000 us: mean 61, a closed 56 m walking loop
-#             ended 0.6-0.9 m from the start (README "Walking loops at school"). Blur ~1.4 px at walking
+#             ended 0.6-0.9 m from the start (docs/bench-vio.md). Blur ~1.4 px at walking
 #             turn rates. For bright places (daylit hall, sun through windows: 3000 us gave mean 69 on
 #             2026-11-18) use --rs "--exposure 3000 --gain 160" and check for clipping
 #             (realsense_ir_check.py). Auto exposure changes brightness under the tracker and the offset.
 #             The camera runs 640x480 @ 15 fps native, IR pair + depth (/camera/depth/image_rect_raw),
-#             sized for USB 2 next to Wi-Fi (README "RealSense on USB 2"); --rs "--no-depth" for IR only.
+#             sized for USB 2 next to Wi-Fi (docs/jetson.md); --rs "--no-depth" for IR only.
 # --record N  record-only: FC IMU + IR pair for N seconds to ~/drone_ws/data/rec_<time> (plus the
 #             camera file), no OpenVINS; replay it offline. ~9 MB/s (two 640x480 streams at
 #             15 Hz): an open-ended bag next to live OpenVINS wrote 5 GB in 10 min and stalled the
@@ -68,7 +68,7 @@ factory) ;;
 *) echo "--calib kalibr|factory"; exit 1 ;;
 esac
 if [ -z "$TIMESHIFT" ]; then
-	# offset from the exposure: 14.8 ms - E/2 (README "Camera-IMU offset at 15 fps")
+	# offset from the exposure: 14.8 ms - E/2 (docs/calibration.md)
 	EXP=$(echo " $RS_ARGS " | sed -n 's/.* --exposure \([0-9.]*\) .*/\1/p')
 	if [ -n "$EXP" ] && [ "${EXP%.*}" -gt 0 ] 2>/dev/null; then
 		TIMESHIFT=$(awk -v e="$EXP" 'BEGIN { printf "%.4f", 0.0148 - e * 1e-6 / 2 }')

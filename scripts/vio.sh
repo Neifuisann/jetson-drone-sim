@@ -17,7 +17,7 @@ if [[ $# -gt 0 && "$1" != -* ]]; then CONFIG_DIR="$1"; shift; fi
 CONFIG_DIR="$(cd "$CONFIG_DIR" && pwd)"
 
 ros2 pkg prefix ov_msckf >/dev/null 2>&1 || {
-	echo "ov_msckf not built: cd ros2_ws && colcon build --packages-up-to ov_msckf (see README)" >&2
+	echo "ov_msckf not built: cd ros2_ws && colcon build --packages-up-to ov_msckf (see docs/sim.md)" >&2
 	exit 1
 }
 exec ros2 run ov_msckf run_subscribe_msckf --ros-args \

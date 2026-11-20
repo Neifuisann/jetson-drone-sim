@@ -11,7 +11,7 @@
 #   scripts/sim.sh x500 --no-gcs      allow arming without QGroundControl connected
 #   scripts/sim.sh x500_full --vibration real
 #                                     prop vibration as strong as the real drone's today (needs
-#                                     sim/patches/px4-gz_bridge-vibration.patch, see README)
+#                                     sim/patches/px4-gz_bridge-vibration.patch, see docs/sim.md)
 #   scripts/sim.sh x500_full --world indoor_1k --vibration sess014
 #                                     vibration fitted to the real drone's raw gyro (log sess014):
 #                                     tones at ~109 Hz and ~218 Hz; needs the 1 kHz world to show

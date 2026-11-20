@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Score OpenVINS runs on a closed loop (record_loop.sh: the bench starts and ends on the same mark).
 
-  python3 real/jetson/ov_loop_score.py <run dir with est.txt> [...]
+  python3 real/laptop/ov_loop_score.py <run dir with est.txt> [...]
 
 est.txt is OpenVINS' save_total_state output (-p save_total_state:=true -p filepath_est:=...; columns
 t, q_GtoI (JPL, xyzw), p_IinG, v, bg, ba, ...). The first pose is where OpenVINS initialised, on the mark;

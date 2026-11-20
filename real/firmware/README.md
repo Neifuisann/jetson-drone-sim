@@ -1,7 +1,7 @@
 # Firmware: filtered FC IMU to the Jetson over uXRCE-DDS
 
 OpenVINS on the flight controller's IMU needs PX4's **filtered** gyro and accel, not
-`sensor_combined` (why, and the sim results: main README, "Visual-inertial odometry"). The
+`sensor_combined` (why, and the sim results: `docs/sim.md`, "Visual-inertial odometry"). The
 drone's firmware (custom PX4 1.18 beta, branch `v3b-handoff`, board `MICOAIR_H743_V3DUAL`) has no
 uXRCE-DDS client and no MAVLink message carries the filtered accel, so it has to be rebuilt.
 
@@ -27,7 +27,7 @@ CONFIG_MODULES_UXRCE_DDS_CLIENT=y
 ```
 
 (upstream MicoAir H743 boards have it; this build does not, its log has no `UXRCE_*` params).
-Same rebuild, worth adding while at it (`real/README.md`, "Later: firmware with a dynamic
+Same rebuild, worth adding while at it (`docs/px4-drone.md`, "Later: firmware with a dynamic
 notch"): `CONFIG_MODULES_GYRO_FFT=y`, and bidirectional DShot if the ESCs support it. The
 dynamic notch also cleans the gyro VIO gets.
 

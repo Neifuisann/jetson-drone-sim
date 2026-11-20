@@ -2,7 +2,7 @@
 """Does the camera agree with the IMU? Offline check of a bench recording (vio_bench.sh --record).
 
   source /opt/ros/jazzy/setup.bash
-  python3 real/jetson/cam_imu_check.py data_bench/rec_<time> [--plot out.png]
+  python3 real/laptop/cam_imu_check.py data_bench/rec_<time> [--plot out.png]
 
 For every pair of consecutive left-IR frames: KLT-track corners, fit an essential matrix, take
 the camera's own rotation between the frames; integrate the IMU gyro over the same interval and

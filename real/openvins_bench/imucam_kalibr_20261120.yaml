@@ -1,6 +1,6 @@
 %YAML:1.0
 # D430 IR pair (640x480 only) + bench FC IMU (/fmu_imu, FLU) from Kalibr, 2026-11-20
-# (real/kalibr/results_20261120/k1-camchain-imucam.yaml; README "Kalibr run, Nov 20"): fx ~394
+# (real/kalibr/results_20261120/k1-camchain-imucam.yaml; docs/calibration.md): fx ~394
 # (factory says 385), radtan distortion, measured camera-IMU rotation and translation.
 # vio_bench.sh --calib kalibr (default) copies this to kalibr_imucam_chain.yaml with
 # timeshift_cam_imu set from --timeshift (default 0.0138, Kalibr's value at 3000 us).

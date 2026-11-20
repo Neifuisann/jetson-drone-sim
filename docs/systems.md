@@ -1,0 +1,59 @@
+# Systems: what each machine is, how to reach it, what runs where
+
+Five pieces of hardware show up in this project. Check which one you are talking to before
+changing anything: two of them are MicoAir flight controllers on different firmware.
+
+| Name in these docs | Hardware | Firmware / OS | Reach it |
+|---|---|---|---|
+| **laptop** | this machine, repo at `~/Desktop/jetson` | Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic, Docker | local |
+| **Jetson** | original Jetson Nano 4 GB (Maxwell), A02 carrier | L4T R32.7.1 / Ubuntu 18.04, Python 3.6; ROS 2 Humble **only in Docker** | `ssh jetson` (USB cable) or Wi-Fi, below |
+| **bench** | Jetson + RealSense D430 on top + Omnibus F4 Pro FC on USB, two bucks on a board. Not a drone | FC: ArduPilot 4.8.0 (MPU6000) | FC = `/dev/serial/by-id/usb-ArduPilot_omnibusf4pro_*` on the Jetson |
+| **ArduPilot drone** | MicoAir743v2 + MicoAir MTF-01P (flow + rangefinder) on UART1 | ArduCopter 4.8.0 at `2959cdfa` + our patch, no baro | USB `/dev/serial/by-id/usb-ArduPilot_MicoAir743v2_*` on the laptop; [ardupilot-drone.md](ardupilot-drone.md) |
+| **PX4 drone** | MicoAir H743 V3DUAL (BMI088 + ICM-42688-P), dual GPS, flow + rangefinder | custom PX4 1.18 beta, branch `v3b-handoff` (not public, not on the laptop) | logs only: `~/Documents/log_bay`; [px4-drone.md](px4-drone.md) |
+| **Pi** | Raspberry Pi 5 + Camera Module 3 on the drone | Debian 13 | `ssh duonganthinh@10.42.0.27` (Ethernet cable); [../real/camera/README.md](../real/camera/README.md) |
+
+The simulator (PX4 v1.17.0 SITL) models the PX4 drone's sensors: [sim.md](sim.md).
+
+## Access and permissions
+
+- **sudo needs a password on the laptop, the Jetson and the Pi.** An agent cannot type it: give
+  the user a one-line command to run (over `ssh -t` for the Jetson) and wait.
+- **Jetson over the USB cable**: `ssh jetson` = 192.168.55.1 (laptop side `enx7e76ff4e7d42`,
+  192.168.55.100). Fast (~36 MB/s): use it for copying recordings.
+- **Jetson over Wi-Fi**: works only when the laptop is on the same network (lab `B4-520 5G`, or the
+  user's phone hotspot `Mikudayo`, 5 GHz). The Jetson's Wi-Fi IP changes per network; ask it over
+  the cable (`ssh jetson ip -4 -o addr show wlan0`) and cache it in `~/.cache/bench-vio/wifi_ip`.
+  Then: `ssh -o HostName=<ip> -o HostKeyAlias=neifui-desktop.local jetson-wifi`.
+  **Do not trust `jetson-wifi` / `neifui-desktop.local` (mDNS) while the cable is in**: the Jetson
+  announces that name on the cable too, so it resolves to 192.168.55.1 and dies when the cable is
+  pulled. Wi-Fi is capped at ~7-13 MB/s (`wifi_cap.sh`).
+- **The Jetson has no internet of its own.** For apt/pip/docker pulls share the laptop's: laptop
+  `ip_forward` + iptables MASQUERADE, Jetson `ip route add default via 192.168.55.100` and
+  `nameserver 8.8.8.8` (needs sudo on both, not persistent). Or put the Jetson on Wi-Fi.
+- **Pi**: Ethernet cable 10.42.0.27 (Wi-Fi 192.168.0.27 is weak). No passwordless sudo.
+- **Laptop Docker**: user is in the `docker` group. Image `kalibr` (Kalibr, ROS Noetic) is built here.
+- **Laptop radios**: `wlp1s0` (built-in Wi-Fi) and a USB RTL8812 (`wlxfc23cd178638`) kept for wfb-ng
+  tests against the Jetson's RTL8812EU.
+
+## What runs where
+
+| Where | What | Source in the repo |
+|---|---|---|
+| laptop | simulator, OpenVINS replays (Jazzy `ros2_ws`), Kalibr (Docker), analysis | `scripts/`, `sim/`, `real/laptop/`, `real/kalibr/` |
+| laptop -> Jetson | `real/jetson/sync.sh` copies the Jetson-side files to `~/drone_ws` (flattened: Python tools go to `~/drone_ws/scripts/`) and builds images (`--build`, `--vio`) | `real/jetson/` |
+| Jetson host | Wi-Fi drivers/scripts, `wifi-watchdog.service`, pyrealsense2 (host build `~/rs-build`), boot depth supervisor `~/ps4cam-drone-depth` (not in this repo) | `real/jetson/install_*.sh`, `wifi_*.sh` |
+| Jetson container | ROS 2 Humble nodes: FC IMU, RealSense publisher, OpenVINS, lidar, viewers | `real/jetson/*.py`, `vio_bench.sh`, `run.sh` |
+| Pi | camera stream service | `real/camera/` |
+
+Jetson file layout (`~/drone_ws`): `vio_bench.sh`, `run.sh`, `replay_jetson.sh`, `scripts/`
+(mounted at `/scripts` in containers), `openvins_bench/` (`/config`), `data/` (`/data`;
+recordings `data/rec_<UTC time>/`, root-owned because the container writes them).
+
+## Logs and data
+
+- `data_bench/` (laptop, git-ignored): bench recordings copied from the Jetson (`rec_<time>/`, ROS 2
+  bags with `/fmu_imu` + the IR pair, 9 MB/s) and replay output. Recording names are in UTC.
+- `~/Documents/log_bay`: PX4 drone flight logs. `3/log/` = SD card, board V3DUAL (Nov 12-15 2026);
+  `3/LOG V3A/log/` = older board (Nov 3-6); `2/log100.ulg` = high-rate raw-gyro log (Nov 16);
+  `3/log/sess014/` = Nov 15 flight (raw 8.4 kHz gyro). Summarise any log with `python3 scripts/flight_summary.py <ulg>`.
+- `logs/` (laptop, git-ignored): sim build/run logs and sensor snapshots.

@@ -1,0 +1,26 @@
+# Docs index
+
+Pick by task. Topic docs describe how things are now; `journal/` keeps the dated evidence.
+
+| Task | Read |
+|---|---|
+| Which machine/FC is which, addresses, sudo, networks, where data lives | [systems.md](systems.md) |
+| Run, record, replay or tune VIO on the bench | [bench-vio.md](bench-vio.md) |
+| Calibrate camera-IMU (Kalibr, time shift), score VIO against a target | [calibration.md](calibration.md) |
+| Jetson software, Docker images, Wi-Fi, RealSense on USB 2 | [jetson.md](jetson.md) |
+| YDLIDAR S2 Pro wiring and node | [lidar.md](lidar.md) |
+| Simulator: start, sensors, VIO tests, batch runs, fresh clone | [sim.md](sim.md) |
+| PX4 drone: vibration, notch filters, baro, re-tune | [px4-drone.md](px4-drone.md) |
+| ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
+| PX4 firmware change for the filtered IMU over DDS | [../real/firmware/README.md](../real/firmware/README.md) |
+| Pi camera stream | [../real/camera/README.md](../real/camera/README.md) |
+| Known pitfalls | [gotchas.md](gotchas.md) |
+| Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
+
+## Writing docs here
+
+- Topic docs: current state first (what to run, the numbers in use), then open issues. Update them
+  when a default changes; do not let them grow into logs.
+- New experiments: add a dated section to a journal file (`journal/YYYY-MM_<topic>.md`) with the
+  recording names, commands and numbers, then update the topic doc's summary line and table.
+- Plain language, units on every number, recording names so results can be reproduced.
