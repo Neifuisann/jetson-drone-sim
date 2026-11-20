@@ -21,6 +21,12 @@ RUN mkdir -p $WORKSPACE/src && cd $WORKSPACE && catkin init && \
 ADD . $WORKSPACE/src/kalibr
 RUN cd $WORKSPACE && catkin build -j$(nproc) && rm -rf build logs
 
+# wx: kalibr_calibrate_cameras / _imu_camera import it (sm.PlotCollection) even with
+# --dont-show-report; cairo: igraph needs it for the camera report (else "plotting not available").
+# Own layer after the build so adding it did not invalidate the catkin layer.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+	python3-wxgtk4.0 python3-cairo && rm -rf /var/lib/apt/lists/*
+
 # KALIBR_MANUAL_FOCAL_LENGTH_INIT: Kalibr asks for a focal length instead of failing when its
 # automatic init fails (https://github.com/ethz-asl/kalibr/pull/346); MPLBACKEND: no display.
 ENV KALIBR_MANUAL_FOCAL_LENGTH_INIT=1 MPLBACKEND=Agg

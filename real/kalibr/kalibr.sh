@@ -6,5 +6,6 @@
 # Built with: docker build -t kalibr -f real/kalibr/Dockerfile ~/src/kalibr  (see the Dockerfile)
 cd "$(dirname "$0")"
 mkdir -p work
-cp -n imu_fc.yaml camchain_d430.yaml work/ 2>/dev/null
+cp -n imu_fc.yaml camchain_d430.yaml aprilgrid.yaml work/ 2>/dev/null
+cp export_corners.py work/
 exec docker run --rm -i -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD/work:/data" kalibr "$@"

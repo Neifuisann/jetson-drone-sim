@@ -1,0 +1,10 @@
+# AprilGrid for the D430 IR pair: aprilgrid_6x4_33mm_A4.pdf (made 2026-11-20 with Kalibr's
+# kalibr_create_target_pdf --type apriltag --nx 6 --ny 4 --tsize 0.033 --tspace 0.3, TeX caption
+# left out since the image has no TeX, then centred on A4 landscape). Laser-print at 100 % / actual
+# size (toner is black in near-IR; inkjet ink often is not), tape it flat to a stiff board, then
+# measure one tag's black square edge with a ruler and put it in tagSize if it is not 33.0 mm.
+target_type: aprilgrid
+tagCols: 6
+tagRows: 4
+tagSize: 0.030      # m, black square edge of one tag (measured on the print 2026-11-20: printer scaled to ~91 %)
+tagSpacing: 0.3     # gap between tags as a fraction of tagSize (9.9 mm)

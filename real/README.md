@@ -440,7 +440,8 @@ the clean edge, so Wi-Fi is now capped (`wifi_cap.sh`, below). The camera's fram
 stamp is its own clock (global time domain), so the extra transfer time on USB 2 (stamp lag 62 ms at
 15 fps, which is one frame period: the camera spreads each frame over the whole period) does not move
 the stamps. It does make the VIO output about 30 ms later than at 30 fps. The +13.3 ms camera-IMU
-offset was measured at 30 fps on USB 3; re-measure it at 15 fps (steps above) before trusting it.
+offset was measured at 30 fps on USB 3; re-measured at 15 fps on Nov 20 (below): it follows the
+exposure, not the frame rate, so +13.3 ms should still hold at 3000 us (a daytime run would confirm it).
 
 Depth: `/camera/depth/image_rect_raw` (16UC1, mm, left-IR frame, same stamp as the IR pair). Passive
 stereo, because the projector stays off for VIO (its dots move with the camera). It works on textured
@@ -492,3 +493,239 @@ bitrate plus FEC, a few MB/s. In monitor mode the card also hands the Jetson eve
 channel, including other networks' traffic, which no cap can stop because it has already crossed USB. Pick
 a quiet channel and check once with wfb running: `rs_usb_check.py --streams ir:640x480@15,depth:640x480@15
 --seconds 120` (not measured yet).
+
+
+### Camera-IMU offset at 15 fps, Kalibr target (Nov 20)
+
+**Time offset follows the exposure: about 14.8 ms - exposure / 2.** Two recordings at 640x480 @ 15
+on USB 2 (`./vio_bench.sh --record 75 --rs "--exposure E --gain G"`, bench turned by hand), at night
+under room light, solved as above with `cam_imu_check.py --solve-rotation`:
+
+| Recording | Exposure / gain | Mean grey | Shift | Each half | Camera vs gyro |
+|---|---|---|---|---|---|
+| rec_20261119_171427 | 3000 us / 160 | 18 | +15.6 ms (fixed rotation +16.8) | +19.7 / +12.4 ms | r = 0.70-0.87, camera = 0.73-0.80 x gyro, rms 0.13 rad/s: **too dark to trust** |
+| rec_20261119_171609 | 20000 us / 248 | 35 | **+3.4 ms** (fixed rotation +4.3) | +2.3 / +4.2 ms | r = 0.93-0.99, camera = 1.00-1.04 x gyro, rms 0.06 rad/s |
+
+From 3 to 20 ms of exposure the shift dropped by ~10 ms, about half the 17 ms difference (8.5 ms):
+the D430's frame stamp sits at the **end** of the exposure, so the middle of the exposure (what the
+camera actually sees) is stamp - E/2. With the IMU path delay d: shift = d - E/2, and the daytime
++13.3 ms at 3 ms gives d = 14.8 ms, which predicts +4.8 ms at 20 ms (measured +3.4 / +4.3). The
+frame rate does not enter (global-time stamps; 30 vs 15 fps only changes the transfer lag, which is
+not in the stamp), so **the default `--timeshift 0.0133` stays right for the fixed 3000 us
+exposure**; the dark 3000 us run (+15.6, halves 7 ms apart) does not contradict it. For another
+fixed exposure E (s) pass `--timeshift` = 0.0148 - E/2; with auto exposure (`--rs "--exposure 0"`)
+the offset wanders by up to half the exposure range, one more reason to keep it fixed. Worth one
+daytime 3000 us run at 15 fps to close it. The solved rotation was 11 and 18 deg from the Nov 18
+one on these runs (slow, mostly single-axis motion leaves it poorly constrained; the Nov 18 runs
+agreed within 0.4 deg), so `--imu-rot bench` is unchanged.
+
+Gotcha found on the way: `./vio_bench.sh --record` run from a terminal (`ssh -t`) wrote nothing.
+`timeout` puts `ros2 bag record` in a background process group, it touched the tty and sat stopped
+(SIGTTIN/SIGTTOU, state `T`). Its stdin is now `/dev/null`.
+
+**Kalibr.** The `kalibr` image is built on the laptop (`real/kalibr/Dockerfile`, 4.5 GB; it needed
+`python3-wxgtk4.0`, which the calibrators import even with `--dont-show-report`). Target:
+`real/kalibr/aprilgrid_6x4_33mm_A4.pdf` (6 x 4 tag36h11, 33 mm tags, spacing 0.3, A4 landscape,
+11-13 mm margins) and `real/kalibr/aprilgrid.yaml`. Kalibr's own `kalibr_create_target_pdf` fails in
+this image (its caption needs TeX); the PDF was made with the caption call stubbed out. Dry run of the
+whole chain on a target-less recording reached the target detection ("Need min. one observation").
+
+1. Laser-print the PDF at 100 % (not "fit to page"), tape it flat to a stiff board, measure one tag's
+   black edge and fix `tagSize` in `aprilgrid.yaml` if it is not 33.0 mm.
+2. Light: the target must be bright in IR at the fixed exposure (a lamp on it; mean grey ~60+), so the
+   camera-IMU part sees the same 3000 us as VIO, without blur.
+3. `./vio_bench.sh --record 90` on the Jetson with the target 0.4-1 m in front: 3 s still, then move
+   the bench (camera) so the target is seen by both cameras from many angles, tilted up to ~45 deg,
+   near and far, in all image corners; for the IMU part also excite all 3 rotation and 3 translation
+   axes, not too fast. Copy to `data_bench/`.
+4. On the laptop (Jazzy sourced):
+   ```
+   python3 real/kalibr/rec_to_kalibr.py data_bench/rec_<time> real/kalibr/work/<name> --skip 3
+   real/kalibr/kalibr.sh rosrun kalibr kalibr_bagcreater --folder <name> --output-bag <name>.bag
+   real/kalibr/kalibr.sh rosrun kalibr kalibr_calibrate_cameras --bag <name>.bag --target aprilgrid.yaml \
+       --models pinhole-radtan pinhole-radtan --topics /cam0/image_raw /cam1/image_raw --dont-show-report
+   real/kalibr/kalibr.sh rosrun kalibr kalibr_calibrate_imu_camera --bag <name>.bag --target aprilgrid.yaml \
+       --cam camchain_d430.yaml --imu imu_fc.yaml --dont-show-report
+   ```
+   (The bare command name is not on the image's PATH: keep `rosrun kalibr`.) The IR streams are factory-rectified, so the
+   camera run should give near-zero distortion and fx ~385; the camera-IMU run gives a second,
+   target-based `timeshift_cam_imu` (expect ~+13 ms at 3000 us) and `T_cam_imu`, including the
+   translation that is still 0.
+
+**Kalibr run, Nov 20 (night, lamp-less room light, 3000 us / gain 160).** Target printed at ~91 %
+("fit to page"): tags measure **30.0 mm** (`tagSize: 0.030`; the spacing fraction is unchanged). The
+target is a mid grey at 3000 us but detects fine (OpenCV with `markerBorderBits=2` found 19 of 24 tags
+in a still frame; 8000 us found 1). `./vio_bench.sh --record 90` with the target propped up and the
+bench moved around it -> `data_bench/rec_20261119_174217` (a first try died with the bench's power;
+its empty folder is still on the Jetson, root-owned). `rec_to_kalibr.py --skip 3` -> 432 stereo
+pairs at 5 Hz. Results and reports in `real/kalibr/results_20261120/`.
+
+Two Kalibr gotchas in this image: cam1's automatic focal-length init failed and the manual-init
+prompt then read garbage from the non-interactive stdin, so feed it the guess:
+`printf '385\n385\n' | real/kalibr/kalibr.sh rosrun kalibr kalibr_calibrate_cameras ...`; and this Kalibr
+estimates the time offset by default (`--time-calibration` is not a flag; `--no-time-calibration`).
+
+| Stereo calibration (pinhole-radtan) | Factory (OpenVINS uses this now) | Kalibr cam0 | Kalibr cam1 |
+|---|---|---|---|
+| fx / fy | 385.0 / 385.0 | **393.9 / 393.4** (rerun 392.7 / 392.3) | **394.6 / 394.1** (rerun 393.6 / 392.9) |
+| cx / cy | 316.4 / 237.9 | 315.8 / 236.1 | 308.7 / 232.3 (with a 1.1 deg yaw of cam1, which it trades against) |
+| k1 / k2 | 0 / 0 | 0.053 / -0.032 | 0.041 / 0.020 |
+| baseline | 49.94 mm | 50.12 mm | |
+| reprojection 1 sigma | | 0.33 / 0.25 px | 0.31 / 0.23 px |
+
+(414 of 432 views detected; Kalibr keeps 75-81 by information gain, so reruns differ by ~1 px in f.)
+**The focal length is ~2.3 % longer than the factory value.** Focal length does not depend on the tag
+size, and the baseline matching the factory one to 0.4 % says the 30 mm tag size is right. It
+explains the Nov 18 finding that "the camera sees 2-3 % more rotation than this gyro": re-solving
+rec_20261119_171609 (`cam_imu_check.py`) with Kalibr's fx moves camera/gyro from 1.04 / 1.03 / 1.00
+(x / y / optical axis) to 1.02 / 1.01 / 0.99. Only x and y were off and the optical axis was not, the
+signature of a focal length error rather than an MPU6000 scale error. It is a strong suspect for the
+open VIO divergence (a 2.5 % gyro scale change once stayed within 3 m); not tested in OpenVINS yet.
+
+| Camera-IMU (kalibr_calibrate_imu_camera, Kalibr camchain above, `imu_fc.yaml`) | Result |
+|---|---|
+| time shift (t_imu = t_cam + shift) | **+13.8 ms** (cam0), +14.1 ms (cam1): the targetless +13.3 ms and the 14.8 ms - E/2 rule hold at 15 fps |
+| rotation vs the Nov 18 targetless one (`--imu-rot bench`) | 4.4 deg (vs nominal "right" 3.4 deg) |
+| IMU in the left IR camera frame (right, down, forward) | 87, 60, 6 mm (first measurement; check with a ruler) |
+| residuals | reprojection 0.41 / 0.39 px mean, gyro 0.6 mrad/s, accel 0.009 m/s2 |
+
+Not applied to VIO yet: `rs_ir_pub.py --write-calib` still writes the factory intrinsics, the
+`bench` rotation and zero translation into the OpenVINS config at every start.
+
+**Kalibr calibration in OpenVINS, replayed on the laptop (Nov 20).** `real/kalibr/ov_calib_configs.py`
+writes three calibration sets onto the current estimator and IMU-noise settings (those of
+rec_20261119_174217), and `real/jetson/replay_laptop.sh <rec> <cfg dir> <log> <ROS domain>` replays a
+recording through the laptop's OpenVINS in real time (4 in parallel, each on its own domain). The
+timeshift is held per recording (13.5 ms at 3000 us, 4.5 ms at 20000 us), so only the geometry
+differs. FAC = factory intrinsics + `bench` rotation + zero translation (what VIO uses now); INTR =
+Kalibr intrinsics/distortion and stereo geometry but the old rotation and zero translation; KAL =
+everything from Kalibr. End / max distance from the start, 3 runs each (the bench ends near where
+it started):
+
+| Recording | FAC | INTR | KAL |
+|---|---|---|---|
+| rec_20261119_171609 (turned in place, 20000 us) | 0.29 / 0.88 m (x3) | 0.44 / 0.96 m (x3) | **0.07 / 0.73, 0.17 / 0.72, 0.07 / 0.73 m** |
+| rec_20261119_174217 (Kalibr target run, moved 0.3-1 m) | 0.09 / 0.28 m (x3) | 0.08 / 0.29 m (x3) | 0.09 / 0.29 m (x3) |
+| rec_20261118_070331 (Nov 18, hall) | 0.8 / 2.5, 14 / 16, 1433 / 1492 m | 24, 314, 314 m | 35, 163, 35 m |
+| rec_20261118_070935 (Nov 18, hall) | 4.2 m (x3) | 53, 3.2, 53 m | 1.7, 6.9, 11.9 m |
+
+- On tonight's recordings every set stays bounded. KAL ends closest on the in-place run (0.07 m vs
+  0.29 m factory, all 3 runs) and ties on the target run.
+- INTR is worse than FAC. Kalibr's intrinsics only fit together with its own extrinsics (cam1's cx
+  trades against a 1.1 deg yaw of cam1, and the old rotation was solved with the wrong fx), so use
+  all of Kalibr or none of it.
+- The Nov 18 recordings diverge with every set, so the focal length was not their cause. Their IMU
+  differs: |accel| at rest is **9.91-9.92 m/s2**, against 9.77-9.81 tonight. Local g is about 9.78,
+  so on Nov 18 the accelerometer read ~1.3 % high; the FC asked for "3D Accel calibration" then
+  and did not tonight. With a hall full of far features, translation rests on the accelerometer.
+  Those two recordings are not a fair test of anything any more; record new ones in the hall in
+  daylight.
+
+**Kalibr calibration is the default now** (`vio_bench.sh --calib kalibr`; `--calib factory` for the
+old behaviour). `rs_ir_pub.py --write-calib` still runs first (camera reset and check), then the
+container copies `openvins_bench/imucam_kalibr_20261120.yaml` over `kalibr_imucam_chain.yaml` with
+`--timeshift` (default now from the exposure, 14.8 ms - E/2; see below). It refuses `--rs "--width/--height"`:
+the file is for 640x480. Copy the new yaml with `sync.sh` (or scp over Wi-Fi without the cable).
+
+Live test, Nov 20 01:15, night room light, 3000 us / gain 160, through the **Bench VIO** launcher:
+initialised in place, ran 10 min without a restart (camera 15.0 Hz, 0 drops; OpenVINS 25-33 Hz
+per update, ~5 ms behind). Hand-carried loop from a marked spot and back: **3.6 m of path, up to
+0.75 m away and 0.29 m up, several half turns of yaw, back on the mark ending 0.05 m from the start**
+(about 1.4 % of the path), heading within ~2 deg. A first "loop" was not captured (the bench had
+not moved while VIO ran). Still to do: the same in the hall in daylight, where it diverged on Nov 18
+(with an uncalibrated accelerometer then).
+
+### Kalibr re-run at school, VIO scored against the target (Nov 20, day)
+
+Same bench, same print, school work area (big room, ceiling lamps), 3000 us / gain 160 (target
+mean grey 30, a bit brighter than the night run's 18), `./vio_bench.sh --record 90` with the target
+leaning on a laptop -> `data_bench/rec_20261120_103253` (15.0 Hz, 0 drops). Results in
+`real/kalibr/results_20261120/school/`.
+
+- **Kalibr's tag detector found nothing** in the raw frames (the target spanned only 25..44 grey,
+  against 29..74 the night before). `rec_to_kalibr.py --stretch` (per-image grey-level stretch, no
+  pixel moves) -> tags in 394 of 432 frames.
+- **The print was creased down the middle and not taped flat**, and that spoils the camera
+  calibration: fx/fy **403.3 / 404.2**, k1 0.18 (night: 393.9 / 393.4, k1 0.05), reprojection
+  0.73 px (night 0.33). Per-corner PnP residuals form a ridge down the grid's middle columns (up to
+  2.3 px) where the night run's are flat (0.2-0.5 px). Not a camera change: the night calibration
+  stands. Tape the target flat to something stiff before recording.
+- Camera-IMU with the **night's camchain** on this recording: **time shift +13.5 ms** (night
+  +13.8, targetless `cam_imu_check.py` on the same recording +13.4): repeatable. Rotation 2.7 deg
+  from the night's (mostly pitch) and translation (83, 43, -30) mm vs (87, 60, 6), with twice the
+  residuals: bent-target bias, see the VIO check below.
+
+**VIO against the target.** A calibration recording is also ground truth: the AprilGrid gives the
+camera pose in every frame that sees it. `real/kalibr/export_corners.py` (in the kalibr image,
+`kalibr.sh` copies it into `work/`) writes the detected corners; `real/kalibr/ov_vs_target.py`
+solves the camera pose per frame (PnP, night intrinsics), aligns an OpenVINS run's camera
+trajectory to it (rigid, then similarity for the scale) and prints ATE, scale and rotation rms.
+OpenVINS writes timestamped poses only when `save_total_state` and `filepath_est` are given as ROS
+parameters (`-p save_total_state:=true -p filepath_est:=...`; the yaml keys are ignored). Laptop
+replays, 4 in parallel, 2 runs each, the bench moved within 0.46 x 0.32 x 0.46 m of the target:
+
+| Config (on the current Kalibr default) | ATE | Scale | Rotation rms |
+|---|---|---|---|
+| Kalibr night calibration (default) | **1.4 / 1.5 cm** | 0.999 / 1.000 | 1.8 / 1.8 deg |
+| factory calibration | 1.7 / 2.4 cm | 1.004 / 1.008 | 2.4 / 2.9 deg |
+| today's camera-IMU extrinsics | 1.5 / 1.6 cm | **0.981 / 0.974** | 1.7 / 1.8 deg |
+| gravity_mag 9.78 | 1.5 / 1.6 cm | 1.000 / 0.994 | 1.8 / 2.0 deg |
+| IMU noise x0.5 / x2 | 1.5 / 1.5, 1.5 / 1.7 cm | 1.000, 0.999 / 0.990 | 1.8, 1.7 / 2.1 deg |
+| up_*_sigma_px 1.0 | 1.5 / 1.5 cm | 1.007 | 1.8 deg |
+| num_pts 200 | 1.4 / 1.4 cm | 0.990 | 1.8 deg |
+
+- The night calibration is the best or tied; factory is the worst. Today's extrinsics get the scale
+  2-3 % wrong, so their 2.7 deg difference is the bent target, not a camera that moved. Nothing
+  changed in `vio_bench.sh`.
+- The tuning knobs all tie at 1.4-1.7 cm: a slow 0.5 m motion in front of a near target cannot tell
+  them apart. Tuning needs a harder recording (walking loops in a big room or the hall).
+- OpenVINS initialised 26 s into the recording, when the bench first moved after a long still start.
+
+### Walking loops at school: exposure matters more than tuning (Nov 20, day)
+
+**Live loop, 3000 us / gain 160** (`vio_bench.sh` default, started over Wi-Fi, cable pulled): no restarts,
+no link drops, heading back within 2 deg, but **2.6 m off at the end**, almost all of it a steady climb
+(+2.1 m in 65 s of walking). OpenVINS estimated an x/y accelerometer bias of -0.17 / -0.30 m/s2 (the
+Omnibus asks for an accel calibration). A recorded walk at the same setting
+(`rec_20261120_110311`, not closed) reproduced it in every config: +2.4 to +3.4 m of height over
+~47 m of path. `cam_imu_check.py` on it: **KLT keeps a median of only 78 corners** (10th pct 20; 313 on
+the target recording) and only 987 of 1785 frame pairs gave a rotation: in this big dim room the
+3000 us frames are black above the table (mean grey 24), so VIO leans on the IMU.
+
+Exposure sweep on the bench there (`realsense_ir_check.py`, 640x480 @ 15): 3000/160 mean 34, snr 32;
+**8000/160 mean 61, snr 58**; 12000/248 starts clipping the lamps. 8000 us blurs ~1.4 px at the
+median walking turn rate (0.45 rad/s); time shift 14.8 - 4.0 = 10.8 ms.
+
+**Closed loop at 8000 us / 160** (`rec_20261120_112708`, 179 s: 21 s still on the mark, walking to
+106 s with one full turn, then on the mark again; first and last view correlate 0.96). Recorded
+with `real/jetson/record_loop.sh`: it starts the recording, speaks the cues (hold still / go / head
+back / put it on the mark / hold still / done) and shows them full screen on http://localhost:8092,
+then copies the bag (over the cable if it is plugged back in). Earlier attempts with written
+instructions and clock times failed (started off the mark, recording ended mid-walk, or the bench
+never moved). Scored with `real/jetson/ov_loop_score.py` (end-to-start drift, since start == end),
+laptop replays, 4 in parallel:
+
+| Config (Kalibr calibration, timeshift 10.8 ms unless noted) | Drift (xy, z) | % of ~56 m path | Yaw |
+|---|---|---|---|
+| default settings, 2 runs | 0.73 m (0.23, +0.70), 0.88 m (0.29, +0.83) | 1.3, 1.6 | +0.5, -2.1 deg |
+| factory calibration | 2.35 m (1.55, +1.76) | 4.0 | +1.2 |
+| IMU noise x0.5 | 0.61 m (0.38, +0.48) | 1.1 | 0.0 |
+| num_pts 250, fast_threshold 5, min_px_dist 10 | 0.68 m (0.15, +0.66) | 1.2 | +0.5 |
+| IMU noise x2 | 0.75 m (0.51, +0.55) | 1.3 | -1.0 |
+| gravity_mag 9.78 | 0.77 m (0.27, +0.72) | 1.4 | -1.7 |
+| max_slam 40, max_clones 11 | 0.80 m (0.06, +0.79) | 1.4 | +0.2 |
+| timeshift 8.8 / 12.8 / 13.8 ms | 0.86 / 0.78 / 0.91 m | 1.6 / 1.4 / 1.6 | -1.6 / -1.3 / +0.9 |
+| up_*_sigma_px 1.0 | 1.43 m (1.23, +0.73) | 2.6 | +2.7 |
+
+- **8000 us cut the climb from ~2.5 m to ~0.7 m** on a longer walk. The Kalibr calibration beats factory
+  by 3x; pixel sigma 1.0 is worse. Everything else ties within the run-to-run spread (0.73 vs 0.88 m for
+  the same config), so no estimator setting was changed.
+- A small upward drift (~1.3 cm per metre walked) remains in every config: still open (accelerometer
+  calibration on the Omnibus is the first suspect).
+
+**`vio_bench.sh` defaults since then: `--exposure 8000 --gain 160`**, and `--timeshift` follows the
+exposure in `--rs` when not given (0.0148 - E/2: 10.8 ms at 8000 us, 13.3 ms at 3000 us; 13.3 ms with
+auto exposure or none given). Checked live on the Jetson: Kalibr calibration, 8000 us / 160,
+timeshift 0.0108 s, initialised, 15 Hz with no drops. For bright places pass
+`--rs "--exposure 3000 --gain 160"` (the offset follows).
+

@@ -1,0 +1,35 @@
+%YAML:1.0
+# D430 IR pair (640x480 only) + bench FC IMU (/fmu_imu, FLU) from Kalibr, 2026-11-20
+# (real/kalibr/results_20261120/k1-camchain-imucam.yaml; README "Kalibr run, Nov 20"): fx ~394
+# (factory says 385), radtan distortion, measured camera-IMU rotation and translation.
+# vio_bench.sh --calib kalibr (default) copies this to kalibr_imucam_chain.yaml with
+# timeshift_cam_imu set from --timeshift (default 0.0138, Kalibr's value at 3000 us).
+# Re-calibrate after moving the FC or the camera on the bench.
+cam0:
+  T_cam_imu:
+    - [0.999495193, 0.023555605, -0.021318819, 0.086995100]
+    - [-0.020113429, -0.050275321, -0.998532845, 0.060211971]
+    - [-0.024592855, 0.998457573, -0.049776158, 0.006277951]
+    - [0.000000000, 0.000000000, 0.000000000, 1.000000000]
+  cam_overlaps: [1]
+  camera_model: pinhole
+  distortion_coeffs: [0.05306052647908383, -0.03237423306695181, -0.0028931369903553244, -0.0002944736612907098]
+  distortion_model: radtan
+  intrinsics: [393.90665573540673, 393.3649992667825, 315.76210456019334, 236.0624715278149]
+  resolution: [640, 480]
+  rostopic: /camera/infra1/image_rect_raw
+  timeshift_cam_imu: 0.0138
+cam1:
+  T_cam_imu:
+    - [0.998841752, 0.042200181, -0.023114928, 0.037028820]
+    - [-0.021349626, -0.041813584, -0.998897301, 0.060126478]
+    - [-0.043120165, 0.998233825, -0.040864195, 0.004734705]
+    - [0.000000000, 0.000000000, 0.000000000, 1.000000000]
+  cam_overlaps: [0]
+  camera_model: pinhole
+  distortion_coeffs: [0.04116027385309463, 0.02002295408919048, -0.004388231412970274, -0.004489110294434745]
+  distortion_model: radtan
+  intrinsics: [394.5585868740045, 394.1004678100515, 308.71508644121576, 232.34754659009727]
+  resolution: [640, 480]
+  rostopic: /camera/infra2/image_rect_raw
+  timeshift_cam_imu: 0.0138

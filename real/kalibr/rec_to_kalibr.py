@@ -11,6 +11,9 @@ Writes <out>/cam0/<stamp_ns>.png (left IR), <out>/cam1/<stamp_ns>.png (right IR)
 same FLU IMU axes OpenVINS gets on /fmu_imu, so Kalibr's T_cam_imu and timeshift_cam_imu drop
 straight into the OpenVINS config. --skip N keeps every Nth frame pair (Kalibr gains little
 beyond ~15 Hz of target views and its run time grows with the frame count).
+--stretch rescales each image's grey levels (1st..99.5th percentile -> 0..255; no pixel moves): Kalibr's
+tag detector found no tag at all on 2026-11-20 (school, 3000 us) where the target spanned only
+25..44 grey, and 8 of 10 frames after the stretch.
 """
 import argparse
 import os
@@ -32,6 +35,7 @@ def main():
     ap.add_argument("--skip", type=int, default=1)
     ap.add_argument("--start", type=float, default=0, help="drop the first N seconds")
     ap.add_argument("--end", type=float, default=0, help="drop the last N seconds")
+    ap.add_argument("--stretch", action="store_true", help="per-image contrast stretch (dim target)")
     a = ap.parse_args()
 
     r = rosbag2_py.SequentialReader()
@@ -63,6 +67,9 @@ def main():
         os.makedirs(os.path.join(a.out, cam), exist_ok=True)
         for ns, img in frames[cam]:
             if ns in keep:
+                if a.stretch:
+                    lo, hi = np.percentile(img, 1), np.percentile(img, 99.5)
+                    img = np.clip((img.astype(np.float32) - lo) * 255.0 / max(hi - lo, 1), 0, 255).astype(np.uint8)
                 cv2.imwrite(os.path.join(a.out, cam, "%d.png" % ns), img)
     with open(os.path.join(a.out, "imu0.csv"), "w") as f:
         f.write("timestamp,omega_x,omega_y,omega_z,alpha_x,alpha_y,alpha_z\n")
