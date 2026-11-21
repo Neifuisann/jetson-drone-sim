@@ -15,6 +15,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | PX4 drone: vibration, notch filters, baro, re-tune | [px4-drone.md](px4-drone.md) |
 | ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
 | VIO + flow + depth for position hold on that drone (Jetson -> FC) | [vio-flow-fusion.md](vio-flow-fusion.md) |
+| Field walks over wfb-ng: belly camera, VIO, start/stop recording from the laptop window | [wfb-field.md](wfb-field.md) |
 | PX4 firmware change for the filtered IMU over DDS | [../real/firmware/README.md](../real/firmware/README.md) |
 | Pi camera stream | [../real/camera/README.md](../real/camera/README.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |

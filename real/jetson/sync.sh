@@ -10,6 +10,7 @@ rsync -a real/jetson/Dockerfile real/jetson/run.sh real/jetson/setup_lidar_pins.
 ssh jetson 'mkdir -p ~/drone_ws/scripts'
 rsync -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_view.py jetson:~/drone_ws/scripts/
 rsync -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py jetson:~/drone_ws/scripts/
+rsync -a real/jetson/wfb_drone.sh real/jetson/belly_cam.sh real/jetson/bench_ctl.py real/jetson/ir_tap.py real/jetson/install_wfb.sh jetson:~/drone_ws/scripts/
 rsync -a real/jetson/vio_bench.sh real/jetson/replay_jetson.sh jetson:~/drone_ws/
 rsync -a --exclude kalibr_imucam_chain.yaml real/openvins_bench jetson:~/drone_ws/
 if [ "$1" = "--build" ]; then

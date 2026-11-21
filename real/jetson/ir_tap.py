@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Left IR image -> raw GRAY8 frames over TCP 127.0.0.1:5610 -> bench_ctl.py's hardware H.264 encoder
+-> RTP through the wfb tunnel -> bench_gui.py (UDP 5601 on the laptop). Runs in the VIO container
+(vio_bench.sh starts it). Python 3.6, rclpy.
+
+Why not vio_view's JPEGs: the window fetched one JPEG per 1.5 s over HTTP (choppy, ~0.7 fps).
+Why raw bytes: rclpy turning a 300 KB Image into a Python message is slow on the Nano
+(vio_view.py notes ~a core for the 1.8 MB trackhist at 15 Hz). The subscription takes the serialized
+message (raw=True) and the pixels are its last width*height bytes (the data field ends the CDR
+message), so nothing is deserialized: ~2-3 % of a core at 15 Hz.
+The frames are the camera's real brightness (no stretch), so the preview also shows the exposure.
+"""
+import argparse
+import socket
+import time
+
+import rclpy
+from sensor_msgs.msg import Image
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--topic", default="/camera/infra1/image_rect_raw")
+    ap.add_argument("--port", type=int, default=5610)
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    a = ap.parse_args()
+    n = a.width * a.height
+    st = {"sock": None, "t_try": 0.0, "sent": 0, "t_log": time.time()}
+
+    def connect():
+        if time.time() - st["t_try"] < 1.0:
+            return None
+        st["t_try"] = time.time()
+        try:
+            s = socket.create_connection(("127.0.0.1", a.port), timeout=0.5)
+            s.settimeout(0.5)
+            print("ir_tap: connected to the encoder on :%d" % a.port, flush=True)
+            return s
+        except OSError:
+            return None
+
+    def on_img(raw):
+        if len(raw) < n:
+            return
+        if st["sock"] is None:
+            st["sock"] = connect()
+            if st["sock"] is None:
+                return
+        try:
+            st["sock"].sendall(raw[-n:])
+            st["sent"] += 1
+        except OSError:  # encoder restarted or stuck: drop it, reconnect on a later frame
+            st["sock"].close()
+            st["sock"] = None
+        if time.time() - st["t_log"] > 60:
+            print("ir_tap: %.1f fps sent" % (st["sent"] / (time.time() - st["t_log"])), flush=True)
+            st["sent"], st["t_log"] = 0, time.time()
+
+    rclpy.init()
+    node = rclpy.create_node("ir_tap")
+    node.create_subscription(Image, a.topic, on_img, 2, raw=True)
+    rclpy.spin(node)
+
+
+if __name__ == "__main__":
+    main()

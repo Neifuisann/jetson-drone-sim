@@ -123,6 +123,8 @@ class State:
         self.counts = {"cam": 0, "odom": 0}
         self.rates = {"cam": 0.0, "odom": 0.0}
         self.t_rate = time.time()
+        self.ir = None  # left IR brightness, ~1 Hz: {"mean": grey 0-255, "sat": % >= 250, "dark": % <= 10}
+        self.t_ir = 0.0
         self.t_img = 0.0
         self.fast = 0          # consecutive poses above the reset speed
         self.resets = 0
@@ -204,6 +206,16 @@ def make_node(st, fps, reset_speed, reset_dist):
     def on_cam(m):
         with st.lock:
             st.counts["cam"] += 1
+        now = time.time()
+        if now - st.t_ir >= 1.0:  # exposure check for bench_gui.py: one subsampled frame per second
+            st.t_ir = now
+            msg = deserialize_message(m, Image)
+            if msg.encoding in ("mono8", "8UC1"):
+                g = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width)[::4, ::4]
+                ir = {"mean": round(float(g.mean()), 1), "sat": round(100.0 * float((g >= 250).mean()), 2),
+                      "dark": round(100.0 * float((g <= 10).mean()), 1)}
+                with st.lock:
+                    st.ir = ir
         encode(m, "raw")
 
     node.create_subscription(Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
@@ -243,6 +255,7 @@ def make_handler(st):
                         "rates": st.rates,
                         "odom_age": (now - st.t_odom) if st.t_odom and st.t_odom > st.t_reset else 1e10,
                         "resets": st.resets, "reset_reason": st.reset_reason,
+                        "ir": st.ir,
                     }
                 body = json.dumps(s).encode()
                 self.send_response(200)

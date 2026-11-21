@@ -1,7 +1,8 @@
 #!/bin/bash
 # Switch the RTL8812EU card (driver rtl88x2eu, see install_8812eu.sh) between
 #   wifi  - normal Wi-Fi: managed mode, NetworkManager joins the saved networks (B4-520 5G, Mikudayo, ...)
-#   wfb   - wfb-ng radio: NetworkManager lets go, wfb-ng power options, monitor mode, wifibroadcast started if installed
+#   wfb   - wfb-ng radio: NetworkManager lets go, wfb-ng power options, monitor mode, wfb-link.service
+#           started if installed (install_wfb.sh; it does all of this itself at boot)
 #   status
 # Run on the Jetson:  sudo bash wifi_mode.sh wifi|wfb|status   [--force]
 # The module is reloaded on each switch: the wfb-ng power options (flat power per rate, no limit
@@ -10,7 +11,7 @@ set -e
 MODE=${1:-status}
 FORCE=$2
 WFB_OPTS="rtw_tx_pwr_by_rate=0 rtw_tx_pwr_lmt_enable=0"
-WFB_UNIT=${WFB_UNIT:-wifibroadcast@drone}   # wfb-ng's service, if it is installed here
+WFB_UNIT=${WFB_UNIT:-wfb-link}   # our wfb-ng link (install_wfb.sh, docs/wfb-field.md)
 
 nic() {
   for i in /sys/class/net/*; do
@@ -20,7 +21,7 @@ nic() {
 }
 wait_nic() { for _ in $(seq 20); do IF=$(nic); [ -n "$IF" ] && return; sleep 0.5; done; echo "no RTL8812EU interface"; exit 1; }
 reload() { modprobe -r 8812eu 2>/dev/null || true; sleep 1; modprobe 8812eu "$@"; wait_nic; sleep 2; }
-wfb_units() { systemctl list-units --all --plain --no-legend 'wifibroadcast*' 2>/dev/null | awk '{print $1}'; }
+wfb_units() { systemctl list-units --all --plain --no-legend 'wifibroadcast*' 'wfb-link*' 2>/dev/null | awk '{print $1}'; }
 
 if [ "$MODE" = status ]; then
   IF=$(nic)

@@ -32,8 +32,11 @@ The simulator (PX4 v1.17.0 SITL) models the PX4 drone's sensors: [sim.md](sim.md
   `nameserver 8.8.8.8` (needs sudo on both, not persistent). Or put the Jetson on Wi-Fi.
 - **Pi**: Ethernet cable 10.42.0.27 (Wi-Fi 192.168.0.27 is weak). No passwordless sudo.
 - **Laptop Docker**: user is in the `docker` group. Image `kalibr` (Kalibr, ROS Noetic) is built here.
-- **Laptop radios**: `wlp1s0` (built-in Wi-Fi) and a USB RTL8812 (`wlxfc23cd178638`) kept for wfb-ng
-  tests against the Jetson's RTL8812EU.
+- **Jetson over wfb-ng** (since 2026-11-21, [wfb-field.md](wfb-field.md)): the Jetson's RTL8812EU runs
+  wfb-ng from boot (`wfb-link.service`), so it has **no Wi-Fi client** unless switched back
+  (`sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi`). Laptop end: `sudo real/laptop/wfb_gs.sh start`, then the
+  tunnel reaches the Jetson at 10.5.0.2: `ssh -o HostName=10.5.0.2 -o HostKeyAlias=neifui-desktop.local jetson`.
+- **Laptop radios**: `wlp1s0` (built-in Wi-Fi) and a USB RTL8812EU (`wlxfc23cd178638`), the wfb-ng ground radio.
 
 ## What runs where
 

@@ -483,3 +483,57 @@ auto exposure or none given). Checked live on the Jetson: Kalibr calibration, 80
 timeshift 0.0108 s, initialised, 15 Hz with no drops. For bright places pass
 `--rs "--exposure 3000 --gain 160"` (the offset follows).
 
+
+## 2026-11-21: wfb-ng link, belly camera, field-test window
+
+Setup and current numbers: [../wfb-field.md](../wfb-field.md).
+
+- wfb-ng (laptop checkout `~/src/wfb-ng` at 15dc77f) built on the Jetson without internet or sudo:
+  bionic arm64 -dev .debs for libpcap/libsodium/libevent from ports.ubuntu.com, SHA256 checked against
+  the Jetson's apt index, unpacked with `dpkg -x`. gcc 7.5 rejected two designated initializers in
+  `rx.cpp` (`real/jetson/wfb_gcc7.patch`). `wfb_tun` links `-levent` (no `libevent_core` runtime on the Jetson).
+- First link test: the air link worked (the laptop card counted 466 frames/s = the Jetson's injection rate),
+  but both `wfb_rx` captured 0. Cause: `-p 0x20` parses as 0 (`atoi`), and the receivers lacked `-i 7669`.
+  After the fix: video 426 packets/s, 0 lost, RSSI -15 dBm at 1 m; tunnel ping 5.7 ms mean.
+- Belly camera icSpring 32e6:9221: MJPEG 1280x720 @ 30 = 6.5 MB in 6 s (1.1 MB/s on USB, desk scene); 640x480
+  0.41 MB/s. `nvv4l2decoder mjpeg=1` + `nvv4l2h264enc` 3 Mbit/s: 213 frames in ~7 s, ~11 % of a core;
+  `nvjpegdec` failed (streaming error -5). With VIO (IR pair + depth @ 15) + belly stream + wfb: `rs_ir_pub.py`
+  15.0 Hz, 0 dropped, 0 stalls.
+- D430 exposure in the hall (gain 160): 3000 us mean 31, 5000 us mean 39 / 0.6 % saturated, 8000 us mean 52 /
+  0.95-1.1 %. Belly camera auto exposure: mean 84, 0 % clipped; auto white balance was off (5600 K, green), now
+  set on by `belly_cam.sh`.
+- SD card: 600 MB `dd` with fdatasync at 39.5 MB/s, so the bag's ~9 MB/s is not what stalled the Jetson on 2026-11-17.
+- OpenVINS pose rate live: 7.5 Hz (spacing 0.133 s, std 2 ms) at `track_frequency: 15.0` with 15 fps input:
+  every other frame is skipped. Not changed yet.
+- Setting the clock (`date -s`, +19 h) during a live run reset OpenVINS ("speed 69586 m/s") and left
+  `split 141, stalls 1` in the publisher counters. No further events in the following ~10 min.
+
+## 2026-11-21: first wfb walk, ZUPT throughout, IR stream
+
+Recording `rec_20261121_092048` (bench_gui.py over wfb, 8000 us / gain 160, Kalibr): two ~25 m out-and-back laps
+in the hall, ~115 m, 150 s of walking, turns up to 2.6 rad/s, 2.2 s still at the start (the recorder started
+6.0 s after the button) and 14 s still on the mark at the end. `cam_imu_check.py`: KLT median 393 corners,
+camera-IMU shift +11.3 ms (10.8 used), camera = 0.98 x gyro, correlation 0.98-0.99.
+
+Live VIO failed: it was already drifting at the bag start (still bench, -13 m), reset 4 times ("speed 5-6 m/s"),
+no pose from 21 s to 164 s. Not CPU: OpenVINS update latency median 6 ms, p99 22 ms. Laptop replays
+(`real/laptop/replay_laptop.sh`, configs `data_bench/opt_092048/cfg/`, 4 in parallel), end-to-start:
+
+| Config | Runs | Drift | xy / z | Yaw |
+|---|---|---|---|---|
+| live (ZUPT only at start, track 15 Hz) | 2 | 86.9 m both, flies off when the bench stops | | -7.6 deg |
+| + track_frequency 20 | 2 | 95 / 143 m | | |
+| **zupt_only_at_beginning false** | 4 | **3.99 / 4.25 / 4.57 / 5.19 m** (3.5-4.6 %) | 2.9-4.4 / -2.7..-2.9 | -2.6..-9.1 deg |
+| + track_frequency 20 | 2 | 5.04 / 6.92 m | 4.3-6.4 / -2.6..-2.7 | -9.7 / -15.2 deg |
+| + time shift 11.3 ms | 3 | 600 / 2488 m (diverged at ~80 s), 4.46 m | | |
+| + gravity 9.78 | 3 | 1443 / 1594 m (diverged at ~90 s), 5.28 m | | |
+
+ZUPT throughout is now the bench default (`estimator_config.yaml`; `vio_bench.sh --to-fc` writes a copy with
+true for the drone). The ~80-90 s divergences are the first turnaround near the start (standing, turning
+at ~0.5 rad/s, a 1 s pause at 87 s). OpenVINS estimates accel bias -0.20 / -0.36 m/s2 on x/y there: the
+Omnibus accelerometer is still uncalibrated ("3D Accel calibration needed" since 2026-11-18), the first
+suspect for the z loss and the fragility.
+
+Also today: IR preview as H.264 (ir_tap.py -> bench_ctl.py encoder -> tunnel -> UDP 5601, 1.0 Mbit/s measured);
+laptop wfb supervisor (radio replug: back 4 s after the card reappeared); GUI start from the desktop icon in
+its own systemd scope (GNOME killed it with the terminal); the recorder start waits for data in the bag.

@@ -2,6 +2,7 @@
 # Test-bench VIO on the Jetson: bench FC's IMU (ArduPilot, USB MAVLink) + D430 IR pair -> OpenVINS,
 # all in the drone-ros:vio container. Run on the Jetson from ~/drone_ws (sync.sh --vio puts it there):
 #   ./vio_bench.sh [--calib kalibr|factory] [--imu-rot ...] [--timeshift S] [--rs "..."] [--record SECONDS] [--to-fc]
+#                  [--view "..."]
 #
 # --to-fc     the drone (MicoAir743v2 on the Jetson's USB, 2026-11-20; docs/vio-flow-fusion.md): also
 #             feed the FC. fc_mavlink_imu.py becomes the MAVLink router (UDP 14600, on all
@@ -38,6 +39,8 @@
 #             (realsense_ir_check.py). Auto exposure changes brightness under the tracker and the offset.
 #             The camera runs 640x480 @ 15 fps native, IR pair + depth (/camera/depth/image_rect_raw),
 #             sized for USB 2 next to Wi-Fi (docs/jetson.md); --rs "--no-depth" for IR only.
+# --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
+#             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
 # --record N  record-only: FC IMU + IR pair for N seconds to ~/drone_ws/data/rec_<time> (plus the
 #             camera file), no OpenVINS; replay it offline. ~9 MB/s (two 640x480 streams at
 #             15 Hz): an open-ended bag next to live OpenVINS wrote 5 GB in 10 min and stalled the
@@ -57,6 +60,7 @@ TIMESHIFT=
 REC=0
 RS_ARGS="--exposure 8000 --gain 160"
 TOFC=0
+VIEW_ARGS=
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -67,6 +71,7 @@ while [ $# -gt 0 ]; do
 	--timeshift) TIMESHIFT=$2; shift 2 ;;
 	--record) REC=$2; shift 2 ;;
 	--rs) RS_ARGS=$2; shift 2 ;;
+	--view) VIEW_ARGS=$2; shift 2 ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
@@ -109,7 +114,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio \
 	--network host --ipc host --privileged -v /dev:/dev \
 	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" -e PYTHONPATH=/opt/rs \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
-	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" \
+	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" \
 	drone-ros:vio bash -c '
 set -e
@@ -127,7 +132,8 @@ else
 	python3 /scripts/fc_mavlink_imu.py --ros --quiet &
 fi
 python3 /scripts/rs_ir_pub.py --no-reset $RS_ARGS &
-python3 /scripts/vio_view.py &
+python3 /scripts/vio_view.py $VIEW_ARGS &
+python3 /scripts/ir_tap.py &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
 	python3 /scripts/vio_mavlink.py --log /data/vio_fc &
 	case " $RS_ARGS " in *" --no-depth "*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
@@ -145,11 +151,19 @@ if [ "$REC" -gt 0 ]; then
 	echo "RECORDING DONE: $out"
 	exit 0
 fi
+# bench: ZUPT whenever still (estimator_config.yaml). Drone (--to-fc): only at the start, as in the sim:
+# hovering can pass the disparity-only ZUPT test while drifting. Same directory, so the
+# kalibr_*.yaml files next to it are found.
+OVCFG=/config/estimator_config.yaml
+if [ "$TOFC" = 1 ]; then
+	sed "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" /config/estimator_config.yaml > /config/estimator_config_fc.yaml
+	OVCFG=/config/estimator_config_fc.yaml
+fi
 # in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
 # re-initialises once the bench is held still
 while true; do
 	ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
-		-p config_path:=/config/estimator_config.yaml -p verbosity:=INFO \
+		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 || true
 	echo "OPENVINS EXITED - restarting (hold the bench still)"
 	sleep 1

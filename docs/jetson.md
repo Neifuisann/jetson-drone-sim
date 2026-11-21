@@ -64,7 +64,9 @@ The radio is the **RTL8812EU** (0bda:a81a, the same card wfb-ng will use), drive
 - Saved networks: `B4-520 5G` (lab), `Mikudayo` (user's phone hotspot, 5 GHz), `B4-520`.
 - Older dongle RTL8821CU (`install_8821cu.sh`, `setup_wifi_dongle.sh`): morrownr driver, must run at
   40 MHz (80 MHz stalls uploads). Kept for reference.
-- wfb-ng itself is not set up yet; the laptop has a second RTL8812 (`wlxfc23cd178638`) for it.
+- **wfb-ng** (2026-11-21): `wfb-link.service` puts the card in monitor mode at boot and carries the belly
+  camera + an IP tunnel (Jetson 10.5.0.2) to the laptop's RTL8812EU: [wfb-field.md](wfb-field.md).
+  While it runs there is no Wi-Fi client; `wifi_mode.sh wifi` switches back until the next boot.
 
 ## FC link
 

@@ -30,6 +30,17 @@ Grouped by where they bite. Each was hit at least once in this project.
   setups, or pulling the USB cable starves every topic.
 - Copy recordings over the USB cable (~36 MB/s); Wi-Fi is capped (~7 MB/s through the hotspot).
 - `/dev/ttyTHS1` comes up 7-bit after boot: `stty -F /dev/ttyTHS1 115200 cs8 raw` before raw reads.
+- **wfb-ng parses `-p` (radio port) and `-i` (link id) with `atoi`**: `-p 0x20` silently becomes 0.
+  Use decimal, and give `wfb_rx` the same `-i` as `wfb_tx` or its capture filter drops every frame
+  (both cost the first wfb test, 2026-11-21).
+- **Setting the Jetson's clock while VIO runs resets OpenVINS** (stamps jump; "VIO RESET: speed 69586
+  m/s", D430 "split"/"stalls" counts): set it before Apply.
+- **A GUI started from a desktop-icon terminal dies when that terminal closes**: GNOME kills everything
+  left in the terminal's systemd scope, `setsid` or not. Start it with `systemd-run --user --scope`
+  (`field_start.sh` does).
+- `kill -0 <pid>` of a root process fails for a normal user (EPERM): check with `ps -p`.
+- OpenVINS publishes **no pose while the bench is still** (its zero-velocity update): "no poses" right
+  after init is normal; they start when the bench moves.
 - Fixed exposure only for VIO: the camera-IMU time shift moves with the exposure (14.8 ms - E/2).
 
 ## OpenVINS / evaluation

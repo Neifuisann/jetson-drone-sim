@@ -49,7 +49,11 @@ zupt_chi2_multipler: 0 # set to 0 for only disp-based
 zupt_max_velocity: 0.1
 zupt_noise_multiplier: 10
 zupt_max_disparity: 0.75 # set to 0 for only imu-based
-zupt_only_at_beginning: true
+zupt_only_at_beginning: false # bench: ZUPT whenever still (2026-11-21). With true (the sim's drone
+# setting) the estimate flew off 87 m within 20 s of the bench stopping on its mark after a walk
+# (rec_20261121_092048, replays 86.9 m end-to-start x2), and drifted ~100 m on a still desk; false: 4.25 /
+# 4.57 m on the same ~115 m walk. vio_bench.sh --to-fc puts true back for the drone: a hovering drone
+# can pass the disparity-only test (zupt_chi2_multipler 0) while it slowly drifts.
 
 # ==================================================================
 # ==================================================================

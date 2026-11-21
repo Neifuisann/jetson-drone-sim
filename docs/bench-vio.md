@@ -71,7 +71,7 @@ VIO (restarting the depth service) when its window closes. Stop by hand:
    (ATE / scale vs target poses; see calibration.md). **Run every config at least twice**: the same
    config varies by ~0.15 m on a 56 m loop; differences smaller than that are noise.
 
-## Where it stands (2026-11-20)
+## Where it stands (2026-11-21)
 
 | Test | Result |
 |---|---|
@@ -79,10 +79,14 @@ VIO (restarting the depth service) when its window closes. Stop by hand:
 | AprilGrid recording, 0.5 m motion, replays | ATE 1.4 cm (Kalibr), 1.7-2.4 cm (factory) |
 | Big dim room (school), walking loop, 3000 us | ~2.5 m upward climb per loop; KLT median 78 corners |
 | Same room, closed 56 m walking loop, **8000 us** (`rec_20261120_112708`) | 0.6-0.9 m end-to-start (1.1-1.6 %), mostly +z; factory 2.35 m |
+| Hall, 2 x 25 m out-and-back over wfb (~115 m), 8000 us (`rec_20261121_092048`) | live: diverged (ZUPT only at start); replays with **ZUPT throughout** 3.99-5.19 m (3.5-4.6 %, 4/4 runs), z -2.7..-2.9 m; 1 of 3 diverged at the first turnaround with time shift 11.3 ms or gravity 9.78 |
 
 Tuning knobs tried on that loop (IMU noise x0.5/x2, gravity 9.78, more features, more SLAM
 features, time shift 8.8-13.8 ms) all tie within run-to-run spread; `up_*_sigma_px 1.0` is worse.
 Light and calibration mattered, estimator knobs did not.
+
+Since 2026-11-21 `zupt_only_at_beginning: false` (bench; `--to-fc` keeps true for the drone): with
+true, the estimate flew off as soon as the bench stood still after a walk (87 m in 20 s).
 
 **Open:**
 - Small upward drift (~1.3 cm per metre walked) in every config. First suspect: the Omnibus

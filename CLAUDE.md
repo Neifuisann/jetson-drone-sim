@@ -39,6 +39,9 @@ ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'          # on the drone: VI
 python3 real/laptop/sitl_vio_test.py                         # ArduCopter SITL test of the VIO + flow hold
 python3 sim/ap/run_test.py --scenario shiny                  # ArduPilot + Gazebo + real OpenVINS, one floor (docs/sim-ap.md)
 python3 sim/ap/batch.py sim/ap/cases_sweep.txt --parallel 3  # many scenarios; --table re-prints results
+real/laptop/field_start.sh                                   # field walk, all in one (desktop icon "Bench Field Test"): clock, link both ends, window
+sudo real/laptop/wfb_gs.sh start                             # laptop end of the wfb-ng link (docs/wfb-field.md)
+python3 real/laptop/bench_gui.py                             # field walk: belly video, VIO, start/stop recording over wfb
 ```
 
 Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.
