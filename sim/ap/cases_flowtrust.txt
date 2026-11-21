@@ -1,0 +1,9 @@
+# sim/ap/batch.py cases: how much should the EKF trust flow when VIO is there? On shiny / epoxy
+# floors the flow reports quality ~205-210 while it is pulled by moving highlights. EK3_FLOW_M_NSE
+# (default 0.25 rad/s) is the flow noise the EKF assumes, EK3_FLOW_I_GATE (default 300 = 3 sigma)
+# its innovation gate.
+epoxy_vio_nse05      --scenario epoxy --param EK3_FLOW_M_NSE=0.5 --seed 1
+epoxy_vio_gate2      --scenario epoxy --param EK3_FLOW_I_GATE=200 --seed 1
+epoxy_vio_s2         --scenario epoxy --seed 2
+nominal_vio_nse05    --scenario nominal --param EK3_FLOW_M_NSE=0.5 --seed 1
+shiny_vio_nse05      --scenario shiny --param EK3_FLOW_M_NSE=0.5 --seed 1

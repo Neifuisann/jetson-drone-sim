@@ -1,0 +1,5 @@
+# Does the drone refuse to arm in GUIDED over a featureless floor? Arming checks ON (the sim skips
+# them by default). Without FLOW_QUAL_MIN the junk flow (quality ~6-27) makes the EKF look healthy.
+lowtex_flow_armchk       --scenario lowtex --no-vio --param ARMING_SKIPCHK=0 --param FS_EKF_ACTION=2 --seed 1
+lowtex_flow_armchk_qmin  --scenario lowtex --no-vio --param ARMING_SKIPCHK=0 --param FS_EKF_ACTION=2 --param FLOW_QUAL_MIN=50 --seed 1
+nominal_flow_armchk_qmin --scenario nominal --no-vio --param ARMING_SKIPCHK=0 --param FS_EKF_ACTION=2 --param FLOW_QUAL_MIN=50 --seed 1

@@ -19,6 +19,7 @@ sudo.
 | Code | Runs on | Notes |
 |---|---|---|
 | `scripts/`, `sim/` | laptop (Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic, PX4 v1.17.0 SITL) | `source scripts/env.sh` for ROS; never build PX4 in a ROS-sourced shell |
+| `sim/ap/` | laptop: ArduCopter SITL + Gazebo + OpenVINS | needs `~/src/ardupilot_gazebo`, `~/src/gust_build`, `~/src/ap_bins` (docs/sim-ap.md) |
 | `real/laptop/` | laptop, talking to the bench | record/replay/score VIO, viewer launcher |
 | `real/kalibr/` | laptop, Docker image `kalibr` | `real/kalibr/kalibr.sh rosrun kalibr <tool>` |
 | `real/jetson/`, `real/openvins_bench/` | Jetson (L4T 18.04, Python 3.6), ROS 2 Humble **only in Docker** | edit here, then `real/jetson/sync.sh` copies them to `~/drone_ws` |
@@ -36,6 +37,8 @@ python3 real/laptop/ov_loop_score.py <out dir>               # drift of a closed
 scripts/sim.sh x500_full --world indoor --no-gcs             # simulator; scripts/vio_test.sh for VIO tests
 ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'          # on the drone: VIO + depth into the FC (docs/vio-flow-fusion.md)
 python3 real/laptop/sitl_vio_test.py                         # ArduCopter SITL test of the VIO + flow hold
+python3 sim/ap/run_test.py --scenario shiny                  # ArduPilot + Gazebo + real OpenVINS, one floor (docs/sim-ap.md)
+python3 sim/ap/batch.py sim/ap/cases_sweep.txt --parallel 3  # many scenarios; --table re-prints results
 ```
 
 Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.

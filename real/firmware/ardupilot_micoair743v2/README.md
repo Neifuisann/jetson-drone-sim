@@ -12,6 +12,13 @@ ArduCopter 4.8.0 at commit `2959cdfa` (the version the FC shipped with) plus two
   firmware stops at "Config Error: Baro". Height then has to come from the rangefinder
   (`EK3_SRC1_POSZ 2`, in `../../params/ap_mtf01p_flow_uart1.param`).
 
+- `flow_mav_average_qualmin.patch` (2026-11-21, not flashed yet): `flow_mav_average.patch` plus a
+  new `FLOW_QUAL_MIN` (0-255, default 0 = stock): flow samples below it reach the EKF as quality
+  0, which EKF3 ignores. Stock EKF3 fuses any quality > 0, and in the ArduPilot sim junk flow
+  over a featureless floor (quality 6-27) kept the EKF "healthy" while the drone drifted away
+  ([../../../docs/autonomy-plan.md](../../../docs/autonomy-plan.md)). Apply it instead of
+  `flow_mav_average.patch`; suggested `FLOW_QUAL_MIN 50`.
+
 Binaries (`*.apj`, `*.bin`, `*.hex`, flash backups) are kept here but not committed.
 
 ## Build

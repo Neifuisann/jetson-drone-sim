@@ -1,0 +1,6 @@
+# sim/ap/batch.py cases: the same hard floors with ArduPilot's EKF failsafe on (the sim default is
+# FS_EKF_ACTION 0 so the estimators can be scored to the end). 1 = Land, 2 = AltHold.
+lowtex_vio_fsland     --scenario lowtex --param FS_EKF_ACTION=1 --param FS_EKF_THRESH=0.8 --seed 1
+lowlight_vio_fsland   --scenario lowlight --param FS_EKF_ACTION=1 --param FS_EKF_THRESH=0.8 --seed 1
+verydark_flow_fsland  --scenario verydark --no-vio --param FS_EKF_ACTION=1 --param FS_EKF_THRESH=0.8 --seed 1
+epoxy_flow_fsland     --scenario epoxy --no-vio --param FS_EKF_ACTION=1 --param FS_EKF_THRESH=0.8 --seed 1

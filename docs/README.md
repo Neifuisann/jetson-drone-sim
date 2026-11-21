@@ -10,6 +10,8 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Jetson software, Docker images, Wi-Fi, RealSense on USB 2 | [jetson.md](jetson.md) |
 | YDLIDAR S2 Pro wiring and node | [lidar.md](lidar.md) |
 | Simulator: start, sensors, VIO tests, batch runs, fresh clone | [sim.md](sim.md) |
+| ArduPilot drone in Gazebo: floors, low light, noise, real OpenVINS + EKF3 in the loop | [sim-ap.md](sim-ap.md) |
+| What to build next for hold / go-to / autonomy, and why (sim results) | [autonomy-plan.md](autonomy-plan.md) |
 | PX4 drone: vibration, notch filters, baro, re-tune | [px4-drone.md](px4-drone.md) |
 | ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
 | VIO + flow + depth for position hold on that drone (Jetson -> FC) | [vio-flow-fusion.md](vio-flow-fusion.md) |
@@ -18,6 +20,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Known pitfalls | [gotchas.md](gotchas.md) |
 | Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
+| ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |
 
 ## Writing docs here
 

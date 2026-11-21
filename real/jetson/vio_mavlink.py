@@ -26,11 +26,22 @@ Why the defaults:
                      gap). reset_counter still counts sessions (ArduPilot logs it).
   quality (ODOMETRY.quality, 1..100; the FC fuses only >= VISO_QUAL_MIN = 50):
                      features in the last update (MSCKF + SLAM, /ov_msckf/points_*): 100 at
-                     --feat-good 35 or more, 0 at --feat-min 5; position sigma > 0.3 m caps it
-                     at 30; first 1.5 s of a session caps it at 40; VIO and flow speeds that
-                     disagree by > max(0.4 m/s, 40 %) for 1 s cap it at 30 (only when the flow
-                     sensor reports quality >= 100/255 at 0.15..6 m); speed > 5 m/s or a jump
-                     > 30 m/s2 -> -1 (diverged; vio_view.py restarts OpenVINS).
+                     --feat-good 15 or more, 0 at --feat-min 3. points_msckf holds only the
+                     features of the last MSCKF update (~0-2 in steady flight), so the count is
+                     really the SLAM features, capped at max_slam 25 in our configs: the old
+                     35 / 5 capped quality at 66 and put it under VISO_QUAL_MIN 50 for about half
+                     of a good flight (ArduPilot + Gazebo sim, 2026-11-20, docs/sim-ap.md).
+                     Position sigma > 0.3 m caps it
+                     at 30; first 1.5 s of a session caps it at 40; VIO and flow that disagree
+                     on how far the drone moved in the last 2 s, |net VIO displacement| vs
+                     |integrated flow velocity|, by > max(0.3 m, 30 %) cap it at 30 for 2 s
+                     (only while the flow sensor reports quality >= 100/255 at 0.15..6 m).
+                     Magnitudes, so a wrong FLOW_ORIENT_YAW or VIO heading can't trip it. It
+                     replaced a 1 s speed check (> 0.4 m/s): in the sim VIO froze in a hover
+                     (features dying) while the drone crept 0.15 m/s, the speed check never
+                     fired and the EKF followed the frozen VIO 0.6 m off (2026-11-21).
+                     Speed > 5 m/s or a jump > 30 m/s2 -> -1 (diverged; vio_view.py restarts
+                     OpenVINS).
                      Not sent at all while the FC's yaw is unknown or the session has < 3 poses.
 
   ./vio_mavlink.py                      in the drone-ros:vio container, next to OpenVINS
@@ -136,7 +147,7 @@ def ut_index(r, c):
 class Bridge:
     """Pose in, ODOMETRY frames out. No ROS, no sockets: feed it, collect bytes from out()."""
 
-    def __init__(self, feat_min=5, feat_good=35, sigma_bad=0.3, settle_s=1.5, speed_max=5.0,
+    def __init__(self, feat_min=3, feat_good=15, sigma_bad=0.3, settle_s=1.5, speed_max=5.0,
                  acc_max=30.0, gap_s=0.5, flow_check=True, sysid=1, log=None):
         self.feat_min, self.feat_good = feat_min, feat_good
         self.sigma_bad, self.settle_s = sigma_bad, settle_s
@@ -163,7 +174,11 @@ class Bridge:
         self.last_stamp = None
         self.last_vel = None
         self.feats = {}         # "msckf"/"slam" -> (t_rx, count)
-        self.flow_bad_since = None
+        self.xwin = []          # [(stamp, vio_pos_xy, flow_disp_xy)] for the VIO/flow cross-check
+        self.flow_disp = [0.0, 0.0]  # integrated flow velocity, EKF-yaw frame, m
+        self.flow_t = None
+        self.flow_bad_until = -1.0
+        self.flow_why = ""
         self.stats = {"poses": 0, "sent": 0, "fused": 0, "lag_min": 1e9, "lag_sum": 0.0, "q_sum": 0}
         self.last = {}
 
@@ -184,6 +199,17 @@ class Bridge:
             # (real/laptop/sitl_vio_test.py, gain +1.0 on both axes, 2026-11-20).
             h = m["ground_distance"]
             self.flow = (now, m["flow_comp_m_y"] * h, -m["flow_comp_m_x"] * h, m["quality"], h)
+            # integrate it (yaw-rotated) for the displacement cross-check; restart on gaps / bad flow
+            good = m["quality"] >= 100 and 0.15 < h < 6.0 and self.fc_yaw is not None
+            if good and self.flow_t is not None and 0 < now - self.flow_t < 0.3:
+                dt = now - self.flow_t
+                c, s_ = math.cos(self.fc_yaw), math.sin(self.fc_yaw)
+                fx, fy = self.flow[1], self.flow[2]
+                self.flow_disp[0] += (c * fx - s_ * fy) * dt
+                self.flow_disp[1] += (s_ * fx + c * fy) * dt
+            elif not good:
+                self.xwin = []
+            self.flow_t = now if good else None
         elif name == "EKF_STATUS_REPORT":
             self.ekf_flags = m["flags"]
 
@@ -202,6 +228,7 @@ class Bridge:
         self.last_stamp = stamp
         if new:
             self.hist, self.R_al, self.off, self.last_vel = [], None, None, None
+            self.xwin = []
             self.t_session = now
             self.sessions += 1
             self.reset_counter = (self.reset_counter + 1) & 0xFF
@@ -273,18 +300,20 @@ class Bridge:
             q, why = 30, "sigma %.2f m" % sigma
         if now - self.t_session < self.settle_s and q > 40:
             q, why = 40, "settling"
-        if self.flow_check and self.flow is not None:
-            t, fx, fy, fq, h = self.flow
-            if now - t < 0.3 and fq >= 100 and 0.15 < h < 6.0:
-                # horizontal speeds: rotation-free, so FLOW_ORIENT_YAW or the VIO yaw can't fool it
-                sv, sf = math.hypot(vel[0], vel[1]), math.hypot(fx, fy)
-                if abs(sv - sf) > max(0.4, 0.4 * max(sv, sf)):
-                    if self.flow_bad_since is None:
-                        self.flow_bad_since = now
-                    if now - self.flow_bad_since > 1.0 and q > 30:
-                        q, why = 30, "VIO %.2f vs flow %.2f m/s" % (sv, sf)
-                else:
-                    self.flow_bad_since = None
+        if self.flow_check and self.flow is not None and self.flow_t is not None and now - self.flow_t < 0.3:
+            pos = self.hist[-1][1]
+            self.xwin = [w for w in self.xwin if stamp - w[0] <= 2.0] + [(stamp, (pos[0], pos[1]), tuple(self.flow_disp))]
+            w0, w1 = self.xwin[0], self.xwin[-1]
+            if w1[0] - w0[0] >= 1.5:
+                dv = math.hypot(w1[1][0] - w0[1][0], w1[1][1] - w0[1][1])
+                df = math.hypot(w1[2][0] - w0[2][0], w1[2][1] - w0[2][1])
+                if abs(dv - df) > max(0.3, 0.3 * max(dv, df)):
+                    self.flow_bad_until = now + 2.0
+                    self.flow_why = "VIO moved %.2f m vs flow %.2f m in 2 s" % (dv, df)
+        elif self.flow_check:
+            self.xwin = []
+        if now < self.flow_bad_until and q > 30:
+            q, why = 30, self.flow_why
         return max(q, 1), why
 
     # --- outputs ---
@@ -402,8 +431,8 @@ def ros_main(a, br, sock, dest):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--router", default="127.0.0.1:14600", help="fc_mavlink_imu.py --udp address")
-    ap.add_argument("--feat-min", type=int, default=5)
-    ap.add_argument("--feat-good", type=int, default=35)
+    ap.add_argument("--feat-min", type=int, default=3)
+    ap.add_argument("--feat-good", type=int, default=15)
     ap.add_argument("--no-features", action="store_true", help="don't subscribe to /ov_msckf/points_*")
     ap.add_argument("--no-flow-check", action="store_true")
     ap.add_argument("--log", help="directory for a CSV per run")

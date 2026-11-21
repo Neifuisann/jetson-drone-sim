@@ -1,0 +1,10 @@
+# sim/ap/batch.py cases: FLOW_QUAL_MIN (new, real/firmware/ardupilot_micoair743v2/flow_mav_average_qualmin.patch)
+# with the EKF failsafe on (Land), on the floors where flow-only or VIO+flow flew away. Nominal
+# checks that the gate costs nothing on a good floor. Flow quality on these floors (sim):
+# nominal 255, shiny ~205, epoxy ~210, lowtex 6-27, lowlight ~20, verydark 0.
+nominal_vio_qmin     --scenario nominal --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+nominal_flow_qmin    --scenario nominal --no-vio --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+lowtex_vio_qmin      --scenario lowtex --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+lowlight_vio_qmin    --scenario lowlight --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+lowtex_flow_qmin     --scenario lowtex --no-vio --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+verydark_flow_qmin   --scenario verydark --no-vio --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1

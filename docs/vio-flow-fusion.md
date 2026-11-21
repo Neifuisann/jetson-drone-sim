@@ -40,10 +40,12 @@ FC: EKF3 = IMU + ExtNav position/velocity + flow velocity (FuseAllVelocities) + 
   `vio_mavlink.py` rotates and shifts the new session onto the EKF's current yaw and position before
   sending anything, so the EKF sees no jump. ArduPilot's own T265/VOXL alignment is not used
   (`VISO_TYPE 1`): T265 mode throws away 1 s after each reset and never re-aligns yaw.
-- **Quality** (0-100 in ODOMETRY): features in the last OpenVINS update (100 at >= 35, 0 at <= 5),
-  capped by position sigma > 0.3 m, the first 1.5 s of a session, and a VIO-vs-flow speed
-  cross-check; -1 on divergence (speed > 5 m/s, jump > 30 m/s2). Defaults and the reasons are in
-  the usage block of `real/jetson/vio_mavlink.py`.
+- **Quality** (0-100 in ODOMETRY): features in the last OpenVINS update (100 at >= 15, 0 at <= 3;
+  in practice the SLAM features, max 25: the old 35 / 5 kept quality under 50 half the time in the
+  ArduPilot sim, [sim-ap.md](sim-ap.md)), capped by position sigma > 0.3 m, the first 1.5 s of a
+  session, and a VIO-vs-flow cross-check (net displacement over 2 s differs by > max(0.3 m, 30 %):
+  catches VIO that freezes in a hover); -1 on divergence (speed > 5 m/s, jump > 30 m/s2). Defaults
+  and the reasons are in the usage block of `real/jetson/vio_mavlink.py`.
 
 ## Run it
 

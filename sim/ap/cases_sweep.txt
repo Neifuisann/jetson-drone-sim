@@ -1,0 +1,40 @@
+# sim/ap/batch.py cases (2026-11-21). <tag> <run_test.py args>. Default: VIO fused + flow,
+# FLOW_OPTIONS 2 (avg, the drone's firmware), OpenVINS sim/openvins_fc, gust 0.5 N.
+# --- A. floors x light, VIO + flow
+nominal_vio_s1      --scenario nominal --seed 1
+nominal_vio_s2      --scenario nominal --seed 2
+lowlight_vio_s1     --scenario lowlight --seed 1
+lowlight_vio_s2     --scenario lowlight --seed 2
+verydark_vio_s1     --scenario verydark --seed 1
+lowtex_vio_s1       --scenario lowtex --seed 1
+lowtex_vio_s2       --scenario lowtex --seed 2
+shiny_vio_s1        --scenario shiny --seed 1
+shiny_vio_s2        --scenario shiny --seed 2
+epoxy_vio_s1        --scenario epoxy --seed 1
+shiny_dim_vio_s1    --scenario shiny_dim --seed 1
+lowtex_dim_vio_s1   --scenario lowtex_dim --seed 1
+painted_vio_s1      --scenario painted --seed 1
+worst_vio_s1        --scenario worst --seed 1
+# --- B. same floors, flow + rangefinder only (today's EKF setup without the Jetson)
+nominal_flow_s1     --scenario nominal --no-vio --seed 1
+nominal_flow_s2     --scenario nominal --no-vio --seed 2
+lowlight_flow_s1    --scenario lowlight --no-vio --seed 1
+verydark_flow_s1    --scenario verydark --no-vio --seed 1
+lowtex_flow_s1      --scenario lowtex --no-vio --seed 1
+shiny_flow_s1       --scenario shiny --no-vio --seed 1
+epoxy_flow_s1       --scenario epoxy --no-vio --seed 1
+worst_flow_s1       --scenario worst --no-vio --seed 1
+# --- E. noise
+nominal_vib_s1      --scenario nominal --vib-acc 0.5 --vib-gyr 0.03 --seed 1
+nominal_imu100_s1   --scenario nominal --imu-div 2 --seed 1
+nominal_imuraw_s1   --scenario nominal --imu-raw --seed 1
+nominal_gust15_s1   --scenario nominal --gust 1.5 --seed 1
+nominal_gust15_flow --scenario nominal --gust 1.5 --no-vio --seed 1
+# --- F. heading source with an indoor magnetic anomaly (rebar floor: 120 mGauss east at the floor)
+magaly_compass_s1   --scenario nominal --param SIM_MAG_ALY_Y=120 --seed 1
+magaly_extnav_s1    --scenario nominal --param SIM_MAG_ALY_Y=120 --param EK3_SRC1_YAW=6 --seed 1
+nominal_extnav_s1   --scenario nominal --param EK3_SRC1_YAW=6 --seed 1
+# --- G. OpenVINS with the drone's tracking settings (half-res, 150 pts, CLAHE)
+nominal_benchcfg_s1  --scenario nominal --ov-config sim/openvins_fc_bench --seed 1
+lowlight_benchcfg_s1 --scenario lowlight --ov-config sim/openvins_fc_bench --seed 1
+# (hung at start on 2026-11-21, not rerun) shiny_benchcfg_s1    --scenario shiny --ov-config sim/openvins_fc_bench --seed 1

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(gust_force)
+find_package(gz-sim8 REQUIRED)
+find_package(gz-plugin2 REQUIRED COMPONENTS register)
+add_library(GustForce SHARED GustForce.cc)
+set_property(TARGET GustForce PROPERTY CXX_STANDARD 17)
+target_link_libraries(GustForce PRIVATE gz-sim8::gz-sim8 gz-plugin2::register)

@@ -1,0 +1,138 @@
+diff --git a/libraries/AP_NavEKF3/AP_NavEKF3_Measurements.cpp b/libraries/AP_NavEKF3/AP_NavEKF3_Measurements.cpp
+index a5ecb17e42..43ba602e71 100644
+--- a/libraries/AP_NavEKF3/AP_NavEKF3_Measurements.cpp
++++ b/libraries/AP_NavEKF3/AP_NavEKF3_Measurements.cpp
+@@ -174,8 +174,11 @@ void NavEKF3_core::writeWheelOdom(float delAng, float delTime, uint32_t timeStam
+ // this needs to be called externally.
+ void NavEKF3_core::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride)
+ {
+-    // limit update rate to maximum allowed by sensor buffers
+-    if ((imuSampleTime_ms - flowMeaTime_ms) < frontend->sensorIntervalMin_ms) {
++    // limit update rate to maximum allowed by sensor buffers. The flow buffer is sized for
++    // flowIntervalMin_ms (20 ms, see InitialiseVariables), so gate on that, not on the 50 ms
++    // used for the other non-IMU sensors: a 100 Hz sensor averaged in pairs then reaches the EKF
++    // at 50 Hz instead of 20 Hz.
++    if ((imuSampleTime_ms - flowMeaTime_ms) < frontend->flowIntervalMin_ms) {
+         return;
+     }
+ 
+diff --git a/libraries/AP_OpticalFlow/AP_OpticalFlow.cpp b/libraries/AP_OpticalFlow/AP_OpticalFlow.cpp
+index 854918cc9e..c873b03206 100644
+--- a/libraries/AP_OpticalFlow/AP_OpticalFlow.cpp
++++ b/libraries/AP_OpticalFlow/AP_OpticalFlow.cpp
+@@ -100,11 +100,18 @@ const AP_Param::GroupInfo AP_OpticalFlow::var_info[] = {
+ 
+     // @Param: _OPTIONS
+     // @DisplayName: Optical flow options
+-    // @Description: Optical flow options. Bit 0 should be set if the sensor is stabilised (e.g. mounted on a gimbal)
+-    // @Bitmask: 0:Roll/Pitch stabilised
++    // @Description: Optical flow options. Bit 0 should be set if the sensor is stabilised (e.g. mounted on a gimbal). Bit 1 (MAVLink sensors only) averages all samples received in each ~53 ms window before passing them on, so a fast sensor (e.g. 100 Hz) is not decimated by the EKF, which accepts at most one flow sample per 50 ms
++    // @Bitmask: 0:Roll/Pitch stabilised, 1:MAVLink average to EKF rate, 2:MAVLink average over 23 ms (with bit 1)
+     // @User: Standard
+     AP_GROUPINFO("_OPTIONS", 7,  AP_OpticalFlow, _options,   0),
+ 
++    // @Param: _QUAL_MIN
++    // @DisplayName: Optical flow minimum quality
++    // @Description: Flow samples with a quality below this are passed to the EKF as quality 0, which the EKF ignores. 0 uses every sample (stock behaviour; the EKF only drops quality 0). On a featureless or dark floor many sensors still report a small quality with near-zero flow, which the EKF otherwise fuses as "not moving" while the vehicle drifts.
++    // @Range: 0 255
++    // @User: Advanced
++    AP_GROUPINFO("_QUAL_MIN", 8,  AP_OpticalFlow, _quality_min,   0),
++
+     AP_GROUPEND
+ };
+ 
+@@ -272,7 +279,8 @@ void AP_OpticalFlow::update_state(const OpticalFlow_state &state)
+ 
+ #if AP_AHRS_ENABLED
+     // write to log and send to EKF if new data has arrived
+-    AP::ahrs().writeOptFlowMeas(quality(),
++    const uint8_t qual = (quality() < _quality_min) ? 0 : quality();
++    AP::ahrs().writeOptFlowMeas(qual,
+                                 _state.flowRate,
+                                 _state.bodyRate,
+                                 _last_update_ms,
+diff --git a/libraries/AP_OpticalFlow/AP_OpticalFlow.h b/libraries/AP_OpticalFlow/AP_OpticalFlow.h
+index e40aced504..6a10921f70 100644
+--- a/libraries/AP_OpticalFlow/AP_OpticalFlow.h
++++ b/libraries/AP_OpticalFlow/AP_OpticalFlow.h
+@@ -146,6 +146,7 @@ private:
+     AP_Int8  _address;              // address on the bus (allows selecting between 8 possible I2C addresses for px4flow)
+     AP_Float  _height_override;              // height of the sensor above the ground. Only used in rover
+     AP_Int16 _options;              // options parameter
++    AP_Int16 _quality_min;          // samples below this quality reach the EKF as quality 0 (ignored)
+ 
+     // method called by backend to update frontend state:
+     void update_state(const OpticalFlow_state &state);
+diff --git a/libraries/AP_OpticalFlow/AP_OpticalFlow_Backend.h b/libraries/AP_OpticalFlow/AP_OpticalFlow_Backend.h
+index 43a8f552ab..d111030b2d 100644
+--- a/libraries/AP_OpticalFlow/AP_OpticalFlow_Backend.h
++++ b/libraries/AP_OpticalFlow/AP_OpticalFlow_Backend.h
+@@ -68,7 +68,9 @@ protected:
+ 
+     // options parameter values
+     enum class Option : uint16_t {
+-        Stabilised = (1 << 0U)      // sensor is stabilised (e.g. mounted on a gimbal)
++        Stabilised = (1 << 0U),     // sensor is stabilised (e.g. mounted on a gimbal)
++        MavAverageToEkfRate = (1 << 1U), // MAVLink sensors: average samples over the EKF's minimum measurement interval
++        MavAverageFast = (1 << 2U),      // with bit 1: average over ~23 ms (EKF3 flow interval 20 ms) instead of ~53 ms
+     };
+ 
+     // returns true if an option is enabled
+diff --git a/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.cpp b/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.cpp
+index becae698ab..719b7f8910 100644
+--- a/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.cpp
++++ b/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.cpp
+@@ -21,6 +21,8 @@
+ #include <AP_AHRS/AP_AHRS.h>
+ 
+ #define OPTFLOW_MAV_TIMEOUT_SEC 0.5f
++#define OPTFLOW_MAV_AVERAGE_WINDOW_US 53000U    // > EKF3 sensorIntervalMin_ms (50 ms) + one 400 Hz frame
++#define OPTFLOW_MAV_AVERAGE_FAST_US 23000U      // > EKF3 flowIntervalMin_ms (20 ms) + one 400 Hz frame
+ 
+ // detect the device
+ AP_OpticalFlow_MAV *AP_OpticalFlow_MAV::detect(AP_OpticalFlow &_frontend)
+@@ -47,6 +49,19 @@ void AP_OpticalFlow_MAV::update(void)
+         return;
+     }
+ 
++    // EKF3 keeps at most one flow sample per sensorIntervalMin_ms (50 ms) and throws the rest
++    // away, so with a 100 Hz sensor it would use one 10 ms sample out of five. With this option
++    // keep summing until a window slightly longer than that has passed since the last publish
++    // (the margin covers the EKF's 2.5 ms frame quantisation), so every sample reaches the EKF.
++    const bool average_to_ekf_rate = option_is_enabled(Option::MavAverageToEkfRate);
++    const uint64_t now_us = AP_HAL::micros64();
++    if (average_to_ekf_rate && prev_frame_us != 0 &&
++        (now_us - last_publish_us) < (option_is_enabled(Option::MavAverageFast) ? OPTFLOW_MAV_AVERAGE_FAST_US : OPTFLOW_MAV_AVERAGE_WINDOW_US) &&
++        (latest_frame_us - prev_frame_us) < (uint64_t)(OPTFLOW_MAV_TIMEOUT_SEC * 1.0e6f)) {
++        return;
++    }
++    last_publish_us = now_us;
++
+     struct AP_OpticalFlow::OpticalFlow_state state {};
+ 
+     state.surface_quality = quality_sum / count;
+@@ -63,7 +78,11 @@ void AP_OpticalFlow_MAV::update(void)
+ 
+         // scale and copy flow rates to state structure
+         // if using flow_rates these are in rad/s (as opposed to pixels) and do not need to be multiplied by dt
+-        const float dt_used = flow_sum_is_rads ? 1.0f : dt;
++        // Pixel flow is (mean value) * (time per message). Stock uses the whole window as the
++        // time, which is only right for one message per call (two merged messages give twice the
++        // rate). When averaging, use the mean time per message so the scale does not change.
++        const float dt_msg = average_to_ekf_rate ? dt / count : dt;
++        const float dt_used = flow_sum_is_rads ? 1.0f : dt_msg;
+         state.flowRate = { ((float)flow_sum.x / count) * flow_scale_factor_x * dt_used,
+                            ((float)flow_sum.y / count) * flow_scale_factor_y * dt_used };
+ 
+diff --git a/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.h b/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.h
+index 5d5f516d82..c6e08df90b 100644
+--- a/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.h
++++ b/libraries/AP_OpticalFlow/AP_OpticalFlow_MAV.h
+@@ -29,6 +29,7 @@ private:
+ 
+     uint64_t prev_frame_us;             // system time of last message when update was last called
+     uint64_t latest_frame_us;           // system time of most recent messages processed
++    uint64_t last_publish_us;           // system time update() last passed a sample to the frontend
+     Vector2f flow_sum;                  // sum of sensor's flow_x and flow_y values since last call to update
+     bool flow_sum_is_rads;              // true if flow_sum holds values in rad/s, if false flow_sum holds dpi
+     uint16_t quality_sum;               // sum of sensor's quality values since last call to update

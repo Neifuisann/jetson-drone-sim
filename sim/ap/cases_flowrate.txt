@@ -1,0 +1,15 @@
+# sim/ap/batch.py cases: what to do with the MTF-01P's 100 Hz.
+#   stock  FLOW_OPTIONS 0: every sample forwarded, EKF3 keeps 1 in 5 (one 10 ms sample per 50 ms)
+#   avg    FLOW_OPTIONS 2: average all samples over >= 53 ms (the firmware on the drone now)
+#   fast   FLOW_OPTIONS 6 + EKF3 flow gate 20 ms (sim/ap/ap_flow_fast_full.patch): 23 ms windows, ~43 Hz
+#   div5   the sensor (or a companion) sends 20 Hz, each = 5 frames summed; stock firmware
+# avg flow-only nominal/shiny runs are in cases_sweep.txt
+stock_flow_nom_s1   --scenario nominal --no-vio --flow stock --seed 1
+stock_flow_nom_s2   --scenario nominal --no-vio --flow stock --seed 2
+fast_flow_nom_s1    --scenario nominal --no-vio --flow fast --seed 1
+fast_flow_nom_s2    --scenario nominal --no-vio --flow fast --seed 2
+div5_flow_nom_s1    --scenario nominal --no-vio --flow stock --flow-div 5 --seed 1
+stock_flow_shiny_s1 --scenario shiny --no-vio --flow stock --seed 1
+fast_flow_shiny_s1  --scenario shiny --no-vio --flow fast --seed 1
+stock_vio_nom_s1    --scenario nominal --flow stock --seed 1
+fast_vio_nom_s1     --scenario nominal --flow fast --seed 1

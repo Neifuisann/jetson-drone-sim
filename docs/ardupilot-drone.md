@@ -41,6 +41,13 @@ ExtNav, fused together with the flow, and the depth as a proximity sensor:
 `real/params/ap_depth_avoid.param`. The FC's DataFlash log now goes over MAVLink to the Jetson
 (`LOG_BACKEND_TYPE 2`, `data/fclog/`), which replaces the dead SD card.
 
+## Sim results and plan (2026-11-21)
+
+ArduPilot SITL + Gazebo with real OpenVINS on bad floors / low light ([sim-ap.md](sim-ap.md)):
+keep `FLOW_OPTIONS 2` (raw 100 Hz flow is 2-3x worse), VIO + flow holds 0.09-0.14 m vs 0.24-0.30 m
+flow only, and a new `FLOW_QUAL_MIN` firmware option is recommended. What to do next, in order:
+[autonomy-plan.md](autonomy-plan.md).
+
 ## Open (as of 2026-11-19)
 
 - SD card dead (no logging), user said skip it.

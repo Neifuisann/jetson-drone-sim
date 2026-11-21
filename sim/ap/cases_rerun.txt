@@ -1,0 +1,7 @@
+# reruns: Gazebo hung at start (painted_vio_s1, lowtex_vio_qmin); gusts now really applied
+painted_vio_s1       --scenario painted --seed 1
+lowtex_vio_qmin      --scenario lowtex --param FLOW_QUAL_MIN=50 --param FS_EKF_ACTION=1 --seed 1
+gust05_vio_s1        --scenario nominal --gust 0.5 --seed 1
+gust05_flow_s1       --scenario nominal --gust 0.5 --no-vio --seed 1
+gust15_vio_s1        --scenario nominal --gust 1.5 --seed 1
+gust15_flow_s1       --scenario nominal --gust 1.5 --no-vio --seed 1
