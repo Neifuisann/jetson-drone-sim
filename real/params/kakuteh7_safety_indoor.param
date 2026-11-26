@@ -1,0 +1,39 @@
+# Kakute H7 v1.5, indoor safety limits (2026-11-23). Why: docs/kakute-h7.md "Safety limits".
+# The user asked for a 1 m/s speed limit and a 1.8 m height limit, plus other safety features.
+# Checked against the ArduCopter 4.7.3 source (~/src/ardupilot-473, d9c5097c).
+#
+# Apply with props off, disarmed and Mission Planner disconnected:
+#   python3 real/params/ap_set_params.py real/params/kakuteh7_safety_indoor.param --port /dev/serial/by-id/usb-ArduPilot_KakuteH7_*-if00
+# To undo, take the old values from real/params/fc_backup/kakuteh7_ap473_20261123_1915.param.
+
+# --- height limit: an altitude fence at 1.8 m
+FENCE_ENABLE,1        # was 0. Always on (FENCE_AUTOENABLE stays 0)
+FENCE_TYPE,1          # was 7. Max altitude only. A circle or polygon fence needs a GPS home ("Fence requires position")
+FENCE_ALT_MAX,0.9     # was 100 m; 1.8 on 2026-11-23, halved to 0.9 the same evening at the user's request
+FENCE_ALT_MAX_TP,2    # was 1 (above home). With no GPS, home is not set and the home frame falls back
+                      # to raw baro altitude, which read -2.5 m after the first flight (prop wash).
+                      # 2 = above the EKF origin = EKF height.
+                      # WARNING (flight log 3, 2026-11-23 evening): with EK3_SRC1_POSZ 1 the EKF height
+                      # is BARO in Loiter/AltHold/Stabilize. EK3_RNG_USE_HGT never engages, because
+                      # Copter marks the terrain stable only during auto takeoff/landing
+                      # (ArduCopter/baro_ground_effect.cpp:82). The rangefinder read 2.29 m while the
+                      # EKF said 1.51 m, so the 1.8 m fence never fired. It needs EK3_SRC1_POSZ 2.
+FENCE_MARGIN,0.3      # was 2. AltHold/Loiter stop climbing at ALT_MAX - MARGIN = 1.5 m (AVOID_ENABLE 3,
+                      # bit 0). With 2 m the stop height is -0.2 m and those modes cannot climb at all
+FENCE_ACTION,2        # was 1 (RTL or land). 2 = always Land. RTL would climb to RTL_ALT_M first
+# Pre-arm also refuses "Vehicle breaching" if the EKF height reads above 1.8 m on the ground,
+# which catches the disarmed height runaway (+8 m) seen in log 7.
+
+# --- speed limits
+LOIT_SPEED_MS,1       # was 12.5 m/s. Loiter horizontal speed (pilot stick)
+PILOT_SPD_UP,1        # was 2.5 m/s. Climb rate in AltHold/Loiter; PILOT_SPD_DN 0 means descent uses this too
+PILOT_Y_RATE,90       # was 202.5 deg/s. Yaw rate
+ATC_ANGLE_MAX,20      # was 30 deg. Stabilize and AltHold have no speed limit; the lean angle is the only cap
+
+# --- failsafe return height
+RTL_ALT_M,1           # was 15 m. RTL only works with a home, but if it ever runs, don't climb to 15 m indoors
+
+# --- flow quality floor (needs the flow_mav_average_qualmin firmware, on the board since 2026-11-23)
+FLOW_QUAL_MIN,15      # new, default 0. Samples below 15 reach EKF3 as quality 0, which it skips, so on
+                      # a bad floor the EKF knows it's blind instead of fusing "not moving".
+                      # First flight's quality was 22-91 (median 46), so 15 drops nothing on that floor

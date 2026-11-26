@@ -13,6 +13,12 @@
 # scripts/posctl_flight_test.py, and leaves <out_dir>/<name>.ulg and <name>.log.
 # NAV_DLL_ACT=0 is always set (no ground station needed). Instance 0 is left free for
 # scripts/sim.sh. Lines starting with # are skipped.
+#
+# Environment overrides (defaults: the x500_full drone and its Position-mode test flight):
+#   SIM_BATCH_AUTOSTART  airframe number, e.g. 4052 for the Kakute H7 drone (default 4050)
+#   SIM_BATCH_MODEL      Gazebo model, e.g. gz_kakute_quad (default gz_x500_full)
+#   SIM_BATCH_FLIGHT     flight script in scripts/ (default posctl_flight_test.py)
+#   SIM_BATCH_TOPICS     logger_topics.txt to install in each instance (default: PX4's own list)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +26,10 @@ OUT="${1:?usage: $0 <out_dir> <cases_file> [max_parallel]}"
 CASES="${2:?usage: $0 <out_dir> <cases_file> [max_parallel]}"
 MAXPAR="${3:-4}"
 B="$ROOT/PX4-Autopilot/build/px4_sitl_default"
+AUTOSTART="${SIM_BATCH_AUTOSTART:-4050}"
+SIMMODEL="${SIM_BATCH_MODEL:-gz_x500_full}"
+FLIGHT="${SIM_BATCH_FLIGHT:-posctl_flight_test.py}"
+TOPICS="${SIM_BATCH_TOPICS:-}"
 mkdir -p "$OUT"
 
 # Same reason as scripts/sim.sh: keep ROS's bundled Gazebo out of the way.
@@ -46,12 +56,21 @@ run_case() { # run_case <instance> <name> <world> <params...>
 	local wd="$B/rootfs/$i" log="$OUT/$name.log"
 	kill_instance "$i"
 	rm -rf "$wd"; mkdir -p "$wd"; : > "$log"
+	if [[ -n "$TOPICS" ]]; then
+		# PX4 links <instance>/etc to the build's etc, but keeps a real directory if one exists:
+		# mirror the build's etc with links and add our own logging/logger_topics.txt.
+		mkdir -p "$wd/etc/logging"
+		local e
+		for e in "$B/etc"/*; do [[ "$(basename "$e")" == logging ]] || ln -s "$e" "$wd/etc/$(basename "$e")"; done
+		if [[ -d "$B/etc/logging" ]]; then for e in "$B/etc/logging"/*; do [[ -e "$e" ]] && ln -s "$e" "$wd/etc/logging/"; done; fi
+		cp "$TOPICS" "$wd/etc/logging/logger_topics.txt"
+	fi
 	(
 		set +u  # gz_env.sh appends to variables that may be unset
 		# shellcheck disable=SC1091
 		. "$B/rootfs/gz_env.sh"
 		export GZ_PARTITION="sim_batch_$i" GZ_IP=127.0.0.1 HEADLESS=1
-		export PX4_SYS_AUTOSTART=4050 PX4_SIM_MODEL=gz_x500_full PX4_GZ_WORLD="$world"
+		export PX4_SYS_AUTOSTART="$AUTOSTART" PX4_SIM_MODEL="$SIMMODEL" PX4_GZ_WORLD="$world"
 		exec "$B/bin/px4" -i "$i" -d
 	) >> "$log" 2>&1 &  # append: the batch notes below go to the same file
 	local px4_pid=$!
@@ -65,7 +84,7 @@ run_case() { # run_case <instance> <name> <world> <params...>
 	for kv in "$@"; do
 		echo "[batch] $kv -> $("$p" --instance "$i" show -q "${kv%%=*}" 2>/dev/null)" >> "$log"
 	done
-	timeout 1500 python3 "$ROOT/scripts/posctl_flight_test.py" "udpin:0.0.0.0:$((14540 + i))" > "$OUT/$name.flight.log" 2>&1
+	timeout 2400 python3 "$ROOT/scripts/$FLIGHT" "udpin:0.0.0.0:$((14540 + i))" > "$OUT/$name.flight.log" 2>&1
 	echo "flight exit $?" >> "$OUT/$name.flight.log"
 	sleep 3
 	kill_instance "$i"

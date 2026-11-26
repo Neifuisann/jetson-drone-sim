@@ -1,0 +1,21 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Flight 4 Fixes (2026-11-25, from sess108/log100 & log101)
+#
+# Usage:
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_flight4_fix.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why each default is chosen:
+# - EKF2_HGT_REF = 0 (kept Baro! EKF2_HGT_REF=2 stops rng_terrain in PX4 v1.17, making
+#   dist_bottom_valid=False which disables both the 1.50/1.75 m ceiling and MPC_LAND_CRWL!).
+# - MAN_DEADZONE = 0.18 (was 0.10): nearly doubles the center altitude-lock band (41-59%
+#   throttle, 1410-1590 us) so a RadioMaster Pocket stick locks altitude effortlessly.
+# - MPC_Z_VEL_MAX_UP = 0.7 m/s, MPC_Z_VEL_MAX_DN = 0.6 m/s (was 1.0 / 1.0 m/s): gentler
+#   DJI-style vertical response around center.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_HGT_REF	0	6
+1	1	MAN_DEADZONE	0.18	9
+1	1	MPC_Z_VEL_MAX_UP	0.7	9
+1	1	MPC_Z_VEL_MAX_DN	0.6	9

@@ -1,0 +1,16 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Flight 3 Fixes (2026-11-25, from sess107/log100.ulg)
+# Fixes:
+#   1. Kill 0.79 Hz vertical bounce while moving: raise EKF2_RNG_NOISE 0.05 -> 0.15 m so brief
+#      10-30 ms ToF glint spikes (1.74-1.80 m) don't punch vz/thr_z, and soften vertical velocity
+#      PI (MPC_Z_VEL_P_ACC 4.0 -> 2.5, MPC_Z_VEL_I_ACC 2.0 -> 1.0).
+#   2. Cut outer angle lag (140 ms -> closer to ArduPilot's 0-20 ms; inner rate loop is already
+#      clean at 50 ms lag): raise MC_ROLL_P / MC_PITCH_P 5.5 -> 7.0.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_RNG_NOISE	0.15	9
+1	1	MPC_Z_VEL_P_ACC	2.5	9
+1	1	MPC_Z_VEL_I_ACC	1.0	9
+1	1	MC_ROLL_P	7.0	9
+1	1	MC_PITCH_P	7.0	9

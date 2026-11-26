@@ -3,7 +3,8 @@
 # (real/kalibr/results_20261120/k1-camchain-imucam.yaml; docs/calibration.md): fx ~394
 # (factory says 385), radtan distortion, measured camera-IMU rotation and translation.
 # vio_bench.sh --calib kalibr (default) copies this to kalibr_imucam_chain.yaml with
-# timeshift_cam_imu set from --timeshift (default 0.0138, Kalibr's value at 3000 us).
+# timeshift_cam_imu set from --timeshift (default 0.0148: mid-exposure stamps since 2026-11-21;
+# Kalibr's 0.0138 at 3000 us was on end-of-exposure stamps, 14.8 ms - E/2).
 # Re-calibrate after moving the FC or the camera on the bench.
 cam0:
   T_cam_imu:
@@ -18,7 +19,7 @@ cam0:
   intrinsics: [393.90665573540673, 393.3649992667825, 315.76210456019334, 236.0624715278149]
   resolution: [640, 480]
   rostopic: /camera/infra1/image_rect_raw
-  timeshift_cam_imu: 0.0138
+  timeshift_cam_imu: 0.0148
 cam1:
   T_cam_imu:
     - [0.998841752, 0.042200181, -0.023114928, 0.037028820]
@@ -32,4 +33,4 @@ cam1:
   intrinsics: [394.5585868740045, 394.1004678100515, 308.71508644121576, 232.34754659009727]
   resolution: [640, 480]
   rostopic: /camera/infra2/image_rect_raw
-  timeshift_cam_imu: 0.0138
+  timeshift_cam_imu: 0.0148

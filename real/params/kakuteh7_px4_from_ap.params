@@ -1,0 +1,140 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 — Converted from ArduCopter 4.7.3 to PX4
+# Sources:
+#   - real/params/fc_backup/kakuteh7_ap473_20261123_1915.param
+#   - real/params/kakuteh7_flow_flight.param
+#   - real/params/kakuteh7_safety_indoor.param
+#   - real/params/kakuteh7_log_tune1.param
+#   - docs/kakute-h7.md (rewired 2026-11-23 evening: ELRS on UART4, MTF-01P on USART6, QMC5883P on I2C1)
+#
+# BEFORE LOADING:
+#   1. Flash PX4 target: holybro_kakuteh7_default
+#   2. Switch MTF-01P in MicoAssistant from "mav-apm" to "PX4 MAV" (PX4 requires OPTICAL_FLOW_RAD).
+#   3. Load this file in QGroundControl (Vehicle Setup > Parameters > Tools > Load from file), then REBOOT.
+#   4. Run QGC calibrations (Accelerometer, Gyroscope, Compass, Level, RC) — AP calibrations do NOT transfer.
+#   5. Verify motor order & spin direction PROPS OFF in QGC Actuators tab!
+#
+# Vehicle-Id Component-Id Name Value Type
+
+# --- Airframe & System ---
+# Generic Quadcopter (4001) or Generic 250 Racer (4050, KakuteH7 default). Using 4001 for clean quad X defaults.
+1	1	SYS_AUTOSTART	4001	6
+# KakuteH7 board defaults set SYS_HAS_MAG 0; override to 1 for external QMC5883P on I2C1
+1	1	SYS_HAS_MAG	1	6
+1	1	SYS_HAS_BARO	1	6
+1	1	SYS_HAS_GPS	0	6
+# Board has no separate 5V supply sense pin (already board default)
+1	1	CBRK_SUPPLY_CHK	894281	6
+1	1	CBRK_USB_CHK	197848	6
+
+# --- Motors & ESCs (DShot300, non-default output order from SERVO1-4_FUNCTION 34,36,33,35) ---
+# Outputs 1-4 = AP motors 2,4,1,3 -> PX4 motors 102 (RL CCW), 104 (RR CW), 101 (FR CCW), 103 (FL CW)
+1	1	PWM_MAIN_TIM0	-4	6
+1	1	PWM_MAIN_TIM1	-4	6
+1	1	PWM_MAIN_FUNC1	102	6
+1	1	PWM_MAIN_FUNC2	104	6
+1	1	PWM_MAIN_FUNC3	101	6
+1	1	PWM_MAIN_FUNC4	103	6
+1	1	DSHOT_MIN	0.055	9
+1	1	COM_SPOOLUP_TIME	0.5	9
+# Learned hover thrust from AP flights (MOT_THST_HOVER 0.201 in 2026-11-25 backup)
+1	1	MPC_THR_HOVER	0.20	9
+
+# --- Serial Ports (matching 2026-11-23 evening wiring: ELRS on UART4, MTF-01P on USART6) ---
+# PX4 KakuteH7 UART map: UART4 = GPS1 (201, /dev/ttyS3), USART6 = RC (300, /dev/ttyS4)
+# Note: if you prefer PX4's default wiring (ELRS on R6/T6, MTF-01P on R4/T4), swap 201 <-> 300 below.
+1	1	GPS_1_CONFIG	0	6
+1	1	RC_PORT_CONFIG	201	6
+1	1	RC_INPUT_PROTO	6	6
+1	1	MAV_1_CONFIG	300	6
+1	1	MAV_1_FORWARD	0	6
+1	1	MAV_1_MODE	0	6
+# Port 300 (RC / USART6) baud for MTF-01P; RC_PORT_CONFIG on 201 sets CRSF baud automatically
+1	1	SER_RC_BAUD	115200	6
+
+# --- EKF2: Optical Flow + Rangefinder (no GPS) + External Compass ---
+1	1	EKF2_EN	1	6
+1	1	EKF2_GPS_CTRL	0	6
+1	1	COM_ARM_WO_GPS	1	6
+# Optical flow (MTF-01P at x=-0.12, y=0, z=+0.04 m; FLOW_QUAL_MIN 15 -> EKF2_OF_QMIN 15)
+1	1	EKF2_OF_CTRL	1	6
+1	1	EKF2_OF_POS_X	-0.12	9
+1	1	EKF2_OF_POS_Y	0	9
+1	1	EKF2_OF_POS_Z	0.04	9
+1	1	EKF2_OF_QMIN	15	6
+1	1	EKF2_OF_DELAY	20	9
+1	1	SENS_FLOW_ROT	0	6
+# Rangefinder as primary height source (fixes AP baro-vs-rangefinder fence mismatch!)
+# Set EKF2_BARO_CTRL 0 if baro drifts on this frame; keep 1 as fallback if baro is foam-covered.
+1	1	EKF2_HGT_REF	2	6
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_BARO_CTRL	1	6
+1	1	EKF2_RNG_POS_X	-0.12	9
+1	1	EKF2_RNG_POS_Y	0	9
+1	1	EKF2_RNG_POS_Z	0.04	9
+# Measured on-ground reading from docs/kakute-h7.md (0.22-0.25 m; adjust to exact floor reading)
+1	1	EKF2_MIN_RNG	0.22	9
+# External compass (QMC5883P on I2C1)
+1	1	EKF2_MAG_TYPE	0	6
+1	1	EKF2_IMU_CTRL	7	6
+
+# --- Battery (4S pack, calibrated 2026-11-23: BATT_VOLT_MULT 11.24, BATT_AMP_PERVLT 17.0) ---
+1	1	BAT1_SOURCE	0	6
+1	1	BAT1_N_CELLS	4	6
+1	1	BAT1_V_DIV	11.24	9
+1	1	BAT1_A_PER_V	17.0	9
+1	1	BAT1_CAPACITY	3300	9
+1	1	BAT1_V_CHARGED	4.2	9
+1	1	BAT1_V_EMPTY	3.3	9
+# Low ~14.0 V (~22%), Critical ~13.2 V (5%), Arm > 15.2 V (~55%)
+1	1	BAT_LOW_THR	0.22	9
+1	1	BAT_CRIT_THR	0.05	9
+1	1	BAT_EMERGEN_THR	0.05	9
+1	1	COM_ARM_BAT_MIN	0.55	9
+# Critical battery -> Land (2)
+1	1	COM_LOW_BAT_ACT	2	6
+
+# --- RC Mapping & Flight Modes (RadioMaster Pocket ELRS: SB=ch6, SD=ch8) ---
+1	1	COM_RC_IN_MODE	3	6
+1	1	RC_MAP_ROLL	1	6
+1	1	RC_MAP_PITCH	2	6
+1	1	RC_MAP_THROTTLE	3	6
+1	1	RC_MAP_YAW	4	6
+1	1	RC_MAP_FLTMODE	6	6
+1	1	RC_MAP_KILL_SW	8	6
+# SB down (999) = Position (2), mid (1503) = Altitude (1), up (2000) = Stabilized (8)
+1	1	COM_FLTMODE1	2	6
+1	1	COM_FLTMODE2	2	6
+1	1	COM_FLTMODE3	1	6
+1	1	COM_FLTMODE4	1	6
+1	1	COM_FLTMODE5	8	6
+1	1	COM_FLTMODE6	8	6
+
+# --- Indoor Safety Limits (from kakuteh7_safety_indoor.param) ---
+# Max altitude 0.9 m (was 1.8 m, halved to 0.9 m) -> Land (5)
+1	1	GF_SOURCE	0	6
+1	1	GF_MAX_VER_DIST	0.9	9
+1	1	GF_MAX_HOR_DIST	0	9
+1	1	GF_ACTION	5	6
+# Speed & attitude limits: 1 m/s horiz/vert, 20 deg tilt, 90 deg/s yaw
+1	1	MPC_VEL_MANUAL	1.0	9
+1	1	MPC_XY_VEL_MAX	1.0	9
+1	1	MPC_XY_CRUISE	1.0	9
+1	1	MPC_Z_VEL_MAX_UP	1.0	9
+1	1	MPC_Z_VEL_MAX_DN	1.0	9
+1	1	MPC_MAN_TILT_MAX	20	9
+1	1	MPC_TILTMAX_AIR	20	9
+1	1	MPC_MAN_Y_MAX	90	9
+# Failsafes -> Land (no GPS); PX4 v1.17 uses COM_POS_LOW_ACT (0=None) instead of removed COM_POS_FS_ACT
+1	1	NAV_RCL_ACT	3	6
+1	1	COM_POS_LOW_ACT	0	6
+1	1	RTL_RETURN_ALT	1.0	9
+
+# --- Filters & Logging (respecting ~80 kB/s SPI SD card limit) ---
+1	1	IMU_GYRO_CUTOFF	40	9
+1	1	IMU_DGYRO_CUTOFF	20	9
+1	1	IMU_ACCEL_CUTOFF	30	9
+# Keep SDLOG_PROFILE 1 (default) so the ~80 kB/s SPI SD card doesn't drop messages
+1	1	SDLOG_PROFILE	1	6
+1	1	SDLOG_MODE	0	6

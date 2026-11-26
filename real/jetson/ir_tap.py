@@ -8,12 +8,20 @@ Why raw bytes: rclpy turning a 300 KB Image into a Python message is slow on the
 (vio_view.py notes ~a core for the 1.8 MB trackhist at 15 Hz). The subscription takes the serialized
 message (raw=True) and the pixels are its last width*height bytes (the data field ends the CDR
 message), so nothing is deserialized: ~2-3 % of a core at 15 Hz.
-The frames are the camera's real brightness (no stretch), so the preview also shows the exposure.
+Contrast: CLAHE (clip 10, 8x8 tiles), the histogram_method OpenVINS runs before tracking
+(estimator_config.yaml), so the window shows what the tracker works on. The raw IR is linear with a
+black level of ~17 grey and looked "too dark" in the lamp-lit hall at 8-12 ms although its detail
+was there (sweep 2026-11-21). Like OpenVINS (downsample_cameras): pyrDown to 320x240, CLAHE, then
+back up to 640x480 for the encoder. CLAHE on the full 640x480 cost 21 % of a core (2026-11-21).
+--raw sends the camera's real brightness instead; the "IR brightness" line in the window always
+comes from the raw image.
 """
 import argparse
 import socket
 import time
 
+import cv2
+import numpy as np
 import rclpy
 from sensor_msgs.msg import Image
 
@@ -24,7 +32,10 @@ def main():
     ap.add_argument("--port", type=int, default=5610)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--raw", action="store_true", help="no CLAHE: the camera's real brightness")
     a = ap.parse_args()
+    cv2.setNumThreads(1)
+    clahe = cv2.createCLAHE(clipLimit=10.0, tileGridSize=(8, 8))
     n = a.width * a.height
     st = {"sock": None, "t_try": 0.0, "sent": 0, "t_log": time.time()}
 
@@ -48,7 +59,11 @@ def main():
             if st["sock"] is None:
                 return
         try:
-            st["sock"].sendall(raw[-n:])
+            px = raw[-n:]
+            if not a.raw:
+                small = cv2.pyrDown(np.frombuffer(px, np.uint8).reshape(a.height, a.width))
+                px = cv2.resize(clahe.apply(small), (a.width, a.height), interpolation=cv2.INTER_LINEAR).tobytes()
+            st["sock"].sendall(px)
             st["sent"] += 1
         except OSError:  # encoder restarted or stuck: drop it, reconnect on a later frame
             st["sock"].close()

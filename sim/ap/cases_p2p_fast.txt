@@ -1,0 +1,62 @@
+# Batch 8 (2026-11-22): the fast path (arcs, speed profile, accel feed-forward), 3 m/s
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_fast.txt --p2p --parallel 2
+# 8a: f_t4_v3_s1, f_t4_v3o4_s1 (a-lat 3, lag stops + depth freeze on): both hit building 2
+# f_t4_v3_al2_s1    --task t4 --fast --speed 3 --a-lat 2 --anchors both --depth-anchor --vio-realign --seed 1
+# f_t4_v3_al25_s1   --task t4 --fast --speed 3 --a-lat 2.5 --anchors both --depth-anchor --vio-realign --seed 1
+# 8b: f_t4_v3_al2_s1, f_t4_v3_al25_s1 (no lag stops, a-lat 2 / 2.5): both touched gate 2's post (FC accel lags 0.26 s)
+# f_t4_v3_lead_s1    --task t4 --fast --speed 3 --a-lat 2.5 --anchors both --depth-anchor --vio-realign --seed 1
+# f_t4_v3_lead_fm4_s1 --task t4 --fast --speed 3 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# 8c: f_t4_v3_lead_s1, f_t4_v3_lead_fm4_s1 (acc lead 0.25 s): clean, closest 0.37-0.40 m; landing 1.5-1.7 m (flow drift on the open leg + PLND)
+# 8d: ArUco snap, PLND off; the contest round and more speed
+# f6_v3o4_s1        --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6_v3o4_s2        --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f_t4_v3o5_al3_s1  --task t4 --fast --speed 3 --speed-open 5 --a-lat 3 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# 8d results: f6 s1 / s2 31/31, 272 / 266 s, landing 0.12 / 0.16 m, but 0.03 / 0.015 m from gate 1's post on return 1;
+#   f_t4_v3o5_al3_s1 clean (closest 0.34 m), course leg 33 s
+# 8e: straight line through both gates, turn round over the pad and the box, precise pick / drop holds
+# f6tb_v3o4_s1 (as f6c + --turn-back)       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6tb_v3o4_s2       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6tb_v3o5_al3_s1   --task t6 --fast --speed 3 --speed-open 5 --a-lat 3 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# 8e results (with --turn-back): 26/31, 5/7 (hit building 4), 23/26 (hit the tunnel): the turn wrecked flow + VIO, EKF 2 m off
+# 8f: straight gate line + precise pick / drop holds, heading fixed at +x
+# f6c_v3o4_s1       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6c_v3o4_s2       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6c_v3o5_al3_s1   --task t6 --fast --speed 3 --speed-open 5 --a-lat 3 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# 8f results: 31/31 x3, 283 / 280 / 265 s, landing 0.13-0.18 m, holds 0.04-0.14 m; closest 0.14-0.16 m, gate 2 post on return legs
+# 8g: gate 2 -> tunnel bend moved 3.5 m past gate 2 (r 3 m); with / without 2.5 m/s between the gates
+# f6d_v3o4_s1       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6d_v3o4_s2       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6d_v3o4g25_s1    --task t6 --fast --speed 3 --speed-open 4 --speed-gates 2.5 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# 8g results: 31/31 x3; 283 / 298 / 285 s; closest 0.14 / 0.25 / 0.20 m (gate 2 post, return legs, ~0.5 m x drift
+#   on the open leg). s2 lost 15 s swinging round the pad: ArUco corrections while braking from 4 m/s
+# 8h: ArUco corrections only when calm (< 1 m/s, < 15 deg tilt); the recommended setup, 3 seeds + wind/fans
+# f6e_s1            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6e_s2            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6e_s3            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 3
+# f6e_wind_s1       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+# 8h results: 31/31 x4; 280 / 278 / 284 / 286 s; closest 0.14 / 0.10 / 0.29 / 0.09 m (gate 2 post, return legs)
+# 8i: calibrated flow scale (the sim's 4 % / 3 % error off), and more speed with it
+# f6f_cal_s1        --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 1
+# f6f_cal_s2        --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 2
+# f6f_cal_wind_s1   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+# f6f_cal_v35o5_s1  --task t6 --fast --speed 3.5 --speed-open 5 --a-lat 3 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 1
+# 8i results: 31/31 x4; 286 / 286 / 278 / 283 s; closest 0.22 / 0.19 / 0.25 / 0.18 m; est err mean 0.10-0.12 m.
+#   v35o5 lost 32 s on the last 5 m hop: the acceleration lead commanded -4 m/s^2 at every path end (bug, fixed)
+# 8j: endpoint fixed; recommended setup again
+# f6g_s1            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6g_s2            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6g_cal_s1        --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 1
+# f6g_cal_v35o5_s1  --task t6 --fast --speed 3.5 --speed-open 5 --a-lat 3 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 1
+# 8j results: f6g_s1 31/31 285 s closest 0.13; f6g_s2 hit gate 2 on return 1 (drop hover at 1.0 m never saw the pad
+#   marker, estimate 0.9 m off); cal_s1 31/31 274 s 0.26 m; cal_v35o5 31/31 258 s 0.18 m
+# 8k: pick / drop hovers wait for the marker at 2.0 / 1.3 m before going down
+# f6h_s1            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+# f6h_s2            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+# f6h_s3            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 3
+# f6h_cal_v35o5_s2  --task t6 --fast --speed 3.5 --speed-open 5 --a-lat 3 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 2
+# 8k results: 31/31 x4; 278 / 279 / 286 / 251 s; closest 0.19 / 0.21 / 0.26 / 0.20 m; s3 drop 3 timed out 0.79 m off (marker at the frame edge)
+# 8l: pad hover climbs to 2.6 m + search while the marker is unseen
+f6i_s3            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 3
+f6i_s4            --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 4
+f6i_wind_s2       --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 2
+f6i_cal_v35o5_s3  --task t6 --fast --speed 3.5 --speed-open 5 --a-lat 3 --flow-max 4 --flow-scale 1 1 --anchors both --depth-anchor --vio-realign --seed 3

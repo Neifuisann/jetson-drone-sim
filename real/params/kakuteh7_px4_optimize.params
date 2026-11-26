@@ -1,0 +1,45 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Optimization & PC Sim/Model Logging
+# Applied 2026-11-25 on top of real/params/kakuteh7_px4_from_ap.params
+# Backup taken before applying: real/params/fc_backup/kakuteh7_px4_1170_20261125_1756.params
+#
+# Vehicle-Id Component-Id Name Value Type
+
+# --- IMU priority: fast ICM42688P (SPI4) primary, stable BMI088 (I2C1, 100 Hz) backup ---
+# External BMI088 got PRIO=75 after calibration while internal ICM42688P stayed 50.
+# Swap priorities so ICM42688P is always preferred and BMI088 acts strictly as backup.
+1	1	CAL_ACC0_PRIO	75	6
+1	1	CAL_GYRO0_PRIO	75	6
+1	1	CAL_ACC1_PRIO	50	6
+1	1	CAL_GYRO1_PRIO	50	6
+
+# --- Rate loop & Dynamic Notch Filter ---
+# 1000 Hz rate loop keeps ICM42688P raw FIFO at 7916 Hz while freeing ~8-10% CPU
+# headroom for FFT dynamic notch + continuous SPI1 SD logging (no DMA on SPI1).
+1	1	IMU_GYRO_RATEMAX	1000	6
+# Bit 1 (value 2) = FFT dynamic notch (no bidirectional DShot/ESC RPM on Kakute H7).
+# Raise FFT max to 250 Hz to catch upper motor/prop harmonics too.
+1	1	IMU_GYRO_FFT_EN	1	6
+1	1	IMU_GYRO_DNF_EN	2	6
+1	1	IMU_GYRO_FFT_MAX	250	9
+
+# --- MAVLink CPU cleanup ---
+# Disable unused TELEM1 (/dev/ttyS0, 0 B/s rx).
+1	1	MAV_0_CONFIG	0	6
+# USART6 (/dev/ttyS4, MTF-01P optical flow/rangefinder) is RX-only: Custom mode (1) streams
+# nothing outbound, saving ~1.9 KB/s wasted TX and ~2.7% CPU while keeping full RX parsing.
+1	1	MAV_1_MODE	1	6
+
+# --- Battery compensation ---
+# Scale thrust output with battery voltage drop across 4S pack (16.7 -> 14.0 V).
+1	1	MC_BAT_SCALE_EN	1	6
+
+# --- Logging for PC EKF2 replay + dynamics/system-ID modeling (101 KB/s SPI1 SD card) ---
+# Pair with /fs/microsd/etc/logging/logger_topics.txt (copy in real/params/kakuteh7_logger_topics.txt).
+# Keep EKF2_LOG_VERBOSE=1 so estimator_aid_src_optical_flow & rng_hgt are published/logged (<0.1% CPU).
+# SDLOG_MODE=1 logs from boot until disarm (captures EKF2 init for replay).
+# SDLOG_BOOT_BAT=1 skips boot logging on USB-only bench power (logs still start if armed).
+1	1	EKF2_LOG_VERBOSE	1	6
+1	1	SDLOG_MODE	1	6
+1	1	SDLOG_BOOT_BAT	1	6

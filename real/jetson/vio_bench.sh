@@ -24,19 +24,21 @@
 #             where the FC's forward arrow points, seen from behind the camera (FC and camera
 #             both level). Sets the camera-IMU rotation OpenVINS starts from; it refines it
 #             online, but only by a few degrees, so a wrong quadrant makes it diverge.
-# --timeshift camera-IMU time offset, s (t_imu = t_cam + shift). Default: from the --exposure in --rs,
-#             0.0148 - E/2 (the D430 stamps at the end of the exposure; 15 fps on USB 2, 2026-11-20:
-#             Kalibr +13.8 ms and targetless +13.3/13.4 ms at 3000 us, +3.4 ms at 20000 us), so 0.0108 at
-#             the default 8000 us. Auto exposure (--exposure 0) or no --exposure: 0.0133. OpenVINS uses it
-#             fixed (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its filters or
-#             the IMU message.
-# --rs "..."  extra rs_ir_pub.py options; default fixed "--exposure 8000 --gain 160" (2026-11-20, school
-#             work area, big dim room): 3000 us there gave mean grey 24, KLT kept a median of 78 corners
-#             while walking and VIO climbed ~2.5 m per loop; 8000 us: mean 61, a closed 56 m walking loop
-#             ended 0.6-0.9 m from the start (docs/bench-vio.md). Blur ~1.4 px at walking
-#             turn rates. For bright places (daylit hall, sun through windows: 3000 us gave mean 69 on
-#             2026-11-18) use --rs "--exposure 3000 --gain 160" and check for clipping
-#             (realsense_ir_check.py). Auto exposure changes brightness under the tracker and the offset.
+# --timeshift camera-IMU time offset, s (t_imu = t_cam + shift). Default 0.0148 for every exposure:
+#             since 2026-11-21 rs_ir_pub.py stamps each frame at the middle of its exposure (from the
+#             camera's per-frame exposure metadata). Kalibr measured 14.8 ms - E/2 on the old
+#             end-of-exposure stamps (+13.8 ms and targetless +13.3/13.4 ms at 3000 us, +3.4 ms at
+#             20000 us; 15 fps on USB 2, 2026-11-20). Recordings without /camera/infra1/exposure have
+#             the old stamps: replay those with 0.0148 - E/2. OpenVINS uses it fixed
+#             (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its
+#             filters or the IMU message.
+# --rs "..."  extra rs_ir_pub.py options; default "--exposure 0": rs_ir_pub.py's exposure controller
+#             (2026-11-21). Outdoors (afternoon) wanted 3000 us x gain 80, the lamp-lit hall 8-12 ms x
+#             248: no fixed setting covers walking or flying from one into the other. The controller
+#             keeps exposure <= 12000 us (blur) and raises gain first; with mid-exposure stamps the time
+#             shift no longer moves with it. Fixed, as before: --rs "--exposure 8000 --gain 160"
+#             (2026-11-20 school work area: closed 56 m loop ended 0.6-0.9 m from the start,
+#             docs/bench-vio.md).
 #             The camera runs 640x480 @ 15 fps native, IR pair + depth (/camera/depth/image_rect_raw),
 #             sized for USB 2 next to Wi-Fi (docs/jetson.md); --rs "--no-depth" for IR only.
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
@@ -58,7 +60,7 @@ ROT=bench  # measured 2026-11-18; the FC arrow points to the camera's right (4 d
 CALIB=kalibr
 TIMESHIFT=
 REC=0
-RS_ARGS="--exposure 8000 --gain 160"
+RS_ARGS="--exposure 0"
 TOFC=0
 VIEW_ARGS=
 CALIB_SET=0
@@ -88,15 +90,8 @@ kalibr)
 factory) ;;
 *) echo "--calib kalibr|factory"; exit 1 ;;
 esac
-if [ -z "$TIMESHIFT" ]; then
-	# offset from the exposure: 14.8 ms - E/2 (docs/calibration.md)
-	EXP=$(echo " $RS_ARGS " | sed -n 's/.* --exposure \([0-9.]*\) .*/\1/p')
-	if [ -n "$EXP" ] && [ "${EXP%.*}" -gt 0 ] 2>/dev/null; then
-		TIMESHIFT=$(awk -v e="$EXP" 'BEGIN { printf "%.4f", 0.0148 - e * 1e-6 / 2 }')
-	else
-		TIMESHIFT=0.0133
-	fi
-fi
+# mid-exposure stamps (rs_ir_pub.py): one offset for every exposure (docs/calibration.md)
+[ -n "$TIMESHIFT" ] || TIMESHIFT=0.0148
 
 # The boot depth supervisor (~/ps4cam-drone-depth) owns the camera: stop it until next reboot.
 if [ -f ~/.cache/ps4cam/startup.lock ]; then kill "$(cat ~/.cache/ps4cam/startup.lock)" 2>/dev/null || true; fi
@@ -146,7 +141,7 @@ if [ "$REC" -gt 0 ]; then
 	# < /dev/null: timeout puts the recorder in a background process group; from a terminal
 	# (ssh -t) it touched the tty, got SIGTTIN and sat stopped, writing nothing (2026-11-20).
 	timeout -s INT "$REC" ros2 bag record -o "$out" /fmu_imu \
-		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw < /dev/null > /dev/null 2>&1 || true
+		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw /camera/infra1/exposure < /dev/null > /dev/null 2>&1 || true
 	cp /config/*.yaml "$out/"
 	echo "RECORDING DONE: $out"
 	exit 0

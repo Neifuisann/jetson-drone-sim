@@ -1,0 +1,23 @@
+# Batch 9d (2026-11-23): more seeds (9-18) for batch 9's gap (VIO 0/10 vs no VIO 10/20 failures):
+# the FC's estimate (yaw, velocity, 2 s drift vs truth) showed no difference, so is the gap chance?
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_novio_more.txt --p2p --parallel 3 --out logs/p2p_novio
+vio_s9   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 9
+nvk_s9   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 9
+vio_s10   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 10
+nvk_s10   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 10
+vio_s11   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 11
+nvk_s11   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 11
+vio_s12   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 12
+nvk_s12   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 12
+vio_s13   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 13
+nvk_s13   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 13
+vio_s14   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 14
+nvk_s14   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 14
+vio_s15   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 15
+nvk_s15   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 15
+vio_s16   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 16
+nvk_s16   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 16
+vio_s17   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 17
+nvk_s17   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 17
+vio_s18   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 18
+nvk_s18   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 18

@@ -5,7 +5,8 @@ and noise. Unlike [sim.md](sim.md) (PX4 + Gazebo) and `real/laptop/sitl_vio_test
 the code that will fly runs here unchanged: ArduCopter 4.8.0 SITL with the drone's param files,
 EKF3, OpenVINS on rendered IR images, `real/jetson/vio_mavlink.py`'s Bridge. Results and the
 resulting flight plan: [autonomy-plan.md](autonomy-plan.md); dated runs in
-[journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md).
+[journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md). The contest course (3 kg drone, outdoor
+field, ArUco + lidar anchors) reuses this loop: [competition-p2p.md](competition-p2p.md).
 
 ```
 Gazebo (sim/ap/scenarios.py world + sim/models/ap_quad) --JSON lock-step-- ArduCopter SITL (EKF3)

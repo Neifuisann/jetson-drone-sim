@@ -1,0 +1,4 @@
+# CPU torch for local debugging (pip --target, no venv without sudo) and training output
+.torch/
+runs/
+kaggle/train_kernel.py

@@ -36,7 +36,10 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
   480 Mbit hub with the Wi-Fi card and the FC. Budget: 640x480 @ 15 fps IR pair + passive depth =
   18.4 MB/s, clean next to ~19 MB/s of Wi-Fi; the bus fails between ~37 and ~43 MB/s total and the
   camera loses, not Wi-Fi. Projector alternation needs 30 fps and does not fit (only 480x270 would).
-- `real/jetson/rs_ir_pub.py`: IR pair (+ depth) to ROS, fixed exposure/gain, projector off; resets the
+- `real/jetson/rs_ir_pub.py`: IR pair (+ depth) to ROS, projector off, its own exposure controller
+  (default) or fixed exposure/gain, frames stamped at mid-exposure from the per-frame metadata
+  (actual_exposure, gain_level: supported on fw 5.17 with the V4L2 backend); each exposure/gain write
+  blocks ~65-75 ms, so a thread does them; resets the
   camera on start (needed after the depth supervisor), recovers from stalls (reopen -> hardware
   reset -> retry) and re-applies projector/exposure every 2 s (librealsense's silent reconnect
   brings the camera back with the projector on and auto exposure).

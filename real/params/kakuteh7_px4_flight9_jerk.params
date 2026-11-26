@@ -1,0 +1,22 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - faster stick response in Position mode (2026-11-26), no reflash
+#
+# Usage:
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_flight9_jerk.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: in sess117 the pilot found the drone hard to control. The velocity setpoint lagged the
+# stick by 0.41-0.42 s and the drone coasted up to 0.40 m after the stick was released; the
+# setpoint shaping (MPC_POS_MODE 4, MPC_ACC_HOR 1.5, MPC_JERK_MAX 4) is the slow part (attitude 20 ms,
+# velocity loop 0.05-0.10 s). JERK was cut to 4 after Flight 1 against a 0.7 Hz wobble that came
+# from a 200 ms roll lag; the roll lag is 20 ms now. Fitted sim, two runs each
+# (docs/journal/2026-11_kakute-h7-px4.md, scored with real/laptop/px4_stick_response.py):
+#   JERK 4: setpoint lag 0.49 s, worst coast 0.40 m, pull-back 0.20-0.21 m/s, HAGL p95 0.08 m
+#   JERK 8: setpoint lag 0.30 s, worst coast 0.27 m, pull-back 0.10 m/s,      HAGL p95 0.08-0.10 m
+# MPC_ACC_HOR 2.0 on top was not worth it (pull-back back up to 0.15 m/s, tilt 12-13 deg).
+# Back to before: MPC_JERK_MAX 4.
+# Backup before the change: fc_backup/kakuteh7_px4_1170_20261126_1737.params.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_JERK_MAX	8	9

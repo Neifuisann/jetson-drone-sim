@@ -1,0 +1,17 @@
+# Sixth batch (2026-11-22): as cases_p2p_depth.txt, with heading correction from the lidar and
+# depth matching (solve_xy_yaw, only when well conditioned). Plus lidar + ArUco without depth.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_depth2.txt --p2p --parallel 4
+y_t4_all_s1          --task t4 --anchors both --depth-anchor --vio-realign --seed 1
+y_t4_all_s2          --task t4 --anchors both --depth-anchor --vio-realign --seed 2
+y_t4_all_s3          --task t4 --anchors both --depth-anchor --vio-realign --seed 3
+y_t4_all_wind_s1     --task t4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+y_t4_all_v2_s1       --task t4 --anchors both --depth-anchor --vio-realign --speed 2 --seed 1
+y_t5_all_s1          --task t5 --anchors both --depth-anchor --vio-realign --seed 1
+y_t4_depth_s1        --task t4 --anchors aruco --depth-anchor --vio-realign --seed 1
+y_t4_depth_s2        --task t4 --anchors aruco --depth-anchor --vio-realign --seed 2
+y_t4_depth_s3        --task t4 --anchors aruco --depth-anchor --vio-realign --seed 3
+y_t4_depth_wind_s1   --task t4 --anchors aruco --depth-anchor --vio-realign --wind 3 --fans --seed 1
+y_t4_depth_v2_s1     --task t4 --anchors aruco --depth-anchor --vio-realign --speed 2 --seed 1
+y_t5_depth_s1        --task t5 --anchors aruco --depth-anchor --vio-realign --seed 1
+y_t4_lidar_s1        --task t4 --anchors both --vio-realign --seed 1
+y_t4_lidar_s2        --task t4 --anchors both --vio-realign --seed 2

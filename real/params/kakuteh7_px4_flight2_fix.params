@@ -1,0 +1,17 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Flight 2 Fixes (2026-11-25, from sess105/log100 & log101)
+# Fixes:
+#   1. EKF2_MAG_TYPE=5 (None): stops indoor compass distortion (0.44-0.91 G, +49 deg yaw drift,
+#      31-45 deg heading resets); pure ICM42688P gyro yaw drifted < 1.2 deg over 26 s.
+#   2. EKF2_BARO_NOISE=10.0, EKF2_RNG_NOISE=0.05, EKF2_ACC_B_NOISE=0.01: removes fake +0.13 m/s
+#      downward vz bias from baro drift (-1.16 m) + ICM42688P hover vib az shift (+0.17 m/s^2),
+#      while keeping baro as backup and keeping dist_bottom_valid=True for the 1.50 m hard ceiling.
+#   3. MPC_THR_HOVER=0.35: matches measured hover thrust (0.350-0.357 in F2a/F2b).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_MAG_TYPE	5	6
+1	1	EKF2_BARO_NOISE	10.0	9
+1	1	EKF2_RNG_NOISE	0.05	9
+1	1	EKF2_ACC_B_NOISE	0.01	9
+1	1	MPC_THR_HOVER	0.35	9

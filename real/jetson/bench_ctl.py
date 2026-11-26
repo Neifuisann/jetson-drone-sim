@@ -12,7 +12,8 @@ the USB cable (192.168.55.0/24) and localhost. Python 3.6, stdlib only.
   GET  /ir.jpg            the newest left IR image (or OpenVINS's track image) as JPEG (fallback;
                           the live IR goes as H.264 to the laptop's UDP 5601, see ir_encoder())
   POST /apply             {"exposure": us, "gain": g, "depth": bool, "calib": "kalibr"} -> (re)start
-                          vio_bench.sh with these, vio_view's 30 m reset off (field walks)
+                          vio_bench.sh with these, vio_view's 30 m reset off (field walks).
+                          exposure 0 = rs_ir_pub.py's exposure controller (gain ignored)
   POST /vio_stop
   POST /rec_start         {"max_s": 900} -> ros2 bag record of the IMU, IR pair and the live VIO pose
                           into ~/drone_ws/data/rec_<UTC time>, until /rec_stop or a safety stop
@@ -44,7 +45,7 @@ DATA = os.path.join(WS, "data")
 CONTAINER = "drone-ros-vio"
 VIEW = "http://127.0.0.1:8091"
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
-          "/ov_msckf/poseimu"]
+          "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
 ALLOWED = ("10.5.0.", "192.168.55.", "127.")
 IR_DEST = ("10.5.0.1", 5601)  # laptop end of the wfb tunnel (bench_gui.py decodes it)
 IR_KBPS = 1000  # 640x480 grey @ 15: through the tunnel's FEC 1/2 = 2 Mbit/s on air next to the
@@ -161,7 +162,7 @@ def cam_health():
             s["rest"] = lines.pop()[-2000:]
             for line in lines:
                 if "published" in line and "Hz" in line:
-                    s["pub"] = line.strip()[-160:]
+                    s["pub"] = line.strip()[-260:]
                 elif "successful initialization" in line:
                     s["init"] = True
                 elif "OPENVINS EXITED" in line:
@@ -319,12 +320,13 @@ class Vio:
     def apply(self, req, rec):
         if rec.active():
             return False, "recording: stop it first"
-        exp = int(req.get("exposure", 8000))
+        exp = int(req.get("exposure", 0))
         gain = int(req.get("gain", 160))
         calib = req.get("calib", "kalibr")
-        if calib not in ("kalibr", "factory") or not (20 <= exp <= 33000) or not (16 <= gain <= 248):
+        if calib not in ("kalibr", "factory") or not (exp == 0 or 20 <= exp <= 33000) or not (16 <= gain <= 248):
             return False, "bad settings"
-        rs = "--exposure %d --gain %d" % (exp, gain) + ("" if req.get("depth", True) else " --no-depth")
+        rs = ("--exposure %d --gain %d" % (exp, gain) if exp else "--exposure 0") + (
+            "" if req.get("depth", True) else " --no-depth")
         with self.lock:
             if container_running():
                 sh(["docker", "stop", "-t", "5", CONTAINER], timeout=30)

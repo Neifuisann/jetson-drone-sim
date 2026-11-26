@@ -1,0 +1,127 @@
+# ArduCopter 4.7.3 + flow avg, Kakute H7 v1.5: flow as the horizontal source (no GPS), a battery
+# monitor and failsafes, three flight modes, no flow forwarding. Applied 2026-11-23; matches the FC (receiver, switches, ESC lines added after the switch and motor tests).
+# Backup of every param before: fc_backup/kakuteh7_ap473_20261123_1229.param
+# Why each item: docs/kakute-h7.md "Flight readiness".
+#
+# Apply props off, disarmed, Mission Planner disconnected, TWICE with a reboot in between:
+# BATT_* exist only after BATT_MONITOR is set and the FC reboots. Run 1 prints them as MISSING.
+#   python3 real/params/ap_set_params.py real/params/kakuteh7_flow_flight.param --port /dev/serial/by-id/usb-ArduPilot_KakuteH7_*-if00
+#
+# Lines starting with "#NAME,VALUE" are choices you have to make (receiver, ESC, battery). Uncomment
+# the one that matches.
+
+# --- EKF3: flow velocity in source set 1 (it was GPS, which isn't fitted, so the EKF sat in
+#     const-pos mode and never fused the flow). Height from the baro, which works on this board;
+#     the rangefinder takes over below 70 % of RNGFND1_MAX (8.4 m). Yaw from the external compass.
+#     Source set 2 (flow + rangefinder height) stays as it was, for an RCx_OPTION 90 switch.
+EK3_SRC1_POSXY,0
+EK3_SRC1_VELXY,5
+EK3_SRC1_POSZ,1
+EK3_SRC1_VELZ,0
+EK3_SRC1_YAW,1
+EK3_SRC_OPTIONS,0
+EK3_RNG_USE_HGT,70
+# no GPS: stop probing for one and keep the AHRS from waiting on it
+GPS1_TYPE,0
+AHRS_GPS_USE,0
+
+# --- flow (MTF-01P on SERIAL4). FLOW_OPTIONS 2 is already set (averaging). The flow and the ToF
+#     are one unit, so the flow position = RNGFND1_POS_* (x -0.12 m, z +0.04 m below the IMU).
+FLOW_POS_X,-0.12
+FLOW_POS_Y,0
+FLOW_POS_Z,0.04
+# don't forward the sensor's 100 Hz OPTICAL_FLOW + DISTANCE_SENSOR to USB / SERIAL6
+# (MAV2 = the second MAVLink port = SERIAL4; same as the MicoAir drone)
+MAV2_OPTIONS,2
+# NOT set here, needs a test before any flow mode (Loiter, PosHold):
+#   FLOW_ORIENT_YAW: stays 0, checked 2026-11-23 with a props-off tilt test (flow rate = body
+#   rate, same sign, ratio ~1.0; docs/kakute-h7.md). Retest if the MTF-01P is remounted.
+#   FLOW_FXSCALER / FYSCALER: from a first AltHold hover log (OF.flowX vs IMU.GyrX).
+#   RNGFND1_GNDCLR: what the rangefinder reads with the drone on the ground (now 0.10 m).
+
+# --- switches on the RadioMaster Pocket (ELRS), found with a switch test 2026-11-23:
+#     SB (3-pos) = ch6: up 2000, middle 1503, down 999.  SD (2-pos) = ch8: up 999, down 2000.
+#     ch5 is ELRS AUX1 (the arm channel, 2-pos in hybrid mode), so flight modes can't live there.
+#     Flight modes in pairs so 1000/1500/2000 or 1100/1500/1900 land the same:
+#     SB up = Stabilize, middle = AltHold (both without flow, baro height), down = Loiter (flow).
+FLTMODE_CH,6
+FLTMODE1,5
+FLTMODE2,5
+FLTMODE3,2
+FLTMODE4,2
+FLTMODE5,0
+FLTMODE6,0
+# ch6 carried RC6_OPTION 90 (EKF source switch). Its high position picked source set 3, which has
+# no horizontal source, so it goes: SB is the flight-mode switch now.
+RC6_OPTION,0
+# SD = motor emergency stop: down (2000) stops the motors and blocks arming, up runs.
+RC8_OPTION,31
+
+# --- failsafes: there is no GPS, so every "RTL" turns into Land anyway. Ask for Land directly.
+#     RC loss -> Land (3 = "Enabled always Land"); EKF failsafe -> Land (1) as it was.
+FS_THR_ENABLE,3
+FS_THR_VALUE,975
+FS_EKF_ACTION,1
+
+# --- battery: the board's own voltage + current sense (up to 6S, 130 A).
+#     Voltage scale calibrated 2026-11-23 against a meter on a 4S pack: FC 15.10 V vs meter
+#     16.80 V and FC 14.42 V vs 16.08 V, both at 10.1 -> 11.24 / 11.26. The board README's 10.1
+#     reads ~10 % low on this board (hwdef default 11.0, ~2 % low).
+BATT_MONITOR,4
+BATT_VOLT_PIN,10
+BATT_CURR_PIN,11
+BATT_VOLT_MULT,11.24
+# current scale depends on the ESC's current sensor: README 17.0 (Holybro Tekko32); check with a meter
+BATT_AMP_PERVLT,17.0
+# low -> Land, critical -> Land; the voltage is sag-compensated (1) so a punch doesn't trigger it
+BATT_FS_VOLTSRC,1
+BATT_FS_LOW_ACT,1
+BATT_FS_CRT_ACT,1
+BATT_LOW_TIMER,10
+# 4S pack (chosen 2026-11-23); 3.5 V/cell low, 3.3 V/cell critical; arm only above 3.8 V/cell
+BATT_LOW_VOLT,14.0
+BATT_CRT_VOLT,13.2
+BATT_ARM_VOLT,15.2
+# 6S:
+#BATT_LOW_VOLT,21.0
+#BATT_CRT_VOLT,19.8
+#BATT_ARM_VOLT,22.8
+# Thrust compensation for sag, after the voltage reads right (4S: 16.8 / 13.2, 6S: 25.2 / 19.8):
+#MOT_BAT_VOLT_MAX,16.8
+#MOT_BAT_VOLT_MIN,13.2
+
+# --- RC receiver: BetaFPV ELRS Lite (CRSF), set 2026-11-23. CRSF is serial only, so R6/T6 become
+#     UART6 (BRD_ALT_CONFIG 1) and SERIAL6 stops being a MAVLink port. Wiring: RX TX -> R6, RX RX -> T6.
+#     RC_OPTIONS keeps bit 5 (32) and adds bit 13 (8192, 420 kbaud for ELRS). RC is calibrated.
+BRD_ALT_CONFIG,1
+SERIAL6_PROTOCOL,23
+RC_OPTIONS,8224
+# not set: RSSI from the CRSF link statistics (OSD / log only)
+#RSSI_TYPE,3
+
+# --- ESC protocol: BLHeli_S / Bluejay ESCs, DShot300 (set 2026-11-23). DShot300 runs on every
+#     BLHeli_S; no ESC calibration with DShot. Outputs 1-4 share timer groups, so all four use the
+#     same protocol. BLHeli_S picks the protocol at power-up: cycle the battery after a change.
+#     SERVO_BLH_AUTO 1 lets ESC Configurator reach the ESCs through the FC's USB.
+MOT_PWM_TYPE,5
+SERVO_BLH_AUTO,1
+# Motor order is non-default (outputs 1-4 = motors 2,4,1,3); props-off motor test 2026-11-23:
+# A-D = front-right CCW, rear-right CW, rear-left CCW, front-left CW, all correct at 8 %.
+
+# --- logging for the PC: sim fitting and offline optimizers (EKF Replay, rate-loop tuning), set 2026-11-23.
+#     LOG_BITMASK 966655 = the old 180222 + ATTITUDE_FAST (bit 0, attitude/PIDs at 400 Hz),
+#     IMU_FAST (bit 18, IMU at loop rate) and IMU_RAW (bit 19, raw gyro at sensor rate).
+#     INS_RAW_LOG_OPT 9 = main gyro only (bit 0), before and after the filters (bit 3), for the notch
+#     and the sim's vibration model. LOG_REPLAY 1 = EKF Replay data; replay needs the log from boot,
+#     so LOG_DISARMED 3 logs while disarmed but deletes the log at the next boot if it never armed
+#     (no bench logs). LOG_FILE_DSRMROT 1 = a new file at every disarm, one file per flight.
+#     Measured on the bench, disarmed: 81 kB/s (~4.9 MB/min). Check DSF dropped messages after the
+#     first flight; raise LOG_FILE_BUFSIZE (172) if any. No ESC RPM: no bidirectional DShot on the
+#     Kakute H7 (non-Mini) outputs in ArduPilot 4.7.3.
+LOG_BITMASK,966655
+INS_RAW_LOG_OPT,9
+LOG_REPLAY,1
+LOG_DISARMED,3
+LOG_FILE_DSRMROT,1
+# batch-sampled IMU 1 (short bursts, accel + gyro) for the notch; cheap, kept on.
+INS_LOG_BAT_MASK,1

@@ -1,0 +1,8 @@
+# Third batch (2026-11-22): vio_mavlink realign_after 1 s only (absolute 0.3 m sigma rule kept),
+# with re-lock, pad search and slow zones.   python3 sim/ap/batch.py sim/ap/cases_p2p_realign.txt --p2p --parallel 2
+r_t2_aruco_s1       --task t2 --anchors aruco --vio-realign --seed 1
+r_t4_both_s1        --task t4 --anchors both --vio-realign --seed 1
+r_t4_both_s2        --task t4 --anchors both --vio-realign --seed 2
+r_t4_both_wind_s1   --task t4 --anchors both --vio-realign --wind 3 --fans --seed 1
+r_t4_both_v2_s1     --task t4 --anchors both --vio-realign --speed 2 --seed 1
+r_t5_both_s1        --task t5 --anchors both --vio-realign --seed 1

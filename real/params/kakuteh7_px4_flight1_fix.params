@@ -1,0 +1,43 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Flight 1 Fixes (2026-11-25, from sess102/log100.ulg)
+# Fixes:
+#   1. Hard 1.50 m rangefinder ceiling via patched FlightTaskManualAltitude (GF_MAX_VER_DIST=1.5),
+#      restoring SENS_FLOW_MAXHGT=8.0 so optical flow never cuts out or erases the ceiling.
+#   2. Smooth horizontal position/velocity loop (eliminates 0.7 Hz +-15 deg pull-back oscillation)
+#      and tighter attitude P (cuts 200 ms roll lag).
+#   3. Measured hover thrust (0.339 -> 0.34), optical flow delay (20 -> 100 ms), scale (1.0 -> 0.90).
+#   4. Restore ICM42688P primary accel priority (75 > 50, reset by QGC accel cal).
+#
+# Vehicle-Id Component-Id Name Value Type
+
+# --- Height ceiling & optical flow range ---
+1	1	SENS_FLOW_MAXHGT	8.0	9
+1	1	GF_MAX_VER_DIST	1.5	9
+1	1	EKF2_HGT_REF	0	6
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_BARO_CTRL	1	6
+1	1	MPC_ALT_MODE	1	6
+
+# --- Horizontal position/velocity damping & gentler braking ---
+1	1	MPC_XY_P	0.55	9
+1	1	MPC_XY_VEL_P_ACC	1.2	9
+1	1	MPC_XY_VEL_D_ACC	0.12	9
+1	1	MPC_ACC_HOR	1.5	9
+1	1	MPC_ACC_HOR_MAX	2.5	9
+1	1	MPC_JERK_MAX	4.0	9
+
+# --- Tighter attitude response (cuts 200 ms roll lag) ---
+1	1	MC_ROLL_P	5.5	9
+1	1	MC_PITCH_P	5.5	9
+
+# --- Measured hover thrust & optical flow calibration (sess102/log100.ulg) ---
+1	1	MPC_THR_HOVER	0.34	9
+1	1	EKF2_OF_DELAY	100.0	9
+1	1	SENS_FLOW_SCALE	0.90	9
+
+# --- IMU priorities: ICM42688P (0) primary, BMI088 (1) backup ---
+1	1	CAL_ACC0_PRIO	75	6
+1	1	CAL_ACC1_PRIO	50	6
+1	1	CAL_GYRO0_PRIO	75	6
+1	1	CAL_GYRO1_PRIO	50	6

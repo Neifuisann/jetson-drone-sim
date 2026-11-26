@@ -3,6 +3,8 @@
 
   python3 sim/ap/batch.py <cases_file> [--parallel 2] [--out logs/ap_scen]
   python3 sim/ap/batch.py --table [--out logs/ap_scen]        just print the table again
+  python3 sim/ap/batch.py sim/ap/cases_p2p.txt --p2p --parallel 2   competition course cases
+                                                            (sim/ap/p2p_test.py, out logs/p2p)
 
 cases_file: one case per line, "<tag> <run_test.py args...>", '#' comments. Each case gets its own
 instance slot (SITL ports 5760+10*i, Gazebo partition, ROS domain), so up to --parallel run at once.
@@ -23,9 +25,14 @@ COLS = [("vio_err_max", "VIO err max m"), ("hold1_max", "hold max m"), ("hold1_r
         ("wp_overshoot_max", "overshoot m"), ("loop_err", "loop err m"), ("ekf_err_max", "EKF-truth max m"),
         ("vio_fused_pct", "VIO fused %"), ("flow_q_mean", "flow q"), ("vio_sessions", "VIO sessions"),
         ("flow_vel_rmse", "flow vel rmse m/s")]
+COLS_P2P = [("elements_passed", "elements passed"), ("gate_dy_max", "gate |dy| max m"), ("min_clearance", "min clearance m"),
+            ("min_clearance_at", "at"), ("land_err", "landing err m"), ("est_err_max", "est err max m"),
+            ("est_err_mean", "est err mean m"), ("n_aruco", "ArUco fixes"), ("n_lidar", "lidar fixes"),
+            ("flight_s", "flight s")]
 
 
-def table(out):
+def table(out, cols=None):
+    COLS = cols or globals()["COLS"]
     rows = []
     for tag in sorted(os.listdir(out)):
         f = os.path.join(out, tag, "summary.json")
@@ -47,11 +54,16 @@ def main():
     ap.add_argument("--parallel", type=int, default=2)
     ap.add_argument("--out", default=os.path.join(ROOT, "logs", "ap_scen"))
     ap.add_argument("--table", action="store_true")
+    ap.add_argument("--p2p", action="store_true", help="cases are sim/ap/p2p_test.py runs (default out logs/p2p)")
     ap.add_argument("--slot-base", type=int, default=0, help="first instance number (to run two batches at once)")
     a = ap.parse_args()
+    cols = COLS_P2P if a.p2p else COLS
+    if a.p2p and a.out == os.path.join(ROOT, "logs", "ap_scen"):
+        a.out = os.path.join(ROOT, "logs", "p2p")
+    script = "p2p_test.py" if a.p2p else "run_test.py"
     os.makedirs(a.out, exist_ok=True)
     if a.table or not a.cases:
-        print(table(a.out))
+        print(table(a.out, cols))
         return
     cases = []
     for line in open(a.cases):
@@ -67,7 +79,7 @@ def main():
             slot = free.pop(0)
             tag, args = cases.pop(0)
             log = open(os.path.join(a.out, tag + ".out"), "w")
-            p = subprocess.Popen([sys.executable, os.path.join(HERE, "run_test.py"), "--tag", tag,
+            p = subprocess.Popen([sys.executable, os.path.join(HERE, script), "--tag", tag,
                                   "--instance", str(slot), "--out", a.out] + args,
                                  stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             running[slot] = (tag, p)
@@ -82,7 +94,7 @@ def main():
                     if line.startswith("RESULT"):
                         res = line.strip()
                 print("[%5.0f s] done %s rc=%d %s" % (time.time() - t0, tag, p.returncode, res[:300]), flush=True)
-    print(table(a.out))
+    print(table(a.out, cols))
 
 
 if __name__ == "__main__":

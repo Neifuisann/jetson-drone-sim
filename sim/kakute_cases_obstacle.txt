@@ -1,0 +1,10 @@
+# Kakute H7 sim: fly across the 0.8 m table (scripts/kakute_obstacle_test.py), 2026-11-26.
+# Does slower terrain tracking (EKF2_TERR_NOISE 0.5, EKF2_OF_TERR 0) hurt over furniture?
+obs_stock_1   indoor_1k EKF2_OF_TERR=1
+obs_stock_2   indoor_1k EKF2_OF_TERR=1
+obs_tn05_1    indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=0.5
+obs_tn05_2    indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=0.5
+obs_v2tn05_1  indoor_1k EKF2_OF_TERR=0 EKF2_TERR_NOISE=0.5
+obs_v2tn05_2  indoor_1k EKF2_OF_TERR=0 EKF2_TERR_NOISE=0.5
+obs_v2_1      indoor_1k EKF2_OF_TERR=0
+obs_v2_2      indoor_1k EKF2_OF_TERR=0

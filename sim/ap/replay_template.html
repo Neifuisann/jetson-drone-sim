@@ -1,0 +1,261 @@
+<meta charset="utf-8">
+<title>Contest Course Replay</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a flight-review console. The course map is the hero, a chase view and live readouts beside it, the speed strip below as the timeline. */
+:root {
+  --bg: #eef1ee; --panel: #ffffff; --ink: #18211d; --muted: #5d6b64; --line: #d3dad5;
+  --turf: #dfe7df; --field: #e9eee8; --obst: #3c4a52; --gate: #c8641e; --tunnel: #6b5a8c;
+  --pad: #f7f8f5; --padline: #8a958f; --path: #9aa8a0; --drone: #1f6fd1; --est: #8a3fb3; --tgt: #18211d;
+  --out: #1f6fd1; --back: #2f9a6a; --hover: #c8641e; --other: #8a958f; --warn: #c0392b;
+  --display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --body: "Inter", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121715; --panel: #1a211e; --ink: #e4ebe6; --muted: #93a29a; --line: #2c3631;
+  --turf: #1f2a24; --field: #24302a; --obst: #a9b7bf; --gate: #f08a3e; --tunnel: #a993d6;
+  --pad: #2e3a34; --padline: #6f7d75; --path: #55635b; --drone: #5aa2ff; --est: #c58be6; --tgt: #e4ebe6;
+  --out: #5aa2ff; --back: #4cc391; --hover: #f08a3e; --other: #6f7d75; --warn: #ff6b5b; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121715; --panel: #1a211e; --ink: #e4ebe6; --muted: #93a29a; --line: #2c3631;
+  --turf: #1f2a24; --field: #24302a; --obst: #a9b7bf; --gate: #f08a3e; --tunnel: #a993d6;
+  --pad: #2e3a34; --padline: #6f7d75; --path: #55635b; --drone: #5aa2ff; --est: #c58be6; --tgt: #e4ebe6;
+  --out: #5aa2ff; --back: #4cc391; --hover: #f08a3e; --other: #6f7d75; --warn: #ff6b5b; color-scheme: dark }
+* { box-sizing: border-box }
+body { background: var(--bg); color: var(--ink); font-family: var(--body); font-size: 14px; line-height: 1.45;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 20px 32px }
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 14px }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 20px }
+h1 { font-family: var(--display); font-weight: 600; font-size: 1.55rem; margin: 0; letter-spacing: -0.01em; text-wrap: balance }
+.sub { color: var(--muted); margin: 2px 0 0 }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 18px; font-family: var(--mono); font-size: 12.5px; color: var(--muted) }
+.facts b { color: var(--ink); font-weight: 500 }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; min-width: 0 }
+.map { padding: 10px }
+.map canvas, .chase canvas, .strip canvas { display: block; width: 100%; touch-action: none }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px }
+.chase { padding: 10px; display: grid; gap: 8px; align-content: start }
+.cap { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 500 }
+.read { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; padding: 4px 2px 2px }
+.read div { display: grid; gap: 1px; min-width: 0 }
+.read span { font-size: 11px; color: var(--muted) }
+.read strong { font-family: var(--mono); font-weight: 500; font-size: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#phase { font-family: var(--display); font-weight: 600; font-size: 1.05rem; display: flex; align-items: center; gap: 8px }
+#phase i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none }
+.ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px }
+button, select { font: 500 13px var(--body); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 6px 12px; cursor: pointer }
+button:focus-visible, select:focus-visible, canvas:focus-visible { outline: 2px solid var(--drone); outline-offset: 2px }
+#play { min-width: 84px; background: var(--drone); color: var(--panel); border-color: var(--drone) }
+#clock { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; margin-left: auto }
+.strip { padding: 6px 10px 10px }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); padding: 0 2px }
+.legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 6px; border-radius: 2px }
+.legend .dot { width: 9px; height: 9px; border-radius: 50%; }
+.legend .ring { width: 9px; height: 9px; border-radius: 50%; background: none !important; border: 2px solid var(--est) }
+@media (max-width: 860px) { .row { grid-template-columns: minmax(0, 1fr) } }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto } }
+</style>
+
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Three deliveries through the course</h1>
+      <p class="sub" id="sub">ArduCopter SITL + Gazebo, OpenVINS, flow, lidar and depth matched to the course; Gazebo truth.</p>
+    </div>
+    <div class="facts" id="facts"></div>
+  </header>
+
+  <div class="row">
+    <div class="panel map">
+      <div class="cap" style="padding:0 2px 6px">Course, top view (x along the corridor, m)</div>
+      <canvas id="map" tabindex="0" aria-label="Course map; click to jump to the nearest moment"></canvas>
+      <div class="legend" style="padding-top:8px">
+        <span><i class="dot" style="background:var(--drone)"></i>drone (true, 0.8 m)</span>
+        <span><i class="ring"></i>where it thinks it is</span>
+        <span><i style="background:var(--path)"></i>planned path</span>
+        <span><i style="background:var(--out)"></i>flown out</span>
+        <span><i style="background:var(--back)"></i>flown back</span>
+        <span><i style="background:var(--gate)"></i>gates</span>
+        <span><i style="background:var(--tunnel)"></i>tunnel</span>
+      </div>
+    </div>
+    <div class="panel chase">
+      <div id="phase"><i></i><span>Take-off</span></div>
+      <canvas id="chase" aria-label="Close-up around the drone"></canvas>
+      <div class="cap">Close-up, 14 m across</div>
+      <div class="read">
+        <div><span>Speed</span><strong id="r-v">0.0 m/s</strong></div>
+        <div><span>Height</span><strong id="r-z">0.0 m</strong></div>
+        <div><span>Nearest obstacle (edge to edge)</span><strong id="r-c">-</strong></div>
+        <div><span>Estimate error</span><strong id="r-e">-</strong></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="ctrl">
+      <button id="play" type="button">Play</button>
+      <label for="rate" class="cap" style="text-transform:none;letter-spacing:0;font-size:13px">Speed</label>
+      <select id="rate">
+        <option value="1">1×</option><option value="4">4×</option><option value="10" selected>10×</option><option value="30">30×</option>
+      </select>
+      <button id="restart" type="button">Restart</button>
+      <span id="clock">0.0 s / 0 s</span>
+    </div>
+    <div class="strip">
+      <canvas id="strip" tabindex="0" aria-label="Speed over the flight; click or drag to seek"></canvas>
+      <div class="legend" style="padding-top:6px">
+        <span><i style="background:var(--ink)"></i>ground speed, m/s</span>
+        <span><i style="background:var(--out);height:8px;opacity:.35"></i>out</span>
+        <span><i style="background:var(--back);height:8px;opacity:.35"></i>back</span>
+        <span><i style="background:var(--hover);height:8px;opacity:.35"></i>pick-up / put-down hover</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const D = /*DATA*/null, G = /*GEO*/null, INFO = /*INFO*/null;
+const N = D.t.length, T_END = D.t[N - 1];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+let C = {};
+function readColors() { for (const k of ["panel","ink","muted","line","turf","field","obst","gate","tunnel","pad","padline","path","drone","est","tgt","out","back","hover","other","warn"]) C[k] = css("--" + k); }
+readColors();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); drawAll(); });
+new MutationObserver(() => { readColors(); drawAll(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+// speed from positions (central difference)
+const V = D.t.map((t, i) => { const a = Math.max(0, i - 1), b = Math.min(N - 1, i + 1);
+  return Math.hypot(D.x[b] - D.x[a], D.y[b] - D.y[a]) / Math.max(D.t[b] - D.t[a], 1e-3); });
+const phaseAt = t => { let p = D.phases[0]; for (const q of D.phases) { if (q[2] <= t) p = q; else break; } return p; };
+const grpOfIdx = D.t.map(t => phaseAt(t)[1]);
+
+// facts
+(function () {
+  const f = document.getElementById("facts"), I = INFO || {};
+  const items = [["Run", I.tag], ["Flight", I.flight_s != null ? I.flight_s.toFixed(0) + " s" : "-"], ["Elements passed", I.elements_passed],
+    ["Closest", I.min_clearance != null ? I.min_clearance.toFixed(2) + " m" : "-"], ["Landing", I.land_err != null ? I.land_err.toFixed(2) + " m off" : "-"],
+    ["Wind", I.wind ? I.wind + " m/s" + (I.fans ? " + fans" : "") : "none"]];
+  f.innerHTML = items.map(([k, v]) => `<span>${k} <b>${v ?? "-"}</b></span>`).join("");
+  if (I.speed) document.getElementById("sub").textContent = `${I.speed} m/s on the course, ${I.speed_open || I.speed} m/s on the open fields. ArduCopter SITL + Gazebo with real OpenVINS; positions are Gazebo truth.`;
+})();
+
+function idxAt(t) { let lo = 0, hi = N - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (D.t[m] <= t) lo = m; else hi = m; } return lo; }
+function interp(arr, t) { const i = idxAt(t), j = Math.min(i + 1, N - 1); const w = D.t[j] > D.t[i] ? (t - D.t[i]) / (D.t[j] - D.t[i]) : 0; return arr[i] + (arr[j] - arr[i]) * Math.max(0, Math.min(1, w)); }
+
+// canvases with DPR
+function fit(cv, aspect) { const w = cv.clientWidth || cv.parentElement.clientWidth; const h = Math.round(w * aspect);
+  const dpr = window.devicePixelRatio || 1; cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = h + "px";
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return { g, w, h }; }
+
+const X0 = -5, X1 = 98.5, Y0 = -4, Y1 = 21;
+function view(w, h, cx, cy, span) { // world -> px, +y up; span = metres across
+  const s = w / span; return { s, X: x => (x - cx) * s + w / 2, Y: y => h / 2 - (y - cy) * s }; }
+
+function drawCourse(g, v, w, h) {
+  g.fillStyle = C.turf; g.fillRect(0, 0, w, h);
+  g.fillStyle = C.field; g.fillRect(v.X(-3), v.Y(19.5), (100 + 3) * v.s, 23 * v.s);
+  // pads 5 m along x, 3 m along y, ring r 1 m
+  for (const [id, x, y] of G.pads) {
+    g.fillStyle = C.pad; g.strokeStyle = C.padline; g.lineWidth = 1;
+    g.fillRect(v.X(x - 2.5), v.Y(y + 1.5), 5 * v.s, 3 * v.s); g.strokeRect(v.X(x - 2.5), v.Y(y + 1.5), 5 * v.s, 3 * v.s);
+    g.beginPath(); g.arc(v.X(x), v.Y(y), 1 * v.s, 0, 7); g.stroke();
+    if (id === 10 || id === 0) { g.fillStyle = C.ink; g.font = `500 ${Math.max(9, Math.min(12, v.s * 0.9))}px ${css("--body")}`; g.textAlign = "center";
+      g.fillText(id === 0 ? "start" : "delivery", v.X(x), v.Y(y - 1.5) + Math.max(11, v.s * 0.9)); }
+  }
+  g.fillStyle = C.ink; g.fillRect(v.X(G.box[0] - 0.075), v.Y(G.box[1] + 0.06), Math.max(2, 0.15 * v.s), Math.max(2, 0.12 * v.s));
+  // nominal path
+  g.strokeStyle = C.path; g.lineWidth = 1; g.setLineDash([4, 4]); g.beginPath();
+  G.path.forEach(([x, y], i) => i ? g.lineTo(v.X(x), v.Y(y)) : g.moveTo(v.X(x), v.Y(y))); g.stroke(); g.setLineDash([]);
+  // obstacles
+  for (const [n, cx, cy, sx, sy] of G.obst) {
+    if (n.endsWith("_bottom")) continue;
+    const isGate = n.startsWith("gate"), isT = n.startsWith("tunnel");
+    if (n === "tunnel_roof") { g.fillStyle = C.tunnel; g.globalAlpha = 0.16; g.fillRect(v.X(cx - sx / 2), v.Y(cy + sy / 2), sx * v.s, sy * v.s); g.globalAlpha = 1; continue; }
+    g.fillStyle = isGate ? C.gate : isT ? C.tunnel : C.obst;
+    const ww = Math.max(sx * v.s, isGate ? 2 : 1), hh = Math.max(sy * v.s, isGate && n.endsWith("_top") ? 2 : 1);
+    if (n.endsWith("_top")) { g.globalAlpha = 0.55; g.fillRect(v.X(cx) - ww / 2, v.Y(cy + sy / 2), ww, hh); g.globalAlpha = 1; }
+    else g.fillRect(v.X(cx) - ww / 2, v.Y(cy) - hh / 2, ww, hh);
+  }
+}
+function drawTrack(g, v, t, faded) {
+  const k = idxAt(t);
+  // the whole flight, faint
+  g.lineWidth = 1; g.globalAlpha = faded; g.strokeStyle = C.muted; g.beginPath();
+  for (let i = 0; i < N; i++) i ? g.lineTo(v.X(D.x[i]), v.Y(D.y[i])) : g.moveTo(v.X(D.x[i]), v.Y(D.y[i])); g.stroke(); g.globalAlpha = 1;
+  // the current leg so far, coloured by direction
+  const p = phaseAt(t); let s0 = 0; for (let i = k; i >= 0; i--) { if (D.t[i] < p[2]) { s0 = i + 1; break; } }
+  const from = Math.max(0, s0 - 1);
+  g.lineWidth = 2.2; g.strokeStyle = p[1] === "back" ? C.back : p[1] === "out" ? C.out : C.hover; g.beginPath();
+  for (let i = from; i <= k; i++) i > from ? g.lineTo(v.X(D.x[i]), v.Y(D.y[i])) : g.moveTo(v.X(D.x[i]), v.Y(D.y[i]));
+  g.lineTo(v.X(interp(D.x, t)), v.Y(interp(D.y, t))); g.stroke();
+}
+function drawDrone(g, v, t, big) {
+  const x = interp(D.x, t), y = interp(D.y, t), ex = interp(D.ex, t), ey = interp(D.ey, t), tx = interp(D.tx, t), ty = interp(D.ty, t);
+  const r = Math.max(G.r * v.s, big ? 6 : 4);
+  if (big) { g.strokeStyle = C.tgt; g.lineWidth = 1.2; const q = 4; g.beginPath(); g.moveTo(v.X(tx) - q, v.Y(ty)); g.lineTo(v.X(tx) + q, v.Y(ty)); g.moveTo(v.X(tx), v.Y(ty) - q); g.lineTo(v.X(tx), v.Y(ty) + q); g.stroke(); }
+  g.strokeStyle = C.est; g.lineWidth = big ? 2 : 1.5; g.beginPath(); g.arc(v.X(ex), v.Y(ey), r, 0, 7); g.stroke();
+  g.fillStyle = C.drone; g.globalAlpha = 0.9; g.beginPath(); g.arc(v.X(x), v.Y(y), r, 0, 7); g.fill(); g.globalAlpha = 1;
+  if (big) { // the four props of the 30 cm motor square
+    g.fillStyle = C.panel; for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { g.beginPath(); g.arc(v.X(x + 0.15 * a), v.Y(y + 0.15 * b), Math.max(1.5, 0.1 * v.s), 0, 7); g.fill(); } }
+  g.strokeStyle = C.panel; g.lineWidth = big ? 2 : 1.5; g.beginPath(); g.moveTo(v.X(x), v.Y(y)); g.lineTo(v.X(x) + r, v.Y(y)); g.stroke(); // nose +x
+}
+
+const mapCv = document.getElementById("map"), chaseCv = document.getElementById("chase"), stripCv = document.getElementById("strip");
+let M, CH, ST;
+function layout() { M = fit(mapCv, (Y1 - Y0) / (X1 - X0)); CH = fit(chaseCv, 0.72); ST = fit(stripCv, Math.max(0.09, 110 / Math.max(stripCv.clientWidth, 300))); drawAll(); }
+function drawMap(t) { const { g, w, h } = M; const v = view(w, h, (X0 + X1) / 2, (Y0 + Y1) / 2, X1 - X0);
+  drawCourse(g, v, w, h); drawTrack(g, v, t, 0.35); drawDrone(g, v, t, false);
+  // close-up box
+  const cx = interp(D.x, t), cy = interp(D.y, t); g.strokeStyle = C.ink; g.globalAlpha = 0.5; g.lineWidth = 1;
+  g.strokeRect(v.X(cx - 7), v.Y(cy + 7 * 0.72), 14 * v.s, 14 * 0.72 * v.s); g.globalAlpha = 1;
+  g.fillStyle = C.muted; g.font = `400 10px ${css("--mono")}`; g.textAlign = "center";
+  for (let x = 0; x <= 90; x += 10) g.fillText(x, v.X(x), h - 3); }
+function drawChase(t) { const { g, w, h } = CH; const v = view(w, h, interp(D.x, t), interp(D.y, t), 14);
+  drawCourse(g, v, w, h); drawTrack(g, v, t, 0.5); drawDrone(g, v, t, true);
+  g.fillStyle = C.muted; g.font = `400 10px ${css("--mono")}`; g.textAlign = "left"; g.fillText("1 m", 10, h - 14);
+  g.fillRect(10, h - 10, v.s, 2); }
+const VMAX = 5;
+function drawStrip(t) { const { g, w, h } = ST; const L = 30, R = 8, Tp = 6, B = 18, pw = w - L - R, ph = h - Tp - B;
+  g.clearRect(0, 0, w, h); const X = s => L + s / T_END * pw, Y = vv => Tp + ph - vv / VMAX * ph;
+  for (let i = 0; i < D.phases.length; i++) { const p = D.phases[i], e = i + 1 < D.phases.length ? D.phases[i + 1][2] : T_END;
+    if (p[1] === "other") continue; g.fillStyle = C[p[1]]; g.globalAlpha = 0.16; g.fillRect(X(p[2]), Tp, X(e) - X(p[2]), ph); g.globalAlpha = 1; }
+  g.strokeStyle = C.line; g.lineWidth = 1; g.fillStyle = C.muted; g.font = `400 10px ${css("--mono")}`;
+  for (const vv of [0, 2, 4]) { g.beginPath(); g.moveTo(L, Y(vv)); g.lineTo(w - R, Y(vv)); g.stroke(); g.textAlign = "right"; g.fillText(vv, L - 6, Y(vv) + 3); }
+  g.textAlign = "center"; for (let s = 0; s <= T_END; s += 60) g.fillText(s + " s", X(s), h - 4);
+  g.strokeStyle = C.ink; g.lineWidth = 1.2; g.beginPath(); for (let i = 0; i < N; i++) i ? g.lineTo(X(D.t[i]), Y(Math.min(V[i], VMAX))) : g.moveTo(X(D.t[i]), Y(V[i])); g.stroke();
+  g.strokeStyle = C.drone; g.lineWidth = 2; g.beginPath(); g.moveTo(X(t), Tp); g.lineTo(X(t), Tp + ph); g.stroke();
+  g.fillStyle = C.drone; g.beginPath(); g.arc(X(t), Y(Math.min(interp(V, t), VMAX)), 3.5, 0, 7); g.fill(); }
+
+const el = id => document.getElementById(id);
+function readouts(t) {
+  const p = phaseAt(t); el("phase").querySelector("span").textContent = p[0]; el("phase").querySelector("i").style.background = C[p[1]];
+  const i = idxAt(t); el("r-v").textContent = interp(V, t).toFixed(1) + " m/s"; el("r-z").textContent = interp(D.z, t).toFixed(2) + " m";
+  const c = D.c[i]; const near = D.names[D.n[i]].replace(/_/g, " ").replace(/post (l|r)/, "post");
+  el("r-c").textContent = c < 6 ? c.toFixed(2) + " m · " + near : "> 6 m"; el("r-c").style.color = c < 0.25 ? C.warn : "";
+  el("r-e").textContent = Math.hypot(interp(D.ex, t) - interp(D.x, t), interp(D.ey, t) - interp(D.y, t)).toFixed(2) + " m";
+  el("clock").textContent = t.toFixed(1) + " s / " + T_END.toFixed(0) + " s";
+}
+let t = 0, playing = false, last = null;
+function drawAll() { if (!M) return; drawMap(t); drawChase(t); drawStrip(t); readouts(t); }
+function tick(ts) { if (!playing) return; if (last != null) { t += (ts - last) / 1000 * +el("rate").value; if (t >= T_END) { t = T_END; setPlaying(false); } }
+  last = ts; drawAll(); if (playing) requestAnimationFrame(tick); }
+function setPlaying(on) { playing = on; last = null; el("play").textContent = on ? "Pause" : "Play"; if (on) { if (t >= T_END) t = 0; requestAnimationFrame(tick); } }
+el("play").onclick = () => setPlaying(!playing);
+el("restart").onclick = () => { t = 0; drawAll(); setPlaying(true); };
+document.addEventListener("keydown", e => { if (e.code === "Space" && !/SELECT|BUTTON/.test(e.target.tagName)) { e.preventDefault(); setPlaying(!playing); } });
+function seekStrip(e) { const r = stripCv.getBoundingClientRect(); const L = 30, R = 8; t = Math.max(0, Math.min(T_END, (e.clientX - r.left - L) / (r.width - L - R) * T_END)); drawAll(); }
+let drag = false; stripCv.addEventListener("pointerdown", e => { drag = true; stripCv.setPointerCapture(e.pointerId); seekStrip(e); });
+stripCv.addEventListener("pointermove", e => { if (drag) seekStrip(e); }); stripCv.addEventListener("pointerup", () => drag = false);
+mapCv.addEventListener("pointerdown", e => { // jump to the moment the drone was nearest the click (same leg first)
+  const r = mapCv.getBoundingClientRect(); const v = view(r.width, r.height, (X0 + X1) / 2, (Y0 + Y1) / 2, X1 - X0);
+  const wx = (e.clientX - r.left - r.width / 2) / v.s + (X0 + X1) / 2, wy = -(e.clientY - r.top - r.height / 2) / v.s + (Y0 + Y1) / 2;
+  let best = 1e9, bi = 0; for (let i = 0; i < N; i++) { const d = Math.hypot(D.x[i] - wx, D.y[i] - wy) + Math.abs(D.t[i] - t) * 0.002; if (d < best) { best = d; bi = i; } }
+  t = D.t[bi]; drawAll(); });
+addEventListener("resize", layout);
+layout();
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) setPlaying(true);
+</script>

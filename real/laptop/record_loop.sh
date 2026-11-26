@@ -1,7 +1,9 @@
 #!/bin/bash
 # Laptop side: record a hand-carried VIO test loop on the bench with spoken cues and a big countdown page,
 # so the person carrying the bench never has to read instructions or watch a clock.
-#   real/laptop/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 8000 --gain 160"] [--timeshift 0.0108]
+#   real/laptop/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 0"] [--timeshift 0.0148]
+# --rs/--timeshift go to vio_bench.sh; defaults: its exposure controller, and 14.8 ms (mid-exposure stamps,
+# one offset for every exposure since 2026-11-21).
 # Before running: put the bench on its mark (tape at two corners / along the back edge), facing the way
 # it will face at the end. The script:
 #   1. starts ./vio_bench.sh --record on the Jetson (USB cable if present, else Wi-Fi) and waits until
@@ -13,7 +15,7 @@
 # The still periods at both ends matter: OpenVINS initialises only from stillness, and the end on the mark
 # is the ground truth (start pose == end pose) that replays are scored against.
 set -e
-SECS=180; STILL=6; BACK=45; RS="--exposure 8000 --gain 160"; TS=0.0108
+SECS=180; STILL=6; BACK=45; RS="--exposure 0"; TS=0.0148
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--seconds) SECS=$2; shift 2 ;; --still) STILL=$2; shift 2 ;; --back) BACK=$2; shift 2 ;;

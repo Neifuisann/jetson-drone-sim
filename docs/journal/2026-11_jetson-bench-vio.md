@@ -537,3 +537,403 @@ suspect for the z loss and the fragility.
 Also today: IR preview as H.264 (ir_tap.py -> bench_ctl.py encoder -> tunnel -> UDP 5601, 1.0 Mbit/s measured);
 laptop wfb supervisor (radio replug: back 4 s after the card reappeared); GUI start from the desktop icon in
 its own systemd scope (GNOME killed it with the terminal); the recorder start waits for data in the bag.
+
+## 2026-11-21: indoor exposure x gain sweep under the hall lamps (evening)
+
+Why: outdoors (afternoon, `rec_20261121_101232`) needed 3000 us / gain 80, indoors under the lamps
+the IR preview looked dark until 30000 us / gain 160 - a 20x range in exposure x gain, too wide for
+one fixed setting. The D430's stereo imagers have no IR-cut filter (they see the room light), so the
+question was how short an exposure still gives a usable image, not whether more light is needed.
+
+`realsense_ir_check.py --reset --width 640 --height 480 --fps 15 --exposures 4000,...,30000 --gains 80,160,248`,
+bench still, hall lamps, live VIO stopped. Frames: Jetson `~/ir_check_lamp_20261121/`.
+
+| exposure us | gain | median grey - 17 (black level) | p95-p5 spread | spread / noise | blur at 90 deg/s, px @640 |
+|---|---|---|---|---|---|
+| 4000 | 248 | 10 | 19 | 18 | 2.4 |
+| 8000 | 248 | 19 | 32 | 31 | 4.8 |
+| 12000 | 160 | 19 | 32 | 31 | 7.3 |
+| 12000 | 248 | 29 | 48 | 23 | 7.3 |
+| 16000 | 248 | 38 | 62 | 30 | 9.7 |
+| 30000 | 160 (live default tonight) | 47 | 77 | 49 | 18.1 |
+
+- The raw IR is linear with a black level of ~17 grey: the darkest pixels never go below it, so the
+  preview looks flat and dark. Signal above black scales with exposure x gain (8000 x 248 has 2.4x
+  less than 30000 x 160 and 2.5x less signal).
+- After OpenVINS's CLAHE at 320x240 the 8000-12000 us / 248 frames show the same structure as
+  30000 / 160, noisier; 4000 / 248 has only ~19 grey levels of scene contrast.
+- The noise estimate is limited by 8-bit steps (1.05 / 2.10 are quantisation levels), so gain 160 vs
+  248 cannot be told apart here. The tool's `fast` column counts noise corners after `equalizeHist`
+  (9000+ at 4000 us, falling as the image gets cleaner): do not use it to pick a setting.
+- Open: whether VIO tracks as well at 8000-12000 us / 248 as at 30000 / 160 needs a walking loop of
+  each in the hall, scored by replay.
+
+Then, same evening: **metadata probe, exposure controller, OpenVINS crash found.**
+
+- Per-frame metadata works on this Jetson (V4L2 backend, fw 5.17): actual_exposure, gain_level,
+  frame_timestamp, sensor_timestamp. frame_timestamp - sensor_timestamp = exactly E/2 (2000 us at
+  4000 us, 10000 at 20000, 6000 at 12000): the global-time stamp is the end of the exposure, which is
+  the 14.8 ms - E/2 Kalibr found. The frame period stayed 66.6 ms across exposure changes (end of
+  exposure locked to the frame clock). A new exposure shows in the next frame, a new gain 1-2
+  frames later. Each `set_option` blocked 65-75 ms; the first switch (4000 -> 20000 us) lost one
+  frame, the others none.
+- `rs_ir_pub.py` now stamps every frame at mid-exposure (stamp - E_actual/2) and `vio_bench.sh`
+  uses 14.8 ms for all exposures. The controller (module docstring) went from its 6000 us / 80
+  start to 12000 us / 248, grey 48, in 3 writes in the hall; 15 Hz, 0 dropped. rs_ir_pub.py 15 % of a
+  core.
+- The field window's IR picture is now after CLAHE (ir_tap.py, 11 % of a core).
+- `estimator_config.yaml`'s `zupt_only_at_beginning: false # bench: ...` parsed as a map in OpenCV's
+  YAML reader: OpenVINS stopped with "unable to parse all parameters" and segfaulted at every start
+  since that config went onto the Jetson: rec_20261121_093636, _094947 and _101232 (the outdoor
+  walk) have 0 /ov_msckf/poseimu messages, _092048 has 170. Their IMU and IR pair are fine for replays. Comment moved off the line;
+  OpenVINS initialised and ran with 0 restarts afterwards.
+- Not tested yet: a walk from the hall to outdoors with auto exposure, and a replay of it.
+
+## 2026-11-21 evening: short hall walk with auto exposure (rec_20261121_105445)
+
+Field window, auto exposure, ~105 s walking (go 502.8 -> back 607.0 in marks.csv), back on the
+start mark. Start still (gyro < 0.01 rad/s for 16 s); first and last IR views match within about
+half a metre (same shop front and lamp).
+
+- Auto exposure sat at its 12000 us / gain 248 limit the whole walk (one 0.3 s dip to 10680 us),
+  grey 22-88, mostly 40-55: the hall at night is darker than the controller's target.
+- Time: `cam_imu_check.py` gives camera vs gyro **+14.4 ms** (rms 0.155 rad/s, correlation 0.96 /
+  0.99 / 0.84 on x/y/z), against the 14.8 ms in use. The old end-of-exposure stamps would have needed
+  8.8 ms at 12 ms exposure: the mid-exposure stamping works. KLT kept a median of 378 corners frame
+  to frame.
+- **VIO ran at 7.5 Hz, not 15**: live poses exactly 133.2 ms apart. OpenVINS drops a frame stamped
+  less than 1/track_frequency after the last one it took (ROS2Visualizer::callback_stereo); the
+  D430's period is 66.59 ms, under 1/15 s, so track_frequency 15.0 kept every second frame. This has
+  been so since the camera went to 15 fps (2026-11-19), so every bench result since was at 7.5 Hz.
+  Now track_frequency 16.0: live odometry 14-15 Hz = the camera rate, OpenVINS 32 ms per frame
+  moving (p90 36, max 50) of the 66 ms.
+- Replays on the laptop (time shift 14.8 ms, the recording's config):
+
+| config | runs | end-to-start |
+|---|---|---|
+| track_frequency 15 (7.5 Hz) | 3 | 33 m, 562 m, 879 m (all diverged at 33-49 s) |
+| **track_frequency 16 (15 Hz)** | 3 | **2.87 m, 3.19 m** (9.7-10.7 % of ~30 m), 833 m |
+| 16 + fast_threshold 20 | 2 | 597 m, 597 m |
+| live (7.5 Hz) | 1 | 2.87 m |
+
+- Still open: even the runs that held drift ~10 % with -15 deg of yaw, and one in three diverges
+  near the fastest turn (2.0 rad/s at ~48 s). Suspects: the dark, noisy night image at the exposure
+  limit (FAST finds ~2500 corners per frame even standing still: noise after CLAHE), the fast
+  turns, and the Omnibus accelerometer still uncalibrated (OpenVINS ends with accel bias -0.10 to
+  -0.27 m/s2 on x/y). School loops in daylight at 8000 us were 1.1-1.6 % (2026-11-20).
+
+## 2026-11-21 evening: accel calibration, then a hall loop (rec_20261121_112027)
+
+**Accel calibration.** The bench FC (Omnibus F4 Pro, ArduPilot 4.8.0) had never been calibrated ("3D Accel
+calibration needed" since 2026-11-18). Full 6-position calibration over MAVLink: live VIO stopped,
+`fc_mavlink_imu.py --udp 14600 --udp-bind 0.0.0.0` on the Jetson as the router, pymavlink on the
+laptop sending MAV_CMD_PREFLIGHT_CALIBRATION (param5 = 1) and answering each MAV_CMD_ACCELCAL_VEHICLE_POS.
+Result: INS_ACCOFFS -0.087 / +0.057 / -0.054 m/s2, INS_ACCSCAL 1.0012 / 1.0036 / 0.9926, AHRS_TRIM
+0.033 / 0.046 rad. FC rebooted by replugging. At rest |a| = 9.79-9.80 m/s2.
+
+**Recording.** Field window, auto exposure, 132 s bag, still for the first 9.4 s (gyro max 0.002 rad/s),
+~114 s of walking a ~14 m loop that stayed within 2.9 m of the mark, 0.17 m/s median. First and last
+IR views show the same shop front; something near the lens covers the top-left of the last frame.
+`cam_imu_check.py`: KLT median 391 corners, camera-IMU shift +14.7 ms (14.8 in use), correlation 0.91-0.99.
+
+**Replays** (laptop, the recording's own config = track_frequency 16, ZUPT throughout, Kalibr,
+14.8 ms; configs in `data_bench/opt_112027/cfg/`), end-to-start:
+
+| config | runs | drift | xy / z | yaw | accel bias at the end (x / y) |
+|---|---|---|---|---|---|
+| live on the Jetson | 1 | 1.19 m (8.5 % of 14.0 m) | 1.18 / -0.06 | | |
+| **BASE** | 3 | **0.15 / 0.39 / 0.52 m** (1.0-3.9 %) | 0.15-0.52 / -0.10..+0.02 | -0.1..-2.9 deg | +0.03..+0.05 / -0.01..0.00 m/s2 |
+| accel noise + random walk x0.5 | 2 | 0.54 m, 193 m (diverged) | 0.40 / +0.37 | +8.2 deg | |
+| max_clones 11 | 2 | 0.72 m, 351 m (diverged) | 0.72 / -0.03 | -5.4 deg | |
+| num_pts 200, min_px_dist 10 | 2 | 0.39 / 0.77 m | 0.39-0.77 / -0.08..+0.06 | +7.5 / -5.8 deg | |
+
+- The accelerometer calibration took the estimated accel bias from -0.20 / -0.36 m/s2 (rec_20261121_092048)
+  to about +0.05 / -0.01, and z closed within 0.10 m in every run that held. The upward drift is gone on
+  this loop.
+- No variant beats BASE; two of six variant runs diverged, none of the three BASE runs did. Defaults kept.
+- The live run (1.19 m) is 2-8x worse than the replays of the same bag. Open.
+- A 14 m loop exaggerates the percentage: 0.2-0.4 m of mark placement is already 1.5-3 %.
+
+Also: the RTL8812EU read 82 C (driver `thermal_state`) at 16 dBm per path; `wfb_drone.sh` now sets
+10 dBm (`WFB_TXPOWER=1000`), 74 C ten minutes later.
+
+**Why live (1.19 m) was worse than the replays, same evening.** Same bag, BASE config:
+
+| run | where | drift | yaw |
+|---|---|---|---|
+| live | Jetson, full live stack | 1.19 m | |
+| replay x3 | laptop | 0.15 / 0.39 / 0.52 m | -0.1..-2.9 deg |
+| replay x2 (`real/jetson/replay_jetson.sh`, now saves est.txt) | Jetson, live VIO stopped | 0.49 / 0.44 m | -1.3 / -0.2 deg |
+| replay x2 | Jetson + 1.5 busy cores | 0.49 / 0.55 m | -1.4 / -1.0 deg |
+
+- Timing while moving: live 31 ms per frame (p90 42), 7 ms behind (p90 14); Jetson replay 27 ms, 7 ms;
+  laptop 16 ms, 7 ms. Not CPU-bound.
+- Frames: live poseimu and the replays' est.txt have the same 1808 stamps in the walk window, 0 missing.
+- Init: live orientation 0.0224 / 0.0158 / 0.9996, replays 0.0225-0.0227 / 0.0158-0.0159; biases ~0.
+- Config: the Jetson's openvins_bench/*.yaml are byte-identical to the recording's copy.
+- Live vs replay positions part gradually between 10 and 40 s of walking (to ~1 m, yaw up to 8 deg),
+  then hold; replay vs replay differ 0.3-0.6 m.
+- Left: the 13 s live OpenVINS ran before the recorder started (bench being set down; init attempts
+  "moving too much" until it settled), which a replay cannot reproduce. With one live sample here
+  and live = best replay on rec_20261121_105445, no live penalty is established.
+
+## 2026-11-21 evening: 70 m hall loop (rec_20261121_120344)
+
+Field window, auto exposure (12000 us / 248 at the end), 165 s bag, still for the first 24 s, back on
+the mark (first and last IR views: same shop front and lamp, lamp ~30 px = ~4.5 deg apart).
+`cam_imu_check.py`: KLT median 371 corners, 2419 of 2482 frame pairs usable, shift +14.9 ms, camera =
+0.96 / 1.00 / 0.95 x gyro (x / y / z; y is the yaw axis).
+
+- Live (Jetson): path 69.5 m (68.8 m horizontal, 5.1 m vertical bounce), end-to-start **1.28 m = 1.8 %**
+  (xy 1.27, z -0.17), heading -708.6 deg = two full turns + 11.4 deg, 15.0 Hz poses, 0 resets.
+- Laptop replays, BASE config (the recording's), 3 in parallel: **all diverged**, at 63, 68 and 102 s
+  after their start (1305 m, 39 m, 87 m). No tracking loss there (pyrLK on 200 corners keeps 160-200,
+  gyro up to 1.1-1.7 rad/s). So the earlier "live worse than replay" (rec_20261121_112027) is the
+  same spread seen from the other side: a run that holds lands 0.15-1.3 m off, and some runs on the
+  same data diverge. Divergence, not drift, is the bigger problem.
+- How much of the live xy error is heading: spreading the 11.4 deg back over the run (in proportion
+  to time, or to rotation done) and re-integrating leaves 0.80 / 0.37 m of the 1.27 m. Allowing for
+  the +-4.5 deg true heading change from the images: 0.02-0.99 m left. Heading is most of it.
+
+## 2026-11-21 night: why replays diverge - triangulation limits
+
+Same recording (rec_20261121_120344). In the 3-5 s before each divergence the accel bias stopped moving
+and the velocity std grew steadily (0.03 -> 0.17 m/s): the filter was propagating on the IMU with little
+visual correction, although tracking was fine (pyrLK keeps 160-200 of 200 corners).
+
+DEBUG-verbosity replays (they held: 2.13 / 1.13 m; the slower logging changes the timing) printed the
+features per update: MSCKF median 1 (0 in half the updates), SLAM median 12. A temporary count in
+`UpdaterMSCKF::update` (removed again) over one run: 10077 MSCKF candidates -> 6848 with 2+ measurements
+at clone times -> **2161 triangulated** -> 1422 passed chi2. Per update: 6 -> 4 -> 1 -> 1. The config
+set no `fi_*` keys, so OpenVINS's defaults applied: `max_baseline` 40 (a feature farther than 40 x the
+camera travel over the 8-clone, ~0.5 s window is dropped; turning in place leaves only the 50 mm stereo
+baseline, i.e. ~2 m) and `max_cond_number` 10000. The hall's features are mostly 5-30 m away.
+
+Replays with `fi_max_baseline: 200`, `fi_max_cond_number: 20000` (the upstream kaist config's values),
+everything else BASE:
+
+| recording | BASE (old limits) | FI200 |
+|---|---|---|
+| rec_20261121_120344, 70 m | 0.70 m; 3 diverged (1305 / 39 / 87 m) | 0.50 / 1.41 / 1.52 / 1.64 / 1.87 m (0.7-2.7 %) |
+| rec_20261121_105445, ~19 m | 2.13 m, 833 m; earlier 2.87 / 3.19 / 833 m | 0.31 / 0.46 m |
+| rec_20261121_112027, ~14 m | 0.15 / 0.39 / 0.52 m | 0.26 / 0.44 m |
+| rec_20261121_120344 on the Jetson | | 1.11 / 1.06 m (1.5-1.6 %) |
+
+- 0 of 11 FI200 runs diverged; 6 of 11 BASE runs on the same three recordings did.
+- Cost: laptop 10-13 ms per frame median (BASE 14); Jetson 33 ms per moving frame median, p99 74 ms
+  (BASE 27 ms on rec_20261121_112027), 7 ms behind. Fits the 66 ms frame period.
+- Heading drift is unchanged (+5..+15 deg on the 70 m loop); it is still most of the horizontal error.
+- Now the default in real/openvins_bench/estimator_config.yaml; live VIO restarted with it.
+
+## 2026-11-21 night: 102 m hall loop (rec_20261121_124946), new triangulation limits live
+
+Field window, auto exposure, 196 s bag; still at the start apart from small bumps (gyro 0.05-0.14 rad/s
+at 2-8 s), walking 18-153 s, 43 s still on the mark at the end; first and last IR views match. KLT median
+255 corners (10th pct 67), 2650 of 2939 frame pairs usable, shift +15.1 ms. Raw IR grey falls from ~40
+to 18-23 at 30-50 s (dark stretch, exposure at its 12000 us / 248 limit).
+
+| run | config | drift | z | yaw |
+|---|---|---|---|---|
+| live (Jetson; VIO started 37 s before the bag) | fi 200 / 20000 | 3.08 m (3.0 % of 102 m) | +2.30 m | +3 deg (363 = one turn) |
+| replay x3 | fi 200 / 20000 | diverged at +17 / +28 / +28 s (bag 25-36 s) | | |
+| replay x3 | old limits (40 / 10000) | 3.27 / 5.62 / 6.81 m | +2.86..+3.51 m | -11..-18 deg |
+
+- The new limits do not prevent divergence: here they failed 3 of 3 where the old held 3 of 3. Totals over
+  four recordings: new 3 of 14 diverged, old 5 of 15. Kept as the default for now (live held with it), but
+  this is not settled.
+- The height climb is back in every run, old limits too (+2.3..+3.5 m over 102 m, ~2-3 cm per metre),
+  rising steadily from 15 s to 130 s of the walk. The 70 m loop an hour earlier closed z within 0.2 m.
+  Asked whether the route has a slope.
+
+## 2026-11-21 night: leftover replay nodes; clean re-run; the climb
+
+`pgrep -af run_subscribe_msckf` on the laptop: 47 OpenVINS nodes, configs from opt_092048 (2026-11-20/21)
+to the last batch. `replay_laptop.sh` sent SIGINT/SIGKILL to the `ros2 run` wrapper's PID; the node
+survived and stayed subscribed on its ROS domain (61-64 in every batch), so each later replay was processed
+by the new node plus every old one on that domain (load average ~12 on 12 cores during batches). Fixed:
+the script now stops the node by its unique `filepath_est` argument. Jetson replays use `docker run --rm`
+and were not affected (they always agreed within 0.05 m).
+
+Clean re-run (no leftover nodes before or after; 4 at a time), end-to-start:
+
+| recording | old limits (40 / 10000) x3 | new limits (200 / 20000) x3 |
+|---|---|---|
+| rec_20261121_120344, 70 m | 1.38 / 0.58 / 1.66 m, z -0.15..-0.18, yaw +8.1 / +2.5 / +11.3 deg | 0.83 / 0.83 / 0.92 m, z +0.13, yaw +5.2 / +5.2 / +7.2 deg |
+| rec_20261121_124946, 102 m | 3.45 / 3.80 / 3.80 m, z +3.12..+3.32, yaw -14.5 / -20.1 / -20.1 deg | 3.04 / 3.14 / 3.14 m, z +2.71..+2.89, yaw -4.3 / -2.5 / -2.5 deg |
+
+- 12 of 12 held; repeats are close to identical (some bit-identical). The earlier divergences on these
+  bags, and the divergence/variance arguments built on them today, were the leftover nodes.
+- New limits: small xy gain, large heading gain on the 102 m loop. Kept as the default.
+- The climb on rec_20261121_124946 is real (all runs, live +2.30 m). In 124946_NEW_a: +0.032 m/s mean
+  vertical velocity while moving (116 s, +3.66 m), -0.007 m/s while still; +0.027..+0.066 m/s in each of
+  eight 45 deg heading sectors and +0.027..+0.042 m/s at 0-25 m from the start. Carry: pitch +0.5 deg
+  (std 2.6), roll -0.2, speed 0.83 m/s. The 70 m loop: +0.004 m/s moving, pitch 0.0, speed 0.76 m/s.
+  The floor is flat (user). Cause unknown.
+
+## 2026-11-21 night: 74 m hall loop (rec_20261121_132942), same route as rec_20261121_120344
+
+Field window, auto exposure, 182 s bag, still for the first 11.5 s; the bench moved until 171 s (after
+the "back" mark at ~136 s), last 3 s gyro max 0.053 rad/s. End view matches the start but closer to the
+chair. KLT median 336 corners (10th pct 150), shift +14.3 ms.
+
+| run | drift | z | yaw |
+|---|---|---|---|
+| live (new limits) | 3.09 m (4.2 % of 73.7 m) | +0.95 m | |
+| clean replays x3 (recording's config = new limits) | 2.40 / 1.93 / 1.93 m (2.7-3.3 %) | +1.02..+1.03 m | +12.1 / +10.0 / +10.0 deg |
+
+- Worse than the same route at 12:03 UTC (rec_20261121_120344: 0.83-0.92 m, z +0.13). The climb is here
+  too: +0.017 m/s while walking, +1.44 m gained moving (124946: +0.032 m/s). Removing the heading drift
+  leaves 1.4-1.7 m of the 2.17 m xy.
+- Climb by recording (UTC): 11:20 none, 12:03 none, 12:49 +2.7..+3.3 m / 102 m, 13:29 +1.0 m / 74 m.
+
+## 2026-11-23: VINS-Fusion vs OpenVINS on the bench loops (offload question)
+
+Question: is VINS-Fusion with loop closure enough better than OpenVINS to be worth splitting it
+(feature tracker on the Jetson, back end + loop closure on the laptop over wfb-ng)?
+
+Setup: VINS-Fusion upstream `be55a93` in Docker on the laptop (`real/vins/`, ROS Noetic; OpenCV 4
+renames patched, `loop_fusion` logs loop candidates / matches / accepts). Bags converted to ROS 1 with
+`rosbags`, played in real time. Config from `real/vins/make_config.py`: Kalibr intrinsics and
+`body_T_cam = inv(T_cam_imu)` from `imucam_kalibr_20261120.yaml`, stereo + IMU, extrinsics fixed,
+`estimate_td: 1` starting at 14.8 ms (10.8 ms = 14.8 - 8000/2 us for rec_20261120_112708, end-of-exposure
+stamps), 150 points per camera, all 15 Hz frames. Scored with `real/laptop/ov_loop_score.py` (end-to-start,
+% of that run's own path). Loop runs: `real/vins/loop_est.py` applies each keyframe's final pose-graph
+correction to the dense odometry, because no keyframes are made while the bench stands on the mark at
+the end. OpenVINS: the clean replays from 2026-11-21 (new triangulation limits); rec_20261120_112708 was
+replayed again today with the same config (its old scores predate the leftover-node fix). Runs in
+`data_bench/opt_vins/`. All four bags start still and end on the start view (sections above).
+`ov_vs_target.py` does not apply: none of these is an AprilGrid recording.
+
+Settings found on the way (rec_20261121_120344):
+- OpenVINS's IMU noise (acc_n 0.008, gyr_n 0.0011) made VINS's scale run away 3 s into the walk:
+  68 m end-to-start, 2 of 2. VINS's EuRoC values (0.1 / 0.01) hold: used for everything below.
+- `multiple_thread: 1` keeps only every 2nd frame (1231 of 2483 poses, 7.5 Hz); `0` keeps all frames.
+- td converged to 14.2 ms from 14.8 ms.
+
+End-to-start drift, 2 runs each (3 at a time on the laptop):
+
+| recording | OpenVINS (clean replays) | VINS odometry | VINS + loop_fusion (stock) | VINS + loop_fusion, MIN_LOOP_NUM 10 |
+|---|---|---|---|---|
+| rec_20261120_112708, 56 m, 8000 us | 0.87 / 0.87 m (1.6 %) | 1.49 / 1.19 m (2.1-2.6 %) | 1.39 / 1.39 m (2.5 %), 0 loops | 1.41 / 1.41 m (2.5 %), 3 loops |
+| rec_20261121_120344, 70 m | 0.83 / 0.83 / 0.92 m (1.2-1.3 %) | 1.09 / 0.30 m (0.4-1.5 %) | 1.37 / 1.02 m (1.4-1.9 %), 0 loops | **0.25 / 0.13 m (0.2-0.3 %)**, 2 loops |
+| rec_20261121_124946, 102 m (the climb) | 3.04 / 3.14 / 3.14 m (3.0 %), z +2.7..+2.9 | 3.11 / 3.11 m (2.8 %), z +2.9 | 3.10 / 3.02 m (2.7-2.8 %), 0 loops | **0.16 m (0.1 %)**, 14 loops / diverged (8336 m) |
+| rec_20261121_132942, 74 m | 2.40 / 1.93 / 1.93 m (2.7-3.3 %) | 2.14 / 1.80 m (2.4-2.8 %) | 2.04 m (2.6 %) / diverged (224 m), 0 loops | **0.06 / 0.18 m (0.1-0.2 %)**, 59-60 loops |
+
+- **VINS odometry ties OpenVINS** within run-to-run spread on 3 of 4 loops and is worse on
+  rec_20261120_112708 (1.19-1.49 vs 0.87 m). It shows the same +2.9 m climb on rec_20261121_124946, so the
+  climb is in the data (IMU or camera), not in OpenVINS. Odometry diverged in 2 of 24 VINS runs
+  (rec_20261121_132942 to 224 m, rec_20261121_124946 to 8336 m; OpenVINS 0 of 17 clean replays).
+- **Stock loop closure never closed a loop**: 0 accepted in 8 runs. At the end, DBoW proposes the right
+  start keyframe with 26-39 BRIEF matches, but PnP RANSAC keeps only 5-11 inliers, and upstream needs
+  more than 25. Same with 300 points per camera.
+- **With the limit lowered to 10**, the loops close and the end pose snaps back to the start: 0.06-0.25 m
+  on 3 recordings (6 of 7 runs that held). This is the point the closure is made against, so it shows
+  that closure works when the start view is seen again. It does not show accuracy mid-lap.
+  rec_20261120_112708 did not improve (3 loops, 1.41 m; the closure at the end paired two late keyframes,
+  1176 -> 1120). A limit of 10 inliers also accepts loops that stock VINS calls too weak, so false loops
+  are a real risk (not measured: no ground truth mid-lap).
+
+Verdict: not worth building the VINS front/back split. Its odometry is no better than OpenVINS. The
+only gain is loop closure, and that needs a non-default acceptance threshold to fire at all on the IR
+images. What it buys is "snap back when the start view is seen again", and a laptop-side map that
+relocalises at ~1 Hz and sends corrections back (like the ArUco fixes) gives the same thing without
+moving the estimator off the Jetson. That is the ORB-SLAM3 relocalisation test, next.
+
+## 2026-11-23: ORB-SLAM3 stereo-inertial, and relocalisation against a saved map (offload question, part 2)
+
+Question: is a laptop-side visual map that relocalises keyframes sent over wfb-ng at ~1 Hz (fixes sent
+back like the ArUco ones, latency-tolerant) worth building? Running full VIO offloaded is not considered.
+
+Setup: ORB-SLAM3 v1.0 (`4452a3c`) headless in Docker on the laptop (`real/orbslam3/`, driver `orb_run.cc`,
+frames paced in real time). Bags exported to EuRoC folders by `export_euroc.py`. Image stamps are moved
+onto the IMU clock (+14.8 ms; +10.8 ms for rec_20261120_112708), because ORB-SLAM3 does not estimate the
+offset. Images get CLAHE (clip 10, 8x8 tiles), the same as OpenVINS: without it ORB found 14 corners at
+64 s of rec_20261121_120344 (mean grey 28) and the 70 m loop split into 4-5 maps. Settings come from
+`make_settings.py`: Kalibr `imucam_kalibr_20261120.yaml`, OpenVINS's IMU noise, 1200 features, FAST 20/7.
+Patches in the Dockerfile:
+- `Map::PreSave` iterated over a set while erasing from it, so saving the Atlas after a map merge
+  segfaulted.
+- Three patches for localising in a loaded map. Upstream starts a new empty map after loading, and in
+  localisation mode a failed relocalisation creates a map.
+- The first frame against a loaded inertial map counts as a "timestamp jump" (the previous stamp is 0),
+  so `Track()` started a new map. Every relocalisation then searched an empty map: 0 of 2739 frames
+  relocalised, even against the recording's own map. Fixed in the same Dockerfile.
+Runs are in `data_bench/opt_orb/` (A_*, B/*).
+
+**Test A**: stereo-inertial with loop closing, 2 runs each, end-to-start drift (`frames_est.py`, then
+`ov_loop_score.py`). Live = every frame's pose as it came out (what the drone would have). Final =
+`traj.txt` after Shutdown, with every later loop or bundle-adjustment correction applied (not available
+live).
+
+| recording | OpenVINS (clean replays) | ORB live | ORB final | maps / loops+merges / losses | IMU init (VIBA 1) |
+|---|---|---|---|---|---|
+| rec_20261120_112708, 56 m | 0.87 / 0.87 m | 11.50 / 0.49 m | 0.29 / 0.28 m (0.5 %) | 1, 0, 0 / 1, 0, 0 | 28.8 / 32.0 s |
+| rec_20261121_120344, 70 m | 0.83-0.92 m | 8.91 / 10.95 m | crash / 0.06 m (0.1 %) | 1, 1 loop, 1 / 2, 1 merge, 2 | 29.5 / 29.4 s |
+| rec_20261121_124946, 102 m | 3.04-3.14 m | not clean | 1.87 / 13.63 m | **9** / **98** maps | 26.4 / 27.2 s |
+| rec_20261121_132942, 74 m | 1.93-2.40 m | 1.84 / 3.94 m | 1.54 / 1.96 m (2.1-2.8 %) | 2, 0, 2 / 1, 0, 0 | 26.5 / 27.0 s |
+
+- The live pose jumps 4-10 m in the ~10 s between IMU init and VIBA 2 (37-39 s). Before that, the
+  trajectory has the wrong scale: a Sim3 fit of A_112708_a's live pose to OpenVINS gives scale 0.25. The
+  jump is random: 11.50 vs 0.49 m from the same data. After it, the live pose runs parallel to
+  OpenVINS. The live numbers are mostly this jump, not drift.
+- Final trajectories beat OpenVINS on rec_20261120_112708 (0.28 vs 0.87 m) and rec_20261121_120344 when
+  the loop closed (0.06 m), and tie it on rec_20261121_132942. Loops closed in only 2 of 8 runs (1 loop,
+  1 merge), both on rec_20261121_120344.
+- rec_20261121_124946 fragments (9 and 98 maps) in its dark stretch (raw grey 18-23 at 30-50 s); not clean.
+- Shutdown still segfaulted once (A_120344_a, after its loop closure, despite the PreSave patch), so
+  that run has no Atlas and no `traj.txt`.
+
+**Test B**: localisation only, stereo without IMU (a laptop map gets single image pairs), against a saved
+Atlas, scored with `reloc_score.py`. Modes:
+- every: each 15 Hz frame relocalised on its own;
+- 2 Hz / 1 Hz: the same at that rate, JPEG quality 90 before CLAHE (as for wfb-ng keyframes);
+- cont: ORB tracks between relocalisations.
+
+Forward: map A_132942_a (its loop never closed: 1.84 m live / 1.54 m final drift), query
+rec_20261121_120344 (recorded 86 min earlier, same route and mark). Reverse: map A_120344_b (closed by
+the merge, final 0.06 m), query rec_20261121_132942. Repeats were bit-identical (every, 2 Hz and cont
+each ran twice forward). Walking is ~100 s of each recording.
+
+| map -> query | mode | localised all / walking | walking fixes, gap median / max | on the mark: end-start / start-map's start |
+|---|---|---|---|---|
+| 132942 -> 120344 | every | 42 / 16 % | 243, 0.1 / 11.1 s | 0.01 / 0.02 m |
+| | every, 2000 features, FAST 12/5 | 43 / 18 % | 271, 0.1 / 11.3 s | 0.01 / 0.01 m |
+| | 2 Hz q90 | 42 / 9 % | 18, 1.1 / 44.2 s | 0.01 / 0.01 m |
+| | 1 Hz q90 | 32 / 11 % | 10, 2.1 / 29.7 s | 0.03 / 0.03 m |
+| | cont | 78 / 64 % | 970, 0.1 / 8.1 s | 0.41 / 0.39 m (drifts between relocalisations) |
+| 132942 -> itself | every / cont | 69 / 50 % and 99 / 99 % | | |
+| 120344 -> 132942 | every | 52 / 13 % | 188, 0.1 / 15.3 s | 0.02 / 0.01 m |
+| | 2 Hz q90 | 40 / 8 % | 14, 3.2 / 21.3 s | 0.02 / 0.02 m |
+| | 1 Hz q90 | 44 / 7 % | 6, 2.1 / 36.9 s | 0.02 / 0.01 m |
+| | cont | crashed on frame 2 | | |
+| 120344 -> itself | every | 65 / 50 % | 764, 0.1 / 5.7 s | |
+
+- **On the mark the fixes repeat to 1-3 cm** in both directions: end vs start of the query, and query vs
+  the map recording's own start. When the view matches, the map position is repeatable.
+- **While walking, only 7-18 % of frames relocalise across sessions** (48-52 % against their own map).
+  The failure is place recognition, not geometry: the best keyframe shares a median of 6 BoW matches with
+  a cross-session walking frame, and PnP is only tried from 15. Own images get 15-17. More features
+  (2000, FAST 12/5) gave 18 % instead of 16 %. In 10 s windows (forward, every): 39-58 % in the first
+  30 s (still, then starting off; mean gyro <= 0.15 rad/s), 2-26 % while walking (0.30-0.58 rad/s), and
+  90-100 % back on the mark.
+- At the wfb-ng rates that leaves 14-18 fixes (2 Hz) or 6-10 (1 Hz) per ~100 s walk, with gaps of 21-44 s.
+  OpenVINS would still run open-loop for 20-40 s at a time.
+- **The map must be loop-closed.** The unclosed map holds the start area twice (at its origin and where
+  its drifted end put it). 12 of 217 fixes on the mark (forward), and 51 of 235 against its own map, land
+  0.35-1.8 m off. Compared with OpenVINS's motion over 0.5-3 s, 7.1 % of fix pairs disagree by > 0.5 m
+  (max 1.85 m). With the closed map: 0 of 226 fixes on the mark are off by > 0.3 m, and pairs agree to
+  p99 0.22 m (max 0.41 m).
+- Residual to the SE3-fitted OpenVINS path is median 0.12-0.78 m, with 1 fix > 3 m (3.06 m, reverse).
+  That residual is OpenVINS's own drift (1-3 %), not ground truth. There is no AprilGrid in these
+  recordings, so `ov_vs_target.py` does not apply.
+- cont on the reverse map crashed after the first relocalisation. That map is IMU-initialised, so
+  stereo-only tracking reaches ORB-SLAM3's inertial pose optimisation with no IMU data. Per-frame
+  relocalisation never gets there. Not patched.
+
+Verdict: not worth building as it stands. Fixes are centimetre-repeatable where the view matches the
+map, but too rare mid-walk: at 1-2 Hz, 6-18 fixes per 100 s, with 20-44 s gaps in which OpenVINS drifts
+0.4-1 m anyway. The map also has to be checked for loop closure before use: stock ORB-SLAM3 closed 2 of
+8 loops, and one Atlas save crashed. Both sessions were 86 min apart under the same lamps, so another
+day would likely be worse. Three things could change the verdict: a map built over several walks
+(multi-session), keyframes from the drone's own viewpoints, or a better place-recognition front end. The
+limit measured here is cross-session BoW matching (6 vs 15 needed), not PnP or latency.

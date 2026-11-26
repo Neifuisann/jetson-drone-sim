@@ -33,8 +33,10 @@ The same by hand, at the desk with the cable in:
    was back 4 s after it reappeared.
 3. `python3 real/laptop/bench_gui.py`. "Control link" turns green ("radio") once the tunnel
    answers. It falls back to the cable (orange) if the radio is not up.
-4. Pick an exposure preset, press **1 Apply** and watch "IR brightness". Aim for mean grey 40-140 and
-   < 1 % saturated (green). Hold the bench still until OpenVINS says "tracking".
+4. Leave exposure on **auto** (the default, rs_ir_pub.py's controller) or pick a fixed preset, press
+   **1 Apply** and watch "IR brightness" (from the raw image): mean grey 40-140 and < 1 % saturated is
+   green. Under the hall lamps auto sits at its 12000 us / gain 248 limit with mean ~45-48: fine. The
+   "D430" line shows the exposure and gain in use. Hold the bench still until OpenVINS says "tracking".
 5. Pull the cable. **2 Start recording** and hold still: the window says "STARTING RECORDER" until
    the Jetson sees data in the bag (1.5-6 s: on rec_20261121_092048 it took 6.0 s, so only 2.2 s of
    stillness made it into the bag), then counts 5 s. Go stays off until then. Then **3 Go** and walk.
@@ -56,7 +58,7 @@ catches up when the link returns. The recording stops on its own after "max s" (
 | MCS / STBC / LDPC | 1 / 1 / 1 | ~13 Mbit/s on air, long range; both cards have 2 antennas |
 | Video FEC | 8/12 | wfb-ng default for video |
 | Tunnel FEC | 1/2 | every packet twice: small and adds no latency |
-| IR preview | left IR 640x480 grey @ 15 -> H.264 1 Mbit/s through the tunnel (UDP 5601) | 2 Mbit/s on air with the tunnel's FEC 1/2; the first version fetched a JPEG every 1.5 s over HTTP (choppy). Shows the real brightness (no stretch), so it doubles as the exposure check. ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
+| IR preview | left IR 640x480 grey @ 15 after CLAHE -> H.264 1 Mbit/s through the tunnel (UDP 5601) | 2 Mbit/s on air with the tunnel's FEC 1/2; the first version fetched a JPEG every 1.5 s over HTTP (choppy). CLAHE (since 2026-11-21) as OpenVINS does it (pyrDown to 320x240, clip 10, 8x8 tiles, back up): the raw IR is linear and looked too dark to judge although OpenVINS saw the detail. ir_tap.py 11 % of a core (21 % with CLAHE at full size); `--raw` for the real brightness. ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
 | Belly camera | 1280x720 MJPEG @ 30 -> H.264 3 Mbit/s, I-frame every 0.5 s | 4.5 Mbit/s on air with FEC, ~35 % of the channel, room for the tunnel |
 | Link id | 7669 | the same on both ends |
 | Keys | laptop `~/.config/wfb/{gs,drone}.key`, Jetson `~/wfb/drone.key` | made 2026-11-21 by `wfb_keygen`; not in git |
@@ -89,8 +91,9 @@ Start, which is why the start countdown is 5 s.
 | D430 IR (gain 160) | 8000 us | mean 52, 0.95 % saturated: use this indoors |
 | Belly camera | auto exposure (aperture priority) | mean 84, nothing clipped |
 
-Outdoors in daylight, start from the "Outdoor shade 1000/64" or "Outdoor sun 300/32" preset and
-check the line before recording. These presets are untested.
+Since the evening of 2026-11-21 the default is auto (rs_ir_pub.py's controller): outdoors it took
+3000 us x gain 80 by hand that afternoon, the lamp-lit hall 12000 us x 248 (docs/bench-vio.md). The
+fixed presets stay for comparisons.
 
 `belly_cam.sh` sets auto exposure, auto white balance (the camera came up with it off at 5600 K,
 so the hall looked green) and 50 Hz anti-flicker at every start, using `~/bin/v4l2-ctl` (v4l-utils
@@ -115,7 +118,10 @@ unpacked by hand, no sudo).
 ## Open
 
 - Not yet tested at range. Before trusting a long walk, check the rssi and lost packets at
-  100 m and more.
+  100 m and more. TX power is 10 dBm per path since 2026-11-21 (`WFB_TXPOWER=1000` in
+  wfb_drone.sh): at the driver default of 16 dBm the module felt hot on the bench and the driver's
+  `thermal_state` read 82 C; 10 min after dropping to 10 dBm it read 74 C (uncalibrated estimate).
+  For a range test, raise it in `/etc/default/wfb-link`.
 - OpenVINS tracks at 7.5 Hz, not 15. Poses come every 0.133 s (ros2 topic hz, 2026-11-21) because
   `track_frequency: 15.0` equals the camera rate, so a frame that arrives a hair early is skipped.
   This affects every live run and replay so far. A value of 20 would track every frame (more CPU);

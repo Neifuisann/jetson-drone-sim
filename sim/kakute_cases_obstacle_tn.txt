@@ -1,0 +1,5 @@
+# Same values across the 0.8 m table (scripts/kakute_obstacle_test.py, 1.4 m cruise).
+obs_tn10_1  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=1.0
+obs_tn10_2  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=1.0
+obs_tn20_1  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=2.0
+obs_tn20_2  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=2.0

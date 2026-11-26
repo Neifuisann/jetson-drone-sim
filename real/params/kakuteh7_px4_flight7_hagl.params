@@ -1,0 +1,21 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - height-hold test (2026-11-26), current firmware, no reflash
+#
+# Usage:
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_flight7_hagl.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: with EKF2_HGT_REF 0 (baro, EKF2_BARO_NOISE 10 m) and the default EKF2_TERR_NOISE 5 m/s the
+# rangefinder corrects the terrain state instead of the EKF's height and vertical speed, so vz
+# drifts and the altitude lock wanders (sess113: dist_bottom 0.5 m over the rangefinder, drone
+# pushed from 0.84 to 0.37 m). In the fitted sim (docs/journal/2026-11_kakute-h7-px4.md):
+#   TERR_NOISE 5.0 (stock): lock height spread 0.20-0.64 m, EKF height error 1.4-2.3 m
+#   TERR_NOISE 0.5:         lock height spread 0.13-0.14 m, EKF height error 0.33 m
+# Cost of 0.5 over furniture: across a 0.8 m table the drone flew ~0.2 m above its lock height.
+# Over the flat test floor use 0.5; if the flight goes over tables or boxes, use 2.0 instead
+# (like stock over the table, lock spread 0.26 m on the flat floor). Back to stock: 5.0.
+# Applied 2026-11-26 16:07, verified after reboot (backup fc_backup/kakuteh7_px4_1170_20261126_1607.params).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_TERR_NOISE	0.5	9

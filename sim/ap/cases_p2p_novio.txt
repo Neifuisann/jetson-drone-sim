@@ -1,0 +1,24 @@
+# Batch 9 (2026-11-22): is VIO worth it? The recommended setup with and without OpenVINS, same seeds.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_novio.txt --p2p --parallel 3 --out logs/p2p_novio
+# vio_*: as batch 8 (VIO + flow + anchors). nv_*: --no-vio, EKF on flow + rangefinder, anchors only.
+# Not modelled: the projector-on depth a no-VIO drone could use (the sim's depth has no blank-wall holes).
+vio_s1    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+nv_s1     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 1
+vio_s2    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+nv_s2     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 2
+vio_s3    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 3
+nv_s3     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 3
+vio_s4    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 4
+nv_s4     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 4
+vio_s5    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 5
+nv_s5     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 5
+vio_s6    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 6
+nv_s6     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 6
+vio_s7    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 7
+nv_s7     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 7
+vio_s8    --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 8
+nv_s8     --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --seed 8
+vio_wind_s1 --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+nv_wind_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --wind 3 --fans --seed 1
+vio_wind_s2 --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 2
+nv_wind_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --wind 3 --fans --seed 2

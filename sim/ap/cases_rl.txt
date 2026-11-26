@@ -1,0 +1,52 @@
+# RL policy closed loop (docs/rl-policy.md): the policy flies box -> pad (T4) and back (T5) from
+# goals only, no course map; ArUco on the pads only. Compare with cases_p2p.txt (the baseline).
+#   python3 sim/ap/batch.py sim/ap/cases_rl.txt --p2p --parallel 4 --out logs/rl
+# <tag> <p2p_test.py args>
+rl_t4_s1       --task t4 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --seed 1
+rl_t4_s2       --task t4 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --seed 2
+rl_t5_s1       --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --return-course --seed 1
+rl_t5_s2       --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --return-course --seed 2
+rl_t4_wind_s1  --task t4 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 1
+rl_t4_wind_s2  --task t4 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 2
+rl_t5_wind_s1  --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --return-course --seed 1
+rl_t5_wind_s2  --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --return-course --seed 2
+# Same, with the baseline's localisation (lidar + depth matched to the course outlines; the map
+# corrects only the position estimate, the policy still sees no outlines): policy vs path follower
+# on equal footing.
+rlm_t4_s1       --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --seed 1
+rlm_t4_s2       --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --seed 2
+rlm_t5_s1       --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --return-course --seed 1
+rlm_t5_s2       --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --return-course --seed 2
+rlm_t4_wind_s1  --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 1
+rlm_t4_wind_s2  --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 2
+rlm_t5_wind_s1  --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --return-course --seed 1
+rlm_t5_wind_s2  --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --return-course --seed 2
+# 2 m/s (baseline: 125 s at 2 m/s)
+rlm_t4_v2_s1    --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --policy-vmax 2 --seed 1
+rlm_t4_v2_s2    --task t4 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --policy-vmax 2 --seed 2
+# 2026-11-24 on: the way back is straight (the rules ask for the course on the way out only).
+# The t5 lines above fly back through the course (--return-course), as all runs before.
+rls_t5_s1        --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --seed 1
+rls_t5_s2        --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --seed 2
+rls_t5_wind_s1   --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 1
+rls_t5_wind_s2   --task t5 --anchors aruco --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 2
+rlms_t5_s1       --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --seed 1
+rlms_t5_s2       --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --seed 2
+rlms_t5_wind_s1  --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 1
+rlms_t5_wind_s2  --task t5 --anchors both --depth-anchor --vio-realign --policy real/jetson/rl_policy.npz --wind 3 --fans --seed 2
+# the baseline path follower with the same straight return (its T5 281 s flew the course back)
+base_t5s_s1      --task t5 --anchors both --depth-anchor --vio-realign --seed 1
+base_t5s_s2      --task t5 --anchors both --depth-anchor --vio-realign --seed 2
+# rl-nav-t3 (450M steps), straight return; T4 with and without the map, T5 with the map
+t3m_t4_s1        --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 1
+t3m_t4_s2        --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 2
+t3m_t4_wind_s1   --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --wind 3 --fans --seed 1
+t3m_t4_wind_s2   --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --wind 3 --fans --seed 2
+t3m_t5_s1        --task t5 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 1
+t3m_t5_s2        --task t5 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 2
+t3m_t5_wind_s1   --task t5 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --wind 3 --fans --seed 1
+t3m_t5_wind_s2   --task t5 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --wind 3 --fans --seed 2
+t3m_t4_v2_s1     --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --policy-vmax 2 --seed 1
+t3m_t4_v2_s2     --task t4 --anchors both --depth-anchor --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --policy-vmax 2 --seed 2
+t3_t4_s1         --task t4 --anchors aruco --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 1
+t3_t4_s2         --task t4 --anchors aruco --vio-realign --policy rl/runs/2026-11-24/rl-nav-t3/run/policy.npz --seed 2

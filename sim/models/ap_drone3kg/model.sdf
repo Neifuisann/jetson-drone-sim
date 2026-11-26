@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The real ArduPilot drone (3.0 kg, XRotor 3115 900KV, 10" props, 4S) for the competition course
+  sim (sim/ap/p2p_test.py, docs/competition-p2p.md). Same sensors as sim/models/ap_quad (D430 IR
+  pair, FC IMU to the Jetson, MTF-01P flow + ToF) plus D430 depth, the YDLIDAR S2 Pro and a belly
+  camera for ArUco. The airframe is ardupilot_gazebo's iris_with_ardupilot, rewritten per run by
+  p2p_test.py make_models(): mass 3.0 kg, inertia scaled from the 2.8 kg estimate, motors on a
+  30 cm square, blade area so one rotor makes 16.0 N at full speed (the real drone's thrust/weight
+  from its hover throttle), 1000 rad/s max (900 KV on 4S under a 10" prop), ~40 ms motor lag.
+-->
+<sdf version="1.9">
+  <model name="ap_drone3kg">
+    <include merge="true">
+      <uri>model://iris_with_ardupilot</uri>
+    </include>
+
+    <!-- ===== D430: IR pair, forward ===== -->
+    <joint name="camera_joint" type="fixed">
+      <parent>iris_with_standoffs::base_link</parent>
+      <child>camera_link</child>
+    </joint>
+    <link name="camera_link">
+      <pose relative_to="iris_with_standoffs::base_link">0.14 0 0.10 0 0 0</pose>
+      <inertial><mass>0.03</mass><inertia><ixx>2e-5</ixx><iyy>5e-6</iyy><izz>2e-5</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <visual name="camera_visual">
+        <geometry><box><size>0.012 0.09 0.02</size></box></geometry>
+        <material><ambient>0.6 0.6 0.65 1</ambient><diffuse>0.6 0.6 0.65 1</diffuse></material>
+      </visual>
+      <sensor name="infra1" type="camera">
+        <pose>0 0.025 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>1.592</horizontal_fov>
+          <image><width>424</width><height>240</height><format>L8</format></image>
+          <clip><near>0.05</near><far>50</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <topic>camera/infra1/image</topic>
+      </sensor>
+      <sensor name="infra2" type="camera">
+        <pose>0 -0.025 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>1.592</horizontal_fov>
+          <image><width>424</width><height>240</height><format>L8</format></image>
+          <clip><near>0.05</near><far>50</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <topic>camera/infra2/image</topic>
+      </sensor>
+    </link>
+
+    <!-- ===== FC IMU as the Jetson gets it: sampled at 1 kHz here, then sim/ap/sensor_noise.py
+         low-passes it like ArduPilot's INS filters (accel 20 Hz, gyro 40 Hz) and sends every 5th
+         sample (200 Hz HIGHRES_IMU). Point-sampling at 200 Hz would fold the rotors' 200 / 400 Hz
+         vibration (0.5 m/s2 z here) to ~0 Hz (sensor_noise.py --no-lpf to try it). Same axes and
+         origin as the IMU ArduPilot flies on (FLU). Noise = sim/openvins_fc densities x sqrt(1 kHz). -->
+    <joint name="fmu_imu_joint" type="fixed">
+      <parent>iris_with_standoffs::base_link</parent>
+      <child>fmu_imu_link</child>
+    </joint>
+    <link name="fmu_imu_link">
+      <pose relative_to="iris_with_standoffs::base_link">0 0 0 0 0 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="fmu_imu" type="imu">
+        <always_on>1</always_on>
+        <update_rate>1000</update_rate>
+        <topic>fmu_imu</topic>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><stddev>0.0117</stddev><bias_mean>0.003</bias_mean><bias_stddev>0.002</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.0117</stddev><bias_mean>0.003</bias_mean><bias_stddev>0.002</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.0117</stddev><bias_mean>0.003</bias_mean><bias_stddev>0.002</bias_stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><stddev>0.082</stddev><bias_mean>0.05</bias_mean><bias_stddev>0.03</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.082</stddev><bias_mean>0.05</bias_mean><bias_stddev>0.03</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.082</stddev><bias_mean>0.05</bias_mean><bias_stddev>0.03</bias_stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
+    </link>
+
+    <!-- ===== MTF-01P: flow camera + ToF, looking down, 10 cm behind the centre ===== -->
+    <joint name="flow_joint" type="fixed">
+      <parent>iris_with_standoffs::base_link</parent>
+      <child>flow_link</child>
+    </joint>
+    <link name="flow_link">
+      <!-- camera x axis (view direction) pointing down; image "up" = drone forward -->
+      <pose relative_to="iris_with_standoffs::base_link">-0.10 0 -0.06 0 1.5708 0</pose>
+      <inertial><mass>0.005</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="flow_cam" type="camera">
+        <camera>
+          <horizontal_fov>0.733</horizontal_fov>
+          <image><width>48</width><height>48</height><format>L8</format></image>
+          <clip><near>0.02</near><far>20</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>100</update_rate>
+        <topic>flow/image</topic>
+      </sensor>
+      <sensor name="flow_range" type="gpu_lidar">
+        <update_rate>100</update_rate>
+        <ray>
+          <scan>
+            <horizontal><samples>1</samples><resolution>1</resolution><min_angle>0</min_angle><max_angle>0</max_angle></horizontal>
+            <vertical><samples>1</samples><resolution>1</resolution><min_angle>0</min_angle><max_angle>0</max_angle></vertical>
+          </scan>
+          <range><min>0.02</min><max>8.0</max><resolution>0.01</resolution></range>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.01</stddev></noise>
+        </ray>
+        <always_on>1</always_on>
+        <topic>flow/range</topic>
+      </sensor>
+    </link>
+
+
+    <!-- ===== D430 depth (same link as the IR pair): nearest obstacle ahead ===== -->
+    <link name="depth_link">
+      <pose relative_to="iris_with_standoffs::base_link">0.14 0 0.10 0 0 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="depth" type="depth_camera">
+        <camera>
+          <horizontal_fov>1.518</horizontal_fov>
+          <image><width>212</width><height>120</height><format>R_FLOAT32</format></image>
+          <clip><near>0.3</near><far>10</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <topic>camera/depth</topic>
+      </sensor>
+    </link>
+    <joint name="depth_joint" type="fixed"><parent>iris_with_standoffs::base_link</parent><child>depth_link</child></joint>
+
+    <!-- ===== YDLIDAR S2 Pro on top: 2D, 360 deg, 6 Hz, 0.1-8 m (p2p_test.py adds the rotation skew) ===== -->
+    <link name="lidar_link">
+      <pose relative_to="iris_with_standoffs::base_link">0 0 0.12 0 0 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="lidar" type="gpu_lidar">
+        <update_rate>6</update_rate>
+        <ray>
+          <scan><horizontal><samples>360</samples><resolution>1</resolution><min_angle>-3.14159</min_angle><max_angle>3.12414</max_angle></horizontal></scan>
+          <range><min>0.10</min><max>8.0</max><resolution>0.01</resolution></range>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.02</stddev></noise>
+        </ray>
+        <always_on>1</always_on>
+        <topic>lidar/scan</topic>
+      </sensor>
+    </link>
+    <joint name="lidar_joint" type="fixed"><parent>iris_with_standoffs::base_link</parent><child>lidar_link</child></joint>
+
+    <!-- ===== Belly camera for ArUco: looking down, image top = drone forward. Real: 1280x720 @ 30;
+         here 1280x720 @ 10 Hz, 90 deg (assumed FOV) ===== -->
+    <link name="belly_link">
+      <pose relative_to="iris_with_standoffs::base_link">0.05 0 -0.05 0 1.5708 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="belly" type="camera">
+        <camera>
+          <horizontal_fov>1.5708</horizontal_fov>
+          <image><width>1280</width><height>720</height><format>L8</format></image>
+          <clip><near>0.05</near><far>30</far></clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>10</update_rate>
+        <topic>belly/image</topic>
+      </sensor>
+    </link>
+    <joint name="belly_joint" type="fixed"><parent>iris_with_standoffs::base_link</parent><child>belly_link</child></joint>
+
+    <!-- Ground truth of the IMU origin (base_link), for scoring only -->
+    <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
+      <dimensions>3</dimensions>
+      <odom_publish_frequency>100</odom_publish_frequency>
+      <odom_frame>world</odom_frame>
+      <robot_base_frame>ap_quad</robot_base_frame>
+      <odom_topic>/sim/ground_truth/odom</odom_topic>
+      <tf_topic>/sim/ground_truth/tf</tf_topic>
+    </plugin>
+  </model>
+</sdf>

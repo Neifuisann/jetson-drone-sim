@@ -1,0 +1,38 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Indoor Safety Limits (2026-11-25)
+# Height limit 1.5 m (rangefinder AGL primary + baro backup), speed 1.0 m/s, lean 15 deg.
+#
+# Vehicle-Id Component-Id Name Value Type
+
+# --- Height: rangefinder absolute AGL + baro backup ---
+# EKF2_HGT_REF=0 (Baro) + EKF2_RNG_CTRL=2 (Always) + EKF2_BARO_CTRL=1 keeps BOTH
+# rangefinder height/terrain (dist_bottom_valid=True) AND baro backup active.
+# (With EKF2_HGT_REF=2, EKF2 disables rng_terrain so dist_bottom_valid=False and
+# FlightTaskManualAltitude::_respectMaxAltitude never enforces any height ceiling.)
+1	1	EKF2_HGT_REF	0	6
+1	1	EKF2_RNG_CTRL	2	6
+1	1	EKF2_BARO_CTRL	1	6
+# MPC_ALT_MODE=1 (Terrain following): hold rangefinder height above ground; revert to
+# baro/EKF earth-frame height automatically if rangefinder drops out.
+1	1	MPC_ALT_MODE	1	6
+
+# --- 1.5 m height ceiling ---
+# Patched FlightTaskManualAltitude enforces GF_MAX_VER_DIST=1.5 directly on rangefinder
+# dist_bottom in both ALTCTL and POSCTL without GPS, so SENS_FLOW_MAXHGT stays 8.0 m
+# (optical flow never cuts out near 1.5 m).
+1	1	SENS_FLOW_MAXHGT	8.0	9
+1	1	GF_MAX_VER_DIST	1.5	9
+1	1	GF_ACTION	5	6
+
+# --- Speed limits: 1.0 m/s horizontal and vertical ---
+1	1	MPC_VEL_MANUAL	1.0	9
+1	1	MPC_XY_VEL_MAX	1.0	9
+1	1	MPC_XY_CRUISE	1.0	9
+1	1	MPC_Z_VEL_MAX_UP	1.0	9
+1	1	MPC_Z_VEL_MAX_DN	1.0	9
+
+# --- Leaning angle limit: 15 deg in all flight modes ---
+1	1	MPC_MAN_TILT_MAX	15.0	9
+1	1	MPC_TILTMAX_AIR	15.0	9
+1	1	MPC_TILTMAX_LND	12.0	9

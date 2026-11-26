@@ -215,6 +215,58 @@ By hand, after `scripts/sim.sh` and `scripts/bridge.sh`: `scripts/vio.sh` runs O
 (output on `/ov_msckf/odomimu`), and `python3 scripts/vio_eval.py` scores it until Ctrl-C.
 `scripts/imu_degrade.py` and `scripts/ir_degrade.py` make the camera IMU and IR images worse.
 
+## Kakute H7 stage (`kakute_quad`, airframe 4052)
+
+The drone as it flies since 2026-11-25: Kakute H7 on PX4 v1.17.0 with our patches, MTF-01P flow
+and rangefinder, no GPS, no compass, no cameras. Use it to test PX4 changes for that drone before
+they fly ([kakute-h7-improvements.md](kakute-h7-improvements.md)).
+
+| Real drone | In the sim |
+|---|---|
+| Same frame as the PX4 drone (2.8 kg, 30 cm, 3115, 4S; ASSUMED unchanged), hover 0.35 (sim frame built for 0.39, reads 0.35) | `kakute_frame`: `make_frame.py --name kakute_frame --hover 0.39` |
+| Tuning: 311 EKF2 / MPC / MC / IMU / flow / fence / land / mode params | copied from `real/params/fc_backup/kakuteh7_px4_1170_20261126_1424.params` by `sim/tools/make_kakute_airframe.py` |
+| MTF-01P flow 50 Hz, image 36 ms behind the FC gyro, its gyro 6 ms behind, reads 1.12x | sim bridge `SIM_OF_GYRO 1`, `SIM_OF_IDLY 20`, `SIM_OF_GDLY 0` (the sim adds ~16 / ~6 ms itself; measured 32 / 12 ms, leak gain 0.41-0.45 vs real 0.34-0.60), `SIM_OF_SCALE 1.11` |
+| MTF-01P range 100 Hz, 12 cm behind the IMU | `lidar_sensor_link` at x -0.12 m, 100 Hz |
+| ICM42688P vibration: accel var x/y/z 52-63 / 79-125 / 37-47 (m/s²)², tones 82-93 / 169-185 Hz | `SIM_VIB_*` incl. axis weights `SIM_VIB_AXW/AYW/AZW/GZW`; needs `indoor_1k` |
+| Firmware: ceiling, SmoothVel lock, `EKF2_OF_TERR` | same PX4 tree, so SITL runs the same code |
+
+`--vibration kakute` matters: `sim.sh` sets `SIM_VIB_*` on every start and would otherwise zero
+the airframe's vibration. Not modelled: the BMI088 (one sim IMU, so one EKF instance), the gyro FFT notch (SITL has no
+gyro FIFO), baro drift (0.35 m per 80 s on the real drone, irrelevant at `EKF2_BARO_NOISE 10`),
+motor imbalance, the 4 cm vertical sensor offset (the sim sensor hangs 10 cm below).
+
+```bash
+python3 sim/tools/make_kakute_airframe.py && scripts/install_model.sh
+```
+
+```bash
+scripts/sim.sh gz_kakute_quad --world indoor_1k --no-gcs --vibration kakute
+```
+
+A/B runs fly `scripts/kakute_hagl_test.py` (Flight 6's kind of flight: 1.0 m, throttle centred,
+~90 s of stick moves) with the real logger topic list plus ground truth:
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_kakute_quad SIM_BATCH_FLIGHT=kakute_hagl_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/ab sim/kakute_cases_ab.txt 3
+```
+
+```bash
+python3 -W ignore real/laptop/px4_hagl_check.py logs/kakute_sim/ab/*.ulg
+```
+
+Stick response (lag, coast, pull-back after release; real logs too):
+
+```bash
+python3 -W ignore real/laptop/px4_stick_response.py logs/kakute_sim/jerk/*.ulg
+```
+
+`scripts/kakute_obstacle_test.py` crosses the room's 0.8 m table four times at 1.4 m (at 1.0 m the
+frame hits the table's side before the rangefinder, 12 cm behind the centre, sees it); score it
+with `scripts/kakute_obstacle_score.py`. Calibration against sess113/114 and all results (2026-11-26):
+[journal/2026-11_kakute-h7-px4.md](journal/2026-11_kakute-h7-px4.md). The sim matches the real
+drone's 200 Hz accel/gyro noise, vibration metric, hover thrust, body rates and tilt to within
+the real flights' spread; lift-off is slower (~6 s vs 1.4-3.8 s; no ground effect in Gazebo).
+
 ## Stock PX4 models
 
 Single-sensor models that ship with PX4:

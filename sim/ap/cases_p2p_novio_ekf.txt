@@ -1,0 +1,13 @@
+# Batch 9b (2026-11-23): control for batch 9's no-VIO crashes. No OpenVINS, but the EKF sources of the
+# VIO runs (POSXY 6, VELXY 6, SRC_OPTIONS 3): is it the missing VIO data or the flow-only source set?
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_novio_ekf.txt --p2p --parallel 3 --out logs/p2p_novio
+nvk_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 1
+nvk_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 2
+nvk_s3  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 3
+nvk_s4  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 4
+nvk_s5  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 5
+nvk_s6  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 6
+nvk_s7  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 7
+nvk_s8  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --seed 8
+nvk_wind_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --wind 3 --fans --seed 1
+nvk_wind_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --no-vio --param EK3_SRC1_POSXY=6 --param EK3_SRC1_VELXY=6 --param EK3_SRC_OPTIONS=3 --wind 3 --fans --seed 2

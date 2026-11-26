@@ -41,7 +41,16 @@ Grouped by where they bite. Each was hit at least once in this project.
 - `kill -0 <pid>` of a root process fails for a normal user (EPERM): check with `ps -p`.
 - OpenVINS publishes **no pose while the bench is still** (its zero-velocity update): "no poses" right
   after init is normal; they start when the bench moves.
-- Fixed exposure only for VIO: the camera-IMU time shift moves with the exposure (14.8 ms - E/2).
+- Camera-IMU time shift: 14.8 ms for recordings with `/camera/infra1/exposure` (mid-exposure stamps,
+  2026-11-21 on), 14.8 ms - E/2 for older ones (end-of-exposure stamps). Mixing them up is a 1.5-6 ms error.
+- OpenVINS `track_frequency` must be above the camera rate: it drops frames stamped less than
+  1/track_frequency apart, and the D430's 66.59 ms period is under 1/15 s, so 15.0 ran VIO at 7.5 Hz.
+  Use 16.0 for 15 fps.
+- OpenVINS yaml: **no colon inside a comment on a value line** (`key: false # note: x`). OpenCV's
+  reader turned `zupt_only_at_beginning` into a map, OpenVINS printed "unable to parse all
+  parameters" and segfaulted at every start: 0 live poses in rec_20261121_093636, _094947 and
+  _101232 (170 in _092048, before the change reached the Jetson). Check with
+  `python3 -c "import cv2; f=cv2.FileStorage('<yaml>',0); r=f.root(); print([k for k in r.keys() if r.getNode(k).type() in (5,6)])"` -> `[]`.
 
 ## OpenVINS / evaluation
 
@@ -76,3 +85,6 @@ Grouped by where they bite. Each was hit at least once in this project.
   agreed beforehand. Long written instructions and clock times failed three recordings.
 - Messages are terse; if one is ambiguous mid-run ("retry, i make camera moved"), ask before
   stopping a recording.
+- Laptop replays: check that no old OpenVINS node is still running (`pgrep -af "[r]un_subscribe_msckf"`)
+  before comparing configs. Until 2026-11-21 `replay_laptop.sh` left the node alive after every replay;
+  dozens piled up, loaded the CPU and made results scatter and diverge at random.

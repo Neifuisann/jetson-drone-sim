@@ -1,0 +1,5 @@
+# Kakute H7 sim: EKF2_TERR_NOISE between 0.5 (best flat-floor hold) and 5.0 (stock), flat floor.
+tn10_1  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=1.0
+tn10_2  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=1.0
+tn20_1  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=2.0
+tn20_2  indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=2.0

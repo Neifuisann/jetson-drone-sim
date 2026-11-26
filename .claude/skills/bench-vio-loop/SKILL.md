@@ -13,16 +13,17 @@ Background: docs/bench-vio.md (pipeline, defaults, current numbers) and docs/got
   (`ssh jetson ip -4 -o addr show wlan0` -> `~/.cache/bench-vio/wifi_ip`); `record_loop.sh` falls
   back to it if the cable is pulled.
 - Camera free: `ssh jetson docker ps` shows no `drone-ros-vio` (stop it: `docker stop drone-ros-vio`).
-- If the place or light is new, sweep exposure with the bench on its mark (about 1 min):
-  `ssh jetson 'cd ~/drone_ws/scripts && python3 realsense_ir_check.py --reset --width 640 --height 480 --fps 15 --exposures 3000,8000,12000 --gains 160'`.
-  Aim for mean grey ~60 without the lamps clipping. Pass the exposure on with `--rs`.
+- Exposure: the default is rs_ir_pub.py's controller (auto). To compare fixed settings in a new
+  place, sweep with the bench on its mark (about 1 min):
+  `ssh jetson 'cd ~/drone_ws/scripts && python3 realsense_ir_check.py --reset --width 640 --height 480 --fps 15 --exposures 3000,8000,12000 --gains 160,248'`
+  and pass one on with `--rs "--exposure N --gain G"`. Ignore its `fast` column (noise corners).
 - Agree on a **taped mark** (two corners of the bench) with the user. Tell them in one short
   message that the laptop will speak the steps.
 
 ## 2. Record
 
 ```bash
-real/laptop/record_loop.sh --seconds 180 [--still 10] [--rs "--exposure 8000 --gain 160"]
+real/laptop/record_loop.sh --seconds 180 [--still 10] [--rs "--exposure 8000 --gain 160"]   # default auto
 ```
 
 Run it in the background. It speaks the cues, shows a countdown at http://localhost:8092 (open it in
@@ -48,7 +49,8 @@ real/laptop/replay_laptop.sh data_bench/rec_<t> <cfgs>/KAL_<ms> <runs>/KAL_a 61 
 python3 real/laptop/ov_loop_score.py <runs>/*
 ```
 
-Time shift = 0.0148 - exposure/2. For variants, copy a config dir and edit one key. Run each
+Time shift = 0.0148 for recordings with `/camera/infra1/exposure` in metadata.yaml (mid-exposure
+stamps, 2026-11-21 on); 0.0148 - exposure/2 for older ones. For variants, copy a config dir and edit one key. Run each
 config twice. Report drift (xy, z), yaw and % of path in a table, and call differences within the
 run-to-run spread a tie.
 

@@ -1,0 +1,13 @@
+# Batch 9c (2026-11-23): VIO reaches the FC only for the first 30 s after take-off (it is fused at 13-24 s
+# in batch 9's vio_* runs), OpenVINS keeps running. Same seeds as batch 9.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_viocut.txt --p2p --parallel 3 --out logs/p2p_novio
+vc30_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 1
+vc30_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 2
+vc30_s3  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 3
+vc30_s4  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 4
+vc30_s5  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 5
+vc30_s6  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 6
+vc30_s7  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 7
+vc30_s8  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --seed 8
+vc30_wind_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --wind 3 --fans --seed 1
+vc30_wind_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --vio-cut 30 --wind 3 --fans --seed 2

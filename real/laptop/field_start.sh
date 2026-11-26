@@ -60,7 +60,14 @@ else
   sudo "$REPO/real/laptop/wfb_gs.sh" start || fail "wfb_gs.sh start failed (USB RTL8812 plugged in?)"
 fi
 
+# The laptop's RTL8812 can drop off USB by itself (17:26 on 2026-11-21, gone from lsusb): then the
+# radio wait below only times out, silently, for ~60 s. Say so first.
+if [ "$(tail -1 /run/wfb-gs/supervisor.log 2>/dev/null | grep -c 'no RTL8812 card')" = 1 ]; then
+  bad "laptop RTL8812 radio is not on USB (supervisor: 'no RTL8812 card'): replug it; the link comes back by itself"
+fi
+
 # 5. control over the radio, then the window
+echo "  ..  waiting for the Jetson over the radio (up to ~60 s, then the window opens on the cable)"
 for i in $(seq 20); do curl -s -m 2 -o /dev/null http://10.5.0.2:8093/status && break; sleep 1; done
 if curl -s -m 3 -o /dev/null http://10.5.0.2:8093/status; then
   ok "Jetson answers over the radio (10.5.0.2)"

@@ -1,0 +1,13 @@
+# Fifth batch (2026-11-22): forward D430 depth matched to the known course (--depth-anchor), with
+# and without the lidar. All with vio_mavlink re-align. Smoke runs: dbg_depth_both, dbg_depth_only.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_depth.txt --p2p --parallel 2 --slot-base 2
+dp_t4_all_s2         --task t4 --anchors both --depth-anchor --vio-realign --seed 2
+dp_t4_all_s3         --task t4 --anchors both --depth-anchor --vio-realign --seed 3
+dp_t4_all_wind_s1    --task t4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+dp_t4_all_v2_s1      --task t4 --anchors both --depth-anchor --vio-realign --speed 2 --seed 1
+dp_t5_all_s1         --task t5 --anchors both --depth-anchor --vio-realign --seed 1
+dp_t4_depth_s2       --task t4 --anchors aruco --depth-anchor --vio-realign --seed 2
+dp_t4_depth_s3       --task t4 --anchors aruco --depth-anchor --vio-realign --seed 3
+dp_t4_depth_wind_s1  --task t4 --anchors aruco --depth-anchor --vio-realign --wind 3 --fans --seed 1
+dp_t4_depth_v2_s1    --task t4 --anchors aruco --depth-anchor --vio-realign --speed 2 --seed 1
+dp_t5_depth_s1       --task t5 --anchors aruco --depth-anchor --vio-realign --seed 1

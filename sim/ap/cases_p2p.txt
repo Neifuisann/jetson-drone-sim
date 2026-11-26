@@ -1,0 +1,28 @@
+# Competition course cases (docs/competition-p2p.md):  python3 sim/ap/batch.py sim/ap/cases_p2p.txt --p2p --parallel 2
+# <tag> <p2p_test.py args>
+t1_aruco_s1      --task t1 --anchors aruco --seed 1
+t2_aruco_s1      --task t2 --anchors aruco --seed 1
+t3_none_s1       --task t3 --anchors none --seed 1
+t3_aruco_s1      --task t3 --anchors aruco --seed 1
+t4_none_s1       --task t4 --anchors none --seed 1
+t4_none_s2       --task t4 --anchors none --seed 2
+t4_aruco_s1      --task t4 --anchors aruco --seed 1
+t4_aruco_s2      --task t4 --anchors aruco --seed 2
+t4_both_s1       --task t4 --anchors both --seed 1
+t4_both_s2       --task t4 --anchors both --seed 2
+t4_aruco_mid_s1  --task t4 --anchors aruco --mid-markers --seed 1
+t4_both_wind_s1  --task t4 --anchors both --wind 3 --fans --seed 1
+t4_both_vib_s1   --task t4 --anchors both --vib-acc 0.5 --vib-gyr 0.05 --seed 1
+t4_both_dt15_s1  --task t4 --anchors both --imu-delay 0.015 --seed 1
+t4_both_v2_s1    --task t4 --anchors both --speed 2 --seed 1
+t4_both_v2_e2_s1 --task t4 --anchors both --speed 2 --exposure 0.002 --seed 1
+t4_both_4kg_s1   --task t4 --anchors both --mass 4.0 --seed 1
+t5_both_s1       --task t5 --anchors both --seed 1
+# D430 looking straight down (side-session request 2026-11-22): own projector off + 850 nm flood
+# assumed (the sim renders daylight), translational blur on (sensor_noise.py --cam-down)
+t4_down_e8_s1       --task t4 --anchors both --cam-pitch 90 --exposure 0.008 --seed 1
+t4_down_e2_s1       --task t4 --anchors both --cam-pitch 90 --exposure 0.002 --seed 1
+t4_down_e8_s2       --task t4 --anchors both --cam-pitch 90 --exposure 0.008 --seed 2
+t4_down_e2_s2       --task t4 --anchors both --cam-pitch 90 --exposure 0.002 --seed 2
+t4_down_e2_v2_s1    --task t4 --anchors both --cam-pitch 90 --exposure 0.002 --speed 2 --seed 1
+t4_down_e2_v2_30fps_s1 --task t4 --anchors both --cam-pitch 90 --exposure 0.002 --speed 2 --ir-fps 30 --seed 1

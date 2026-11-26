@@ -1,0 +1,13 @@
+{
+ "kp": 2.3657,
+ "ki": 2.3923,
+ "tau": 0.369,
+ "acc": 2.4397,
+ "jerk": 5.6935,
+ "delay": 0.0267,
+ "rms_fit": 0.1648,
+ "rms_defaults": 0.2812,
+ "source": "logs/rl/sysid_s1/sysid.csv",
+ "n_samples": 1325,
+ "duration_s": 92.7
+}

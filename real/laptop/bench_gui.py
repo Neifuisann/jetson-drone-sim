@@ -6,8 +6,12 @@ recording driven by buttons instead of a fixed length.
     python3 real/laptop/bench_gui.py          # this window
 
 Stages (one button each, left to right; docs/wfb-field.md):
-  1 Apply        (re)start VIO on the Jetson with the exposure/gain chosen here. Check the IR
-                 brightness line: mean grey ~60-120 and < 1 % saturated is good for OpenVINS.
+  1 Apply        (re)start VIO on the Jetson with the exposure/gain chosen here; "auto" (the
+                 default, exposure 0) is rs_ir_pub.py's controller: it follows the light from
+                 the hall to outdoors, exposure <= 12 ms. The IR picture is after CLAHE, as
+                 OpenVINS sees it (the raw IR is linear and looks dark); the IR brightness line
+                 is the raw image: mean grey 40-140 and < 1 % saturated. Indoors under lamps
+                 the controller sits at 12 ms / gain 248 with a mean of ~45: fine.
                  Hold the bench still until "initialised".
   2 Start rec    bag of FC IMU + IR pair + the live VIO pose, until stopped (safety cap below).
                  Hold still for the 5 s countdown: the recorder starts writing ~1.5 s after the
@@ -45,7 +49,7 @@ def video_pipe(port):
     return ('udpsrc port=%d caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
             '! rtpjitterbuffer latency=60 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 '
             '! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false' % port)
-PRESETS = [("Dim room", 8000, 160), ("Daylight indoor", 3000, 160), ("Outdoor shade", 1000, 64),
+PRESETS = [("Auto", 0, 160), ("Dim room", 8000, 160), ("Daylight indoor", 3000, 160), ("Outdoor shade", 1000, 64),
            ("Outdoor sun", 300, 32)]
 STILL_S = 3.0        # hold still at "Stop at start"
 STILL_START_S = 5.0  # hold still this long after the bag starts writing. The recorder itself needs
@@ -325,9 +329,10 @@ class Main(QtWidgets.QWidget):
 
         # --- stage 1 settings
         self.exp = QtWidgets.QSpinBox()
-        self.exp.setRange(20, 33000)
+        self.exp.setRange(0, 33000)  # 0 = auto (shown as "auto")
+        self.exp.setSpecialValueText("auto")
         self.exp.setSingleStep(500)
-        self.exp.setValue(3000)
+        self.exp.setValue(0)
         self.exp.setSuffix(" us")
         self.gain = QtWidgets.QSpinBox()
         self.gain.setRange(16, 248)
@@ -342,7 +347,7 @@ class Main(QtWidgets.QWidget):
         self.maxs.setSuffix(" s max")
         pre = QtWidgets.QHBoxLayout()
         for name, e, gn in PRESETS:
-            b = QtWidgets.QPushButton("%s %d/%d" % (name, e, gn))
+            b = QtWidgets.QPushButton("%s %d/%d" % (name, e, gn) if e else name)
             b.clicked.connect(lambda _=False, e=e, gn=gn: (self.exp.setValue(e), self.gain.setValue(gn)))
             pre.addWidget(b)
         sets = QtWidgets.QHBoxLayout()
@@ -397,7 +402,11 @@ class Main(QtWidgets.QWidget):
         right = QtWidgets.QVBoxLayout()
         top = QtWidgets.QHBoxLayout()
         top.addLayout(grid, 1)
-        top.addWidget(self.irimg, 0, QtCore.Qt.AlignTop)
+        irbox = QtWidgets.QVBoxLayout()
+        irbox.addWidget(self.irimg)
+        irbox.addWidget(QtWidgets.QLabel("left IR after CLAHE (as OpenVINS sees it)"))
+        irbox.addStretch(1)
+        top.addLayout(irbox, 0)
         right.addLayout(top)
         right.addWidget(QtWidgets.QLabel("Camera presets (exposure us / gain):"))
         right.addLayout(pre)

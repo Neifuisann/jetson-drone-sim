@@ -1,0 +1,118 @@
+{
+ "theta": 45.0,
+ "plate_gap": 25.0,
+ "holes": [
+  {
+   "arm": "front-right",
+   "x": 28.6,
+   "y": 49.8,
+   "new": false,
+   "note": "existing hole (28.6, 49.8): top 3.2 mm, bottom 5.7 mm"
+  },
+  {
+   "arm": "front-right",
+   "x": 47.73,
+   "y": 27.22,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "front-right",
+   "x": 56.21,
+   "y": 73.19,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "front-right",
+   "x": 73.19,
+   "y": 56.21,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "front-left",
+   "x": -28.6,
+   "y": 49.8,
+   "new": false,
+   "note": "existing hole (28.6, 49.8): top 3.2 mm, bottom 5.7 mm"
+  },
+  {
+   "arm": "front-left",
+   "x": -47.73,
+   "y": 27.22,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "front-left",
+   "x": -56.21,
+   "y": 73.19,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "front-left",
+   "x": -73.19,
+   "y": 56.21,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-left",
+   "x": -28.6,
+   "y": -49.8,
+   "new": false,
+   "note": "existing hole (28.6, 49.8): top 3.2 mm, bottom 5.7 mm"
+  },
+  {
+   "arm": "rear-left",
+   "x": -47.73,
+   "y": -27.22,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-left",
+   "x": -56.21,
+   "y": -73.19,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-left",
+   "x": -73.19,
+   "y": -56.21,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-right",
+   "x": 28.6,
+   "y": -49.8,
+   "new": false,
+   "note": "existing hole (28.6, 49.8): top 3.2 mm, bottom 5.7 mm"
+  },
+  {
+   "arm": "rear-right",
+   "x": 47.73,
+   "y": -27.22,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-right",
+   "x": 56.21,
+   "y": -73.19,
+   "new": true,
+   "note": "new"
+  },
+  {
+   "arm": "rear-right",
+   "x": 73.19,
+   "y": -56.21,
+   "new": true,
+   "note": "new"
+  }
+ ]
+}

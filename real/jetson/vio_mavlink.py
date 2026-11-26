@@ -32,7 +32,8 @@ Why the defaults:
                      35 / 5 capped quality at 66 and put it under VISO_QUAL_MIN 50 for about half
                      of a good flight (ArduPilot + Gazebo sim, 2026-11-20, docs/sim-ap.md).
                      Position sigma > 0.3 m caps it
-                     at 30; first 1.5 s of a session caps it at 40; VIO and flow that disagree
+                     at 30 (--sigma-rate R: instead, sigma growing faster than R m/s over 2 s;
+                     the absolute rule shut VIO out after ~15-20 m outdoors, sim 2026-11-22); first 1.5 s of a session caps it at 40; VIO and flow that disagree
                      on how far the drone moved in the last 2 s, |net VIO displacement| vs
                      |integrated flow velocity|, by > max(0.3 m, 30 %) cap it at 30 for 2 s
                      (only while the flow sensor reports quality >= 100/255 at 0.15..6 m).
@@ -43,6 +44,9 @@ Why the defaults:
                      Speed > 5 m/s or a jump > 30 m/s2 -> -1 (diverged; vio_view.py restarts
                      OpenVINS).
                      Not sent at all while the FC's yaw is unknown or the session has < 3 poses.
+  --realign-after S  after S s of quality < 50, or a jump, start a new session aligned to the EKF
+                     (else VIO that drifted while ignored comes back with its old offset and the
+                     EKF resets its position to it: 3.4 m in the sim, 2026-11-22). Default off.
 
   ./vio_mavlink.py                      in the drone-ros:vio container, next to OpenVINS
   ./vio_mavlink.py --log /data/vio_fc   also a CSV per run (pose, quality, FC position, flow)
@@ -148,7 +152,20 @@ class Bridge:
     """Pose in, ODOMETRY frames out. No ROS, no sockets: feed it, collect bytes from out()."""
 
     def __init__(self, feat_min=3, feat_good=15, sigma_bad=0.3, settle_s=1.5, speed_max=5.0,
-                 acc_max=30.0, gap_s=0.5, flow_check=True, sysid=1, log=None):
+                 acc_max=30.0, gap_s=0.5, flow_check=True, sysid=1, log=None, sigma_rate=0.0,
+                 realign_after=0.0):
+        # sigma_rate > 0: judge OpenVINS's position sigma by how fast it grows (m/s over 2 s), not by
+        #   its size. VIO's global position is unobservable, so the absolute sigma only grows: past
+        #   ~15-20 m flown outdoors it stayed above sigma_bad and the FC ignored VIO for the rest of
+        #   the flight (sim, competition course, 2026-11-22). 0 = the absolute rule.
+        # realign_after > 0: once VIO has been unusable (quality < 50) for this long, or jumped, the
+        #   next pose starts a new session aligned to the EKF. Without it, VIO that drifted while
+        #   ignored was accepted again with its old offset, and the EKF reset its position to it
+        #   (a 3.4 m jump in the sim). 0 = off.
+        self.sigma_rate, self.realign_after = sigma_rate, realign_after
+        self.sig_hist = []
+        self.t_good = None
+        self.force_realign = False
         self.feat_min, self.feat_good = feat_min, feat_good
         self.sigma_bad, self.settle_s = sigma_bad, settle_s
         self.speed_max, self.acc_max, self.gap_s = speed_max, acc_max, gap_s
@@ -226,9 +243,20 @@ class Bridge:
             jump = math.sqrt(sum((p_L[i] - self.hist[-1][1][i]) ** 2 for i in range(3)))
             new = jump > max(0.5, self.speed_max * 2 * dt)  # OpenVINS restarted at its origin
         self.last_stamp = stamp
+        if not new and self.force_realign and self.R_al is not None:
+            new = True  # diverged (quality -1) last pose: start over now, however young the session
+            print("vio_mavlink: VIO diverged, re-aligning", flush=True)
+        elif (not new and self.realign_after > 0 and self.t_good is not None and self.R_al is not None
+                and now - max(self.t_good, self.t_session + self.settle_s) > self.realign_after):
+            # (the settling time of a new session does not count, or it re-aligns forever)
+            new = True  # unusable for a while: start over aligned to where the EKF is now
+            print("vio_mavlink: VIO unusable %.1f s, re-aligning" % (now - self.t_good), flush=True)
         if new:
             self.hist, self.R_al, self.off, self.last_vel = [], None, None, None
             self.xwin = []
+            self.sig_hist = []
+            self.t_good = None
+            self.force_realign = False
             self.t_session = now
             self.sessions += 1
             self.reset_counter = (self.reset_counter + 1) & 0xFF
@@ -241,6 +269,12 @@ class Bridge:
         pos = [a + b for a, b in zip(matvec(self.R_al, p_L), self.off)]
         vel = matvec(self.R_al, deriv3([h[0] for h in self.hist], [h[1] for h in self.hist]))
         q, why = self.quality(vel, cov, stamp, now)
+        if q >= 50 or self.t_good is None:
+            self.t_good = now
+        # a divergence re-aligns at the next pose. Waiting for the timer instead (session < 1.5 s
+        # old) let one sample reach quality 58, EKF3 switched to ExtNav and took VIO's bad
+        # velocity (1.9 m/s), and the drone flew 5 m off over the box (sim, 2026-11-22)
+        self.force_realign = q < 0 and self.realign_after > 0
         self.send_odometry(stamp, pos, R, vel, cov, q)
         lag = now - stamp
         st = self.stats
@@ -296,7 +330,13 @@ class Bridge:
             if qf < q:
                 q, why = qf, "features %d" % n
         sigma = math.sqrt(max(cov[0], 0) + max(cov[7], 0))
-        if sigma > self.sigma_bad and q > 30:
+        if self.sigma_rate > 0:
+            self.sig_hist = [s for s in self.sig_hist if stamp - s[0] <= 2.0] + [(stamp, sigma)]
+            s0 = self.sig_hist[0]
+            rate = (sigma - s0[1]) / max(stamp - s0[0], 0.5)
+            if rate > self.sigma_rate and q > 30:
+                q, why = 30, "sigma growing %.2f m/s" % rate
+        elif sigma > self.sigma_bad and q > 30:
             q, why = 30, "sigma %.2f m" % sigma
         if now - self.t_session < self.settle_s and q > 40:
             q, why = 40, "settling"
@@ -433,6 +473,10 @@ def main():
     ap.add_argument("--router", default="127.0.0.1:14600", help="fc_mavlink_imu.py --udp address")
     ap.add_argument("--feat-min", type=int, default=3)
     ap.add_argument("--feat-good", type=int, default=15)
+    ap.add_argument("--sigma-rate", type=float, default=0.0,
+                    help="m/s: rate the VIO position sigma by its growth over 2 s (0 = absolute 0.3 m rule)")
+    ap.add_argument("--realign-after", type=float, default=0.0,
+                    help="s: re-align VIO to the EKF after it was unusable this long or jumped (0 = off)")
     ap.add_argument("--no-features", action="store_true", help="don't subscribe to /ov_msckf/points_*")
     ap.add_argument("--no-flow-check", action="store_true")
     ap.add_argument("--log", help="directory for a CSV per run")
@@ -449,7 +493,8 @@ def main():
         log = open(path, "w", buffering=1)
         log.write(Bridge.LOG_HEADER)
         print("vio_mavlink: logging %s" % path, flush=True)
-    br = Bridge(a.feat_min, a.feat_good, flow_check=not a.no_flow_check, log=log)
+    br = Bridge(a.feat_min, a.feat_good, flow_check=not a.no_flow_check, log=log,
+                sigma_rate=a.sigma_rate, realign_after=a.realign_after)
     ros_main(a, br, sock, dest)
 
 

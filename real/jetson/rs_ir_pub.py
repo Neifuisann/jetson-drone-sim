@@ -19,23 +19,123 @@ factory calibration; --write-calib dumps it in OpenVINS's kalibr_imucam_chain.ya
 T_cam_imu taken from --imu-rot (camera-from-IMU rotation, see vio_bench.sh).
 
 Projector off: its dot pattern moves with the camera, so KLT would track dots instead of the
-scene. Exposure/gain fixed (default 4000 us / 64, the indoor values from realsense_ir_check.py);
-auto exposure changes brightness under the tracker. Firmware 5.17 refuses exposure/gain writes
-while emitter_on_off is on, so that goes off first.
+scene. Firmware 5.17 refuses exposure/gain writes while emitter_on_off is on, so that goes off first.
+
+Exposure (--exposure 0, the default since 2026-11-21): this script's own controller, not the
+camera's auto exposure. Why: outdoors (afternoon, rec_20261121_101232) wanted 3000 us x gain 80,
+the lamp-lit hall 8-12 ms x 248 (exposure sweep 2026-11-21) - no one fixed setting covers both.
+  - Brightness B = exposure x gain (the hall sweep: signal above the black level of ~17 grey is
+    linear in it). B is split as: exposure up to --ae-exp-knee (6000 us, 1.8 px of blur at
+    90 deg/s in OpenVINS's 320x240) at --ae-gain-base (80); then gain up to --ae-gain-max (248);
+    then exposure up to --ae-exp-max (12000 us, the longest that kept the hall's detail after
+    CLAHE without 30 ms of blur). In each band one value moves, so one write per step.
+  - Aim: mean grey --ae-target (80) on the left image. The scene's response is measured from the
+    exposure/gain the camera reports for that very frame (metadata), so the 1-2 frames a write
+    takes to show do not make it overshoot. Steps <= 1.25x (KLT on CLAHE images shrugs that off),
+    2x when far off (> 3x, or > 10 % clipped: a doorway). More than --ae-sat-max clipped only
+    ever darkens.
+  - Each exposure or gain write blocks ~65-75 ms on USB 2 (2026-11-21), so a writer thread does
+    them; the next step waits until the frames show the last one (or 0.6 s).
+--exposure N (us) with --gain G: fixed, as before.
 
 Timestamps: librealsense's global time domain (camera hardware clock mapped onto the host's
-wall clock), i.e. the same clock fc_mavlink_imu.py stamps the FC IMU with. What is left of the
-offset is estimated by OpenVINS (calib_cam_timeoffset).
+wall clock), i.e. the same clock fc_mavlink_imu.py stamps the FC IMU with. That stamp is the END
+of the exposure (frame_timestamp - sensor_timestamp = exposure/2 in the metadata, 2026-11-21), so
+each frame is stamped exposure/2 earlier, at the middle, from the exposure the camera reports for
+that frame. The camera-IMU time shift is then one number for every exposure: 14.8 ms (the
+Kalibr fits of 14.8 ms - E/2 on end-of-exposure stamps, docs/calibration.md). Recordings made
+before this (no /camera/infra1/exposure topic) still need 14.8 ms - E/2.
+/camera/infra1/exposure (geometry_msgs/Vector3Stamped, same stamp as the image): x exposure us,
+y gain, z mean grey of the left image.
 
 The boot depth supervisor (~/ps4cam-drone-depth/realsense_start.py) owns the camera; stop it
 first: kill $(cat ~/.cache/ps4cam/startup.lock)
 """
 import argparse
 import array
+import math
 import sys
+import threading
 import time
 
+import numpy as np
 import pyrealsense2 as rs
+
+BLACK = 17.0  # grey level with no light (hall sweep 2026-11-21, docs/journal)
+MD = rs.frame_metadata_value
+
+
+class AutoExposure:
+    """Exposure/gain controller, see the module docstring. update() runs per frame in the publish
+    loop and only decides; the writer thread talks to the camera."""
+
+    def __init__(self, a, sensor_fn, lock):
+        self.a = a
+        self.sensor_fn = sensor_fn  # -> the current depth sensor (changes when the camera is reopened)
+        self.lock = lock            # shared with Camera._configure
+        self.b_min = a.ae_exp_min * a.ae_gain_base
+        self.b_max = a.ae_exp_max * a.ae_gain_max
+        self.cmd = self.split(a.ae_exp_knee * a.ae_gain_base)  # start mid-range
+        self.t_cmd = 0.0
+        self.writes = 0
+        self.write_ms = 0.0
+        self.ev = threading.Event()
+        threading.Thread(target=self._writer, daemon=True).start()
+
+    def split(self, b):
+        """Brightness exposure x gain -> (exposure us, gain), one value moving per band."""
+        a = self.a
+        b = min(max(b, self.b_min), self.b_max)
+        if b <= a.ae_exp_knee * a.ae_gain_base:
+            return int(round(b / a.ae_gain_base)), int(a.ae_gain_base)
+        if b <= a.ae_exp_knee * a.ae_gain_max:
+            return int(a.ae_exp_knee), int(round(b / a.ae_exp_knee))
+        return int(round(b / a.ae_gain_max)), int(a.ae_gain_max)
+
+    def update(self, mean, sat, exp_act, gain_act):
+        """One frame's mean grey, clipped fraction and the exposure/gain it was taken with."""
+        a = self.a
+        e_c, g_c = self.cmd
+        shown = abs(exp_act - e_c) <= max(2, 0.01 * e_c) and abs(gain_act - g_c) <= 1
+        if not shown and time.time() - self.t_cmd < 0.6:
+            return  # the last write is not in the frames yet
+        sig = mean - BLACK
+        ratio = 4.0 if sig < 1 else (a.ae_target - BLACK) / sig
+        if sat > a.ae_sat_max:
+            ratio = min(ratio, 0.7)
+        if 0.9 < ratio < 1.1:
+            return
+        step = 2.0 if (ratio > 3 or ratio < 1 / 3.0 or sat > 0.1) else 1.25
+        ratio = min(max(ratio, 1 / step), step)
+        new = self.split(exp_act * gain_act * ratio)
+        if abs(new[0] - e_c) <= max(2, 0.01 * e_c) and new[1] == g_c:
+            return  # at a limit
+        self.cmd = new
+        self.t_cmd = time.time()
+        self.ev.set()
+
+    def _writer(self):
+        done = (None, None)
+        while True:
+            self.ev.wait()
+            self.ev.clear()
+            e, g = self.cmd
+            try:
+                with self.lock:
+                    s = self.sensor_fn()
+                    if s is None:
+                        continue
+                    t0 = time.time()
+                    if e != done[0]:
+                        s.set_option(rs.option.exposure, float(e))
+                    if g != done[1]:
+                        s.set_option(rs.option.gain, float(g))
+                    self.write_ms = (time.time() - t0) * 1e3
+                done = (e, g)
+                self.writes += 1
+            except RuntimeError as ex:  # camera gone mid-write: the reopen applies self.cmd
+                done = (None, None)
+                print("exposure write failed: %s" % ex, flush=True)
 
 
 def kalibr_yaml(intr, baseline_m, topic_l, topic_r, R_ci, timeshift=0.0):
@@ -100,6 +200,14 @@ class Camera:
         self.serial = None
         self.pipe = None
         self.ctx = None
+        self.lock = threading.Lock()  # camera option writes: _configure vs the exposure writer
+        self.ae = None  # AutoExposure with --exposure 0
+
+    def depth_sensor(self):
+        try:
+            return self.pipe.get_active_profile().get_device().first_depth_sensor() if self.pipe else None
+        except RuntimeError:
+            return None
 
     def _find(self, wait_s):
         """A context that sees our camera (by serial once known), waiting up to wait_s for it."""
@@ -118,6 +226,10 @@ class Camera:
         time.sleep(3)  # it drops off the bus; _find waits for it to come back
 
     def _configure(self, dev):
+        with self.lock:
+            self._configure_locked(dev)
+
+    def _configure_locked(self, dev):
         a = self.a
         depth = dev.first_depth_sensor()
         for opt, val in ((rs.option.emitter_on_off, 0), (rs.option.emitter_enabled, 0)):
@@ -126,12 +238,11 @@ class Camera:
                     depth.set_option(opt, val)
                 except RuntimeError as e:
                     print("could not set %s: %s" % (opt, e), flush=True)
-        if a.exposure > 0:
-            depth.set_option(rs.option.enable_auto_exposure, 0)
-            depth.set_option(rs.option.exposure, a.exposure)
-            depth.set_option(rs.option.gain, a.gain)
-        else:
-            depth.set_option(rs.option.enable_auto_exposure, 1)
+        # never the camera's own auto exposure: --exposure 0 is AutoExposure's current command
+        exp, gain = (a.exposure, a.gain) if a.exposure > 0 else self.ae.cmd
+        depth.set_option(rs.option.enable_auto_exposure, 0)
+        depth.set_option(rs.option.exposure, float(exp))
+        depth.set_option(rs.option.gain, float(gain))
         if depth.supports(rs.option.global_time_enabled):
             depth.set_option(rs.option.global_time_enabled, 1)
 
@@ -183,7 +294,7 @@ class Camera:
         print("RealSense %s fw %s on USB %s: IR pair%s %dx%d @ %d, fx %.1f, baseline %.1f mm, exposure %s us gain %s" % (
             dev.get_info(rs.camera_info.name), dev.get_info(rs.camera_info.firmware_version), usb,
             " + depth" if a.depth else "", self.intr.width, self.intr.height, a.fps, self.intr.fx,
-            self.baseline * 1000, a.exposure or "auto", a.gain), flush=True)
+            self.baseline * 1000, a.exposure or "auto", a.gain if a.exposure > 0 else "auto"), flush=True)
         if a.fps > 15 and usb.startswith("2"):
             print("WARNING: %d fps on USB 2 leaves no room for Wi-Fi on the shared hub (rs_usb_check.py)" % a.fps,
                   flush=True)
@@ -199,10 +310,10 @@ class Camera:
         try:
             dev = self.pipe.get_active_profile().get_device()
             depth = dev.first_depth_sensor()
-            bad = depth.get_option(rs.option.emitter_enabled) != 0
-            if a.exposure > 0:
-                bad |= (depth.get_option(rs.option.enable_auto_exposure) != 0
-                        or abs(depth.get_option(rs.option.exposure) - a.exposure) > 1
+            bad = (depth.get_option(rs.option.emitter_enabled) != 0
+                   or depth.get_option(rs.option.enable_auto_exposure) != 0)
+            if a.exposure > 0:  # with AutoExposure the writer owns exposure/gain
+                bad |= (abs(depth.get_option(rs.option.exposure) - a.exposure) > 1
                         or abs(depth.get_option(rs.option.gain) - a.gain) > 1)
             if bad:
                 self._configure(dev)
@@ -238,8 +349,16 @@ def main():
                     help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (docs/jetson.md)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
                     help="IR pair only (default also publishes depth from the same frames)")
-    ap.add_argument("--exposure", type=float, default=4000, help="us; 0 = auto exposure")
-    ap.add_argument("--gain", type=float, default=64)
+    ap.add_argument("--exposure", type=float, default=0,
+                    help="us, fixed; 0 (default) = this script's controller (module docstring)")
+    ap.add_argument("--gain", type=float, default=160, help="with a fixed --exposure")
+    ap.add_argument("--ae-target", type=float, default=80, help="mean grey the controller aims for")
+    ap.add_argument("--ae-exp-min", type=float, default=50, help="us")
+    ap.add_argument("--ae-exp-knee", type=float, default=6000, help="us; above it gain rises first")
+    ap.add_argument("--ae-exp-max", type=float, default=12000, help="us; blur cap")
+    ap.add_argument("--ae-gain-base", type=float, default=80)
+    ap.add_argument("--ae-gain-max", type=float, default=248)
+    ap.add_argument("--ae-sat-max", type=float, default=0.02, help="clipped fraction (>= 250) allowed")
     ap.add_argument("--stall", type=float, default=1.0,
                     help="s without a frameset before the camera is reopened (then reset)")
     ap.add_argument("--no-reset", action="store_true", help="skip the hardware reset at start")
@@ -254,6 +373,8 @@ def main():
     if not len(rs.context().devices):
         sys.exit("no RealSense found (is the depth supervisor holding it? kill $(cat ~/.cache/ps4cam/startup.lock))")
     cam = Camera(a)
+    if a.exposure <= 0:
+        cam.ae = AutoExposure(a, cam.depth_sensor, cam.lock)
     # Reset on start: after the depth supervisor (or a killed run) the D430 can open fine and then
     # never deliver a frame ("Frame didn't arrive"); a hardware reset clears it (2026-11-16).
     if not cam.open(reset=not a.no_reset) and not cam.recover(lambda: False):
@@ -270,12 +391,14 @@ def main():
         return 0
 
     import rclpy
+    from geometry_msgs.msg import Vector3Stamped
     from sensor_msgs.msg import Image
 
     rclpy.init()
     node = rclpy.create_node("rs_ir_pub")
     pubs = [node.create_publisher(Image, "/camera/infra%d/image_rect_raw" % i, 5) for i in (1, 2)]
     pub_d = node.create_publisher(Image, "/camera/depth/image_rect_raw", 5) if a.depth else None
+    pub_e = node.create_publisher(Vector3Stamped, "/camera/infra1/exposure", 5)
 
     def msg(fr, t, frame_id, encoding, bpp):
         m = Image()
@@ -303,6 +426,17 @@ def main():
     t_frame = time.time()
     domain = None
     stall_ms = int(a.stall * 1000)
+    no_md = [False]
+    exp_sum = gain_sum = mean_sum = 0.0
+
+    def exposure_of(fr):
+        """(exposure us, gain) this frame was taken with: the camera's metadata, else what was set."""
+        if fr.supports_frame_metadata(MD.actual_exposure) and fr.supports_frame_metadata(MD.gain_level):
+            return float(fr.get_frame_metadata(MD.actual_exposure)), float(fr.get_frame_metadata(MD.gain_level))
+        if not no_md[0]:
+            no_md[0] = True
+            print("WARNING: no exposure metadata - stamping from the set exposure", flush=True)
+        return (float(a.exposure), float(a.gain)) if a.exposure > 0 else tuple(float(v) for v in cam.ae.cmd)
     try:
         while rclpy.ok():
             try:
@@ -350,26 +484,44 @@ def main():
             if domain is None:
                 domain = f1.get_frame_timestamp_domain()
                 print("timestamp domain:", domain, flush=True)
-            t = f1.get_timestamp() * 1e-3  # ms -> s, global (host) time
-            if domain != rs.timestamp_domain.global_time:
-                t = time.time()
+            exp_us, gain = exposure_of(f1)
+            half = exp_us * 0.5e-6
+            gt = domain == rs.timestamp_domain.global_time
+            # global time stamps the end of the exposure: stamp its middle (module docstring)
+            t = f1.get_timestamp() * 1e-3 - half if gt else time.time()
+            g = np.asanyarray(f1.get_data())[::4, ::4]
+            mean, sat = float(g.mean()), float((g >= 250).mean())
+            if cam.ae is not None:
+                cam.ae.update(mean, sat, exp_us, gain)
             if not rclpy.ok():
                 break
             pubs[0].publish(msg(f1, t, "camera_infra1_optical_frame", "mono8", 1))
             pubs[1].publish(msg(f2, t, "camera_infra2_optical_frame", "mono8", 1))
+            em = Vector3Stamped()
+            em.header.stamp.sec = int(t)
+            em.header.stamp.nanosec = int((t - int(t)) * 1e9)
+            em.header.frame_id = "camera_infra1_optical_frame"
+            em.vector.x, em.vector.y, em.vector.z = exp_us, gain, mean
+            pub_e.publish(em)
             if pub_d is not None:
                 fd = fs.get_depth_frame()
-                if fd:  # depth is in the left IR camera's frame (D4xx), 1 mm per unit
-                    pub_d.publish(msg(fd, fd.get_timestamp() * 1e-3 if domain == rs.timestamp_domain.global_time
-                                      else t, "camera_infra1_optical_frame", "16UC1", 2))
+                if fd:  # depth is in the left IR camera's frame (D4xx), 1 mm per unit, same exposure
+                    pub_d.publish(msg(fd, fd.get_timestamp() * 1e-3 - half if gt else t,
+                                      "camera_infra1_optical_frame", "16UC1", 2))
                     n_depth += 1
             n_pub += 1
+            exp_sum += exp_us
+            gain_sum += gain
+            mean_sum += mean
             if now - t_print >= 5:
-                print("published %.1f Hz (depth %.1f), stamp lag %.1f ms, dropped %d, split %d, stalls %d, "
-                      "reopens %d, restarts %d, settings fixed %d" % (
-                          n_pub / (now - t_print), n_depth / (now - t_print), (now - t) * 1e3, drops, split,
-                          stalls, reopens, restarts, fixes), flush=True)
+                ae = (" auto %d writes" % cam.ae.writes) if cam.ae is not None else ""
+                print("published %.1f Hz (depth %.1f), exp %.0f us gain %.0f grey %.0f%s, stamp lag %.1f ms, "
+                      "dropped %d, split %d, stalls %d, reopens %d, restarts %d, settings fixed %d" % (
+                          n_pub / (now - t_print), n_depth / (now - t_print), exp_sum / n_pub, gain_sum / n_pub,
+                          mean_sum / n_pub, ae, (now - t) * 1e3, drops, split, stalls, reopens, restarts, fixes),
+                      flush=True)
                 n_pub, n_depth, t_print = 0, 0, now
+                exp_sum = gain_sum = mean_sum = 0.0
     except KeyboardInterrupt:
         pass
     except Exception:  # SIGTERM/SIGINT shut the ROS context down mid-publish

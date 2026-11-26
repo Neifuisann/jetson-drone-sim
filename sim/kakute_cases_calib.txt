@@ -1,0 +1,2 @@
+# Kakute H7 sim calibration 2: refit hover, flow delays, vibration, bigger moves
+calib2_stock indoor_1k EKF2_OF_TERR=1

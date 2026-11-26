@@ -1,0 +1,30 @@
+{
+ "top_inplane": {
+  "force_per_arm_N": 99.6,
+  "vm_max": 6.81,
+  "vm_new_holes": 6.81,
+  "elements": 18996
+ },
+ "bot_inplane": {
+  "force_per_arm_N": 99.6,
+  "vm_max": 5.78,
+  "vm_new_holes": 5.78,
+  "elements": 16562
+ },
+ "bot_bending": {
+  "payload_kg": 1.6,
+  "n_g": 4.0,
+  "load_N": 62.8,
+  "w_max_mm": 0.009,
+  "vm_max": 6.1,
+  "vm_new_holes": 3.1
+ },
+ "top_bending": {
+  "payload_kg": 0.6,
+  "n_g": 4.0,
+  "load_N": 23.5,
+  "w_max_mm": 0.009,
+  "vm_max": 2.4,
+  "vm_new_holes": 2.2
+ }
+}

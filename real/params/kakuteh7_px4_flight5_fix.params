@@ -1,0 +1,26 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) — Flight 5 Fixes (2026-11-25, from sess111/log100 & log101)
+#
+# Usage:
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_flight5_fix.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why each default is chosen:
+# - MPC_TKO_RAMP_T = 1.0 s (was 3.0 s): with MPC_Z_VEL_P_ACC=2.5, a 3.0 s ramp blocked upward
+#   lift for the first 2.55 s; 1.0 s gives a smooth, prompt liftoff.
+# - MPC_Z_VEL_MAX_UP = 1.0 m/s (was 0.7 m/s): restores easy liftoff at ~70-75% stick while the
+#   1.50 / 1.75 m 2-stage rangefinder ceiling still caps indoor altitude.
+# - MPC_Z_VEL_I_ACC = 1.5 (was 1.0, stock 2.0): speeds up liftoff thrust ramp by 50% (was
+#   creeping +0.028/s for 2.5 s at 100% stick) while keeping moving flight bounce-free.
+# - MPC_THR_HOVER = 0.365 (was 0.35): matches measured 15.8 V liftoff/hover thrust (0.355-0.365
+#   in sess111/log100 & log101).
+# - MAN_DEADZONE = 0.14 (was 0.18): keeps a wide 43-57% center hover-lock band (paired with the
+#   SmoothVel rangefinder-lock patch) without starving takeoff stick range.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_TKO_RAMP_T	1.0	9
+1	1	MPC_Z_VEL_MAX_UP	1.0	9
+1	1	MPC_Z_VEL_I_ACC	1.5	9
+1	1	MPC_THR_HOVER	0.365	9
+1	1	MAN_DEADZONE	0.14	9

@@ -1,0 +1,12 @@
+# Kakute H7 sim A/B round 2 (2026-11-26). Round 1 showed (a) patch v1 (terrain gain only) let flow
+# move z and broke take-off, (b) the timing leak is not the main error, (c) z / vz drift because
+# EKF2_TERR_NOISE 5 m/s lets range corrections go into terrain. Two runs each.
+v2_1         indoor_1k EKF2_OF_TERR=0
+v2_2         indoor_1k EKF2_OF_TERR=0
+tn05_1       indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=0.5
+tn05_2       indoor_1k EKF2_OF_TERR=1 EKF2_TERR_NOISE=0.5
+v2tn05_1     indoor_1k EKF2_OF_TERR=0 EKF2_TERR_NOISE=0.5
+v2tn05_2     indoor_1k EKF2_OF_TERR=0 EKF2_TERR_NOISE=0.5
+# Clean timing control: image in time with its gyro AND EKF2_OF_DELAY at the image lag (~14 ms)
+aligned15_1  indoor_1k EKF2_OF_TERR=1 SIM_OF_IDLY=0 EKF2_OF_DELAY=15
+aligned15_2  indoor_1k EKF2_OF_TERR=1 SIM_OF_IDLY=0 EKF2_OF_DELAY=15

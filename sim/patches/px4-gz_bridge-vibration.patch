@@ -1,8 +1,126 @@
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
-index 3ef65e1..08df6e8 100644
+index 3ef65e1..db2ac09 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.cpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
-@@ -422,6 +422,32 @@ void GZBridge::airPressureCallback(const gz::msgs::FluidPressure &msg)
+@@ -372,12 +372,112 @@ void GZBridge::opticalFlowCallback(const px4::msgs::OpticalFlow &msg)
+ 	report.max_ground_distance = 30.f;
+ 	report.error_count = 0;
+ 
+-	// No delta angle
+-	// No distance
+-	// This means that delta angle will come from vehicle gyro
+-	// Distance will come from vehicle distance sensor
++	// No distance: it comes from the vehicle distance sensor.
++	if (!flowModelActive()) {
++		// No delta angle: it comes from the vehicle gyro, perfectly in time.
++		_optical_flow_pub.publish(report);
++		return;
++	}
++
++	// MTF-01P model: scale the flow, hold the image back by SIM_OF_IDLY and send it with a gyro
++	// integral that is only SIM_OF_GDLY old (the gyro is filled in when it is published).
++	const float scale = _sim_of_scale.get();
++	report.pixel_flow[0] *= scale;
++	report.pixel_flow[1] *= scale;
++	const hrt_abstime now = hrt_absolute_time();
+ 
+-	_optical_flow_pub.publish(report);
++	pthread_mutex_lock(&_of_mutex);
++
++	if (_of_q_count < OF_QUEUE) {
++		OfPending &p = _of_queue[(_of_q_head + _of_q_count) % OF_QUEUE];
++		p.due = now + (hrt_abstime)(math::max(_sim_of_idly.get(), 0.f) * 1000.f);
++		p.report = report;
++		_of_q_count++;
++	}
++
++	pthread_mutex_unlock(&_of_mutex);
++	flowModelPublishDue(now);
++}
++
++bool GZBridge::flowModelActive()
++{
++	return (_sim_of_gyro.get() != 0) || (_sim_of_idly.get() > 0.f) || (fabsf(_sim_of_scale.get() - 1.f) > 1e-4f);
++}
++
++void GZBridge::flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd)
++{
++	pthread_mutex_lock(&_of_mutex);
++	OfGyroSample &s = _of_gyro_buf[_of_gyro_head];
++	s.t = t;
++	s.g[0] = (float)gyro_frd.X();
++	s.g[1] = (float)gyro_frd.Y();
++	s.g[2] = (float)gyro_frd.Z();
++	_of_gyro_head = (_of_gyro_head + 1) % OF_GYRO_BUF;
++	_of_gyro_count = math::min(_of_gyro_count + 1, OF_GYRO_BUF);
++	pthread_mutex_unlock(&_of_mutex);
++}
++
++void GZBridge::flowModelPublishDue(hrt_abstime now)
++{
++	const hrt_abstime gdly = (hrt_abstime)(math::max(_sim_of_gdly.get(), 0.f) * 1000.f);
++
++	for (;;) {
++		sensor_optical_flow_s r;
++		pthread_mutex_lock(&_of_mutex);
++
++		if (_of_q_count == 0 || _of_queue[_of_q_head].due > now) {
++			pthread_mutex_unlock(&_of_mutex);
++			return;
++		}
++
++		r = _of_queue[_of_q_head].report;
++		_of_q_head = (_of_q_head + 1) % OF_QUEUE;
++		_of_q_count--;
++
++		// Like the real MAVLink receiver: stamped on arrival.
++		r.timestamp = now;
++		r.timestamp_sample = now;
++
++		if (_sim_of_gyro.get() != 0 && now > gdly + r.integration_timespan_us) {
++			// Integrate the clean (no vibration) body gyro over the window that ends SIM_OF_GDLY ago.
++			const hrt_abstime t1 = now - gdly;
++			const hrt_abstime t0 = t1 - r.integration_timespan_us;
++			float acc[3] {};
++			hrt_abstime covered = 0;
++			hrt_abstime t_next = t1;  // walk back from the newest sample
++
++			for (int n = 0; n < _of_gyro_count; n++) {
++				const OfGyroSample &s = _of_gyro_buf[(_of_gyro_head - 1 - n + OF_GYRO_BUF) % OF_GYRO_BUF];
++
++				if (s.t > t1) { continue; }
++
++				// sample s holds from s.t until t_next
++				const hrt_abstime a = math::max(s.t, t0);
++				const hrt_abstime b = t_next;
++
++				if (b > a) {
++					const float dt = (b - a) * 1e-6f;
++
++					for (int k = 0; k < 3; k++) { acc[k] += s.g[k] * dt; }
++
++					covered += b - a;
++				}
++
++				t_next = s.t;
++
++				if (s.t <= t0) { break; }
++			}
++
++			if (covered > r.integration_timespan_us / 2) {
++				for (int k = 0; k < 3; k++) { r.delta_angle[k] = acc[k]; }
++
++				r.delta_angle_available = true;
++			}
++		}
++
++		pthread_mutex_unlock(&_of_mutex);
++		_optical_flow_pub.publish(r);
++	}
+ }
+ 
+ void GZBridge::magnetometerCallback(const gz::msgs::Magnetometer &msg)
+@@ -422,6 +522,32 @@ void GZBridge::airPressureCallback(const gz::msgs::FluidPressure &msg)
  	report.device_id = id.devid;
  	report.pressure = msg.pressure();
  	report.temperature = this->_temperature;
@@ -35,7 +153,7 @@ index 3ef65e1..08df6e8 100644
  	_sensor_baro_pub.publish(report);
  }
  
-@@ -458,6 +484,50 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+@@ -458,6 +584,57 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
  					     msg.linear_acceleration().y(),
  					     msg.linear_acceleration().z()));
  
@@ -43,6 +161,12 @@ index 3ef65e1..08df6e8 100644
 +					    msg.angular_velocity().x(),
 +					    msg.angular_velocity().y(),
 +					    msg.angular_velocity().z()));
++
++	// The flow sensor has its own gyro, not on the vibrating FC: keep the clean rate for it.
++	if (flowModelActive()) {
++		flowModelPushGyro(timestamp, gyro_b);
++		flowModelPublishDue(timestamp);
++	}
 +
 +	// Propeller-imbalance vibration: one tone per motor at its rotation rate, amplitude growing
 +	// with speed squared like an imbalance force. SIM_VIB_* are per-motor amplitudes at 700 rad/s.
@@ -78,15 +202,16 @@ index 3ef65e1..08df6e8 100644
 +
 +		const float a = _sim_vib_acc.get();
 +		const float g = _sim_vib_gyr.get();
-+		// axis weights from the real drone's logs: accel strongest in z, gyro weakest in yaw
-+		accel_b += gz::math::Vector3d(0.7f * a * v[0], 0.8f * a * v[1], a * v[2]);
-+		gyro_b += gz::math::Vector3d(g * v[1], g * v[2], 0.4f * g * v[0]);
++		// axis weights (SIM_VIB_AXW/AYW/AZW, SIM_VIB_GZW); defaults are the PX4 drone's logs (accel
++		// strongest in z, gyro weakest in yaw), the Kakute airframe sets its own
++		accel_b += gz::math::Vector3d(_sim_vib_axw.get() * a * v[0], _sim_vib_ayw.get() * a * v[1], _sim_vib_azw.get() * a * v[2]);
++		gyro_b += gz::math::Vector3d(g * v[1], g * v[2], _sim_vib_gzw.get() * g * v[0]);
 +	}
 +
  	device::Device::DeviceId id{};
  	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;
  	id.devid_s.devtype = DRV_IMU_DEVTYPE_SIM;
-@@ -478,11 +548,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+@@ -478,11 +655,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
  	accel.samples = 1;
  	_sensor_accel_pub.publish(accel);
  
@@ -99,10 +224,18 @@ index 3ef65e1..08df6e8 100644
  	sensor_gyro_s gyro{};
  	gyro.timestamp_sample = timestamp;
 diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
-index 9f90f4d..9940713 100644
+index 9f90f4d..5191bba 100644
 --- a/src/modules/simulation/gz_bridge/GZBridge.hpp
 +++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
-@@ -51,6 +51,7 @@
+@@ -39,6 +39,7 @@
+ #include "GZGimbal.hpp"
+ 
+ #include <px4_platform_common/atomic.h>
++#include <pthread.h>
+ #include <px4_platform_common/defines.h>
+ #include <px4_platform_common/module.h>
+ #include <px4_platform_common/module_params.h>
+@@ -51,6 +52,7 @@
  #include <uORB/Subscription.hpp>
  #include <uORB/SubscriptionInterval.hpp>
  #include <uORB/topics/parameter_update.h>
@@ -110,7 +243,7 @@ index 9f90f4d..9940713 100644
  #include <uORB/topics/differential_pressure.h>
  #include <uORB/topics/distance_sensor.h>
  #include <uORB/topics/sensor_accel.h>
-@@ -171,6 +172,19 @@ private:
+@@ -171,6 +173,36 @@ private:
  	matrix::Vector3f _euler_prev{};
  	hrt_abstime _timestamp_prev{};
  
@@ -119,6 +252,23 @@ index 9f90f4d..9940713 100644
 +	float _vib_u[4] {};
 +	float _vib_phase[4] {0.f, 1.3f, 2.9f, 4.4f};
 +	hrt_abstime _vib_last{};
++
++	// MTF-01P flow timing model (SIM_OF_*): the real sensor's image lags the FC gyro by ~36 ms, the
++	// gyro it sends with each flow message by ~6 ms, and it reads ~1.11x too much flow.
++	struct OfGyroSample { hrt_abstime t; float g[3]; };
++	static constexpr int OF_GYRO_BUF = 1024;  // >= 1 s at the 1 kHz world
++	OfGyroSample _of_gyro_buf[OF_GYRO_BUF] {};
++	int _of_gyro_head{0};
++	int _of_gyro_count{0};
++	struct OfPending { hrt_abstime due; sensor_optical_flow_s report; };
++	static constexpr int OF_QUEUE = 16;
++	OfPending _of_queue[OF_QUEUE] {};
++	int _of_q_head{0};
++	int _of_q_count{0};
++	pthread_mutex_t _of_mutex = PTHREAD_MUTEX_INITIALIZER;
++	bool flowModelActive();
++	void flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd);
++	void flowModelPublishDue(hrt_abstime now);
 +
 +	// Barometer pressure drift while the motors run (SIM_BARO_DRF_F / SIM_BARO_DRF_S)
 +	uORB::Subscription _baro_motors_sub{ORB_ID(actuator_motors)};
@@ -130,7 +280,7 @@ index 9f90f4d..9940713 100644
  	const std::string _world_name;
  	const std::string _model_name;
  
-@@ -200,6 +214,14 @@ private:
+@@ -200,6 +232,22 @@ private:
  		(ParamInt<px4::params::SIM_GZ_EN_ASPD>) _sim_gz_en_aspd,
  		(ParamInt<px4::params::SIM_GZ_EN_BARO>) _sim_gz_en_baro,
  		(ParamInt<px4::params::SIM_GZ_EN_ODOM>) _sim_gz_en_odom,
@@ -143,14 +293,22 @@ index 9f90f4d..9940713 100644
 +		(ParamInt<px4::params::SIM_GZ_EC_MIN1>) _sim_gz_ec_min,
 +		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max,
 +		(ParamFloat<px4::params::SIM_BARO_DRF_F>) _sim_baro_drf_f,
-+		(ParamFloat<px4::params::SIM_BARO_DRF_S>) _sim_baro_drf_s
++		(ParamFloat<px4::params::SIM_BARO_DRF_S>) _sim_baro_drf_s,
++		(ParamInt<px4::params::SIM_OF_GYRO>) _sim_of_gyro,
++		(ParamFloat<px4::params::SIM_OF_IDLY>) _sim_of_idly,
++		(ParamFloat<px4::params::SIM_OF_GDLY>) _sim_of_gdly,
++		(ParamFloat<px4::params::SIM_OF_SCALE>) _sim_of_scale,
++		(ParamFloat<px4::params::SIM_VIB_AXW>) _sim_vib_axw,
++		(ParamFloat<px4::params::SIM_VIB_AYW>) _sim_vib_ayw,
++		(ParamFloat<px4::params::SIM_VIB_AZW>) _sim_vib_azw,
++		(ParamFloat<px4::params::SIM_VIB_GZW>) _sim_vib_gzw
  	)
  };
 diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
-index 0616da5..779a319 100644
+index 0616da5..b372df9 100644
 --- a/src/modules/simulation/gz_bridge/parameters.c
 +++ b/src/modules/simulation/gz_bridge/parameters.c
-@@ -105,3 +105,87 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+@@ -105,3 +105,188 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
   * @value 1 Enabled
   */
  PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
@@ -238,3 +396,104 @@ index 0616da5..779a319 100644
 + * @group Simulation
 + */
 +PARAM_DEFINE_FLOAT(SIM_VIB_H2, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: send the sensor's own gyro
++ *
++ * 1: each flow message carries an integrated gyro (delta_angle) like the real MTF-01P, so PX4
++ * compensates rotation with it (EKF2_OF_GYR_SRC 0). 0: no gyro in the message (stock sim; PX4
++ * uses its own gyro, perfectly in time).
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_OF_GYRO, 0);
++
++/**
++ * Simulated MTF-01P flow: image delay
++ *
++ * The flow image is published this long after it was taken, stamped on arrival like the real
++ * MAVLink receiver does. Real MTF-01P (Kakute H7 logs 2026-11-25): 36 ms behind the FC gyro.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_IDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: gyro delay
++ *
++ * Age of the gyro integral sent with each flow message (needs SIM_OF_GYRO 1). Real MTF-01P:
++ * 6 ms behind the FC gyro, i.e. ~30 ms ahead of its own image.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_GDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: scale error
++ *
++ * Multiplies the simulated flow. Real MTF-01P reads ~1.12x (Flight 1, 2026-11-25), which
++ * SENS_FLOW_SCALE 0.90 corrects on the real drone.
++ *
++ * @min 0.5
++ * @max 2
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_SCALE, 1.0f);
++
++/**
++ * Simulated propeller vibration: x (forward) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AXW, 0.7f);
++
++/**
++ * Simulated propeller vibration: y (right) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AYW, 0.8f);
++
++/**
++ * Simulated propeller vibration: z (down) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AZW, 1.0f);
++
++/**
++ * Simulated propeller vibration: yaw gyro weight
++ *
++ * Multiplies SIM_VIB_GYR on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GZW, 0.4f);

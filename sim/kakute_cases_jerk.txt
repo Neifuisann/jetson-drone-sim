@@ -1,0 +1,10 @@
+# Kakute H7 sim A/B (2026-11-26): stick response in POSCTL. Real sess117: setpoint lags the stick
+# 0.40-0.45 s and coasts 0.1-0.5 m after release (MPC_JERK_MAX 4, MPC_ACC_HOR 1.5).
+# All cases: airframe 4052, indoor_1k, EKF2_TERR_NOISE 0.5 (as on the FC since 2026-11-26 16:07).
+# Flight: scripts/kakute_hagl_test.py (36 stick steps, 0.5-1.0 stick, throttle centred).
+jerk4_1       indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=4
+jerk8_1       indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8
+jerk8acc2_1   indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 MPC_ACC_HOR=2.0
+jerk4_2       indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=4
+jerk8_2       indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8
+jerk8acc2_2   indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 MPC_ACC_HOR=2.0

@@ -12,6 +12,10 @@ rsync -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_vi
 rsync -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py jetson:~/drone_ws/scripts/
 rsync -a real/jetson/wfb_drone.sh real/jetson/belly_cam.sh real/jetson/bench_ctl.py real/jetson/ir_tap.py real/jetson/install_wfb.sh jetson:~/drone_ws/scripts/
 rsync -a real/jetson/vio_bench.sh real/jetson/replay_jetson.sh jetson:~/drone_ws/
+# RL policy in shadow mode (docs/rl-policy.md): the numpy forward pass, the shadow node and the
+# exported weights (copy the chosen run's policy.npz to real/jetson/rl_policy.npz first; git-ignored)
+rsync -a real/jetson/rl_policy_np.py real/jetson/rl_shadow.py jetson:~/drone_ws/scripts/
+if [ -f real/jetson/rl_policy.npz ]; then rsync -a real/jetson/rl_policy.npz jetson:~/drone_ws/scripts/; fi
 rsync -a --exclude kalibr_imucam_chain.yaml real/openvins_bench jetson:~/drone_ws/
 if [ "$1" = "--build" ]; then
 	ssh jetson 'cd ~/drone_ws && docker build -t drone-ros:humble .'

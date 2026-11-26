@@ -1,0 +1,38 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - rate gains for the T810-plate quad frame (2026-11-26), no reflash
+#
+# Usage:
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_t810_frame.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: the rate tune (P 0.15, I 0.20, D 0.003, yaw P 0.20, I 0.10) was flown on the old 30 x 30 cm
+# frame, motors at r 212 mm. On the T810-plate frame (docs/frame-t810-quad.md) the 250 mm arms put
+# the motors at r ~280 mm (user, 2026-11-26). PX4 normalises the mixer (CA_ROTORx_PX/PY are +-1 and
+# the allocation matrix is rescaled), so a rate-controller output of 1 still means "full roll
+# torque"; what changes is the physics behind it:
+#   roll/pitch torque per command   x1.32 (r 280 / 212)
+#   roll/pitch inertia              x1.62 (0.0148 -> 0.0240 kg m^2: 4 x 117 g motors at r 280,
+#                                   250 mm 16x14 CF tubes, 176 g plates; body 0.0037 from
+#                                   sim/tools/make_frame.py)
+#   -> angular accel per command    x0.82, so roll/pitch rate P/I/D x1.23 to get the same loop
+#   yaw torque (prop drag, no arm)  x1.00; yaw inertia x1.59 (0.031 -> 0.050) -> yaw P/I x1.59
+# The body inertia is a guess: 0.5-2x of it moves the roll/pitch factor between 1.13 and 1.30 and
+# the yaw factor between 1.45 and 1.7. Rounded to the low side (x1.20 / x1.50): too low is soft but
+# stable, too high oscillates. The angle loop (MC_ROLL/PITCH_P 7, YAW_P 2.8) and the gyro filters
+# stay: with the rate loop matched, the outer loops see the same plant.
+# Not covered: the arm's first bending mode, ~88-91 Hz on 250 mm tubes, sits between the descent
+# (70 Hz) and hover (111 Hz) once-per-rev, inside the FFT notch range (30-250 Hz). Check the
+# first hover log's gyro FFT for a fixed peak there; then run autotune (MC_AT_EN is already 1).
+# Back to the old-frame tune: P 0.15, I 0.2, D 0.003, yaw P 0.2, I 0.1.
+# Backup before the change: fc_backup/kakuteh7_px4_1170_20261126_1758.params.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MC_ROLLRATE_P	0.18	9
+1	1	MC_ROLLRATE_I	0.24	9
+1	1	MC_ROLLRATE_D	0.0036	9
+1	1	MC_PITCHRATE_P	0.18	9
+1	1	MC_PITCHRATE_I	0.24	9
+1	1	MC_PITCHRATE_D	0.0036	9
+1	1	MC_YAWRATE_P	0.30	9
+1	1	MC_YAWRATE_I	0.15	9

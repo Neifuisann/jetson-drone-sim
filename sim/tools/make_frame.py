@@ -16,16 +16,27 @@ x500 motor plugins and rewrites the numbers that matter for flight to the real d
 
 Run after changing any number here, then restart the sim (no PX4 rebuild needed):
     python3 sim/tools/make_frame.py
+The Kakute H7 stage of the same drone (same frame, motors, battery; BLHeli_S on DShot300 hovers at
+0.35 with THR_MDL_FAC 0, logs 2026-11-25) is a second frame with only the hover thrust changed.
+--hover 0.39 makes PX4's hover thrust estimate read 0.35 in the sim (0.35 gave 0.311: the sim's
+SIM_GZ_EC_MIN 150 rad/s offset and THR_MDL_FAC 0.75 curve do not map exactly):
+    python3 sim/tools/make_frame.py --name kakute_frame --hover 0.39
 
 Propeller vibration is not modelled here (Gazebo's IMU noise is random, not a tone); it is added
 inside PX4's sim bridge instead: scripts/sim.sh --vibration real.
 """
+import argparse
 import pathlib
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PX4_MODELS = ROOT / "PX4-Autopilot/Tools/simulation/gz/models"
-OUT = ROOT / "sim/models/quad_frame"
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--name", default="quad_frame", help="model name and folder under sim/models")
+_ap.add_argument("--hover", type=float, default=None, help="hover thrust (fraction of max)")
+_args = _ap.parse_args()
+NAME = _args.name
+OUT = ROOT / "sim/models" / NAME
 
 G = 9.81
 MASS_TOTAL = 2.8  # kg, ready to fly
@@ -34,6 +45,8 @@ ROTOR_LINK = 0.016  # prop mass per rotor link (kept from x500)
 ARM_XY = 0.15  # m, motor centre offset from the middle in x and y (30 cm square)
 PROP_IN = 10.0  # ASSUMED
 HOVER_THRUST = 0.43  # real logs: hover_thrust_estimate 0.41-0.45 over six flights
+if _args.hover is not None:
+    HOVER_THRUST = _args.hover
 W_MAX = 1100.0  # rad/s at full command: 900KV x 14.8 V ~ 1390 rad/s unloaded, ~80% loaded
 TAU_UP, TAU_DOWN = 0.025, 0.035  # s, ASSUMED: 10" props spin up slower than the x500's
 MOMENT_CONST = 0.016  # yaw torque / thrust, kept from x500
@@ -61,7 +74,7 @@ motor_const = t_max / W_MAX ** 2
 
 # ---- rewrite PX4's x500_base ----
 sdf = (PX4_MODELS / "x500_base/model.sdf").read_text()
-sdf = sdf.replace("<model name='x500_base'>", "<model name='quad_frame'>")
+sdf = sdf.replace("<model name='x500_base'>", "<model name='%s'>" % NAME)
 sdf = re.sub(r"<mass>2\.0</mass>", "<mass>%.4f</mass>" % base_mass, sdf, count=1)
 sdf = re.sub(r"<ixx>[^<]*</ixx>", "<ixx>%.5f</ixx>" % ixx, sdf, count=1)
 sdf = re.sub(r"<iyy>[^<]*</iyy>", "<iyy>%.5f</iyy>" % iyy, sdf, count=1)
@@ -74,6 +87,11 @@ sdf = sdf.replace("%r" % s_old, "%.4f" % s_new)
 sdf = sdf.replace("-0.14638461538461536", "%.5f" % (-0.14638461538461536 * k))
 sdf = sdf.replace("0.2792307692307692", "%.4f" % (0.0254 * PROP_IN))
 assert sdf.count("%.3f" % ARM_XY) >= 8, "x500_base layout changed; check the replacements"
+# IMU: ask for 1 kHz; Gazebo caps it at the world physics rate (250 Hz indoor, 1 kHz indoor_1k)
+_imu = sdf.index('<sensor name="imu_sensor" type="imu">')
+_ur = sdf.index("<update_rate>250</update_rate>", _imu)
+sdf = sdf[:_ur] + ("<update_rate>1000</update_rate> <!-- capped at the world physics rate: 250 Hz in "
+                   "indoor.sdf, 1 kHz in indoor_1k.sdf -->") + sdf[_ur + len("<update_rate>250</update_rate>"):]
 
 # ---- motor plugins from PX4's x500, with our motor numbers ----
 plugins = (PX4_MODELS / "x500/model.sdf").read_text()
@@ -98,11 +116,11 @@ OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "model.sdf").write_text(sdf)
 (OUT / "model.config").write_text("""<?xml version="1.0"?>
 <model>
-  <name>quad_frame</name>
+  <name>%s</name>
   <version>1.0</version>
   <sdf version="1.9">model.sdf</sdf>
-  <description>Real drone airframe (generated from PX4 x500 by sim/tools/make_frame.py)</description>
+  <description>%s (generated from PX4 x500 by sim/tools/make_frame.py)</description>
 </model>
-""")
+""" % (NAME, "Real drone airframe" if NAME == "quad_frame" else "Real drone airframe, hover %.2f" % HOVER_THRUST))
 print("wrote %s: base %.3f kg, Ixx %.4f Iyy %.4f Izz %.4f, motorConstant %.4e (%.2f N max, T/W %.2f)" % (
     OUT / "model.sdf", base_mass, ixx, iyy, izz, motor_const, t_max, 4 * t_max / (MASS_TOTAL * G)))

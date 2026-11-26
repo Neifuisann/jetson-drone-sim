@@ -1,0 +1,16 @@
+# Second batch (2026-11-22): vio_mavlink sigma_rate + realign_after (--vio-fix), ArUco re-lock,
+# pad search, 1 m/s slow zones at the gates and tunnel. Compare with the same tags in cases_p2p.txt.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_fix.txt --p2p --parallel 2
+f_t2_aruco_s1        --task t2 --anchors aruco --vio-fix --seed 1
+f_t2_aruco_s2        --task t2 --anchors aruco --vio-fix --seed 2
+f_t3_aruco_s1        --task t3 --anchors aruco --vio-fix --seed 1
+f_t3_aruco_novf_s1   --task t3 --anchors aruco --seed 1
+f_t4_aruco_s1        --task t4 --anchors aruco --vio-fix --seed 1
+f_t4_both_s1         --task t4 --anchors both --vio-fix --seed 1
+f_t4_both_s2         --task t4 --anchors both --vio-fix --seed 2
+f_t4_both_v2_s1      --task t4 --anchors both --vio-fix --speed 2 --seed 1
+f_t4_both_v2_novf_s1 --task t4 --anchors both --speed 2 --seed 1
+f_t4_both_wind_s1    --task t4 --anchors both --vio-fix --wind 3 --fans --seed 1
+f_t4_down_e2_s1      --task t4 --anchors both --vio-fix --cam-pitch 90 --exposure 0.002 --seed 1
+f_t4_down_e2_v2_s1   --task t4 --anchors both --vio-fix --cam-pitch 90 --exposure 0.002 --speed 2 --seed 1
+f_t5_both_s1         --task t5 --anchors both --vio-fix --seed 1

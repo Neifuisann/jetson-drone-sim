@@ -16,6 +16,18 @@ FC IMU: /fmu_imu_raw (Gazebo, 1 kHz, white noise + bias, the airframe's own vibr
   20 Hz low-pass scaled to that std. On the real drone measure it at hover throttle.
   --imu-div N: publish every Nth of the 200 Hz samples (2 = 100 Hz).
   --imu-delay s: stamp the IMU later than the truth (USB / MAVLink lag the time offset absorbs).
+  --dots N: the D430's own IR projector on (laser dot pattern). N dots at fixed angles from the
+    projector, which sits --dots-base m to the right of infra1 (and as far left of infra2); a dot
+    lands at its projector pixel + f * base / Z in each camera (Z = distance along the view; for
+    --cam-down the height). Over flat ground the dots barely move in the image as the drone flies:
+    features that do not move with the world. Brightness --dots-amp DN at 1 m, falling as 1/Z^2
+    (outdoors the sun washes them out; 60 DN at 1 m is a guess for daylight, indoors several
+    times more). Gazebo cannot project the pattern, so it is drawn on the rendered image here.
+  --cam-down: the IR pair looks straight down (sim/ap/p2p_test.py --cam-pitch 90). Rotational blur
+    then comes from roll (horizontal) and pitch (vertical) rates, and translation blurs too:
+    f * v_ground / height * E pixels along the motion (true velocity and height from
+    /sim/ground_truth/odom). At 2 m/s, 2 m and 8 ms that is 1.7 px; a forward camera sees mostly
+    far scenery, where translation hardly moves the image, so it is left out there.
 
   python3 sim/ap/sensor_noise.py [--light 1] [--vib-acc 0.3 --vib-gyr 0.02] [--imu-div 1]
 """
@@ -81,6 +93,20 @@ class SensorNoise(Node):
         self.fc_a = Lowpass2(a.acc_lpf, 1000.0)
         self.fc_g = Lowpass2(a.gyr_lpf, 1000.0)
         self.n_imu = 0
+        self.odom = None  # (vx_body, vy_body, height) for the --cam-down translational blur
+        if a.dots > 0:
+            # projector pixels (same intrinsics as the cameras), fixed for the run
+            self.dot_uv = np.stack([self.rng.uniform(-30, 454, a.dots), self.rng.uniform(-10, 250, a.dots)], 1)
+            self.dot_gain = self.rng.uniform(0.5, 1.0, a.dots)
+        if a.cam_down or a.dots > 0:
+            from nav_msgs.msg import Odometry
+            self.create_subscription(Odometry, "/sim/ground_truth/odom", self.on_odom, qos_profile_sensor_data)
+
+    def on_odom(self, m):
+        q, v = m.pose.pose.orientation, m.twist.twist.linear
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.odom = (c * v.x + s * v.y, -s * v.x + c * v.y, max(0.15, m.pose.pose.position.z - 0.09))  # camera under the frame (p2p_test.py cam_z)
 
     def on_imu(self, m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
@@ -119,10 +145,20 @@ class SensorNoise(Node):
         img = np.frombuffer(m.data, np.uint8).reshape(m.height, m.width).astype(np.float32)
         if a.exposure > 0:
             ws = [g for g in self.gyro if t - a.exposure <= g[0] <= t]
-            if ws:
+            if ws and a.cam_down:
+                # camera looking down, image top = forward, image right = body right
+                wx = np.mean([g[1] for g in ws])   # roll: scene moves sideways
+                wy = np.mean([g[2] for g in ws])   # pitch: scene moves along the image's vertical
+                bx, by = F_PX * wx * a.exposure, F_PX * wy * a.exposure
+                if self.odom is not None:
+                    vx, vy, h = self.odom
+                    bx += F_PX * (-vy) / h * a.exposure   # body +y (left) -> image left
+                    by += F_PX * vx / h * a.exposure      # forward motion -> scene moves down
+            elif ws:
                 wz = np.mean([g[3] for g in ws])   # yaw (FLU z up): scene moves right for +yaw
                 wy = np.mean([g[2] for g in ws])   # pitch (FLU y left): nose down = +wy -> scene moves up
                 bx, by = F_PX * wz * a.exposure, -F_PX * wy * a.exposure
+            if ws:
                 L = math.hypot(bx, by)
                 if L > 0.7:
                     n = int(math.ceil(L)) | 1
@@ -132,6 +168,24 @@ class SensorNoise(Node):
                              (int(round(c + bx / 2)), int(round(c + by / 2))), 1.0, 1)
                     k /= max(k.sum(), 1e-6)
                     img = cv2.filter2D(img, -1, k, borderType=cv2.BORDER_REPLICATE)
+        if a.dots > 0:
+            # height for the parallax and the falloff: down camera = height; forward = 3 m guess
+            z = self.odom[2] if (self.odom is not None and a.cam_down) else 3.0
+            sgn = 1.0 if cam == "infra1" else -1.0
+            u = self.dot_uv[:, 0] - sgn * F_PX * a.dots_base / z
+            v = self.dot_uv[:, 1]
+            ok = (u > 1) & (u < m.width - 2) & (v > 1) & (v < m.height - 2)
+            amp = a.dots_amp / (z * z)
+            dots = np.zeros_like(img)
+            ui, vi = u[ok].astype(int), v[ok].astype(int)
+            fu, fv = u[ok] - ui, v[ok] - vi
+            g = self.dot_gain[ok] * amp
+            # bilinear splat, then a 1 px blur: ~2 px dots like the real pattern at 424x240
+            np.add.at(dots, (vi, ui), g * (1 - fu) * (1 - fv))
+            np.add.at(dots, (vi, ui + 1), g * fu * (1 - fv))
+            np.add.at(dots, (vi + 1, ui), g * (1 - fu) * fv)
+            np.add.at(dots, (vi + 1, ui + 1), g * fu * fv)
+            img = img + cv2.GaussianBlur(dots, (3, 3), 0.7) * 4.0
         if a.light < 1.0 or a.read > 0:
             s = img * a.light
             sd = np.sqrt(a.read ** 2 + a.shot * s)
@@ -158,6 +212,10 @@ def main():
     ap.add_argument("--gyr-lpf", type=float, default=40.0)
     ap.add_argument("--no-lpf", action="store_true")
     ap.add_argument("--imu-delay", type=float, default=0.0)
+    ap.add_argument("--cam-down", action="store_true")
+    ap.add_argument("--dots", type=int, default=0, help="IR projector dots (0 = projector off)")
+    ap.add_argument("--dots-amp", type=float, default=60.0, help="dot brightness at 1 m, DN")
+    ap.add_argument("--dots-base", type=float, default=0.025, help="projector offset from each imager, m")
     ap.add_argument("--seed", type=int, default=5)
     a = ap.parse_args()
     rclpy.init()

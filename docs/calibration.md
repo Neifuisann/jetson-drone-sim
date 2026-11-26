@@ -10,7 +10,7 @@ What is calibrated, the numbers in use, and how to redo it. Details and the runs
 | Intrinsics, cam0 / cam1 (640x480, radtan) | fx/fy 393.9/393.4, 394.6/394.1 (factory says 385: **+2.3 %**), k1 ~0.05 | Kalibr, Nov 20 night, `real/kalibr/results_20261120/k1-*` |
 | Stereo baseline | 50.1 mm (factory 49.9) | Kalibr |
 | Camera-IMU rotation + translation | IMU at (87 right, 60 down, 6 forward) mm in the left-IR frame; rotation 4.4 deg from the old targetless one | Kalibr |
-| Time shift (t_imu = t_cam + shift) | **14.8 ms - exposure/2** (D430 stamps at exposure end): 13.3-13.8 ms at 3000 us, 10.8 ms at 8000 us, 3.4 ms at 20000 us | Kalibr +13.8 / +13.5 ms, targetless +13.3 / +13.4 ms |
+| Time shift (t_imu = t_cam + shift) | **14.8 ms** for every exposure since 2026-11-21 (`rs_ir_pub.py` stamps the middle of the exposure). Older recordings are stamped at the exposure end (frame_timestamp - sensor_timestamp = E/2 in the metadata): **14.8 ms - exposure/2**, i.e. 13.3-13.8 ms at 3000 us, 10.8 ms at 8000 us, 3.4 ms at 20000 us | Kalibr +13.8 / +13.5 ms, targetless +13.3 / +13.4 ms (end-of-exposure stamps) |
 | OpenVINS file | `real/openvins_bench/imucam_kalibr_20261120.yaml`; `vio_bench.sh` fills in the time shift | |
 
 Use the Kalibr set whole or not at all: its intrinsics with the old extrinsics replayed worse than

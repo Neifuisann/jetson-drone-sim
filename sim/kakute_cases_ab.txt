@@ -1,0 +1,12 @@
+# Kakute H7 sim A/B (2026-11-26): EKF2_OF_TERR fix against PX4 stock, two runs each.
+# All cases: airframe 4052 (real tuning, MTF-01P timing SIM_OF_IDLY 20 / GDLY 0, vibration), indoor_1k.
+stock_1      indoor_1k EKF2_OF_TERR=1
+ofterr0_1    indoor_1k EKF2_OF_TERR=0
+stock_2      indoor_1k EKF2_OF_TERR=1
+ofterr0_2    indoor_1k EKF2_OF_TERR=0
+# Control: image and its gyro in time (no leak) - does the timing cause the height error?
+aligned_1    indoor_1k EKF2_OF_TERR=1 SIM_OF_IDLY=0
+aligned_2    indoor_1k EKF2_OF_TERR=1 SIM_OF_IDLY=0
+# Parameter-only route (fix C): flow delay at the measured image lag instead of 100 ms
+ofdelay35_1  indoor_1k EKF2_OF_TERR=1 EKF2_OF_DELAY=35
+ofdelay35_2  indoor_1k EKF2_OF_TERR=1 EKF2_OF_DELAY=35

@@ -1,0 +1,32 @@
+# Kakute H7 v1.5, after the first flight (2026-11-23, SD log 00000008.BIN, copy in
+# ~/Documents/log_bay/kakute_20261123/). Why: docs/kakute-h7.md "First flight".
+#
+# The first flight's log is mostly empty: the SD card (SPI, 25 MHz) wrote a flat ~81 kB/s and the
+# logger asked for ~400 kB/s, so DSF counted 1.7 million dropped messages. RATE/PID came out at
+# 57 Hz in 3-sample bursts every ~45 ms, raw gyro in 16-sample bursts, no batch-sampler data at
+# all, and even CTUN had 5 s holes. That's too little to pick a notch or judge the rate loop.
+# This file cuts the log to ~50 kB/s so the next hover gives a usable FFT and step responses.
+#
+# Apply props off, disarmed, Mission Planner disconnected:
+#   python3 real/params/ap_set_params.py real/params/kakuteh7_log_tune1.param --port /dev/serial/by-id/usb-ArduPilot_KakuteH7_*-if00
+# Reboot afterwards (INS_LOG_BAT_* take effect at boot).
+
+# --- logging budget (estimates from the log's own FMT sizes)
+# was 966655: drop IMU_FAST (bit 18) and IMU_RAW (bit 19). IMU_RAW logs ACC + GYR at the sensor
+# rate (~1.9 kHz each, ~180 kB/s by itself). Keeps ATT_FAST, PID, IMU, RCIN/OUT, OPTFLOW, MOTBATT.
+LOG_BITMASK,180223
+# was 9 (primary gyro, pre + post filter at 1.9 kHz): off, the batch sampler below replaces it.
+INS_RAW_LOG_OPT,0
+# streaming messages capped at 50 Hz. ATT_FAST (RATE, ANG, PIDR/P/Y/A/N/E) at 400 Hz alone is
+# ~166 kB/s; at 50 Hz ~21 kB/s. 50 Hz still shows 0.1 s step responses; autotune doesn't need it.
+LOG_FILE_RATEMAX,50
+# was 1. EKF replay frames add ~29 kB/s and would push the total to ~78 kB/s, at the card's limit.
+# Set back to 1 for VIO / EKF-replay flights (with INS_LOG_BAT_MASK 0 to make room).
+LOG_REPLAY,0
+# batch sampler: IMU1 (already 1), bit 0 sensor rate (~1.9 kHz, FFT up to ~960 Hz) + bit 2 pre and
+# post filter. It pushes one 207-byte ISBD per 20 ms (INS_LOG_BAT_LGIN), ~10 kB/s.
+INS_LOG_BAT_MASK,1
+INS_LOG_BAT_OPT,5
+
+# (An earlier draft also set LOIT_SPEED_MS 3. Removed 2026-11-23: kakuteh7_safety_indoor.param sets
+# 1 m/s, and this file must not undo it.)

@@ -15,6 +15,9 @@
 #   scripts/sim.sh x500_full --world indoor_1k --vibration sess014
 #                                     vibration fitted to the real drone's raw gyro (log sess014):
 #                                     tones at ~109 Hz and ~218 Hz; needs the 1 kHz world to show
+#   scripts/sim.sh gz_kakute_quad --world indoor_1k --no-gcs --vibration kakute
+#                                     the Kakute H7 drone as flown since 2026-11-25 (airframe 4052,
+#                                     MTF-01P timing model; docs/sim.md "Kakute H7 stage")
 #   scripts/sim.sh x500_full --baro real
 #                                     barometer drifts while flying like the real drone's
 #                                     (-5 hPa fast, -10.5 hPa slow; same patch)
@@ -51,8 +54,11 @@ while [[ $# -gt 0 ]]; do
 				# sess014 tones x1.7: matches the z accel of the high-rate log (log_bay/2, Nov 16:
 				# sensor_combined z std 4.1 m/s2 in hover vs 2.4 with sess014; x/y end up above real).
 				strong) VIB_ACC=7.5 VIB_GYR=0.24 VIB_FSCL=1.25 VIB_H2=1.2 ;;
+				# Kakute H7 drone (sess113/114, 2026-11-25), same values as airframe 4052; that
+				# airframe also sets the axis weights (SIM_VIB_AXW/AYW/AZW/GZW). Use with indoor_1k.
+				kakute) VIB_ACC=8.7 VIB_GYR=0.13 VIB_FSCL=1.17 VIB_H2=1.0 ;;
 				none) VIB_ACC=0 VIB_GYR=0 VIB_FSCL=1 VIB_H2=0 ;;
-				*) echo "--vibration needs real, sess014, strong or none" >&2; exit 1 ;;
+				*) echo "--vibration needs real, sess014, strong, kakute or none" >&2; exit 1 ;;
 			esac
 			shift ;;
 		--baro)

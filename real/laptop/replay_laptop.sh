@@ -18,4 +18,8 @@ ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf -p config_pa
 P=$!
 sleep 5
 ros2 bag play "$REC" < /dev/null > /dev/null 2>&1
-sleep 2; kill -INT $P; sleep 3; kill -9 $P 2>/dev/null; true
+# Stop the node itself, not only `ros2 run`: killing the wrapper left run_subscribe_msckf running (47 of
+# them found on 2026-11-21, some days old). Each kept processing every later replay on its ROS domain,
+# loading the CPU of every laptop replay since. The est.txt path is unique to this run.
+sleep 2; pkill -INT -f "filepath_est:=$OUT/est.txt" ; kill -INT $P 2>/dev/null; sleep 3
+pkill -9 -f "filepath_est:=$OUT/est.txt" ; kill -9 $P 2>/dev/null; true

@@ -8,6 +8,10 @@
 //     <std_z>0.2</std_z>     N
 //     <tau>1.5</tau>         s, correlation time
 //     <seed>1</seed>
+//     optional wind (sim/ap/p2p_test.py, docs/competition-p2p.md):
+//     <wind>3 0</wind>        m/s, mean wind in the world frame (x y)
+//     <drag>0.03</drag>       N/(m/s)^2: F = drag |v_air| v_air, v_air = wind - link velocity
+//     <zone>xmin xmax ymin ymax zmin zmax wx wy</zone>   extra wind inside a box (fans), repeatable
 //   </plugin>
 #include <gz/plugin/Register.hh>
 #include <gz/sim/Link.hh>
@@ -17,6 +21,9 @@
 #include <gz/math/Vector3.hh>
 
 #include <chrono>
+#include <sstream>
+#include <vector>
+#include <gz/math/Vector2.hh>
 #include <random>
 
 namespace gz::sim::systems {
@@ -30,6 +37,20 @@ class GustForce : public System, public ISystemConfigure, public ISystemPreUpdat
     this->stdZ = _sdf->Get<double>("std_z", 0.2).first;
     this->tau = _sdf->Get<double>("tau", 1.5).first;
     this->rng.seed(_sdf->Get<int>("seed", 1).first);
+    if (_sdf->HasElement("wind")) {
+      auto w = _sdf->Get<math::Vector2d>("wind");
+      this->wind.Set(w.X(), w.Y(), 0);
+    }
+    this->drag = _sdf->Get<double>("drag", 0.0).first;
+    auto el = const_cast<sdf::Element *>(_sdf.get());
+    if (el->HasElement("zone")) {
+      for (auto z = el->GetElement("zone"); z; z = z->GetNextElement("zone")) {
+        std::istringstream ss(z->Get<std::string>());
+        Zone zn;
+        ss >> zn.lo[0] >> zn.hi[0] >> zn.lo[1] >> zn.hi[1] >> zn.lo[2] >> zn.hi[2] >> zn.w[0] >> zn.w[1];
+        this->zones.push_back(zn);
+      }
+    }
     this->model = model;
   }
 
@@ -40,7 +61,7 @@ class GustForce : public System, public ISystemConfigure, public ISystemPreUpdat
       auto ents = entitiesFromScopedName(this->linkName, _ecm, this->model.Entity());
       if (ents.empty()) return;
       this->link = *ents.begin();
-      Link(this->link).EnableVelocityChecks(_ecm, false);
+      Link(this->link).EnableVelocityChecks(_ecm, true);
     }
     const double dt = std::chrono::duration<double>(_info.dt).count();
     if (dt <= 0) return;
@@ -51,7 +72,23 @@ class GustForce : public System, public ISystemConfigure, public ISystemPreUpdat
     this->f.X(a * this->f.X() + b * this->stdXY * n(this->rng));
     this->f.Y(a * this->f.Y() + b * this->stdXY * n(this->rng));
     this->f.Z(a * this->f.Z() + b * this->stdZ * n(this->rng));
-    Link(this->link).AddWorldForce(_ecm, this->f);
+    math::Vector3d total = this->f;
+    if (this->drag > 0) {
+      Link L(this->link);
+      auto pose = L.WorldPose(_ecm);
+      auto vel = L.WorldLinearVelocity(_ecm);
+      math::Vector3d w = this->wind;
+      if (pose) {
+        const auto &p = pose->Pos();
+        for (const auto &z : this->zones)
+          if (p.X() > z.lo[0] && p.X() < z.hi[0] && p.Y() > z.lo[1] && p.Y() < z.hi[1] &&
+              p.Z() > z.lo[2] && p.Z() < z.hi[2])
+            w += math::Vector3d(z.w[0], z.w[1], 0);
+      }
+      math::Vector3d va = w - (vel ? *vel : math::Vector3d::Zero);
+      total += this->drag * va.Length() * va;
+    }
+    Link(this->link).AddWorldForce(_ecm, total);
   }
 
  private:
@@ -61,6 +98,10 @@ class GustForce : public System, public ISystemConfigure, public ISystemPreUpdat
   double stdXY{0.6}, stdZ{0.2}, tau{1.5};
   std::mt19937 rng;
   math::Vector3d f{0, 0, 0};
+  math::Vector3d wind{0, 0, 0};
+  double drag{0.0};
+  struct Zone { double lo[3], hi[3], w[2]; };
+  std::vector<Zone> zones;
 };
 }  // namespace gz::sim::systems
 

@@ -1,0 +1,10 @@
+# Fourth batch (2026-11-22): forward D430, the EKF takes VIO velocity only.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_vel.txt --p2p --parallel 2
+# forward D430, EKF takes VIO velocity only
+v_t4_vel_s1          --task t4 --anchors both --vio-vel-only --seed 1
+v_t4_vel_s2          --task t4 --anchors both --vio-vel-only --seed 2
+v_t4_vel_wind_s1     --task t4 --anchors both --vio-vel-only --wind 3 --fans --seed 1
+v_t4_vel_v2_s1       --task t4 --anchors both --vio-vel-only --speed 2 --seed 1
+v_t5_vel_s1          --task t5 --anchors both --vio-vel-only --seed 1
+# (the downward cases that were here were dropped on 2026-11-22: the user chose a forward D430,
+#  depth for localisation and VIO as a short-range helper; see docs/competition-p2p.md)

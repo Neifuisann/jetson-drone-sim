@@ -1,0 +1,77 @@
+# Custom PX4 logger topic list for Holybro Kakute H7 v1.5
+# Install at: /fs/microsd/etc/logging/logger_topics.txt
+# Keep every line < 75 chars (PX4 fgets buffer is 80 bytes).
+# Tuned for the ~101 KB/s SPI1 SD card (no DMA): stays ~60-70 KiB/s
+# with 0 drops while providing full-rate EKF2 replay + 100 Hz
+# rate/torque/thrust/motors + 50 Hz att/accel + 20 Hz pos/flow.
+# Format: <topic_name> <interval_ms> <instance>  (0 = full rate)
+
+# --- EKF2 Replay (full native rate = 0 ms) ---
+ekf2_timestamps 0 0
+sensor_combined 0 0
+sensor_selection 0 0
+vehicle_optical_flow 0 0
+distance_sensor 0 0
+vehicle_magnetometer 0 0
+vehicle_air_data 0 0
+vehicle_land_detected 0 0
+vehicle_status 0 0
+
+# --- High-rate dynamics & control for PC system-ID (50-100 Hz) ---
+vehicle_angular_velocity 10 0
+vehicle_rates_setpoint 10 0
+vehicle_torque_setpoint 10 0
+vehicle_thrust_setpoint 10 0
+actuator_motors 10 0
+vehicle_acceleration 20 0
+vehicle_attitude 20 0
+vehicle_attitude_setpoint 20 0
+
+# --- Outer-loop position, flow vel, setpoints (20 Hz) ---
+vehicle_local_position 50 0
+vehicle_local_position_setpoint 50 0
+trajectory_setpoint 50 0
+manual_control_setpoint 50 0
+vehicle_optical_flow_vel 50 0
+
+# --- Tuning, vibration & FFT notch (10-20 Hz) ---
+sensor_gyro_fft 100 0
+hover_thrust_estimate 100 0
+rate_ctrl_status 100 0
+actuator_outputs 100 0
+
+# --- Dual-IMU comparison (IMU 0 = ICM42688P, IMU 1 = BMI088) ---
+vehicle_imu 100 0
+vehicle_imu 100 1
+vehicle_imu_status 500 0
+vehicle_imu_status 500 1
+sensors_status_imu 200 0
+
+# --- EKF2 health & aid sources ---
+estimator_selector_status 100 0
+estimator_status 200 0
+estimator_status 200 1
+estimator_status_flags 100 0
+estimator_event_flags 100 0
+estimator_sensor_bias 500 0
+estimator_sensor_bias 500 1
+estimator_aid_src_optical_flow 100 0
+estimator_aid_src_rng_hgt 100 0
+estimator_aid_src_baro_hgt 250 0
+estimator_aid_src_mag 250 0
+estimator_innovations 200 0
+estimator_innovation_test_ratios 200 0
+
+# --- System, battery, RC & events ---
+actuator_armed 0 0
+vehicle_control_mode 0 0
+failsafe_flags 0 0
+manual_control_switches 0 0
+parameter_update 0 0
+vehicle_command 0 0
+vehicle_command_ack 0 0
+home_position 0 0
+cpuload 0 0
+battery_status 200 0
+input_rc 200 0
+control_allocator_status 200 0

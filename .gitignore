@@ -22,4 +22,20 @@ data_bench/
 real/firmware/ardupilot_micoair743v2/*.apj
 real/firmware/ardupilot_micoair743v2/*.bin
 real/firmware/ardupilot_micoair743v2/*.hex
+real/firmware/ardupilot_kakuteh7/*.apj
+real/firmware/ardupilot_kakuteh7/*.bin
 /real/kalibr/work/
+.trackerignore
+
+# exported RL policy weights (copied from rl/runs/<date>/<run>/policy.npz, see docs/rl-policy.md)
+real/jetson/rl_policy.npz
+
+# PX4 firmware builds (rebuild from the patch, see real/firmware/px4_kakuteh7/README.md)
+real/firmware/px4_kakuteh7/*.px4
+
+# T810 frame: regenerable CAD outputs (build_cad.py), print zip and its unpacked copy
+real/frame/t810_quad/out/assembly.*
+real/frame/t810_quad/out/plate_*_quad.stl
+real/frame/t810_quad/out/plate_*_quad.step
+real/frame/t810_quad/out/*.zip
+real/frame/t810_quad/out/t810_quad_print/

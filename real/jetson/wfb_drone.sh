@@ -13,6 +13,9 @@
 #                    (3 Mbit/s, belly_cam.sh) + tunnel use ~40 % of it. Low MCS = long range.
 #   STBC 1, LDPC 1   the 8812EU has 2 antennas on both ends.
 #   Tunnel FEC 1/2   every packet sent twice: small, latency-free protection for ssh/HTTP.
+#   WFB_TXPOWER=1000 mBm per path (10 dBm, ~13 dBm with both antennas). The driver's default was 16
+#                    dBm per path (MCS1) and its thermal_state read 82 C on the bench on 2026-11-21, with
+#                    no airflow. 10 dBm still covers a bench walk; raise it (max ~2000) for range tests.
 # The card's driver is loaded with wfb-ng's power options (rtw_tx_pwr_by_rate=0
 # rtw_tx_pwr_lmt_enable=0); this script reloads it when it is still in Wi-Fi mode, so the Jetson
 # has no Wi-Fi client while the link runs. Back to Wi-Fi: sudo bash wifi_mode.sh wifi (stops this).
@@ -50,7 +53,9 @@ ip link set "$IF" down
 iw dev "$IF" set monitor otherbss
 ip link set "$IF" up
 iw dev "$IF" set channel "$CH" HT20
-echo "wfb link on $IF, channel $CH, MCS $MCS"
+TXP=${WFB_TXPOWER:-1000}
+iw dev "$IF" set txpower fixed "$TXP" || echo "could not set txpower $TXP mBm"
+echo "wfb link on $IF, channel $CH, MCS $MCS, txpower $TXP mBm"
 
 # wfb-ng parses -p/-i with atoi: decimal only (0x20 silently became port 0)
 RADIO="-B 20 -G long -S 1 -L 1 -M $MCS -i $LINK"
