@@ -1,0 +1,21 @@
+Running as unit: run-u233.service; invocation ID: d9e58acd164343569183788a0ea59200
+union: 85234 triangles, 306.0 cm3, watertight True
+clean surface: 60000 faces, 306.3 cm3, watertight False
+gmsh failed at 60000 faces: Invalid boundary mesh (overlapping facets) on surface 1 surface 1
+clean surface: 75000 faces, 306.4 cm3, watertight False
+Traceback (most recent call last):
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/layout/cage_fea.py", line 313, in <module>
+    main(h)
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/layout/cage_fea.py", line 192, in main
+    m = mesh(stl, h)
+        ^^^^^^^^^^^^
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/layout/cage_fea.py", line 132, in mesh
+    assert (t >= 0).all(), 'tets reference nodes gmsh did not return'
+           ^^^^^^^^^^^^^^
+AssertionError: tets reference nodes gmsh did not return
+Finished with result: exit-code
+Main processes terminated with: code=exited/status=1
+Service runtime: 2min 47.529s
+CPU time consumed: 2min 50.414s
+Memory peak: 256.0K
+Memory swap peak: 0B

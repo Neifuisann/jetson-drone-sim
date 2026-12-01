@@ -5,6 +5,8 @@
 #
 # Each line of <cases_file> is one run:
 #   <name> <world> <PARAM=value> [PARAM=value ...]
+# A SIM_MODEL=<gz model> entry is not a PX4 param: it flies that case on another Gazebo model
+# (e.g. SIM_MODEL=gz_tl_y032_quad), so model variants can run side by side in one batch.
 # e.g.
 #   notch_1  indoor_1k  SIM_VIB_GYR=0.14 SIM_VIB_FSCL=1.25 SIM_VIB_H2=1.2 IMU_GYRO_NF0_FRQ=115
 #
@@ -19,6 +21,8 @@
 #   SIM_BATCH_MODEL      Gazebo model, e.g. gz_kakute_quad (default gz_x500_full)
 #   SIM_BATCH_FLIGHT     flight script in scripts/ (default posctl_flight_test.py)
 #   SIM_BATCH_TOPICS     logger_topics.txt to install in each instance (default: PX4's own list)
+# The flight script gets SIM_BATCH_INSTANCE, SIM_BATCH_WORLD and SIM_BATCH_MODEL in its environment
+# (kakute_push_test.py needs them to find its Gazebo partition, world and model).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,6 +58,12 @@ kill_instance() { # stop PX4 instance $1 and the Gazebo server in its partition
 run_case() { # run_case <instance> <name> <world> <params...>
 	local i=$1 name=$2 world=$3; shift 3
 	local wd="$B/rootfs/$i" log="$OUT/$name.log"
+	local model="$SIMMODEL" kv0
+	local -a pp=()
+	for kv0 in "$@"; do  # SIM_MODEL=<gz model> on a case line overrides SIM_BATCH_MODEL for that case
+		if [[ "$kv0" == SIM_MODEL=* ]]; then model="${kv0#SIM_MODEL=}"; else pp+=("$kv0"); fi
+	done
+	set -- "${pp[@]}"
 	kill_instance "$i"
 	rm -rf "$wd"; mkdir -p "$wd"; : > "$log"
 	if [[ -n "$TOPICS" ]]; then
@@ -70,7 +80,7 @@ run_case() { # run_case <instance> <name> <world> <params...>
 		# shellcheck disable=SC1091
 		. "$B/rootfs/gz_env.sh"
 		export GZ_PARTITION="sim_batch_$i" GZ_IP=127.0.0.1 HEADLESS=1
-		export PX4_SYS_AUTOSTART="$AUTOSTART" PX4_SIM_MODEL="$SIMMODEL" PX4_GZ_WORLD="$world"
+		export PX4_SYS_AUTOSTART="$AUTOSTART" PX4_SIM_MODEL="$model" PX4_GZ_WORLD="$world"
 		exec "$B/bin/px4" -i "$i" -d
 	) >> "$log" 2>&1 &  # append: the batch notes below go to the same file
 	local px4_pid=$!
@@ -84,7 +94,8 @@ run_case() { # run_case <instance> <name> <world> <params...>
 	for kv in "$@"; do
 		echo "[batch] $kv -> $("$p" --instance "$i" show -q "${kv%%=*}" 2>/dev/null)" >> "$log"
 	done
-	timeout 2400 python3 "$ROOT/scripts/$FLIGHT" "udpin:0.0.0.0:$((14540 + i))" > "$OUT/$name.flight.log" 2>&1
+	SIM_BATCH_INSTANCE="$i" SIM_BATCH_WORLD="$world" SIM_BATCH_MODEL="$model" \
+		timeout 2400 python3 "$ROOT/scripts/$FLIGHT" "udpin:0.0.0.0:$((14540 + i))" > "$OUT/$name.flight.log" 2>&1
 	echo "flight exit $?" >> "$OUT/$name.flight.log"
 	sleep 3
 	kill_instance "$i"

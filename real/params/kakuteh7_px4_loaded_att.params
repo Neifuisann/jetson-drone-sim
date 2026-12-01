@@ -1,0 +1,30 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - quicker attitude response for the loaded ~3.1 kg drone (2026-12-02)
+#
+# Usage (QGC closed, props off; back up first):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_loaded_att.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: gain search (scripts/kakute_param_opt.py rate) on gz_t810_loaded_quad, the sim model fitted to
+# sess144 (2026-11-30, full payload; roll/pitch closed-loop lag 44-48 ms vs 46 ms real). Journal
+# docs/journal/2026-12_kakute-h7-px4.md "Gain search on the loaded model". rate_step_test.py, 2 runs each:
+#                                  cost          rise roll / pitch   rate err roll / pitch   overshoot
+#   flown (att P 7.0, rate I 0.24)  2.48-2.49     250-256 / 256-260   0.73-0.74 / 0.70-0.72   0 %
+#   this file (8.7 / 0.33)          2.31-2.37     182-186 / 183-190   0.78-0.82 / 0.77-0.78   0 %
+#  - MC_ROLL_P / MC_PITCH_P 7.0 -> 8.7: the attitude loop reaches a commanded angle ~70 ms sooner. Alone it
+#    scored 2.35 and 2.80 (the 2.80 run lagged 56 ms with 0.96-1.06 rate error), so not on its own.
+#  - MC_ROLLRATE_I / MC_PITCHRATE_I 0.24 -> 0.33: less ring after a stick release with the higher att P.
+#  - Rate P 0.18 and D 0.0036 stay: the search moved them only x0.93 / x0.99, inside its noise.
+# Height gains (z_hold.params) also searched: no better set beyond the run-to-run spread, so unchanged.
+# Not in the sim: frame flex, resonance and the real drone's higher gyro noise; yaw not searched (the model
+# cannot reproduce the real 86 ms yaw). First flight loaded: hover 20 s, then roll/pitch stick doublets;
+# check the log for overshoot and motor noise (real/laptop/px4_rate_track.py) against sess144. If it
+# wobbles, land and revert to MC_ROLL_P / MC_PITCH_P 7.0, MC_ROLLRATE_I / MC_PITCHRATE_I 0.24.
+# Not applied to the FC.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MC_ROLL_P	8.7	9
+1	1	MC_PITCH_P	8.7	9
+1	1	MC_ROLLRATE_I	0.33	9
+1	1	MC_PITCHRATE_I	0.33	9

@@ -1,0 +1,30 @@
+T810 quad - chan T, de PAA3905, chan dap EVA (2026-11-30)
+Tat ca: PETG, 0.4 nozzle. STL de in, STEP de sua.
+
+1_chan_T/  leg_joint_A + leg_joint_B   -> in 4 cai A + 4 cai B (1 cap / chan)
+  - 5.5 g / nua, 11.2 g / cap. Mat bich (6 mm) up xuong ban, khong support.
+  - Moi chan: 4 x M3x20 + 8 long den OD 7 + 4 dai oc nyloc.
+  - Vit giu chan: 1 x M3x25 dau tru (dau ben A) + 1 dai oc M3 thuong (lo luc giac ben B).
+    Kep xong, khoan lo 3.2 mm qua ong carbon theo lo cua A.
+  - Siet: toi khi 2 nua het truot tren ong, roi them ~1/4 vong. Khe 2 ben deu nhau (~0.7 mm).
+
+2_de_PAA3905/  pb04_mount_pin   -> in 1 cai
+  - Hop 23 x 17 x 11.4 mm, 1.4 g. Mai = mat dan bang keo 2 mat, mat kinh huong xuong.
+  - 4 chot nhua 1.25 mm vao lo 1.6 mm cua board (theo datasheet PB04 V1.1.5, muc 7.1):
+    han nhiet dau chot (mo hang ~220 C, an 1 s) hoac 1 giot keo CA.
+  - In up mai xuong, khong support, lop 0.12-0.16 mm, infill 100 %, nen mau den.
+  - Kich thuoc da doi chieu datasheet (20 x 14 x 9.1 mm, lo 1.6 mm cach mep 1.3 mm).
+    Chi can do day PCB (1.0-1.6 mm deu vua) va cao connector (<= 3.0 mm).
+  - Huong: voi ArduPilot/PX4, dau xa 2 cua so dToF la phia truoc (datasheet muc 6.2).
+
+3_chan_dap_EVA/  leg_pad_40   -> in 4 cai (mac dinh, mat de 40 x 40 mm)
+  - Chot cam vao ong chan 16x14 (gia su ID 14.0: do lai), 8 gan ep -> go bang bua nhua.
+  - Mat de nghieng 12 do: mui ten tren mat de chi doc theo tay ve phia motor.
+  - 1 x M3x20-25 dau tru doc truc chot; khoan lo moi in 2.2 -> 2.5 mm truoc khi bat vit.
+  - Lap: cam 4 de vao nua chung, dat drone len ban phang cho de tu xoay phang, roi go vao het + bat vit.
+  - Dan EVA bang keo con (keo sua). Khoi EVA 30x30x30 mm (chiu ~0.3 m roi),
+    30x30x50 mm (~0.5 m). Dung EVA mem (~80 kg/m3); khoi 50x50 qua cung.
+  - In mat de up xuong ban, khong support; chot + co day dac (100 % hoac 6 vach). 11.6 g / cai.
+  - de_50mm_du_phong/leg_pad_50: chi dung khi EVA mem hon ~3 lan (14.3 g).
+
+hinh/  anh minh hoa tung chi tiet.

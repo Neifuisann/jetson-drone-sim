@@ -1,0 +1,129 @@
+{
+ "front_wall": {
+  "volume_cm3": 27.6,
+  "mass_g": 35.1,
+  "count": 1,
+  "material": "PETG",
+  "print": "web face (y=86) on the bed; D430 cradle and flanges grow up. 4 walls, 30 % gyroid",
+  "watertight": true,
+  "size_mm": [
+   88.0,
+   19.5,
+   52.0
+  ]
+ },
+ "mid_wall": {
+  "volume_cm3": 16.7,
+  "mass_g": 21.3,
+  "count": 1,
+  "material": "PETG",
+  "print": "top flange on the bed (upside down); 4 walls, 30 % gyroid",
+  "watertight": true,
+  "size_mm": [
+   126.5,
+   14.0,
+   52.0
+  ]
+ },
+ "side_wall_R": {
+  "volume_cm3": 23.2,
+  "mass_g": 29.5,
+  "count": 1,
+  "material": "PETG",
+  "print": "top flange on the bed; right side (+x)",
+  "watertight": true,
+  "size_mm": [
+   50.8,
+   140.5,
+   52.0
+  ]
+ },
+ "side_wall_L": {
+  "volume_cm3": 23.2,
+  "mass_g": 29.5,
+  "count": 1,
+  "material": "PETG",
+  "print": "top flange on the bed; left side (-x), mirror of R",
+  "watertight": true,
+  "size_mm": [
+   50.8,
+   140.5,
+   52.0
+  ]
+ },
+ "lidar_mast": {
+  "volume_cm3": 12.7,
+  "mass_g": 16.1,
+  "count": 1,
+  "material": "PETG",
+  "print": "base on the bed, no supports; 4 walls, 30 %. 4 x M3 x 10 into the centre spacers; ears: M3 bolt + nut slid into each pad (top_mounts.py)",
+  "watertight": true,
+  "size_mm": [
+   52.4,
+   99.5,
+   53.0
+  ]
+ },
+ "gps_pedestal": {
+  "volume_cm3": 4.5,
+  "mass_g": 5.8,
+  "count": 1,
+  "material": "PETG",
+  "print": "base on the bed, no supports; 4 walls, 30 %. 2 x M3 x 8 from below into nuts pressed into the base",
+  "watertight": true,
+  "size_mm": [
+   40.4,
+   43.8,
+   45.0
+  ]
+ },
+ "ups_frame": {
+  "volume_cm3": 7.1,
+  "mass_g": 9.0,
+  "count": 1,
+  "material": "PETG",
+  "print": "flat",
+  "watertight": true,
+  "size_mm": [
+   116.0,
+   76.0,
+   10.0
+  ]
+ },
+ "leg_joint_splay12": {
+  "volume_cm3": 14.2,
+  "mass_g": 72.2,
+  "count": 4,
+  "material": "PETG",
+  "print": "same orientation as your khopnoichan (groove arch on the bed); 6 walls / solid; arrow points to the motor",
+  "watertight": true,
+  "size_mm": [
+   42.0,
+   32.4,
+   37.8
+  ]
+ },
+ "tray": {
+  "volume_cm3": 37.5,
+  "mass_g": 69.4,
+  "count": 1,
+  "material": "FR4 2 mm",
+  "print": "one 200 x 200 sheet, tray_template.pdf",
+  "watertight": true,
+  "size_mm": [
+   154.0,
+   196.0,
+   2.0
+  ]
+ },
+ "_part_mass_for_layout": {
+  "front_wall": 35.1,
+  "mid_wall": 21.3,
+  "side_wall": 29.5,
+  "tray": 69.4,
+  "lidar_mast": 16.1,
+  "gps_pedestal": 5.8,
+  "ups_stops": 9.0,
+  "rear_angle": 0.0
+ }
+}

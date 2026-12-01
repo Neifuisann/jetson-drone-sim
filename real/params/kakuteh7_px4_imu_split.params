@@ -1,0 +1,53 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - BMI088 accel for the EKF, ICM42688P gyro for the rate loop
+# (prepared 2026-11-28 night, NOT applied, not flown)
+#
+# Usage (QGC closed, props off):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_imu_split.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why (real/laptop/px4_imu_compare.py on sess118-138; journal "sess138" + "IMU split"):
+#  - ICM42688P accel reads light in flight by +0.06 (sess118), +0.13 (sess136), +0.21 m/s2
+#    (sess138/log100); BMI088 within 0.003-0.025. A block mean of 10 s still leaves the ICM 0.24
+#    m/s2 off in z, so no filter removes it (a mean, not noise). It gave EKF vz +0.07..+0.09 m/s
+#    and the height drift. -> accel from the BMI088.
+#  - ICM gyro has no vibration bias (ICM - BMI088 gap changes <= 3.6 mrad/s ground -> air), PX4
+#    filters its noise (IMU_GYRO_CUTOFF 40 + FFT notch), and the rate loop runs at ~1 kHz on it.
+#    The BMI088 gyro comes in 10 ms batches over I2C (47 Hz filter in the chip); on it sess138/log101
+#    had rate error 0.090 vs 0.055 rad/s and 0.31 vs 0.05 m/s pull-back. -> gyro stays on the ICM.
+#  - SENS_IMU_MODE 1: the sensors module votes accel and gyro separately by CAL_*_PRIO
+#    (voted_sensors_update.cpp:195-250) and runs one EKF on sensor_combined. It also stops the
+#    multi-EKF selector from moving everything to the other IMU after a hard landing (sess138).
+#  - IMU_INTEG_RATE 200 -> 100: sensor_combined ticks with the gyro's vehicle_imu but copies the
+#    latest accel sample with ITS dt (voted_sensors_update.cpp:166-170). The BMI088 delivers 10 ms
+#    integrals, so at 200 Hz every one would be used twice and EKF2 (EKF2.cpp:686-687) would count
+#    2 s of velocity per second. At 100 Hz both are 10 ms. The rate loop does not use this
+#    parameter; EKF2 predicts every 10 ms anyway (EKF2_PREDICT_US 10000).
+#  - IMU_GYRO_RATEMAX 1000 -> 800 (bench 2026-11-28 18:5x): at 1000 the ICM's sensor_gyro comes every
+#    1010 us, a 10 ms step needs 10 samples > the topic queue of 8, VehicleIMU then rounds to even
+#    numbers (VehicleIMU.cpp:689-693) and published 10/13-sample steps: sensor_combined and the EKF
+#    ran at 85 Hz against the BMI088's 100 Hz (EKF counted 0.85 s of accel per second). At 800 the
+#    ICM publishes every ~1263 us (7916 Hz FIFO / 10), 8 samples = 10.1 ms, ~99 Hz. Rate loop
+#    990 -> ~790 Hz.
+#  - Level trim: the BMI088 sits 2.5 deg from the ICM in pitch (ICM - BMI088 accel x +0.42 m/s2 on
+#    the ground and in the air). On the BMI088 (sess138/log101, 25.6 s sticks centred) the hover
+#    needed roll -0.69 / pitch -1.14 deg. Last trim moved the hover roll 1.10x and pitch 1.38x the
+#    offset change, so X_OFF 1.08 - 0.63 = +0.45, Y_OFF -0.96 - 0.82 = -1.78 deg. An estimate:
+#    re-trim from the first hover log.
+#  - CAL_GYRO0/1_PRIO are unchanged (75 / 50); listed so the file states the whole selection.
+# Before flying: reboot, 60 s still on the bench, pull the log and check sensor_combined
+# accelerometer_integral_dt and gyro_integral_dt are both ~10000 us, sensor_selection = accel
+# 6953225 + gyro 2490402, EKF velocity ~0; then rock it by hand (attitude follows, no velocity
+# run-away). Backup of the live set first (fc_backup/). Fallback: apply the backup.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	SENS_IMU_MODE	1	6
+1	1	IMU_INTEG_RATE	100	6
+1	1	IMU_GYRO_RATEMAX	800	6
+1	1	CAL_ACC0_PRIO	50	6
+1	1	CAL_ACC1_PRIO	75	6
+1	1	CAL_GYRO0_PRIO	75	6
+1	1	CAL_GYRO1_PRIO	50	6
+1	1	SENS_BOARD_X_OFF	0.45	9
+1	1	SENS_BOARD_Y_OFF	-1.78	9

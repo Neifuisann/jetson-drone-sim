@@ -1,0 +1,108 @@
+{
+ "auw_g": 3087,
+ "groups_g": {
+  "frame": 410,
+  "prop": 468,
+  "legs": 174,
+  "sandwich": 125,
+  "pod": 80,
+  "cage": 1295,
+  "sensors": 186,
+  "mount": 349
+ },
+ "cg_mm": [
+  -0.7,
+  4.7,
+  -31.8
+ ],
+ "batt_y_mm": -15.0,
+ "inertia_kgm2": [
+  0.037,
+  0.0328,
+  0.0551
+ ],
+ "hover_N_per_motor": 7.57,
+ "thrust_to_weight": 2.02,
+ "batt_y_ideal_mm": -43.2,
+ "batt_y_range_mm": [
+  -15.0,
+  5.5
+ ],
+ "hover_power_W": 565,
+ "hover_min": 6.3,
+ "min_per_100g": 0.31,
+ "hover_spread": [
+  [
+   621,
+   5.7
+  ],
+  [
+   508,
+   7.0
+  ]
+ ],
+ "legs": [
+  {
+   "splay": 0,
+   "leg_mm": 250,
+   "foot_xy": 99.0,
+   "cg_height": 229.3,
+   "tip_side_deg": 22.4,
+   "tip_diag_deg": 30.5,
+   "clearance_mm": 155.6
+  },
+  {
+   "splay": 12,
+   "leg_mm": 250,
+   "foot_xy": 135.7,
+   "cg_height": 223.8,
+   "tip_side_deg": 30.4,
+   "tip_diag_deg": 39.9,
+   "clearance_mm": 150.1
+  },
+  {
+   "splay": 0,
+   "leg_mm": 220,
+   "foot_xy": 99.0,
+   "cg_height": 199.3,
+   "tip_side_deg": 25.3,
+   "tip_diag_deg": 34.2,
+   "clearance_mm": 125.6
+  },
+  {
+   "splay": 12,
+   "leg_mm": 220,
+   "foot_xy": 131.3,
+   "cg_height": 194.5,
+   "tip_side_deg": 33.1,
+   "tip_diag_deg": 42.9,
+   "clearance_mm": 120.8
+  },
+  {
+   "splay": 0,
+   "leg_mm": 200,
+   "foot_xy": 99.0,
+   "cg_height": 179.3,
+   "tip_side_deg": 27.8,
+   "tip_diag_deg": 37.0,
+   "clearance_mm": 105.6
+  },
+  {
+   "splay": 12,
+   "leg_mm": 200,
+   "foot_xy": 128.4,
+   "cg_height": 174.9,
+   "tip_side_deg": 35.3,
+   "tip_diag_deg": 45.3,
+   "clearance_mm": 101.2
+  }
+ ],
+ "d430_view_pct": {
+  "lens_-25": {},
+  "lens_+25": {}
+ },
+ "lidar_blocked": {},
+ "flow_cone_pct": {},
+ "gps_sky_blocked_pct": 0.4,
+ "overlaps_mm3": []
+}

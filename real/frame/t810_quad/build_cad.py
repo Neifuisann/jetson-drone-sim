@@ -29,6 +29,16 @@ def clamp_half(mirror=False):
         pts = pts[::-1]
     block = cq.Workplane('XY').polyline(pts).close().extrude(D.HALF_H)
     block = block.edges('|Z').fillet(2.0)
+    if getattr(D, 'WAIST', None):
+        # cut the bulk beside the tube between the bolt bosses (both sides), rounded ends
+        W = D.WAIST
+        for side in (1, -1):
+            r = W['r']
+            box = sg.box(W['s0'] - S0, side * W['half_w'], W['s1'] - S0, side * 30.0) if side > 0 else \
+                sg.box(W['s0'] - S0, -30.0, W['s1'] - S0, -W['half_w'])
+            cut = box.buffer(-r).buffer(r, quad_segs=16)
+            block = block.cut(cq.Workplane('XY').workplane(offset=-1)
+                              .polyline(list(cut.exterior.coords)[:-1]).close().extrude(D.HALF_H + 2))
     zc = D.HALF_H + D.CLAMP_GAP   # tube axis height
     L = D.COLLAR_END - S0
     # collar: half shell around the tube beyond the block
@@ -57,6 +67,22 @@ def clamp_half(mirror=False):
            .text(letter, 6.0, 1.0, combine=False, halign='center', valign='center'))
     part = part.cut(txt)
     return part
+
+
+def envelope(collar_r=12.3):
+    """The v2 clamp's outer shape (block with filleted corners + collar), no groove, holes or
+    waist: the design space for the topology-optimised clamp (top_clamp.py / build_topo.py)."""
+    (s_a, l_a), (s_b, l_b) = D.CLAMP_INNER
+    w = lambda s: D.HALF_W_IN + (D.HALF_W_OUT - D.HALF_W_IN) * (s - S0) / (D.BLOCK_END - S0)
+    pts = [(s - S0, l) for s, l in [(s_a, -w(s_a)), (D.BLOCK_END, -D.HALF_W_OUT), (D.BLOCK_END, D.HALF_W_OUT), (s_b, w(s_b))]]
+    block = cq.Workplane('XY').polyline(pts).close().extrude(D.HALF_H).edges('|Z').fillet(2.0)
+    zc = D.HALF_H + D.CLAMP_GAP
+    collar = (cq.Workplane('YZ').workplane(offset=D.BLOCK_END - S0 - 1.0).center(0, zc).circle(collar_r)
+              .extrude(D.COLLAR_END - D.BLOCK_END + 1.0))
+    collar = collar.intersect(cq.Workplane('XY').box(200, 60, D.HALF_H, centered=(True, True, False)))
+    flat = (cq.Workplane('XY').center((D.BLOCK_END - 1.0 + D.COLLAR_END) / 2 - S0, 0)
+            .rect(D.COLLAR_END - D.BLOCK_END + 1.0, 2 * D.COLLAR_FLAT_HW).extrude(D.HALF_H))
+    return block.union(collar).union(flat)
 
 
 def _clean(coords, tol=0.02):

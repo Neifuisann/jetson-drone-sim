@@ -78,7 +78,11 @@ def footprints():
             t = (s - s_a) / (D.BLOCK_END - s_a)
             return D.HALF_W_IN + (D.HALF_W_OUT - D.HALF_W_IN) * t
         sl = [(s_a, -w(s_a)), (D.BLOCK_END, -D.HALF_W_OUT), (D.BLOCK_END, D.HALF_W_OUT), (s_b, w(s_b))]
-        pts = [D.sl_to_xy(s, l) * [sx, sy] for s, l in sl]
+        poly = sg.Polygon(sl)
+        W = getattr(D, 'WAIST', None)
+        if W:   # v3: no material beside the tube between the bolt bosses
+            poly = poly.difference(sg.box(W['s0'], W['half_w'], W['s1'], 40)).difference(sg.box(W['s0'], -40, W['s1'], -W['half_w']))
+        pts = [D.sl_to_xy(s, l) * [sx, sy] for s, l in poly.exterior.coords]
         fps.append(sg.Polygon(pts))
     return fps
 

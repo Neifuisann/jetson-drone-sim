@@ -1,0 +1,49 @@
+{
+ "upper": {
+  "preload_400": {
+   "vm_max": 6.77,
+   "vm_999": 4.68,
+   "tension_max": 3.35,
+   "szz_tension_max": 0.8,
+   "uz_max_mm": 0.0142
+  },
+  "preload_800": {
+   "vm_max": 13.53,
+   "vm_999": 9.37,
+   "tension_max": 6.69,
+   "szz_tension_max": 1.6,
+   "uz_max_mm": 0.0284
+  },
+  "flight_1.5x+preload": {
+   "vm_max": 6.75,
+   "vm_999": 4.68,
+   "tension_max": 3.34,
+   "szz_tension_max": 0.83,
+   "uz_max_mm": 0.0146
+  }
+ },
+ "lower": {
+  "flight_1.5x+preload": {
+   "vm_max": 7.87,
+   "vm_999": 5.38,
+   "tension_max": 3.8,
+   "szz_tension_max": 0.8,
+   "uz_max_mm": 0.0163
+  },
+  "landing_10g+preload": {
+   "vm_max": 7.18,
+   "vm_999": 4.69,
+   "tension_max": 3.6,
+   "szz_tension_max": 0.88,
+   "uz_max_mm": 0.0724
+  },
+  "crash_50N": {
+   "vm_max": 30.94,
+   "vm_999": 13.2,
+   "tension_max": 14.13,
+   "szz_tension_max": 3.55,
+   "uz_max_mm": 0.3124
+  }
+ },
+ "elements": 38330
+}

@@ -1,0 +1,28 @@
+AUW 2989 g, CG [-0.8, 0.0, -31.1] mm (battery centre at y = 0.8), I [0.0377, 0.0325, 0.056] kg m2
+hover 7.33 N per motor of 15 N max, T/W 2.09
+hover power ~539 W, ~6.6 min on 74 Wh x 0.8 (est.); every 100 g less = +0.34 min
+   (calibration flight 1.3-1.5 kg -> 484-593 W, 6.0-7.3 min)
+   cage       1295 g
+   prop        468 g
+   frame       358 g
+   mount       262 g
+   sensors     205 g
+   legs        196 g
+   sandwich    125 g
+   pod          80 g
+
+legs: splay  length  foot r  CG height  tip side/diag  battery clearance
+         0     250     140      230     23.1 / 31.2 deg     156 mm
+        12     250     192      224     31.0 / 40.4 deg     150 mm
+         0     220     140      200     26.2 / 34.8 deg     126 mm
+        12     220     186      195     33.8 / 43.5 deg     121 mm
+         0     200     140      180     28.6 / 37.7 deg     106 mm
+        12     200     182      176     36.0 / 45.8 deg     101 mm
+
+D430 view, % of pixels hitting something (per lens): {'lens_-25': {}, 'lens_+25': {}}
+lidar ring at z 70: 0 of 720 bearings blocked {}
+   (if the scan plane were at z 60: 0 blocked, by [])
+   (if the scan plane were at z 50: 479 blocked, by ['gps', 'prop_0', 'prop_1', 'prop_2', 'prop_3'])
+MTF-01P 42 deg cone, % of rays hitting the drone: none
+GPS: 3.2 % of the sky above 15 deg hidden (by ['lidar'])
+overlaps (mm3) between parts: none

@@ -1,0 +1,1467 @@
+diff --git a/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt b/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+index 4cf4341..ff47e04 100644
+--- a/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
++++ b/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+@@ -88,6 +88,8 @@ px4_add_romfs_files(
+ 	4019_gz_x500_gimbal
+ 	4020_gz_tiltrotor
+ 	4021_gz_x500_flow
++	4052_gz_kakute_quad
++	4050_gz_x500_full
+ 
+ 	6011_gazebo-classic_typhoon_h480
+ 	6011_gazebo-classic_typhoon_h480.post
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+index a7ee05d..8475a60 100644
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -7,16 +7,14 @@ CONFIG_BOARD_SERIAL_RC="/dev/ttyS4"
+ CONFIG_DRIVERS_ADC_BOARD_ADC=y
+ CONFIG_COMMON_BAROMETERS=y
+ CONFIG_DRIVERS_BATT_SMBUS=y
+-CONFIG_DRIVERS_CAMERA_CAPTURE=y
+-CONFIG_DRIVERS_CAMERA_TRIGGER=y
+ CONFIG_DRIVERS_CDCACM_AUTOSTART=y
+-CONFIG_COMMON_DIFFERENTIAL_PRESSURE=y
+ CONFIG_COMMON_DISTANCE_SENSOR=y
+ CONFIG_DRIVERS_DSHOT=y
+ CONFIG_DRIVERS_GPS=y
+ CONFIG_DRIVERS_IMU_BOSCH_BMI270=y
+ CONFIG_DRIVERS_IMU_INVENSENSE_ICM42688P=y
+ CONFIG_DRIVERS_IMU_INVENSENSE_MPU6000=y
++CONFIG_DRIVERS_IMU_BOSCH_BMI088_I2C=y
+ CONFIG_COMMON_LIGHT=y
+ CONFIG_COMMON_MAGNETOMETER=y
+ CONFIG_COMMON_OPTICAL_FLOW=y
+@@ -26,10 +24,8 @@ CONFIG_DRIVERS_RC_INPUT=y
+ CONFIG_DRIVERS_SMART_BATTERY_BATMON=y
+ CONFIG_COMMON_TELEMETRY=y
+ CONFIG_DRIVERS_TONE_ALARM=y
+-CONFIG_MODULES_AIRSPEED_SELECTOR=y
+ CONFIG_MODULES_ATTITUDE_ESTIMATOR_Q=y
+ CONFIG_MODULES_BATTERY_STATUS=y
+-CONFIG_MODULES_CAMERA_FEEDBACK=y
+ CONFIG_MODULES_COMMANDER=y
+ CONFIG_MODULES_CONTROL_ALLOCATOR=y
+ CONFIG_MODULES_DATAMAN=y
+@@ -43,12 +39,6 @@ CONFIG_MODULES_EKF2=y
+ CONFIG_MODULES_ESC_BATTERY=y
+ CONFIG_MODULES_EVENTS=y
+ CONFIG_MODULES_FLIGHT_MODE_MANAGER=y
+-CONFIG_MODULES_FW_ATT_CONTROL=y
+-CONFIG_MODULES_FW_AUTOTUNE_ATTITUDE_CONTROL=y
+-CONFIG_MODULES_FW_MODE_MANAGER=y
+-CONFIG_MODULES_FW_LATERAL_LONGITUDINAL_CONTROL=y
+-CONFIG_MODULES_FW_RATE_CONTROL=y
+-CONFIG_MODULES_GIMBAL=y
+ CONFIG_MODULES_GYRO_CALIBRATION=y
+ CONFIG_MODULES_GYRO_FFT=y
+ CONFIG_MODULES_LAND_DETECTOR=y
+@@ -67,10 +57,8 @@ CONFIG_MODULES_NAVIGATOR=y
+ CONFIG_NUM_MISSION_ITMES_SUPPORTED=1000
+ CONFIG_MODULES_RC_UPDATE=y
+ CONFIG_MODULES_SENSORS=y
+-CONFIG_MODULES_SIMULATION_SIMULATOR_SIH=y
+ CONFIG_MODULES_TEMPERATURE_COMPENSATION=y
+ CONFIG_MODULES_UXRCE_DDS_CLIENT=y
+-CONFIG_MODULES_VTOL_ATT_CONTROL=y
+ CONFIG_SYSTEMCMDS_ACTUATOR_TEST=y
+ CONFIG_SYSTEMCMDS_BSONDUMP=y
+ CONFIG_SYSTEMCMDS_DMESG=y
+diff --git a/boards/holybro/kakuteh7/init/rc.board_sensors b/boards/holybro/kakuteh7/init/rc.board_sensors
+index 2d26d78..e29ef95 100644
+--- a/boards/holybro/kakuteh7/init/rc.board_sensors
++++ b/boards/holybro/kakuteh7/init/rc.board_sensors
+@@ -11,6 +11,14 @@ then
+ 	icm42688p -R 6 -s start
+ fi
+ 
++# External BMI088 on I2C1 (added 2026-11-25): i2cdetect -b 1 shows accel 0x19, gyro 0x69
++# (SDO pins high). The driver already flips the chip's Y and Z to FRD.
++# Remounted 2026-11-28: chip up, Y arrow forward, X arrow to the right -> -R 2 (YAW_90).
++# (2026-11-25 mount was X arrow left, Y arrow back -> -R 6.) CAL_ACC1_ROT can't hold this:
++# accel calibration resets an external sensor's ROT to 0.
++bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++bmi088_i2c -G -X -b 1 -a 0x69 -R 2 start
++
+ if ! bmp280 -X start
+ then
+ 	spa06 -X start
+diff --git a/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin b/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin
+index 7038197a01cb11e2a0354b48795025a612b0bbd2..832542ccd344d7ea5d5ae15e58bb4b02fb336814 100755
+GIT binary patch
+delta 16
+Ycmca|fa%HsrVW8}8O=8b&1GT+07D%HssI20
+
+delta 16
+Ycmca|fa%HsrVW8}8O=5a&1GT+07DlBsQ>@~
+
+diff --git a/boards/micoair/h743-v2/init/rc.board_sensors b/boards/micoair/h743-v2/init/rc.board_sensors
+index 011c223..b7082bb 100644
+--- a/boards/micoair/h743-v2/init/rc.board_sensors
++++ b/boards/micoair/h743-v2/init/rc.board_sensors
+@@ -5,9 +5,9 @@
+ 
+ board_adc start
+ 
+-# # Internal SPI bus BMI088 accel/gyro
+-bmi088 -s -b 2 -A -R 6 start
+-bmi088 -s -b 2 -G -R 6 start
++# # Internal SPI bus BMI088 accel/gyro (1 MHz workaround: PC3/MOSI RC delay fails >= 2 MHz; PLL2P=96 MHz -> /128 = 0.75 MHz)
++bmi088 -s -b 2 -A -R 6 -f 1000 start
++bmi088 -s -b 2 -G -R 6 -f 1000 start
+ 
+ # # Internal SPI bus BMI270 accel/gyro
+ bmi270 -s -b 3 -R 0 start
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
+index 6d7e4d6..923a0f5 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
+@@ -47,7 +47,7 @@ BMI088_Accelerometer::BMI088_Accelerometer(const I2CSPIDriverConfig &config) :
+ 		_drdy_missed_perf = perf_alloc(PC_COUNT, MODULE_NAME"_accel: DRDY missed");
+ 	}
+ 
+-	ConfigureSampleRate(1600);
++	ConfigureSampleRate(POLL_RATE);
+ }
+ 
+ BMI088_Accelerometer::~BMI088_Accelerometer()
+@@ -58,6 +58,7 @@ BMI088_Accelerometer::~BMI088_Accelerometer()
+ 	perf_free(_fifo_overflow_perf);
+ 	perf_free(_fifo_reset_perf);
+ 	perf_free(_drdy_missed_perf);
++	perf_free(_read_perf);
+ }
+ 
+ void BMI088_Accelerometer::exit_and_cleanup()
+@@ -78,6 +79,7 @@ void BMI088_Accelerometer::print_status()
+ 	perf_print_counter(_fifo_overflow_perf);
+ 	perf_print_counter(_fifo_reset_perf);
+ 	perf_print_counter(_drdy_missed_perf);
++	perf_print_counter(_read_perf);
+ }
+ 
+ uint8_t BMI088_Accelerometer::RegisterRead(Register reg)
+@@ -191,7 +193,9 @@ void BMI088_Accelerometer::RunImpl()
+ 		break;
+ 
+ 	case STATE::FIFO_READ: {
++			perf_begin(_read_perf);
+ 			SimpleFIFORead(now);
++			perf_end(_read_perf);
+ 		}
+ 		break;
+ 	}
+@@ -476,18 +480,31 @@ bool BMI088_Accelerometer::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	uint8_t data_i[1] = {static_cast<uint8_t>(Register::FIFO_LENGTH_0)};
+ 	data_i[0] = static_cast<uint8_t>(Register::FIFO_LENGTH_0);
+ 
+-	transfer(&data_i[0], 1, &data_o[0], 2);
+-	fifo_fill_level = data_o[0] + (data_o[1] << 8);
++	if (transfer(&data_i[0], 1, &data_o[0], 2) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
++		return false;
++	}
+ 
+-	if (fifo_fill_level & 0x8000) {
++	if (data_o[1] & 0x80) { // 0x8000: FIFO empty
++		perf_count(_fifo_empty_perf);
+ 		return false;
+ 	}
+ 
+-	int n_frames_to_read = 6;
++	fifo_fill_level = data_o[0] + ((data_o[1] & 0x3F) << 8); // 14-bit byte count
+ 
+-	// don't read more than 6 frames at a time
+-	if (fifo_fill_level > n_frames_to_read * 7) {
+-		fifo_fill_level = n_frames_to_read * 7;
++	// FIFO holds 1024 bytes; at (or near) full, frames were dropped: restart the stream.
++	if (fifo_fill_level >= (int)FIFO::SIZE - 7) {
++		perf_count(_fifo_overflow_perf);
++		FIFOReset();
++		return false;
++	}
++
++	// drain the whole FIFO (up to one sensor_accel_fifo message); leaving frames behind makes
++	// every later sample older
++	const int max_bytes = FIFO_MAX_SAMPLES * 7;
++
++	if (fifo_fill_level > max_bytes) {
++		fifo_fill_level = max_bytes;
+ 	}
+ 
+ 	if (fifo_fill_level == 0) {
+@@ -499,12 +516,13 @@ bool BMI088_Accelerometer::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	data[0] = static_cast<uint8_t>(Register::FIFO_DATA);
+ 
+ 	if (transfer(&data[0], 1, &data[0], fifo_fill_level) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
+ 		return false;
+ 	}
+ 
+ 	const uint8_t *p = &data[0];
+ 
+-	while (fifo_fill_level >= 7) {
++	while (fifo_fill_level >= 7 && accel.samples < FIFO_MAX_SAMPLES) {
+ 		uint8_t frame_len = 2;
+ 
+ 		switch (p[0] & 0xFC) {
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
+index 189ffe9..8082a03 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
+@@ -55,8 +55,11 @@ private:
+ 	void exit_and_cleanup() override;
+ 
+ 	// Sensor Configuration
+-	// static constexpr uint32_t RATE{1600}; // 1600 Hz
+-	static constexpr uint32_t RATE{1600}; // 1600 Hz
++	// Patched 2026-11-25 (Kakute H7, external I2C1): 1600 Hz ODR with a 625 us poll and 6 frames
++	// per read could not keep up on a shared I2C work queue (ran ~115 Hz). Now 400 Hz ODR,
++	// poll every 10 ms, drain the whole FIFO.
++	static constexpr uint32_t RATE{400}; // 400 Hz
++	static constexpr int POLL_RATE{100}; // 100 Hz -> 4 frames per read
+ 	static constexpr float FIFO_SAMPLE_DT{1e6f / RATE};
+ 
+ 	static constexpr int32_t FIFO_MAX_SAMPLES{math::min(FIFO::SIZE / sizeof(FIFO::DATA), sizeof(sensor_accel_fifo_s::x) / sizeof(sensor_accel_fifo_s::x[0]))};
+@@ -122,6 +125,7 @@ private:
+ 	perf_counter_t _fifo_overflow_perf{perf_alloc(PC_COUNT, MODULE_NAME"_accel: FIFO overflow")};
+ 	perf_counter_t _fifo_reset_perf{perf_alloc(PC_COUNT, MODULE_NAME"_accel: FIFO reset")};
+ 	perf_counter_t _drdy_missed_perf{nullptr};
++	perf_counter_t _read_perf{perf_alloc(PC_ELAPSED, MODULE_NAME"_accel: FIFO read")};
+ 
+ 	uint8_t _fifo_samples{static_cast<uint8_t>(_fifo_empty_interval_us / (1000000 / RATE))};
+ 
+@@ -131,7 +135,7 @@ private:
+ 		// Register                        | Set bits, Clear bits
+ 		{ Register::ACC_PWR_CONF,          0, ACC_PWR_CONF_BIT::acc_pwr_save }, //
+ 		{ Register::ACC_PWR_CTRL,          ACC_PWR_CTRL_BIT::acc_enable, 0 },
+-		{ Register::ACC_CONF,              ACC_CONF_BIT::acc_bwp_Normal | ACC_CONF_BIT::acc_odr_1600, Bit1 | Bit0 },
++		{ Register::ACC_CONF,              ACC_CONF_BIT::acc_bwp_Normal | ACC_CONF_BIT::acc_odr_400, Bit6 | Bit4 | Bit2 | Bit0 },
+ 		{ Register::ACC_RANGE,             ACC_RANGE_BIT::acc_range_24g, 0 },
+ 		{ Register::FIFO_WTM_0,            0, 0 },
+ 		{ Register::FIFO_WTM_1,            0, 0 },
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
+index 0592ec2..0b403b0 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
+@@ -48,7 +48,7 @@ BMI088_Gyroscope::BMI088_Gyroscope(const I2CSPIDriverConfig &config) :
+ 		_drdy_missed_perf = perf_alloc(PC_COUNT, MODULE_NAME"_gyro: DRDY missed");
+ 	}
+ 
+-	ConfigureSampleRate(2000);
++	ConfigureSampleRate(POLL_RATE);
+ }
+ 
+ BMI088_Gyroscope::~BMI088_Gyroscope()
+@@ -59,6 +59,7 @@ BMI088_Gyroscope::~BMI088_Gyroscope()
+ 	perf_free(_fifo_overflow_perf);
+ 	perf_free(_fifo_reset_perf);
+ 	perf_free(_drdy_missed_perf);
++	perf_free(_read_perf);
+ }
+ 
+ void BMI088_Gyroscope::exit_and_cleanup()
+@@ -79,6 +80,7 @@ void BMI088_Gyroscope::print_status()
+ 	perf_print_counter(_fifo_overflow_perf);
+ 	perf_print_counter(_fifo_reset_perf);
+ 	perf_print_counter(_drdy_missed_perf);
++	perf_print_counter(_read_perf);
+ }
+ 
+ int BMI088_Gyroscope::probe()
+@@ -170,7 +172,9 @@ void BMI088_Gyroscope::RunImpl()
+ 		break;
+ 
+ 	case STATE::FIFO_READ: {
++			perf_begin(_read_perf);
+ 			SimpleFIFORead(now);
++			perf_end(_read_perf);
+ 		}
+ 		break;
+ 	}
+@@ -469,15 +473,24 @@ bool BMI088_Gyroscope::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 
+ 	uint8_t data_i[1] = {static_cast<uint8_t>(Register::FIFO_STATUS)};
+ 
+-	transfer(&data_i[0], 1, &n_frames, 1);
++	if (transfer(&data_i[0], 1, &n_frames, 1) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
++		return false;
++	}
+ 
+-	n_frames &= 0x7F;
++	// FIFO_STATUS bit 7: overrun. Old frames are gone and the stream may be misaligned: restart it.
++	if (n_frames & 0x80) {
++		perf_count(_fifo_overflow_perf);
++		FIFOReset();
++		return false;
++	}
+ 
+-	int n_frames_to_read = 6;
++	n_frames &= 0x7F;
+ 
+-	// don't read more than 8 frames at a time
+-	if (n_frames > n_frames_to_read) {
+-		n_frames = n_frames_to_read;
++	// drain the whole FIFO (up to one sensor_gyro_fifo message); leaving frames behind makes
++	// every later sample older
++	if (n_frames > FIFO_MAX_SAMPLES) {
++		n_frames = FIFO_MAX_SAMPLES;
+ 	}
+ 
+ 	if (n_frames == 0) {
+@@ -488,7 +501,7 @@ bool BMI088_Gyroscope::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	data[0] = static_cast<uint8_t>(Register::FIFO_DATA);
+ 
+ 	if (transfer(&data[0], 1, &data[0], 6 * n_frames) != PX4_OK) {
+-		//PX4_WARN("transfer(&data[0], 1, &data[0], fifo_fill_level) != PX4_OK");
++		perf_count(_bad_transfer_perf);
+ 		return false;
+ 	}
+ 
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
+index 33d95b3..b1760a6 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
+@@ -55,7 +55,12 @@ private:
+ 	void exit_and_cleanup() override;
+ 
+ 	// Sensor Configuration
+-	static constexpr uint32_t RATE{400}; // 2000 Hz
++	// Patched 2026-11-25 (Kakute H7, external I2C1): the stock code left the chip at its 2000 Hz
++	// default ODR while integrating with a 400 Hz dt, and read at most 6 frames per run. On a
++	// shared I2C work queue that ran ~107 Hz, so the FIFO stayed full (data ~50 ms old, gyro bursts
++	// to 1.4 rad/s at rest). Now: ODR really 400 Hz, poll every 10 ms, drain the whole FIFO.
++	static constexpr uint32_t RATE{400}; // 400 Hz
++	static constexpr int POLL_RATE{100}; // 100 Hz -> 4 frames per read
+ 	static constexpr float FIFO_SAMPLE_DT{1e6f / RATE};
+ 
+ 	static constexpr int32_t FIFO_MAX_SAMPLES{math::min(FIFO::SIZE / sizeof(FIFO::DATA), sizeof(sensor_gyro_fifo_s::x) / sizeof(sensor_gyro_fifo_s::x[0]))};
+@@ -106,6 +111,7 @@ private:
+ 	perf_counter_t _fifo_overflow_perf{perf_alloc(PC_COUNT, MODULE_NAME"_gyro: FIFO overflow")};
+ 	perf_counter_t _fifo_reset_perf{perf_alloc(PC_COUNT, MODULE_NAME"_gyro: FIFO reset")};
+ 	perf_counter_t _drdy_missed_perf{nullptr};
++	perf_counter_t _read_perf{perf_alloc(PC_ELAPSED, MODULE_NAME"_gyro: FIFO read")};
+ 
+ 	uint8_t _fifo_samples{static_cast<uint8_t>(_fifo_empty_interval_us / (1000000 / RATE))};
+ 
+@@ -114,7 +120,7 @@ private:
+ 	register_config_t _register_cfg[size_register_cfg] {
+ 		// Register                         | Set bits, Clear bits
+ 		{ Register::GYRO_RANGE,             GYRO_RANGE_BIT::gyro_range_2000_dps, 0 },
+-		{ Register::GYRO_BANDWIDTH,         0, GYRO_BANDWIDTH_BIT::gyro_bw_2000_Hz},
++		{ Register::GYRO_BANDWIDTH,         GYRO_BANDWIDTH_BIT::gyro_odr_400_bw_47_Hz, Bit2},
+ 		{ Register::GYRO_INT_CTRL,          GYRO_INT_CTRL_BIT::fifo_en, 0 },
+ 		{ Register::INT3_INT4_IO_CONF,      0, INT3_INT4_IO_CONF_BIT::Int3_od | INT3_INT4_IO_CONF_BIT::Int3_lvl },
+ 		{ Register::INT3_INT4_IO_MAP,       INT3_INT4_IO_MAP_BIT::Int3_fifo, 0 },
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
+index 02a9ea5..0f9dcb8 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
+@@ -105,6 +105,8 @@ enum ACC_CONF_BIT : uint8_t {
+ 	acc_odr_12_5   = Bit2 | Bit0,        // ODR 12.5 Hz
+ 	// [3:0] acc_odr
+ 	acc_odr_100   = Bit3,        	     // ODR 100 Hz
++	// [3:0] acc_odr
++	acc_odr_400   = Bit3 | Bit1,        // ODR 400 Hz
+ };
+ 
+ // ACC_RANGE
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
+index a3b4530..8a11129 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
+@@ -100,6 +100,7 @@ enum GYRO_BANDWIDTH_BIT : uint8_t {
+ 	gyro_bw_100_Hz = Bit2 | Bit1 | Bit0,
+ 	gyro_bw_200_Hz = Bit4,
+ 	gyro_bw_2000_Hz = 0x00,
++	gyro_odr_400_bw_47_Hz = Bit1 | Bit0, // 0x03: ODR 400 Hz, filter 47 Hz
+ };
+ 
+ // GYRO_INT_CTRL
+diff --git a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
+index 2cdc9fe..e46aa4f 100644
+--- a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
+@@ -159,7 +159,12 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 				&& isTimedOut(_aid_src_optical_flow.time_last_fuse, (uint64_t)2e6); // Prevent rapid switching
+ 
+ 		// If the height is relative to the ground, terrain height cannot be observed.
+-		_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && !(_height_sensor_ref == HeightSensor::RANGE);
++		// EKF2_OF_TERR 0: while the rangefinder corrects terrain, flow must not (a flow sensor whose
++		// image lags its gyro leaks rotation into the flow, which would move the terrain estimate).
++		const bool flow_terrain_allowed = (_height_sensor_ref != HeightSensor::RANGE)
++						  && ((_params.ekf2_of_terr != 0) || !_control_status.flags.rng_terrain);
++
++		_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && flow_terrain_allowed;
+ 
+ 		if (_control_status.flags.opt_flow) {
+ 			if (continuing_conditions_passing) {
+@@ -189,7 +194,7 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 		} else {
+ 			if (starting_conditions_passing) {
+ 				// If the height is relative to the ground, terrain height cannot be observed.
+-				_control_status.flags.opt_flow_terrain = (_height_sensor_ref != HeightSensor::RANGE);
++				_control_status.flags.opt_flow_terrain = flow_terrain_allowed;
+ 
+ 				if (isHorizontalAidingActive()) {
+ 					if (fuseOptFlow(H, _control_status.flags.opt_flow_terrain)) {
+@@ -215,7 +220,7 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 					}
+ 				}
+ 
+-				_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && !(_height_sensor_ref == HeightSensor::RANGE);
++				_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && flow_terrain_allowed;
+ 			}
+ 		}
+ 
+diff --git a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
+index 8e193cc..d2bc0f8 100644
+--- a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
+@@ -53,10 +53,27 @@ bool Ekf::fuseOptFlow(VectorState &H, const bool update_terrain)
+ 		return false;
+ 	}
+ 
++	// EKF2_OF_TERR 0 with the rangefinder fusing terrain: use flow as a velocity measurement only,
++	// at the height above ground the rangefinder gives. Flow depends on HAGL = terrain - z, so only
++	// zeroing the terrain gain (stock behaviour for update_terrain = false) would let flow move z
++	// instead; drop both terms from the Jacobian and recompute the innovation variance.
++	const bool flow_velocity_only = !update_terrain && (_params.ekf2_of_terr == 0) && _control_status.flags.rng_terrain;
++
+ 	// fuse observation axes sequentially
+ 	for (uint8_t index = 0; index <= 1; index++) {
+ 		if (index == 0) {
+ 			// everything was already computed before
++			if (flow_velocity_only) {
++				H(State::terrain.idx) = 0.f;
++				H(State::pos.idx + 2) = 0.f;
++				_aid_src_optical_flow.innovation_variance[0] = H.dot(P * H) + _aid_src_optical_flow.observation_variance[0];
++				_aid_src_optical_flow.test_ratio[0] = sq(_aid_src_optical_flow.innovation[0]) / (sq(
++						_params.ekf2_of_gate) * _aid_src_optical_flow.innovation_variance[0]);
++
++				if (_aid_src_optical_flow.test_ratio[0] > 1.f) {
++					continue;
++				}
++			}
+ 
+ 		} else if (index == 1) {
+ 			// recalculate innovation variance because state covariances have changed due to previous fusion (linearise using the same initial state for all axes)
+@@ -64,6 +81,12 @@ bool Ekf::fuseOptFlow(VectorState &H, const bool update_terrain)
+ 			const float epsilon = 1e-3f;
+ 			sym::ComputeFlowYInnovVarAndH(state_vector, P, R_LOS, epsilon, &_aid_src_optical_flow.innovation_variance[1], &H);
+ 
++			if (flow_velocity_only) {
++				H(State::terrain.idx) = 0.f;
++				H(State::pos.idx + 2) = 0.f;
++				_aid_src_optical_flow.innovation_variance[1] = H.dot(P * H) + R_LOS;
++			}
++
+ 			// recalculate the innovation using the updated state
+ 			const Vector3f flow_gyro_corrected = _flow_sample_delayed.gyro_rate - _flow_gyro_bias;
+ 			_aid_src_optical_flow.innovation[1] = predictFlow(flow_gyro_corrected)(1) - static_cast<float>
+diff --git a/src/modules/ekf2/EKF/common.h b/src/modules/ekf2/EKF/common.h
+index c8d6175..307645c 100644
+--- a/src/modules/ekf2/EKF/common.h
++++ b/src/modules/ekf2/EKF/common.h
+@@ -454,6 +454,7 @@ struct parameters {
+ #if defined(CONFIG_EKF2_OPTICAL_FLOW)
+ 	int32_t ekf2_of_ctrl {0};
+ 	int32_t ekf2_of_gyr_src {static_cast<int32_t>(FlowGyroSource::Auto)};
++	int32_t ekf2_of_terr{1};                ///< 1: flow may correct terrain (stock), 0: not while range fusion corrects terrain
+ 	float ekf2_of_delay{5.0f};              ///< optical flow measurement delay relative to the IMU (mSec) - this is to the middle of the optical flow integration interval
+ 
+ 	// optical flow fusion
+diff --git a/src/modules/ekf2/EKF2.cpp b/src/modules/ekf2/EKF2.cpp
+index f93f590..bb61fe9 100644
+--- a/src/modules/ekf2/EKF2.cpp
++++ b/src/modules/ekf2/EKF2.cpp
+@@ -185,6 +185,7 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
+ #if defined(CONFIG_EKF2_OPTICAL_FLOW)
+ 	_param_ekf2_of_ctrl(_params->ekf2_of_ctrl),
+ 	_param_ekf2_of_gyr_src(_params->ekf2_of_gyr_src),
++	_param_ekf2_of_terr(_params->ekf2_of_terr),
+ 	_param_ekf2_of_delay(_params->ekf2_of_delay),
+ 	_param_ekf2_of_n_min(_params->ekf2_of_n_min),
+ 	_param_ekf2_of_n_max(_params->ekf2_of_n_max),
+diff --git a/src/modules/ekf2/EKF2.hpp b/src/modules/ekf2/EKF2.hpp
+index c95e3c3..5520a37 100644
+--- a/src/modules/ekf2/EKF2.hpp
++++ b/src/modules/ekf2/EKF2.hpp
+@@ -661,6 +661,8 @@ private:
+ 		_param_ekf2_of_ctrl, ///< optical flow fusion selection
+ 		(ParamExtInt<px4::params::EKF2_OF_GYR_SRC>)
+ 		_param_ekf2_of_gyr_src,
++		(ParamExtInt<px4::params::EKF2_OF_TERR>)
++		_param_ekf2_of_terr, ///< 1: flow may correct terrain (stock), 0: not while the rangefinder does
+ 		(ParamExtFloat<px4::params::EKF2_OF_DELAY>)
+ 		_param_ekf2_of_delay, ///< optical flow measurement delay relative to the IMU (mSec) - this is to the middle of the optical flow integration interval
+ 		(ParamExtFloat<px4::params::EKF2_OF_N_MIN>)
+diff --git a/src/modules/ekf2/params_optical_flow.yaml b/src/modules/ekf2/params_optical_flow.yaml
+index 961b6a0..d1e7a85 100644
+--- a/src/modules/ekf2/params_optical_flow.yaml
++++ b/src/modules/ekf2/params_optical_flow.yaml
+@@ -77,6 +77,21 @@ parameters:
+         0: Auto
+         1: Internal
+       default: 0
++    EKF2_OF_TERR:
++      description:
++        short: Optical flow terrain correction
++        long: 'Stock PX4 lets optical flow fusion also correct the terrain (height above
++          ground) estimate whenever the height reference is not the rangefinder. With a flow
++          sensor whose image lags its gyro, rotation leaks into the flow and pulls the terrain
++          estimate away from the rangefinder. 0: while the rangefinder is fusing terrain
++          (rng_terrain), flow is fused as a velocity measurement only, at the rangefinder''s
++          height above ground (it corrects neither terrain nor height); when range fusion stops,
++          flow corrects terrain again. 1: stock behaviour.'
++      type: enum
++      values:
++        0: Only without rangefinder terrain fusion
++        1: Always (stock)
++      default: 1
+     EKF2_OF_POS_X:
+       description:
+         short: X position of optical flow focal point in body frame
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
+index 778cea5..1c890e2 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
+@@ -84,6 +84,15 @@ void FlightTaskManualAltitude::_updateConstraintsFromEstimator()
+ 	if (!PX4_ISFINITE(_max_distance_to_ground) && PX4_ISFINITE(_sub_vehicle_local_position.get().hagl_max_z)) {
+ 		_max_distance_to_ground = _sub_vehicle_local_position.get().hagl_max_z;
+ 	}
++
++	// Enforce GF_MAX_VER_DIST as a hard AGL ceiling (works without GPS using rangefinder dist_bottom)
++	const float gf_max_ver = _param_gf_max_ver_dist.get();
++
++	if (gf_max_ver > FLT_EPSILON) {
++		_max_distance_to_ground = PX4_ISFINITE(_max_distance_to_ground)
++					  ? math::min(_max_distance_to_ground, gf_max_ver)
++					  : gf_max_ver;
++	}
+ }
+ 
+ void FlightTaskManualAltitude::_scaleSticks()
+@@ -224,21 +233,47 @@ void FlightTaskManualAltitude::_terrainFollowing(bool apply_brake, bool stopped)
+ 
+ void FlightTaskManualAltitude::_respectMaxAltitude()
+ {
+-	if (PX4_ISFINITE(_dist_to_bottom)) {
++	if (PX4_ISFINITE(_dist_to_bottom) && PX4_ISFINITE(_max_distance_to_ground)) {
++		static constexpr float kHardCeilingBuffer = 0.25f; // m above soft ceiling before active push-down
++		const float soft_margin = _max_distance_to_ground - _dist_to_bottom;
++		const float hard_ceiling = _max_distance_to_ground + kHardCeilingBuffer;
++		const float hard_margin = hard_ceiling - _dist_to_bottom;
++
++		if (hard_margin <= 0.f) {
++			// Above hard ceiling (e.g. 1.75 m): block climb and actively push back down
++			_constraints.speed_up = 0.f;
++			const float push_down = math::constrain(2.0f * (-hard_margin), 0.f, _param_mpc_z_vel_max_dn.get());
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), push_down);
++
++			if (PX4_ISFINITE(_position_setpoint(2))) {
++				const float z_hard = _position(2) - hard_margin; // NED down-positive
++				_position_setpoint(2) = math::max(_position_setpoint(2), z_hard);
++			}
+ 
+-		float vel_constrained = _param_mpc_z_p.get() * (_max_distance_to_ground - _dist_to_bottom);
++			if (PX4_ISFINITE(_dist_to_ground_lock)) {
++				_dist_to_ground_lock = math::min(_dist_to_ground_lock, _max_distance_to_ground);
++			}
+ 
+-		if (PX4_ISFINITE(_max_distance_to_ground)) {
+-			_constraints.speed_up = math::constrain(vel_constrained, -_param_mpc_z_vel_max_dn.get(), _param_mpc_z_vel_max_up.get());
++		} else if (soft_margin <= 0.f) {
++			// Between soft (1.50 m) and hard (1.75 m) ceiling: block climb smoothly, no downward punch
++			_constraints.speed_up = 0.f;
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), 0.f);
++
++			if (PX4_ISFINITE(_dist_to_ground_lock)) {
++				_dist_to_ground_lock = math::min(_dist_to_ground_lock, _max_distance_to_ground);
++			}
+ 
+ 		} else {
+-			_constraints.speed_up = _param_mpc_z_vel_max_up.get();
++			// Below soft ceiling: taper climb speed smoothly to 0 at soft ceiling
++			const float vel_up_max = math::constrain(_param_mpc_z_p.get() * soft_margin, 0.f, _param_mpc_z_vel_max_up.get());
++			_constraints.speed_up = vel_up_max;
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), -vel_up_max);
+ 		}
+ 
+-		if (_dist_to_bottom > _max_distance_to_ground && !(_sticks.getThrottleZeroCenteredExpo() < FLT_EPSILON)) {
+-			_velocity_setpoint(2) = math::constrain(-vel_constrained, 0.f, _param_mpc_z_vel_max_dn.get());
+-		}
++		_constraints.speed_down = _param_mpc_z_vel_max_dn.get();
+ 
++	} else if (PX4_ISFINITE(_dist_to_bottom)) {
++		_constraints.speed_up = _param_mpc_z_vel_max_up.get();
+ 		_constraints.speed_down = _param_mpc_z_vel_max_dn.get();
+ 	}
+ }
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
+index 92648da..7984180 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
+@@ -79,6 +79,7 @@ protected:
+ 
+ 	bool _sticks_data_required = true; ///< let inherited task-class define if it depends on stick data
+ 	bool _terrain_hold{false}; /**< true when vehicle is controlling height above a static ground position */
++	float _dist_to_ground_lock = NAN; /**< locked distance to ground during terrain following (MPC_ALT_MODE=1) */
+ 
+ 	float _velocity_constraint_up{INFINITY};
+ 	float _velocity_constraint_down{INFINITY};
+@@ -93,7 +94,9 @@ protected:
+ 					(ParamFloat<px4::params::MPC_LAND_SPEED>)
+ 					_param_mpc_land_speed, /**< desired downwards speed when approaching the ground */
+ 					(ParamFloat<px4::params::MPC_TKO_SPEED>)
+-					_param_mpc_tko_speed /**< desired upwards speed when still close to the ground */
++					_param_mpc_tko_speed, /**< desired upwards speed when still close to the ground */
++					(ParamFloat<px4::params::GF_MAX_VER_DIST>)
++					_param_gf_max_ver_dist /**< hard max height above ground (rangefinder) without GPS */
+ 				       )
+ private:
+ 	/**
+@@ -129,12 +132,4 @@ private:
+ 
+ 	float _min_distance_to_ground{(float)(-INFINITY)}; /**< min distance to ground constraint */
+ 	float _max_distance_to_ground{(float)INFINITY};  /**< max distance to ground constraint */
+-
+-	/**
+-	 * Distance to ground during terrain following.
+-	 * If user does not demand velocity change in D-direction and the vehcile
+-	 * is in terrain-following mode, then height to ground will be locked to
+-	 * _dist_to_ground_lock.
+-	 */
+-	float _dist_to_ground_lock = NAN;
+ };
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp b/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
+index 351daa8..b945a7b 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
+@@ -73,16 +73,15 @@ void FlightTaskManualAltitudeSmoothVel::_ekfResetHandlerVelocityZ(float delta_vz
+ 
+ void FlightTaskManualAltitudeSmoothVel::_updateSetpoints()
+ {
+-	// Set max accel/vel/jerk
+-	// Has to be done before _updateTrajectories()
+-	_updateTrajConstraints();
+-
+ 	_smoothing.setVelSpFeedback(_velocity_setpoint_feedback(2));
+ 	_smoothing.setCurrentPositionEstimate(_position(2));
+ 
+-	// Get yaw setpoint, un-smoothed position setpoints
++	// Get yaw setpoint, un-smoothed position setpoints, and updated speed_up ceiling constraint
+ 	FlightTaskManualAltitude::_updateSetpoints();
+ 
++	// Set max accel/vel/jerk using this tick's _constraints.speed_up from _respectMaxAltitude()
++	_updateTrajConstraints();
++
+ 	_smoothing.update(_deltatime, _velocity_setpoint(2));
+ 
+ 	// Fill the jerk, acceleration, velocity and position setpoint vectors
+@@ -107,14 +106,20 @@ void FlightTaskManualAltitudeSmoothVel::_setOutputState()
+ 	_acceleration_setpoint(2) = _smoothing.getCurrentAcceleration();
+ 	_velocity_setpoint(2) = _smoothing.getCurrentVelocity();
+ 
+-	if (!_terrain_hold) {
++	const bool use_terrain = _terrain_hold || ((_param_mpc_alt_mode.get() == 1) && PX4_ISFINITE(_dist_to_ground_lock));
++
++	if (!use_terrain) {
+ 		if (_terrain_hold_previous) {
+ 			// Reset position setpoint to current position when switching from terrain hold to non-terrain hold
+ 			_smoothing.setCurrentPosition(_position(2));
+ 		}
+ 
+ 		_position_setpoint(2) = _smoothing.getCurrentPosition();
++
++	} else {
++		// Keep _smoothing synced so leaving terrain-following lock is bumpless
++		_smoothing.setCurrentPosition(_position(2));
+ 	}
+ 
+-	_terrain_hold_previous = _terrain_hold;
++	_terrain_hold_previous = use_terrain;
+ }
+diff --git a/src/modules/mavlink/mavlink_receiver.cpp b/src/modules/mavlink/mavlink_receiver.cpp
+index 49ce052..7f877a2 100644
+--- a/src/modules/mavlink/mavlink_receiver.cpp
++++ b/src/modules/mavlink/mavlink_receiver.cpp
+@@ -989,6 +989,13 @@ MavlinkReceiver::handle_message_distance_sensor(mavlink_message_t *msg)
+ 	// signal quality is normalised between 0 and 100.
+ 	ds.signal_quality = dist_sensor.signal_quality == 0 ? -1 : 100 * (dist_sensor.signal_quality - 1) / 99;
+ 
++	// Some modules report "no return" as exactly their max_distance (PB04: 5.00 m, 2026-12-01) instead
++	// of an out-of-range value. EKF2 accepts rng <= max as valid, so mark it bad quality: EKF2 then
++	// ignores the rangefinder until EKF2_RNG_QLTY_T after the last such reading.
++	if ((dist_sensor.max_distance > 0) && (dist_sensor.current_distance >= dist_sensor.max_distance)) {
++		ds.signal_quality = 0;
++	}
++
+ 	_distance_sensor_pub.publish(ds);
+ }
+ 
+diff --git a/src/modules/sensors/sensor_params_flow.c b/src/modules/sensors/sensor_params_flow.c
+index 1082582..04d36f7 100644
+--- a/src/modules/sensors/sensor_params_flow.c
++++ b/src/modules/sensors/sensor_params_flow.c
+@@ -121,3 +121,25 @@ PARAM_DEFINE_FLOAT(SENS_FLOW_RATE, 70.0f);
+  * @group Sensors
+  */
+ PARAM_DEFINE_FLOAT(SENS_FLOW_SCALE, 1.f);
++
++/**
++ * Optical flow rotation compensation: delay of the FC gyro window
++ *
++ * -1: stock. Use the gyro integral the flow sensor sends (delta_angle); if it sends none, integrate
++ * the FC's selected gyro (sensor_gyro) over the flow's integration window ending at the message's
++ * timestamp_sample, i.e. centred half a window before it.
++ *
++ * >= 0: always integrate the FC gyro, over a window as long as the flow sample's integration time
++ * centred this many milliseconds before timestamp_sample, and ignore any sensor gyro. Use it when
++ * the image lags the message's arrival: the MTF-01P sends no gyro, and its image is ~30 ms older
++ * than arrival while the stock window is centred 10 ms before it, so ~20 ms of rotation is left
++ * out of step. Set it to the lag of pixel_flow behind the FC gyro (real/laptop/px4_flow_timing.py).
++ *
++ * @unit ms
++ * @min -1
++ * @max 100
++ * @decimal 1
++ * @increment 1
++ * @group Sensors
++ */
++PARAM_DEFINE_FLOAT(SENS_FLOW_GDLY, -1.f);
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+index f7d573d..3b0da57 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+@@ -103,7 +103,9 @@ void VehicleOpticalFlow::Run()
+ 
+ 	UpdateDistanceSensor();
+ 
+-	if (!_delta_angle_available) {
++	const bool fc_gyro_delayed = (_param_sens_flow_gdly.get() >= 0.f);
++
++	if (!_delta_angle_available || fc_gyro_delayed) {
+ 		UpdateSensorGyro();
+ 	}
+ 
+@@ -125,8 +127,30 @@ void VehicleOpticalFlow::Run()
+ 		const hrt_abstime timestamp_newest = sensor_optical_flow.timestamp;
+ 
+ 		// delta angle
+-		//  - from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
+-		if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
++		//  - SENS_FLOW_GDLY >= 0: FC gyro over the flow window moved back by that delay (the image lags arrival)
++		//  - else from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
++		Vector3f fc_delta_angle;
++		const float span_s = sensor_optical_flow.integration_timespan_us * 1e-6f;
++		const hrt_abstime delay_us = (hrt_abstime)(_param_sens_flow_gdly.get() * 1000.f);
++		const hrt_abstime half_us = sensor_optical_flow.integration_timespan_us / 2;
++
++		if (fc_gyro_delayed) {
++			// Never fall through to the synchronized path below: it erases the buffered samples it
++			// uses, so the next delayed window would find them gone and stay on the stock timing.
++			if ((sensor_optical_flow.timestamp_sample > delay_us + half_us + 1)
++			    && IntegrateFcGyro(sensor_optical_flow.timestamp_sample - delay_us - half_us,
++					       math::min(sensor_optical_flow.timestamp_sample - delay_us + half_us, sensor_optical_flow.timestamp_sample),
++					       span_s, fc_delta_angle)) {
++				_delta_angle += fc_delta_angle;
++
++			} else {
++				// window not covered (start-up, gyro gap): no gyro for this sample, EKF2 uses its own
++				_delta_angle.setAll(NAN);
++			}
++
++			_delta_angle_available = false;
++
++		} else if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
+ 			// passthrough integrated gyro if available
+ 			Vector3f delta_angle(sensor_optical_flow.delta_angle);
+ 
+@@ -467,6 +491,41 @@ void VehicleOpticalFlow::UpdateSensorGyro()
+ 	}
+ }
+ 
++bool VehicleOpticalFlow::IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, Vector3f &delta_angle)
++{
++	// Integrate the buffered FC gyro over [t0, t1]. Each sample holds its rate over (time - dt, time];
++	// partly covered samples count by their overlap. Nothing is removed from the buffer: flow windows
++	// may overlap (the Gazebo flow sensor sends 40 ms windows every 20 ms). The result is scaled to
++	// the flow's integration time, so a missing sample still gives the mean rate times the flow's dt.
++	delta_angle.zero();
++	float covered_s = 0.f;
++
++	for (uint8_t i = 0; i < _gyro_buffer.get_length(); i++) {
++		const gyroSample &g = _gyro_buffer[i];
++
++		if ((g.time_us == 0) || !(g.dt > 0.f) || (g.dt > 0.1f)) {
++			continue;
++		}
++
++		const hrt_abstime s0 = g.time_us - math::min((hrt_abstime)(g.dt * 1e6f), g.time_us);
++		const hrt_abstime a = math::max(s0, t0);
++		const hrt_abstime b = math::min(g.time_us, t1);
++
++		if (b > a) {
++			const float w = (b - a) * 1e-6f;
++			delta_angle += g.data * w;
++			covered_s += w;
++		}
++	}
++
++	if ((covered_s < span_s * 0.5f) || !delta_angle.isAllFinite()) {
++		return false;
++	}
++
++	delta_angle *= span_s / covered_s;
++	return true;
++}
++
+ void VehicleOpticalFlow::ClearAccumulatedData()
+ {
+ 	// clear accumulated data
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+index dd3022c..3af5f46 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+@@ -80,6 +80,7 @@ protected:
+ private:
+ 	void ClearAccumulatedData();
+ 	void UpdateSensorGyro();
++	bool IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, matrix::Vector3f &delta_angle);
+ 
+ 	void Run() override;
+ 
+@@ -135,7 +136,8 @@ private:
+ 		float data{};
+ 	};
+ 
+-	RingBuffer<gyroSample, 32> _gyro_buffer{};
++	// 128: SENS_FLOW_GDLY needs window + delay (~50 ms) of FC gyro; 32 samples are only 40 ms at 800 Hz
++	RingBuffer<gyroSample, 128> _gyro_buffer{};
+ 	RingBuffer<rangeSample, 5> _range_buffer{};
+ 
+ 	DEFINE_PARAMETERS(
+@@ -144,7 +146,8 @@ private:
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXHGT>) _param_sens_flow_maxhgt,
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXR>) _param_sens_flow_maxr,
+ 		(ParamFloat<px4::params::SENS_FLOW_RATE>) _param_sens_flow_rate,
+-		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale
++		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale,
++		(ParamFloat<px4::params::SENS_FLOW_GDLY>) _param_sens_flow_gdly
+ 	)
+ };
+ }; // namespace sensors
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
+index 3ef65e1..e322e9e 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.cpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
+@@ -33,6 +33,8 @@
+ 
+ #include "GZBridge.hpp"
+ 
++#include <random>
++
+ #include <uORB/Subscription.hpp>
+ 
+ #include <lib/atmosphere/atmosphere.h>
+@@ -372,12 +374,130 @@ void GZBridge::opticalFlowCallback(const px4::msgs::OpticalFlow &msg)
+ 	report.max_ground_distance = 30.f;
+ 	report.error_count = 0;
+ 
+-	// No delta angle
+-	// No distance
+-	// This means that delta angle will come from vehicle gyro
+-	// Distance will come from vehicle distance sensor
++	// No distance: it comes from the vehicle distance sensor.
++	if (!flowModelActive()) {
++		// No delta angle: it comes from the vehicle gyro, perfectly in time.
++		_optical_flow_pub.publish(report);
++		return;
++	}
++
++	// MTF-01P model: scale the flow, hold the image back by SIM_OF_IDLY and send it with a gyro
++	// integral that is only SIM_OF_GDLY old (the gyro is filled in when it is published).
++	const float scale = _sim_of_scale.get();
++	report.pixel_flow[0] *= scale;
++	report.pixel_flow[1] *= scale;
++
++	// Real-sensor noise and resolution (SIM_OF_NOISE in rad/s over the window, SIM_OF_QUANT rad per count).
++	const float of_dt = report.integration_timespan_us * 1e-6f;
++	const float of_noise = _sim_of_noise.get();
++	const float of_quant = _sim_of_quant.get();
++
++	for (int k = 0; k < 2; k++) {
++		if (of_noise > 0.f && of_dt > 0.f) {
++			static std::mt19937 of_rng{12345u};
++			std::normal_distribution<float> nd(0.f, of_noise * of_dt);
++			report.pixel_flow[k] += nd(of_rng);
++		}
++
++		if (of_quant > 0.f) {
++			report.pixel_flow[k] = roundf(report.pixel_flow[k] / of_quant) * of_quant;
++		}
++	}
++	const hrt_abstime now = hrt_absolute_time();
++
++	pthread_mutex_lock(&_of_mutex);
++
++	if (_of_q_count < OF_QUEUE) {
++		OfPending &p = _of_queue[(_of_q_head + _of_q_count) % OF_QUEUE];
++		p.due = now + (hrt_abstime)(math::max(_sim_of_idly.get(), 0.f) * 1000.f);
++		p.report = report;
++		_of_q_count++;
++	}
++
++	pthread_mutex_unlock(&_of_mutex);
++	flowModelPublishDue(now);
++}
++
++bool GZBridge::flowModelActive()
++{
++	return (_sim_of_gyro.get() != 0) || (_sim_of_idly.get() > 0.f) || (fabsf(_sim_of_scale.get() - 1.f) > 1e-4f)
++	       || (_sim_of_quant.get() > 0.f) || (_sim_of_noise.get() > 0.f);
++}
++
++void GZBridge::flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd)
++{
++	pthread_mutex_lock(&_of_mutex);
++	OfGyroSample &s = _of_gyro_buf[_of_gyro_head];
++	s.t = t;
++	s.g[0] = (float)gyro_frd.X();
++	s.g[1] = (float)gyro_frd.Y();
++	s.g[2] = (float)gyro_frd.Z();
++	_of_gyro_head = (_of_gyro_head + 1) % OF_GYRO_BUF;
++	_of_gyro_count = math::min(_of_gyro_count + 1, OF_GYRO_BUF);
++	pthread_mutex_unlock(&_of_mutex);
++}
++
++void GZBridge::flowModelPublishDue(hrt_abstime now)
++{
++	const hrt_abstime gdly = (hrt_abstime)(math::max(_sim_of_gdly.get(), 0.f) * 1000.f);
++
++	for (;;) {
++		sensor_optical_flow_s r;
++		pthread_mutex_lock(&_of_mutex);
++
++		if (_of_q_count == 0 || _of_queue[_of_q_head].due > now) {
++			pthread_mutex_unlock(&_of_mutex);
++			return;
++		}
++
++		r = _of_queue[_of_q_head].report;
++		_of_q_head = (_of_q_head + 1) % OF_QUEUE;
++		_of_q_count--;
++
++		// Like the real MAVLink receiver: stamped on arrival.
++		r.timestamp = now;
++		r.timestamp_sample = now;
++
++		if (_sim_of_gyro.get() != 0 && now > gdly + r.integration_timespan_us) {
++			// Integrate the clean (no vibration) body gyro over the window that ends SIM_OF_GDLY ago.
++			const hrt_abstime t1 = now - gdly;
++			const hrt_abstime t0 = t1 - r.integration_timespan_us;
++			float acc[3] {};
++			hrt_abstime covered = 0;
++			hrt_abstime t_next = t1;  // walk back from the newest sample
++
++			for (int n = 0; n < _of_gyro_count; n++) {
++				const OfGyroSample &s = _of_gyro_buf[(_of_gyro_head - 1 - n + OF_GYRO_BUF) % OF_GYRO_BUF];
++
++				if (s.t > t1) { continue; }
++
++				// sample s holds from s.t until t_next
++				const hrt_abstime a = math::max(s.t, t0);
++				const hrt_abstime b = t_next;
++
++				if (b > a) {
++					const float dt = (b - a) * 1e-6f;
++
++					for (int k = 0; k < 3; k++) { acc[k] += s.g[k] * dt; }
++
++					covered += b - a;
++				}
++
++				t_next = s.t;
++
++				if (s.t <= t0) { break; }
++			}
++
++			if (covered > r.integration_timespan_us / 2) {
++				for (int k = 0; k < 3; k++) { r.delta_angle[k] = acc[k]; }
++
++				r.delta_angle_available = true;
++			}
++		}
+ 
+-	_optical_flow_pub.publish(report);
++		pthread_mutex_unlock(&_of_mutex);
++		_optical_flow_pub.publish(r);
++	}
+ }
+ 
+ void GZBridge::magnetometerCallback(const gz::msgs::Magnetometer &msg)
+@@ -422,6 +542,32 @@ void GZBridge::airPressureCallback(const gz::msgs::FluidPressure &msg)
+ 	report.device_id = id.devid;
+ 	report.pressure = msg.pressure();
+ 	report.temperature = this->_temperature;
++
++	// Pressure drift while the motors run, as on the real drone (log sess014, Nov 2026): the
++	// reading falls by about 5 hPa within seconds of take-off and by another ~10 hPa over the
++	// next minute or two, then recovers once the motors stop. Two first-order lags, each heading
++	// for its SIM_BARO_DRF_* value scaled by mean motor command / 0.5 (about hover).
++	if (fabsf(_sim_baro_drf_f.get()) > 0.f || fabsf(_sim_baro_drf_s.get()) > 0.f) {
++		actuator_motors_s motors;
++
++		if (_baro_motors_sub.update(&motors)) {
++			float sum = 0.f;
++
++			for (int i = 0; i < 4; i++) {
++				sum += PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++
++			_baro_u = sum / 4.f;
++		}
++
++		const float dt = (_baro_last > 0) ? math::constrain((timestamp - _baro_last) * 1e-6f, 0.f, 0.5f) : 0.f;
++		_baro_last = timestamp;
++		const float load = _baro_u / 0.5f;
++		_baro_drift_fast += (load * 100.f * _sim_baro_drf_f.get() - _baro_drift_fast) * math::min(dt / 3.f, 1.f);
++		_baro_drift_slow += (load * 100.f * _sim_baro_drf_s.get() - _baro_drift_slow) * math::min(dt / 40.f, 1.f);
++		report.pressure += _baro_drift_fast + _baro_drift_slow;
++	}
++
+ 	_sensor_baro_pub.publish(report);
+ }
+ 
+@@ -458,6 +604,57 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 					     msg.linear_acceleration().y(),
+ 					     msg.linear_acceleration().z()));
+ 
++	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
++					    msg.angular_velocity().x(),
++					    msg.angular_velocity().y(),
++					    msg.angular_velocity().z()));
++
++	// The flow sensor has its own gyro, not on the vibrating FC: keep the clean rate for it.
++	if (flowModelActive()) {
++		flowModelPushGyro(timestamp, gyro_b);
++		flowModelPublishDue(timestamp);
++	}
++
++	// Propeller-imbalance vibration: one tone per motor at its rotation rate, amplitude growing
++	// with speed squared like an imbalance force. SIM_VIB_* are per-motor amplitudes at 700 rad/s.
++	if (_sim_vib_acc.get() > 0.f || _sim_vib_gyr.get() > 0.f) {
++		actuator_motors_s motors;
++
++		if (_actuator_motors_sub.update(&motors)) {
++			for (int i = 0; i < 4; i++) {
++				_vib_u[i] = PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++		}
++
++		const float dt = (_vib_last > 0) ? math::constrain((timestamp - _vib_last) * 1e-6f, 0.f, 0.02f) : 0.f;
++		_vib_last = timestamp;
++		const float w_min = _sim_gz_ec_min.get();
++		const float w_max = _sim_gz_ec_max.get();
++		// SIM_VIB_FSCL moves the tones to the real motors' frequency (the sim's motor speed is set
++		// for thrust, not to match the real rpm); SIM_VIB_H2 adds a tone at twice rotation (blade
++		// pass of a 2-blade prop), relative to the first.
++		const float fscale = _sim_vib_fscl.get();
++		const float h2 = _sim_vib_h2.get();
++		float v[3] {};
++
++		for (int i = 0; i < 4; i++) {
++			const float w = (_vib_u[i] > 0.f) ? w_min + _vib_u[i] * (w_max - w_min) : 0.f; // rad/s
++			_vib_phase[i] = fmodf(_vib_phase[i] + fscale * w * dt, 2.f * M_PI_F);
++			const float scale = (w / 700.f) * (w / 700.f);
++
++			for (int k = 0; k < 3; k++) {
++				v[k] += scale * (sinf(_vib_phase[i] + 1.1f * k) + h2 * sinf(2.f * _vib_phase[i] + 0.7f * k));
++			}
++		}
++
++		const float a = _sim_vib_acc.get();
++		const float g = _sim_vib_gyr.get();
++		// axis weights (SIM_VIB_AXW/AYW/AZW, SIM_VIB_GZW); defaults are the PX4 drone's logs (accel
++		// strongest in z, gyro weakest in yaw), the Kakute airframe sets its own
++		accel_b += gz::math::Vector3d(_sim_vib_axw.get() * a * v[0], _sim_vib_ayw.get() * a * v[1], _sim_vib_azw.get() * a * v[2]);
++		gyro_b += gz::math::Vector3d(g * v[1], g * v[2], _sim_vib_gzw.get() * g * v[0]);
++	}
++
+ 	device::Device::DeviceId id{};
+ 	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;
+ 	id.devid_s.devtype = DRV_IMU_DEVTYPE_SIM;
+@@ -478,11 +675,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 	accel.samples = 1;
+ 	_sensor_accel_pub.publish(accel);
+ 
+-	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
+-					    msg.angular_velocity().x(),
+-					    msg.angular_velocity().y(),
+-					    msg.angular_velocity().z()));
+-
+ 	// publish gyro
+ 	sensor_gyro_s gyro{};
+ 	gyro.timestamp_sample = timestamp;
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
+index 9f90f4d..e89aa16 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.hpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
+@@ -39,6 +39,7 @@
+ #include "GZGimbal.hpp"
+ 
+ #include <px4_platform_common/atomic.h>
++#include <pthread.h>
+ #include <px4_platform_common/defines.h>
+ #include <px4_platform_common/module.h>
+ #include <px4_platform_common/module_params.h>
+@@ -51,6 +52,7 @@
+ #include <uORB/Subscription.hpp>
+ #include <uORB/SubscriptionInterval.hpp>
+ #include <uORB/topics/parameter_update.h>
++#include <uORB/topics/actuator_motors.h>
+ #include <uORB/topics/differential_pressure.h>
+ #include <uORB/topics/distance_sensor.h>
+ #include <uORB/topics/sensor_accel.h>
+@@ -171,6 +173,36 @@ private:
+ 	matrix::Vector3f _euler_prev{};
+ 	hrt_abstime _timestamp_prev{};
+ 
++	// Propeller-imbalance vibration added to the IMU (SIM_VIB_ACC / SIM_VIB_GYR)
++	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
++	float _vib_u[4] {};
++	float _vib_phase[4] {0.f, 1.3f, 2.9f, 4.4f};
++	hrt_abstime _vib_last{};
++
++	// MTF-01P flow timing model (SIM_OF_*): the real sensor's image lags the FC gyro by ~36 ms, the
++	// gyro it sends with each flow message by ~6 ms, and it reads ~1.11x too much flow.
++	struct OfGyroSample { hrt_abstime t; float g[3]; };
++	static constexpr int OF_GYRO_BUF = 1024;  // >= 1 s at the 1 kHz world
++	OfGyroSample _of_gyro_buf[OF_GYRO_BUF] {};
++	int _of_gyro_head{0};
++	int _of_gyro_count{0};
++	struct OfPending { hrt_abstime due; sensor_optical_flow_s report; };
++	static constexpr int OF_QUEUE = 16;
++	OfPending _of_queue[OF_QUEUE] {};
++	int _of_q_head{0};
++	int _of_q_count{0};
++	pthread_mutex_t _of_mutex = PTHREAD_MUTEX_INITIALIZER;
++	bool flowModelActive();
++	void flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd);
++	void flowModelPublishDue(hrt_abstime now);
++
++	// Barometer pressure drift while the motors run (SIM_BARO_DRF_F / SIM_BARO_DRF_S)
++	uORB::Subscription _baro_motors_sub{ORB_ID(actuator_motors)};
++	float _baro_u{0.f};           // mean motor command
++	float _baro_drift_fast{0.f};  // Pa
++	float _baro_drift_slow{0.f};  // Pa
++	hrt_abstime _baro_last{};
++
+ 	const std::string _world_name;
+ 	const std::string _model_name;
+ 
+@@ -200,6 +232,24 @@ private:
+ 		(ParamInt<px4::params::SIM_GZ_EN_ASPD>) _sim_gz_en_aspd,
+ 		(ParamInt<px4::params::SIM_GZ_EN_BARO>) _sim_gz_en_baro,
+ 		(ParamInt<px4::params::SIM_GZ_EN_ODOM>) _sim_gz_en_odom,
+-		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps
++		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps,
++		(ParamFloat<px4::params::SIM_VIB_ACC>) _sim_vib_acc,
++		(ParamFloat<px4::params::SIM_VIB_GYR>) _sim_vib_gyr,
++		(ParamFloat<px4::params::SIM_VIB_FSCL>) _sim_vib_fscl,
++		(ParamFloat<px4::params::SIM_VIB_H2>) _sim_vib_h2,
++		(ParamInt<px4::params::SIM_GZ_EC_MIN1>) _sim_gz_ec_min,
++		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max,
++		(ParamFloat<px4::params::SIM_BARO_DRF_F>) _sim_baro_drf_f,
++		(ParamFloat<px4::params::SIM_BARO_DRF_S>) _sim_baro_drf_s,
++		(ParamInt<px4::params::SIM_OF_GYRO>) _sim_of_gyro,
++		(ParamFloat<px4::params::SIM_OF_IDLY>) _sim_of_idly,
++		(ParamFloat<px4::params::SIM_OF_GDLY>) _sim_of_gdly,
++		(ParamFloat<px4::params::SIM_OF_SCALE>) _sim_of_scale,
++		(ParamFloat<px4::params::SIM_OF_QUANT>) _sim_of_quant,
++		(ParamFloat<px4::params::SIM_OF_NOISE>) _sim_of_noise,
++		(ParamFloat<px4::params::SIM_VIB_AXW>) _sim_vib_axw,
++		(ParamFloat<px4::params::SIM_VIB_AYW>) _sim_vib_ayw,
++		(ParamFloat<px4::params::SIM_VIB_AZW>) _sim_vib_azw,
++		(ParamFloat<px4::params::SIM_VIB_GZW>) _sim_vib_gzw
+ 	)
+ };
+diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
+index 0616da5..379365b 100644
+--- a/src/modules/simulation/gz_bridge/parameters.c
++++ b/src/modules/simulation/gz_bridge/parameters.c
+@@ -105,3 +105,216 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+  * @value 1 Enabled
+  */
+ PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
++
++/**
++ * Simulated propeller vibration on the accelerometer
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables. Added for matching the sim to a real drone's vibration.
++ *
++ * @unit m/s^2
++ * @min 0
++ * @max 30
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_ACC, 0.0f);
++
++/**
++ * Simulated propeller vibration on the gyro
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables.
++ *
++ * @unit rad/s
++ * @min 0
++ * @max 2
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GYR, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, fast part
++ *
++ * Pressure offset the barometer heads for within about 3 s at hover throttle (scaled by mean
++ * motor command / 0.5). Negative reads as higher altitude. 0 disables. The real drone's
++ * barometer (Nov 2026 logs) drops about 5 hPa right after take-off.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_F, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, slow part
++ *
++ * Pressure offset the barometer heads for with a 40 s time constant at hover throttle (scaled
++ * by mean motor command / 0.5). 0 disables. The real drone's barometer drifts about another
++ * 10 hPa over the first two minutes of a hover.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_S, 0.0f);
++
++/**
++ * Simulated propeller vibration: frequency scale
++ *
++ * Multiplies the vibration tone frequency (normally the sim motor's rotation rate). The sim's
++ * motor speeds are chosen for thrust, so this moves the tones to the real motors' frequency.
++ *
++ * @min 0.2
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_FSCL, 1.0f);
++
++/**
++ * Simulated propeller vibration: second harmonic
++ *
++ * Amplitude of a tone at twice the rotation rate (blade pass of a 2-blade prop), relative to
++ * the rotation-rate tone. 0 disables.
++ *
++ * @min 0
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_H2, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: send the sensor's own gyro
++ *
++ * 1: each flow message carries an integrated gyro (delta_angle) like the real MTF-01P, so PX4
++ * compensates rotation with it (EKF2_OF_GYR_SRC 0). 0: no gyro in the message (stock sim; PX4
++ * uses its own gyro, perfectly in time).
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_OF_GYRO, 0);
++
++/**
++ * Simulated MTF-01P flow: image delay
++ *
++ * The flow image is published this long after it was taken, stamped on arrival like the real
++ * MAVLink receiver does. Real MTF-01P (Kakute H7 logs 2026-11-25): 36 ms behind the FC gyro.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_IDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: gyro delay
++ *
++ * Age of the gyro integral sent with each flow message (needs SIM_OF_GYRO 1). Real MTF-01P:
++ * 6 ms behind the FC gyro, i.e. ~30 ms ahead of its own image.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_GDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: scale error
++ *
++ * Multiplies the simulated flow. Real MTF-01P reads ~1.12x (Flight 1, 2026-11-25), which
++ * SENS_FLOW_SCALE 0.90 corrects on the real drone.
++ *
++ * @min 0.5
++ * @max 2
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_SCALE, 1.0f);
++
++/**
++ * Simulated flow sensor: quantisation step
++ *
++ * Rounds each flow sample (after SIM_OF_SCALE) to whole counts of this many radians, like the
++ * MTF-01P, whose flow comes in steps of 0.00213 rad per 20 ms frame (sess140 log101: 0.001917 rad
++ * after SENS_FLOW_SCALE 0.9), i.e. 0.107 rad/s per count at 50 Hz. 0 = off.
++ *
++ * @min 0
++ * @max 0.01
++ * @decimal 5
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_QUANT, 0.0f);
++
++/**
++ * Simulated flow sensor: extra white noise
++ *
++ * Gaussian noise added to each flow sample, in rad/s (sigma of the rate over the sample's window),
++ * before SIM_OF_QUANT. The Gazebo flow is cleaner than the MTF-01P (hover residual ~0.05 vs ~0.09
++ * rad/s robust sigma, 2026-11-29). 0 = off.
++ *
++ * @min 0
++ * @max 1
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_NOISE, 0.0f);
++
++/**
++ * Simulated propeller vibration: x (forward) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AXW, 0.7f);
++
++/**
++ * Simulated propeller vibration: y (right) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AYW, 0.8f);
++
++/**
++ * Simulated propeller vibration: z (down) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AZW, 1.0f);
++
++/**
++ * Simulated propeller vibration: yaw gyro weight
++ *
++ * Multiplies SIM_VIB_GYR on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GZW, 0.4f);
+diff --git a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+index 4c0dac7..1620d97 100644
+--- a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
++++ b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+@@ -99,8 +99,13 @@ bool OpticalFlowSensor::Load(const sdf::Sensor &_sdf)
+ 
+ 	// Assume pinhole camera and 1:1 aspect ratio
+ 	float focal_length = (image_width / 2.0f) / tan(hfov / 2.0f);
++	// Output rate = 2 x the camera rate, so the library's rate limiter (publish when more than
++	// 1/rate has passed since the last output) lets every frame through as one 1/camera-rate window.
++	// At output = camera rate it published every other frame as a 40 ms window AND we sent the frame
++	// in between (quality -1, read as 255 by PX4) on its own: every image reached the EKF twice
++	// (jetson repo, journal 2026-11-29 "hover hold"). The MTF-01P sends one 20 ms window per frame.
+ 	_optical_flow = std::make_shared<OpticalFlowOpenCV>(focal_length, focal_length,
+-			update_rate, image_width, image_height);
++			2 * update_rate, image_width, image_height);
+ 
+ 	return true;
+ }
+@@ -151,6 +156,12 @@ bool OpticalFlowSensor::Update(const std::chrono::steady_clock::duration &_now)
+ 	int quality = _optical_flow->calcFlow(_last_image_gray.data, _last_image_timestamp,
+ 					      _integration_time_us, flow_x, flow_y);
+ 
++	if (quality < 0) {
++		// rate limiter holding this frame back for the next window: do not send it on its own
++		_new_image_available = false;
++		return true;
++	}
++
+ 	msg.set_integrated_x(flow_x);
+ 	msg.set_integrated_y(flow_y);
+ 	msg.set_integration_time_us(_integration_time_us);
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index 7cc39d1..1501036 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -53,8 +53,16 @@ publications:
+   - topic: /fmu/out/transponder_report
+     type: px4_msgs::msg::TransponderReport
+  
+-  # - topic: /fmu/out/vehicle_angular_velocity
+-  #   type: px4_msgs::msg::VehicleAngularVelocity
++  # Filtered flight-controller IMU for VIO (jetson repo, sim/patches/px4-dds-filtered-imu.patch):
++  # PX4's notch + low-pass filtered gyro and low-pass filtered accel. sensor_combined is a plain
++  # 4-5 ms average of the raw samples, which folds prop vibration (100-250 Hz) into the band VIO uses.
++  - topic: /fmu/out/vehicle_angular_velocity
++    type: px4_msgs::msg::VehicleAngularVelocity
++    rate_limit: 250.
++
++  - topic: /fmu/out/vehicle_acceleration
++    type: px4_msgs::msg::VehicleAcceleration
++    rate_limit: 250.
+ 
+   - topic: /fmu/out/vehicle_land_detected
+     type: px4_msgs::msg::VehicleLandDetected

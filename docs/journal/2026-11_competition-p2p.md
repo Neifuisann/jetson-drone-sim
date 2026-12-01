@@ -407,3 +407,29 @@ take-off. Same seeds and setup as batch 9.
   (take-off only) matched it.
 - Not modelled: the projector-on depth a drone without VIO could use (the sim's depth has no
   blank-wall holes either way), so the no-VIO side gets no credit for better depth.
+
+## Batch 10: D430 tilted 12 deg, and the straight return (2026-11-29, `cases_p2p_tilt.txt`)
+
+Question (user, via the T810 layout): the build tilts the D430 12 deg nose-down to keep the props
+out of its image (docs/drone-layout.md "D430 tilt"); the sim's 10/10 had it level. Batch 9's vio_*
+T6 setup, seeds 1-8 + wind/fans seeds 1-2, level (lv_*, a fresh control: batch 9's logs are gone
+and the code changed since) and `--cam-pitch 12` (t12_*). Camera kept at the sim's spot (0.14 m
+ahead, 0.10 m up). Out: `logs/p2p_tilt/`, 20 runs at --parallel 3 in 41 min.
+
+| Set | Runs | Clean T6 | return1 drift > 2 m | Course 1 error mean / max m | Course 1 closest m (min / mean) | Depth matches in course 1 |
+|---|---|---|---|---|---|---|
+| lv_* level | 10 | 3 (s5, s7, wind_s2) | 7 (3.3-4.7 m) | 0.20 / 0.92 +- 0.09 | 0.33 / 0.41 | 95-98 |
+| t12_* 12 deg down | 10 | 1 (s4) | 9 (3.0-5.0 m) | 0.21 / 0.96 +- 0.15 | 0.32 / 0.40 | 88-99 |
+
+- **The straight return is the problem, not the camera.** Every failure: return1 (pad -> box,
+  open field, flow only) ends 3-5 m off; at pick2 the box marker is not found from there, so
+  no snap; course2 starts ~4 m off and hits building 1 (-0.36 m). Passing runs drifted 1.1-1.5 m
+  on return1 and snapped at pick2 (error 0.1 m after).
+- Batch 8/9's 10/10 flew back through the course (before 2026-11-24), where lidar and depth
+  matching kept the estimate within 0.5 m. No T6 batch had flown the straight return before this.
+- Tilt: course 1 is the same both ways (all 20 runs flew it). 1 vs 3 clean is the return1 chain
+  in both and inside the +-2 spread of 10-run sets (batch 9c). VIO fused 7-12 % of each flight in
+  both (sigma rule rejects it after take-off, as batch 9).
+- Next: the mission needs a recovery for the box after the straight leg (search pattern at the
+  box as T3 has at the pad, or snap from the pad's marker on the way out + a building in lidar
+  range on the way back).

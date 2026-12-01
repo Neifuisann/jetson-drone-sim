@@ -1,0 +1,112 @@
+{
+ "volume_cm3_half": 4.369,
+ "mass_g_A_B_pair": [
+  5.55,
+  5.62,
+  11.2
+ ],
+ "pin": {
+  "t_mm_from_arm_axis": 20.0,
+  "mm_below_tube_top_end": 10.12,
+  "carbon_hole_edge_to_tube_end_mm": 8.42,
+  "head_seat_to_nut_face_mm": 22.7,
+  "screw": "M3 x 25 socket head + M3 nut (2.4): tip 2.5 mm past the nut, 2.3 mm past B face",
+  "head_wall_over_tube_mm": 2.35,
+  "nut_floor_over_tube_mm": 1.75,
+  "nut_pocket_af_depth_mm": [
+   5.8,
+   2.6
+  ]
+ },
+ "gap_mm_nominal_min_max": [
+  0.7,
+  0.4,
+  1.0
+ ],
+ "roof_clearance_mm_min": -0.15,
+ "grip_mm": 12.7,
+ "bolt": "M3 x 20, 2 x OD7 washer (0.5) + nyloc (4): needs >= 17.7 mm",
+ "bolts_xz_local": [
+  [
+   -9.0,
+   12.0
+  ],
+  [
+   11.0,
+   12.0
+  ],
+  [
+   17.43,
+   -24.29
+  ],
+  [
+   -6.05,
+   -29.28
+  ]
+ ],
+ "washer_to_shell_mm": [
+  1.3,
+  1.3,
+  1.3,
+  1.3
+ ],
+ "hole_wall_to_bore_mm": [
+  2.3,
+  2.3,
+  2.3
+ ],
+ "leg_top_t_mm": 9.88,
+ "socket_grip_mm": 22.0,
+ "leg_tube_top_z_mm": -9.66,
+ "overhang_area_mm2_total_A": 365.3,
+ "overhang_flat_roof_mm2_A": 365.3,
+ "print_bbox_mm_A": [
+  34.4,
+  50.1,
+  10.0
+ ],
+ "overhang_area_mm2_total_B": 365.3,
+ "overhang_flat_roof_mm2_B": 365.3,
+ "print_bbox_mm_B": [
+  34.4,
+  50.1,
+  12.0
+ ],
+ "intersect_mm3_with": {
+  "asm_arm_clamps.stl": 0.0,
+  "asm_fc_mount.stl": 0.0,
+  "asm_front_wall.stl": 0.0,
+  "asm_gps_pedestal.stl": 0.0,
+  "asm_lidar_mast.stl": 0.0,
+  "asm_lidar_plate.stl": 0.0,
+  "asm_mid_wall.stl": 0.0,
+  "asm_plate_bot.stl": 0.0,
+  "asm_plate_spacers.stl": 0.0,
+  "asm_plate_top.stl": 0.0,
+  "asm_rear_angle.stl": 0.0,
+  "asm_side_wall_L.stl": 0.0,
+  "asm_side_wall_R.stl": 0.0,
+  "asm_tray.stl": 0.0,
+  "asm_ups_frame.stl": 0.0
+ },
+ "params": {
+  "W": 1.6,
+  "H_BOSS": 6.0,
+  "R_BOSS": 4.0,
+  "ARM_X": [
+   -13.0,
+   15.0
+  ],
+  "SOCKET": 22.0,
+  "H_FL": 6.0,
+  "R_FL": 14.0,
+  "FIL": 5.0,
+  "TOP_Z": 12.0,
+  "TOP_X": [
+   -9.0,
+   11.0
+  ],
+  "BOT_U": 12.0,
+  "BOT_DT": 4.5
+ }
+}

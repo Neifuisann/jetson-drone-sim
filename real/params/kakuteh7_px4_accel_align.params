@@ -1,0 +1,36 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - align the BMI088 accel to the ICM42688P gyro
+# (prepared 2026-11-28 night after sess139, NOT applied, not flown; needs kakuteh7_px4_imu_split.params)
+#
+# Usage (QGC closed, props off):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_accel_align.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why: with the IMU split the EKF uses the BMI088 accel and the ICM gyro, and the BMI088 sits 2.7 deg
+# off the ICM in pitch: ICM - BMI088 accel x +0.469 / +0.467 m/s2 on the ground before sess139
+# log100 / log101 (sess136-138: +0.41 ... +0.43). PX4's board level offsets rotate both chips
+# together, and an external sensor's CAL_ACC1_ROT cannot hold a fine angle, so the gap stays.
+# With a steady heading the EKF reads it as a lean (the level trim hid it: log100 hover accel
+# setpoint +0.01 / +0.04 m/s2). In a yaw turn it looks like a body-fixed accel bias: in log101's 360
+# deg spin (42-54 s) EKF accel bias x went -0.146 -> -0.395 (limit EKF2_ABL_LIM 0.4, "High
+# Accelerometer Bias") and the hover moved from pitch +0.60 / accel sp -0.10 to +2.02 deg / -0.34 m/s2.
+# At disarm SENS_IMU_AUTOCAL wrote it into the calibration: ACC 1 offset [-0.054 0.036 0.080] ->
+# [-0.457 -0.081 0.099]. That y/z part is noise from the spin; the ground gap did not change.
+#  - CAL_ACC1_XOFF -0.055 - 0.468 = -0.523: BMI088 x now reads like the ICM's x (the full gap,
+#    not the 0.40 the EKF stopped at). An offset stands in for a 2.7 deg rotation to within
+#    |f| sin(2.7 deg) changes: < 0.01 m/s2 at hover, ~0.1 m/s2 at 1.2 g thrust.
+#  - CAL_ACC1_YOFF / ZOFF back to +0.036 / +0.080 (before log101's commit).
+#  - SENS_BOARD_Y_OFF -1.78 -> +0.30 deg puts the hover back where log100 had it: the x change
+#    moves the hover accel setpoint ~-0.47 m/s2 (log101: setpoint moved 0.24 for 0.25 of bias), and
+#    the last trim moved it 0.22 m/s2 per deg of Y_OFF (sess138/log101 -> sess139/log100, -0.82 deg).
+#    -0.47 / -0.22 = +2.1 deg. An estimate (theory 0.17 m/s2/deg would give +0.9): check on the
+#    next hover, sticks centred, accel setpoint < 0.1 m/s2.
+#  - X_OFF stays +0.45 (log100 roll +0.19 deg, accel sp right +0.04).
+# A QGC accel calibration resets these offsets: re-derive XOFF from the ground gap after one.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	CAL_ACC1_XOFF	-0.523	9
+1	1	CAL_ACC1_YOFF	0.036	9
+1	1	CAL_ACC1_ZOFF	0.080	9
+1	1	SENS_BOARD_Y_OFF	0.30	9

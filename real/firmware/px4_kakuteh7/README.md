@@ -4,7 +4,7 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
 
 - `kakuteh7_v1.17.0_d6f12ad.patch`: the 12 changed files against stock PX4 `v1.17.0` (`d6f12ad`).
   Board config trimmed to fit the ArduPilot bootloader's 1,703,936 B cap, external BMI088 on I2C1
-  (`-R 6`), BMI088 I2C driver fixed to 400 Hz ODR, rangefinder ceiling `GF_MAX_VER_DIST`
+  (`-R 2` since the 2026-11-28 remount; was `-R 6`), BMI088 I2C driver fixed to 400 Hz ODR, rangefinder ceiling `GF_MAX_VER_DIST`
   (1.50 m soft / 1.75 m hard) in ALTCTL/POSCTL, SmoothVel keeps the `MPC_ALT_MODE 1` ground lock,
   filtered IMU topics over uXRCE-DDS. Why each change: `docs/kakute-h7.md`, `docs/kakute-h7-handoff.md`.
 - `px4_v1.17.0_d6f12ad_kakuteh7_20261125_2025.px4`: the build flashed after Flight 5
@@ -16,11 +16,56 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
   Image with both patches: 1,597,708 B (87.07 %). The first version (only the terrain gain
   zeroed) let flow move the height instead and stopped one sim take-off; do not use it. Sim
   results: `docs/journal/2026-11_kakute-h7-px4.md`.
+- `flow_fc_gyro_delay.patch` (2026-11-29, on top of both; **built, not flashed**): new parameter
+  `SENS_FLOW_GDLY`. `-1` = PX4 stock (flow sensor's gyro, or the FC gyro over the flow window
+  ending at arrival; the MTF-01P sends no gyro, so the latter). `>= 0` = FC gyro over the flow
+  window centred that many ms before arrival, to match the image's lag (sim and sess140 log101:
+  best at 35-40 ms). Gyro buffer 32 -> 128 samples. Image with all three patches: 1,598,636 B
+  (87.12 %). In the sim it removed the rotation leak but did not improve the hold, and stock
+  `EKF2_OF_GYR_SRC 1` does the same, so it is not needed (journal 2026-11-29 "flow leak").
 
-Rebuild and flash (from the repo root, in a shell without ROS sourced):
+- `range_max_invalid.patch` (2026-12-01, **flashed 2026-12-01** on top of the Kakute patch only):
+  a MAVLink DISTANCE_SENSOR reading >= its max_distance gets signal_quality 0, so EKF2 ignores it.
+  The PB04 reports "no laser return" as exactly 5.00 m = its max, which stock PX4 fuses as real
+  height. Image `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_20261201.px4` (`.bin` 1,597,036 B). Note: the
+  image on the FC before it also had `ekf2_of_terr.patch` (param `EKF2_OF_TERR` existed, at 1 = stock);
+  the new image does not, which changes nothing in flight.
+- `usart3_tel3.patch` (2026-12-02, on top of the Kakute patch + `range_max_invalid.patch`; **built,
+  not flashed**): USART3 (pads T3/R3) stops being the NuttX debug console and becomes a normal port,
+  TELEM3 = `/dev/ttyS2`, so the GPS can stay on T3/R3 (`GPS_1_CONFIG 103`, params
+  `real/params/kakuteh7_px4_gps_tel3.params`). Same setup as the MicoAir H743 and Cube Orange boards
+  (`# CONFIG_DEV_CONSOLE is not set`). Lost: the boot log on T3/R3; the `nsh` shell over USB (QGC
+  MAVLink Console) still works, and a board that does not boot can still be reflashed by DFU.
+  Image `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_20261202.px4` (`.bin` 1,596,796 B, 240 B smaller).
+- `pb04_bamu_driver.patch` (2026-12-02, on top of `usart3_tel3.patch`; **built, not flashed**): new
+  driver `pb04` (`src/drivers/optical_flow/pb04/`) reads the PB04 in its own BAMU protocol (18-byte
+  frames, ~50 Hz) and publishes `sensor_optical_flow` + a downward `distance_sensor`, so the SD boot
+  script that switched it to MAVLink is no longer needed. If no frame arrives for 1.5 s it sends
+  `<Agreement:0>` every 2 s. New params `SENS_PB04_CFG` (port), `PB04_CONF_MIN` (-1 = off: dTOF
+  confidence not used to reject). Range 5000 mm (no return) -> `signal_quality 0`, otherwise the
+  confidence clamped to 1-100. Flow fields as the module's MAVLink PX4 mode (value / 1e6, quality
+  0/245, no gyro), limits NaN so `SENS_FLOW_*` apply. Parser host test:
+  `pb04_test/test_pb04_parser.cpp` (7 cases incl. the spec's example frame). Params
+  `real/params/kakuteh7_px4_pb04_bamu.params`. Image with the TEL3 patch:
+  `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_20261202.px4` (`.bin` 1,600,496 B, 87.22 %).
+- `tree_wip_backup_20261202.patch` (`git diff --binary`, the 2026-12-01 WIP + `range_max_invalid`):
+  `PX4-Autopilot/` working changes saved before the TEL3 clean build; restored, byte-identical.
+  The tree now also has `pb04_bamu_driver.patch` applied (not `usart3_tel3.patch`).
+- `tree_wip_backup_20261201.patch`: the `PX4-Autopilot/` working changes (sim, of_terr, gyro delay,
+  MicoAir) saved before the clean build; already restored, kept as a second copy.
+
+**On the FC since 2026-12-01: Kakute patch + `range_max_invalid.patch`.** Next to flash: the same +
+`usart3_tel3.patch` + `pb04_bamu_driver.patch` (image `..._rngmax_tel3_pb04_20261202.px4`).
+
+Rebuild and flash (from the repo root, in a shell without ROS sourced). The ARM compiler is not on
+PATH by default: `export PATH=$HOME/opt/gcc-arm-none-eabi-10-2020-q4-major/bin:$PATH`. Delete
+`build/holybro_kakuteh7_default` after a NuttX `defconfig` change. The command below is the
+2026-12-02 set (the of_terr and gyro-delay patches are not on the FC):
 
 ```bash
-git -C PX4-Autopilot checkout v1.17.0 && git -C PX4-Autopilot apply ../real/firmware/px4_kakuteh7/kakuteh7_v1.17.0_d6f12ad.patch ../real/firmware/px4_kakuteh7/ekf2_of_terr.patch
+git -C PX4-Autopilot checkout v1.17.0 && git -C PX4-Autopilot apply ../real/firmware/px4_kakuteh7/kakuteh7_v1.17.0_d6f12ad.patch \
+  ../real/firmware/px4_kakuteh7/range_max_invalid.patch ../real/firmware/px4_kakuteh7/usart3_tel3.patch \
+  ../real/firmware/px4_kakuteh7/pb04_bamu_driver.patch
 make -C PX4-Autopilot holybro_kakuteh7_default
 python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 \
   PX4-Autopilot/build/holybro_kakuteh7_default/holybro_kakuteh7_default.px4

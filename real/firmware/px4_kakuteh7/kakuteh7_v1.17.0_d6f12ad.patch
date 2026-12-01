@@ -56,19 +56,20 @@ index a7ee05d..8475a60 100644
  CONFIG_SYSTEMCMDS_BSONDUMP=y
  CONFIG_SYSTEMCMDS_DMESG=y
 diff --git a/boards/holybro/kakuteh7/init/rc.board_sensors b/boards/holybro/kakuteh7/init/rc.board_sensors
-index 2d26d78..165bb5a 100644
+index 2d26d78..e29ef95 100644
 --- a/boards/holybro/kakuteh7/init/rc.board_sensors
 +++ b/boards/holybro/kakuteh7/init/rc.board_sensors
-@@ -11,6 +11,13 @@ then
+@@ -11,6 +11,14 @@ then
  	icm42688p -R 6 -s start
  fi
  
 +# External BMI088 on I2C1 (added 2026-11-25): i2cdetect -b 1 shows accel 0x19, gyro 0x69
-+# (SDO pins high). Mounted chip up, X arrow to the left of heading, Y arrow backwards.
-+# The driver already flips the chip's Y and Z to FRD, so this mounting is -R 6 (YAW_270);
-+# level board reads accel (-19, -10, -992) mG vs ICM42688P (-21, 0, -1005) mG (2026-11-25).
-+bmi088_i2c -A -X -b 1 -a 0x19 -R 6 start
-+bmi088_i2c -G -X -b 1 -a 0x69 -R 6 start
++# (SDO pins high). The driver already flips the chip's Y and Z to FRD.
++# Remounted 2026-11-28: chip up, Y arrow forward, X arrow to the right -> -R 2 (YAW_90).
++# (2026-11-25 mount was X arrow left, Y arrow back -> -R 6.) CAL_ACC1_ROT can't hold this:
++# accel calibration resets an external sensor's ROT to 0.
++bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++bmi088_i2c -G -X -b 1 -a 0x69 -R 2 start
 +
  if ! bmp280 -X start
  then

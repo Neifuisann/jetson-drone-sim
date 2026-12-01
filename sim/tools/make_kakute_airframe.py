@@ -20,10 +20,12 @@ mean the same fraction of max thrust as the real BLHeli_S on DShot with THR_MDL_
 4050 airframe).
 
 Sim-only (set here, see docs/sim.md "Kakute H7 stage"):
-- MTF-01P timing: SIM_OF_GYRO 1, SIM_OF_IDLY / SIM_OF_GDLY (image / gyro delay behind the FC
-  gyro), SIM_OF_SCALE 1.11 (the real sensor reads ~1.12x; SENS_FLOW_SCALE 0.90 corrects it).
-  The delays are set so that real/laptop/px4_flow_timing.py measures the same 36 / 6 ms on a sim
-  log as on the real one (the sim's camera and bridge add their own latency).
+- MTF-01P timing: SIM_OF_IDLY 20 (image delay; the sim's camera and bridge add ~16 ms, so
+  real/laptop/px4_flow_timing.py measures ~32 ms on a sim log, real 28-38 ms), SIM_OF_SCALE 1.11
+  (the real sensor reads ~1.12x; SENS_FLOW_SCALE 0.90 corrects it). SIM_OF_GYRO 0: the MTF-01P
+  sends no gyro (sess140 log101, 2026-11-29: its delta_angle is the FC gyro, corr 0.99-1.00), so
+  PX4 compensates with the FC gyro, vibration included. Until 2026-11-29 this was 1 (a clean
+  sensor gyro that does not exist); SIM_OF_GDLY only matters with SIM_OF_GYRO 1.
 - Prop vibration fitted to the ICM42688P in sess113/114 (SIM_VIB_*), needs the indoor_1k world.
 - EKF2_OF_TERR 1 (PX4 stock) so A/B runs only change that one parameter.
 """
@@ -39,9 +41,9 @@ PREFIXES = ("EKF2_", "MPC_", "MC_", "MAN_", "IMU_", "SENS_FLOW_", "GF_", "LNDMC_
 ROTORS = tuple("CA_ROTOR%d_" % i for i in range(4))
 
 # MTF-01P timing in the sim bridge, fitted with real/laptop/px4_flow_timing.py (see docs/sim.md).
-# The sim's camera + bridge already add ~16 ms (image) and ~6 ms (gyro): with 0 / 0 a sim log
-# measured 16 / 6 ms, with 36 / 6 it measured 52 / 12 ms (2026-11-26 calib_stock). Real: 36 / 6 ms.
-SIM_OF = {"SIM_OF_GYRO": "1", "SIM_OF_IDLY": "20", "SIM_OF_GDLY": "0", "SIM_OF_SCALE": "1.11"}
+# The sim's camera + bridge already add ~16 ms to the image: SIM_OF_IDLY 0 measured 16 ms, 36
+# measured 52 ms (2026-11-26 calib_stock), 20 measures 32 ms. Real: 28-38 ms. No sensor gyro.
+SIM_OF = {"SIM_OF_GYRO": "0", "SIM_OF_IDLY": "20", "SIM_OF_GDLY": "0", "SIM_OF_SCALE": "1.11"}
 # Vibration fitted to what the EKF sees on the real drone: sensor_combined (200 Hz) std in the
 # air, sess113/114: accel x/y/z 2.9-3.3 / 4.0-4.5 / 1.6-1.8 m/s2, gyro x/y 0.11-0.17 rad/s; tones
 # at 82-93 and 169-185 Hz. (The raw 8 kHz variance cannot be matched by a 1 kHz sim IMU.)

@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/clamp_fea.py", line 204, in <module>
+    r, m = run(step, 'upper', {'preload_400': (400, None), 'preload_800': (800, None),
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/clamp_fea.py", line 97, in run
+    m = mesh(step, H_MESH)
+        ^^^^^^^^^^^^^^^^^^
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/clamp_fea.py", line 59, in mesh
+    gmsh.model.mesh.generate(3)
+  File "/home/neifui/.local/lib/cadpy/gmsh.py", line 2189, in generate
+    raise Exception(logger.getLastError())
+Exception: Invalid boundary mesh (overlapping facets) on surface 20 surface 20

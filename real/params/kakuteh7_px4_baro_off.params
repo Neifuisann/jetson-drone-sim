@@ -1,0 +1,31 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - stop fusing the barometer (2026-11-28)
+#
+# Usage (QGC closed, props off):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_baro_off.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why: from boot sess127 (2026-11-28) the onboard baro (0x76, I2C1) reads pressure that rises with
+# board temperature instead of the air pressure: 1004 -> 1052 hPa while the chip warmed
+# 29.6 -> 39.2 C (sess136/log100), up to 1122 hPa at 52 C (sess130-132); sess118-126 the same day
+# read a flat 1008 hPa from 32 to 55 C. No param or firmware changed between sess126 and sess127,
+# so something physical seals or damages the baro. With EKF2_HGT_REF 0 the baro is the height
+# reference, so the EKF height reset by 62-84 m every 10-15 s and EKF vz read +0.13 m/s (down)
+# while the rangefinder said level (sess118/119: +0.02-0.03 m/s, 1 reset): POSCTL kept climbing
+# and the pilot had to hold the throttle low.
+# Backup first: fc_backup/kakuteh7_px4_1170_20261128_1723.params (905 params).
+#
+# - EKF2_BARO_CTRL 1 -> 0. Height then comes from the rangefinder only: EKF2_HGT_REF stays 0
+#   (never 2, which kills dist_bottom), and the EKF falls back to the rangefinder as reference
+#   without stopping range-terrain fusion, so dist_bottom, the 1.50/1.75 m ceiling and
+#   MPC_ALT_MODE 1 keep working. Sim A/B (sim/kakute_cases_baro.txt, logs/kakute_sim/baro/, 2 runs
+#   each): sealed-like baro drift -> 4 height resets, climbed to 1.96 m in Land and never landed;
+#   same drift + BARO_CTRL 0 -> 0 resets, max 1.00 m, landed; good baro + BARO_CTRL 0 -> vz error
+#   rms 0.024 vs 0.031-0.038 m/s, height spread in the lock 0.11-0.12 vs 0.17-0.19 m.
+# - Cost: no height backup if the rangefinder drops out (above its range or a sensor fault).
+#   Indoors under the 1.75 m ceiling it always has the floor. Set back to 1 only once the baro
+#   reads a flat pressure while the board warms up.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_BARO_CTRL	0	6

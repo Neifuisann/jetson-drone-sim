@@ -1,0 +1,248 @@
+{
+ "zip": "/home/neifui/Desktop/jetson/real/frame/t810_quad/out/layout/cage_walls_print.zip",
+ "parts": {
+  "front_wall": {
+   "triangles": 3674,
+   "watertight": true,
+   "winding_ok": true,
+   "volume_cm3": 27.62,
+   "mass_g": 35.1,
+   "bodies": 1,
+   "same_as_drone_part": true,
+   "size_mm": [
+    88.0,
+    52.0,
+    19.5
+   ],
+   "fits_bed": true,
+   "min_z": 0.0,
+   "bed_contact_mm2": 4474.0,
+   "overhang_mm2": 2054.0,
+   "layers": 98,
+   "floating_islands": [],
+   "plate_holes_open": {
+    "(-15.9, 98.5)": true,
+    "(15.9, 98.5)": true,
+    "(-25.7, 91.8)": true,
+    "(25.7, 91.8)": true
+   },
+   "tray_holes_open": {
+    "(-36.0, 92.0)": true,
+    "(36.0, 92.0)": true,
+    "(0.0, 92.0)": true
+   },
+   "plate_bolts_on_plate_holes": {
+    "(-15.9, 98.5)": 0.0,
+    "(15.9, 98.5)": 0.0,
+    "(-25.7, 91.8)": 0.0,
+    "(25.7, 91.8)": 0.0
+   },
+   "expected_mass_g": 35.1,
+   "ok": true
+  },
+  "mid_wall": {
+   "triangles": 6426,
+   "watertight": true,
+   "winding_ok": true,
+   "volume_cm3": 16.74,
+   "mass_g": 21.3,
+   "bodies": 1,
+   "same_as_drone_part": true,
+   "size_mm": [
+    126.5,
+    14.0,
+    52.0
+   ],
+   "fits_bed": true,
+   "min_z": 0.0,
+   "bed_contact_mm2": 1026.0,
+   "overhang_mm2": 673.0,
+   "layers": 260,
+   "floating_islands": [],
+   "plate_holes_open": {
+    "(-57.27, 0.0)": true,
+    "(57.27, 0.0)": true
+   },
+   "tray_holes_open": {
+    "(-32.0, 0.0)": true,
+    "(32.0, 0.0)": true,
+    "(-56.0, 0.0)": true,
+    "(56.0, 0.0)": true
+   },
+   "plate_bolts_on_plate_holes": {
+    "(-57.27, 0.0)": 0.0,
+    "(57.27, 0.0)": 0.0
+   },
+   "expected_mass_g": 21.3,
+   "ok": true
+  },
+  "side_wall_R": {
+   "triangles": 6092,
+   "watertight": true,
+   "winding_ok": true,
+   "volume_cm3": 23.21,
+   "mass_g": 29.5,
+   "bodies": 1,
+   "same_as_drone_part": true,
+   "size_mm": [
+    50.8,
+    140.5,
+    52.0
+   ],
+   "fits_bed": true,
+   "min_z": 0.0,
+   "bed_contact_mm2": 1344.0,
+   "overhang_mm2": 691.0,
+   "layers": 260,
+   "floating_islands": [],
+   "plate_holes_open": {
+    "(84.6, 25.25)": true,
+    "(84.6, -25.25)": true,
+    "(95.15, 40.85)": true,
+    "(95.15, -40.85)": true,
+    "(100.0, 34.05)": true,
+    "(100.0, -34.05)": true
+   },
+   "tray_holes_open": {
+    "(70.0, 36.0)": true,
+    "(70.0, 0.0)": true,
+    "(70.0, -36.0)": true,
+    "(70.0, -84.0)": true
+   },
+   "plate_bolts_on_plate_holes": {
+    "(84.6, 25.25)": 0.0,
+    "(84.6, -25.25)": 0.0,
+    "(95.15, 40.85)": 0.0,
+    "(95.15, -40.85)": 0.0,
+    "(100.0, 34.05)": 0.0,
+    "(100.0, -34.05)": 0.0
+   },
+   "expected_mass_g": 29.5,
+   "ok": true
+  },
+  "side_wall_L": {
+   "triangles": 6092,
+   "watertight": true,
+   "winding_ok": true,
+   "volume_cm3": 23.21,
+   "mass_g": 29.5,
+   "bodies": 1,
+   "same_as_drone_part": true,
+   "size_mm": [
+    50.8,
+    140.5,
+    52.0
+   ],
+   "fits_bed": true,
+   "min_z": 0.0,
+   "bed_contact_mm2": 1344.0,
+   "overhang_mm2": 691.0,
+   "layers": 260,
+   "floating_islands": [],
+   "plate_holes_open": {
+    "(-84.6, 25.25)": true,
+    "(-84.6, -25.25)": true,
+    "(-95.15, 40.85)": true,
+    "(-95.15, -40.85)": true,
+    "(-100.0, 34.05)": true,
+    "(-100.0, -34.05)": true
+   },
+   "tray_holes_open": {
+    "(-70.0, 36.0)": true,
+    "(-70.0, 0.0)": true,
+    "(-70.0, -36.0)": true,
+    "(-70.0, -84.0)": true
+   },
+   "plate_bolts_on_plate_holes": {
+    "(-84.6, 25.25)": 0.0,
+    "(-84.6, -25.25)": 0.0,
+    "(-95.15, 40.85)": 0.0,
+    "(-95.15, -40.85)": 0.0,
+    "(-100.0, 34.05)": 0.0,
+    "(-100.0, -34.05)": 0.0
+   },
+   "expected_mass_g": 29.5,
+   "ok": true
+  }
+ },
+ "zip_contents": [
+  "README.txt",
+  "front_wall.stl",
+  "mid_wall.stl",
+  "side_wall_R.stl",
+  "side_wall_L.stl"
+ ],
+ "fits": [
+  {
+   "fit": "wall-to-plate bolt hole",
+   "nominal": 4.2,
+   "printed": [
+    4.05,
+    4.35
+   ],
+   "need": "M3 radial play >= plate hole error 0.30 + print 0.15; washer OD 7 covers",
+   "ok": true
+  },
+  {
+   "fit": "tray bolt hole in the feet",
+   "nominal": 4.2,
+   "printed": [
+    4.05,
+    4.35
+   ],
+   "need": "M3 radial play >= hand-drilled tray hole error 0.30 + print 0.15",
+   "ok": true
+  },
+  {
+   "fit": "nut slot width",
+   "nominal": 5.9,
+   "printed": [
+    5.75,
+    6.05
+   ],
+   "need": "M3 nut 5.5 across flats goes in; < 6.35 across corners so it cannot turn",
+   "ok": true
+  },
+  {
+   "fit": "nut slot height",
+   "nominal": 2.8,
+   "printed": [
+    2.65,
+    2.95
+   ],
+   "need": "M3 nut 2.4 thick slides in",
+   "ok": true
+  },
+  {
+   "fit": "gold-nut flange recess",
+   "nominal": 7.0,
+   "printed": [
+    6.85,
+    7.15
+   ],
+   "need": "flange OD 6.0 + plate error 2 x 0.3",
+   "ok": true
+  },
+  {
+   "fit": "D430 between the lips",
+   "nominal": 25.6,
+   "printed": [
+    25.45,
+    25.75
+   ],
+   "need": "housing 25.0 (measure it) slides in",
+   "ok": true
+  },
+  {
+   "fit": "D430 screw holes",
+   "nominal": 4.2,
+   "printed": [
+    4.05,
+    4.35
+   ],
+   "need": "M3 radial play 0.53 for the guessed 45 mm screw spacing",
+   "ok": true
+  }
+ ],
+ "ok": true
+}

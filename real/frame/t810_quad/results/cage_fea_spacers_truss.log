@@ -1,0 +1,22 @@
+Running as unit: run-u161.service; invocation ID: 96ac752f96cf4e3c8b0b8f93fc2cc8db
+union: 95104 triangles, 259.5 cm3, watertight True
+clean surface: 60000 faces, 258.8 cm3, watertight True
+tets: dropped 14 degenerate, flipped 0
+Transforming over 1000 vertices to C_CONTIGUOUS.
+Transforming over 1000 elements to C_CONTIGUOUS.
+mesh: 84476 tets, per material {'cf': 38314, 'petg': 34051, 'fr4': 7820, 'alu': 3487, 'alu_angle': 804}, 30359 nodes
+payload nodes: {'jetson': 59, 'ups': 212, 'battery': 130, 'd430': 516, 'wfb': 261, 'buck': 198}
+structure mass in the model 393 g (plate + walls + tray), payload 1365 g
+dofs 526311, held 66783
+    max |u| at [22.1, 45.9, -67.0]; payload mean displacement along the load: {'jetson': 0.018, 'ups': 0.07, 'battery': 0.05, 'd430': 0.017, 'wfb': 0.001, 'buck': 0.001}
+landing_10g_down   f  187.0 Hz | PETG vM max   4.79 (99.5 %  1.05) MPa | FR4   6.19 | CF   3.01 | max displ. 0.146 mm
+    max |u| at [79.3, -91.7, -66.8]; payload mean displacement along the load: {'jetson': 0.025, 'ups': 0.021, 'battery': 0.022, 'd430': 0.007, 'wfb': 0.018, 'buck': 0.017}
+side_5g_x          f  232.3 Hz | PETG vM max   5.49 (99.5 %  0.85) MPa | FR4   1.21 | CF   2.24 | max displ. 0.028 mm
+    max |u| at [-1.4, -95.7, -83.8]; payload mean displacement along the load: {'jetson': 0.017, 'ups': 0.018, 'battery': 0.019, 'd430': 0.008, 'wfb': 0.008, 'buck': 0.008}
+fore_aft_5g_y      f  264.4 Hz | PETG vM max   2.20 (99.5 %  0.59) MPa | FR4   2.08 | CF   0.50 | max displ. 0.020 mm
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 11min 26.610s
+CPU time consumed: 11min 29.400s
+Memory peak: 256.0K
+Memory swap peak: 0B

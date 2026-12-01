@@ -1,0 +1,28 @@
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -3,6 +3,7 @@
+ CONFIG_BOARD_SERIAL_GPS1="/dev/ttyS3"
+ CONFIG_BOARD_SERIAL_TEL1="/dev/ttyS0"
+ CONFIG_BOARD_SERIAL_TEL2="/dev/ttyS1"
++CONFIG_BOARD_SERIAL_TEL3="/dev/ttyS2"
+ CONFIG_BOARD_SERIAL_RC="/dev/ttyS4"
+ CONFIG_DRIVERS_ADC_BOARD_ADC=y
+ CONFIG_COMMON_BAROMETERS=y
+--- a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
++++ b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+@@ -5,6 +5,7 @@
+ # You can then do "make savedefconfig" to generate a new defconfig file that includes your
+ # modifications.
+ #
++# CONFIG_DEV_CONSOLE is not set
+ # CONFIG_DISABLE_ENVIRON is not set
+ # CONFIG_DISABLE_PSEUDOFS_OPERATIONS is not set
+ # CONFIG_DISABLE_PTHREAD is not set
+@@ -237,7 +238,6 @@
+ CONFIG_USART2_TXBUFSIZE=2500
+ CONFIG_USART3_BAUD=57600
+ CONFIG_USART3_RXBUFSIZE=600
+-CONFIG_USART3_SERIAL_CONSOLE=y
+ CONFIG_USART3_TXBUFSIZE=1500
+ CONFIG_USART6_BAUD=57600
+ CONFIG_USART6_RXBUFSIZE=600

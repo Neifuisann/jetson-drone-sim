@@ -1,0 +1,13 @@
+front_wall             36.2 cm3    45.9 g  x1  [88.0, 40.9, 52.0]  watertight True
+mid_wall               23.3 cm3    29.6 g  x1  [126.5, 81.1, 52.0]  watertight True
+side_wall_R            23.5 cm3    29.8 g  x1  [38.8, 140.5, 52.0]  watertight True
+side_wall_L            23.5 cm3    29.8 g  x1  [38.8, 140.5, 52.0]  watertight True
+lidar_mast             11.1 cm3    14.1 g  x1  [59.0, 79.1, 24.5]  watertight True
+lidar_plate             9.6 cm3    12.2 g  x1  [62.0, 62.0, 3.0]  watertight True
+gps_pedestal           11.1 cm3    14.1 g  x1  [44.0, 44.0, 23.5]  watertight True
+ups_frame               7.1 cm3     9.0 g  x1  [116.0, 76.0, 10.0]  watertight True
+leg_joint_splay12      14.2 cm3    72.2 g  x4  [42.0, 32.4, 37.8]  watertight True
+tray                   37.5 cm3    69.3 g  x1  [154.0, 196.0, 2.0]  watertight True
+rear_angle              6.2 cm3    16.7 g  x1  [146.0, 15.0, 15.0]  watertight True
+model -> /home/neifui/Desktop/jetson/real/frame/t810_quad/out/layout/drone_layout.glb
+package -> /home/neifui/Desktop/jetson/real/frame/t810_quad/out/layout/drone_layout_print.zip

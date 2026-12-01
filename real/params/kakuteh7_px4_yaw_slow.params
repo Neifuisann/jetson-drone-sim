@@ -1,0 +1,22 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - half the stick yaw rate, so yawing in a hover moves the drone less
+# (2026-11-29). OPTIONAL: changes the stick feel; only worth it if you yaw while you want the position held.
+#
+# Usage (QGC closed, props off; back up first):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_yaw_slow.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: the flow reads a bias while the drone yaws. sess140 log101 / log102: with yaw rate 0.5-2 rad/s the
+# compensated flow is off by 0.05-0.23 rad/s (0.06-0.29 m/s at 1.24 m) against the EKF's own velocity, with
+# a sign that follows the yaw direction, but no single lever arm or mount tilt fits it (fits differ between
+# sess139 and sess140), so no EKF parameter can remove it. The pilot yawed above 1.5 rad/s for ~38 s of the
+# three sess140 flights (MPC_MAN_Y_MAX 90 deg/s = 1.57 rad/s at full stick).
+# Sim (scripts/kakute_hover_test.py, two full-stick 1 s yaw flicks per run, journal 2026-11-29 "hover hold"):
+# each 90 deg/s yaw flick moved the drone 0.09-0.30 m for real while the EKF saw 0.01-0.09 m (estimator error
+# 0.07-0.25 m; clean flow, 4 runs); with real-like flow 0.06-0.24 m (8 runs). At 45 deg/s: 0.01-0.08 m (clean,
+# 2 runs) and 0.02-0.12 m (real-like flow, 2 runs). Stick translation flicks: 0.00-0.15 m.
+# A 360 deg turn now takes 8 s at full stick instead of 4 s. Revert: MPC_MAN_Y_MAX 90.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_MAN_Y_MAX	45	9

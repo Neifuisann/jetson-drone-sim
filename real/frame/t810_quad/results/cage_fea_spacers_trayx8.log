@@ -1,0 +1,24 @@
+Running as unit: run-u229.service; invocation ID: c634ff6726214c449d231c47b40fc4ac
+union: 85234 triangles, 268.5 cm3, watertight True
+clean surface: 60000 faces, 268.8 cm3, watertight False
+gmsh failed at 60000 faces: Invalid boundary mesh (overlapping facets) on surface 1 surface 1
+clean surface: 75000 faces, 268.9 cm3, watertight False
+tets: dropped 23 degenerate, flipped 0
+Transforming over 1000 vertices to C_CONTIGUOUS.
+Transforming over 1000 elements to C_CONTIGUOUS.
+mesh: 115400 tets (cf 59706, petg 40002, fr4 10543, alu 5149), 39509 nodes
+payload nodes: {'jetson': 80, 'ups': 309, 'battery': 173, 'd430': 718, 'wfb': 152, 'buck': 59}
+structure mass in the model 397 g (plate + walls + tray), payload 1365 g
+dofs 696327, held 103473
+    max |u| at [-2.3, -96.0, -68.5]; payload mean displacement along the load: {'jetson': 0.071, 'ups': 0.036, 'battery': 0.068, 'd430': 0.04, 'wfb': 0.001, 'buck': 0.002}
+landing_10g_down   f  179.7 Hz | PETG vM max   3.13 (99.5 %  1.96) MPa | FR4  12.38 | CF   4.06 | max displ. 0.178 mm
+    max |u| at [-63.2, -96.0, -68.5]; payload mean displacement along the load: {'jetson': 0.052, 'ups': 0.034, 'battery': 0.045, 'd430': 0.011, 'wfb': 0.028, 'buck': 0.033}
+side_5g_x          f  165.1 Hz | PETG vM max   4.89 (99.5 %  1.28) MPa | FR4   3.45 | CF   3.34 | max displ. 0.062 mm
+    max |u| at [39.8, 126.5, -31.0]; payload mean displacement along the load: {'jetson': 0.027, 'ups': 0.027, 'battery': 0.027, 'd430': 0.016, 'wfb': 0.013, 'buck': 0.015}
+fore_aft_5g_y      f  212.2 Hz | PETG vM max   1.64 (99.5 %  0.88) MPa | FR4   4.65 | CF   0.70 | max displ. 0.042 mm
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 12min 59.754s
+CPU time consumed: 13min 2.576s
+Memory peak: 288.0K
+Memory swap peak: 0B

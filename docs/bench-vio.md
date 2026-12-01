@@ -109,6 +109,30 @@ VINS offload; a laptop relocalisation map is the cheaper way to get that snap. D
   off. A closed map had none.
 - Verdict: a laptop relocalisation map is not worth building as is. Details in the journal.
 
+**Basalt (2026-11-29, laptop, official 0.1.7 binary, `real/basalt/`)**: beats OpenVINS on 1 of 4 loops
+(rec_20261120_112708 0.71 vs 0.87 m, or rec_20261121_132942 1.69 vs 1.93-2.40 m, depending on the IMU noise
+set), worse on the rest (rec_20261121_120344 2.13-2.44 vs 0.83-0.92 m), and diverged once in 8. Shows the
+same +2.4 m climb on rec_20261121_124946. Verdict: keep OpenVINS. No GPU estimator runs on the original
+Nano (cuVSLAM needs JetPack 5/6+ on Orin). Details in the journal.
+
+**Learned relocalisation (2026-11-30, laptop, `real/loopclose/`)**: DINOv2 retrieval + SuperPoint/LightGlue +
+PnP against a loop-closed map of the other recording of the route, 1 Hz JPEG keyframes as over wfb-ng:
+82-84 % of walking keyframes fixed (ORB-SLAM3 7-11 %), max gap 5-9 s (ORB 30-37 s), on the mark 2-3 cm.
+Single fixes are noisier than ORB's (6-11 % of fix pairs > 0.5 m; with >= 120 PnP inliers 44-51 % fixed,
+1.4-1.8 % > 0.5 m, p99 0.50-0.53 m). Since 2026-11-30 evening the maps are built with SuperPoint at the native
+640 px (`--sp-resize 0`) and lc.py runs 3 worker processes x 2 threads: 0.72 s per query wall offline (was 1.84),
+77-80 % of walking keyframes fixed (3-5 % fewer), fix pairs > 0.5 m 4.6-9.0 %. One live query on 6 threads is
+~1.05 s. With the VIO prior (`--prior`: candidates = the 2 map keyframes near the VIO-predicted position):
+0.65 s median / 0.72 s p90 per live query, 68-76 walking fixes (5 % fewer than global top 5), fix-pair p99
+0.69-0.93 m (was 0.92-1.20). Fast enough for 1 Hz on the laptop.
+Fused into OpenVINS (`real/loopclose/fuse.py`: causal 4-DoF map <- VIO filter, 0.7 s fix latency): end-to-start
+0.83 / 2.40 / 3.04 m -> 0.03-0.06 m, about 0.2 m from held-out fixes mid-lap (VIO alone 0.7-1.3 m). Off the mapped
+route (102 m loop, a 107 s gap) it is plain OpenVINS until the first fix, which pulls it back in one 3.1-3.7 m
+step. Since 2026-12-01 the output moves at most 0.3 m/s toward the filter (largest step per 15 Hz sample
+0.02 m, mid-lap error ~0.3 m) and a correction > 1.0 m is a flagged jump (reset_counter for the FC). Planned live
+setup: laptop fixes over wfb + a Jetson-sized twin onboard, one filter on the Jetson: [reloc-twin.md](reloc-twin.md)
+(offline: an 80 s wfb outage 1.25 / 0.79 m without the twin, 0.23 / 0.29 m with it).
+
 Tuning knobs tried on that loop (IMU noise x0.5/x2, gravity 9.78, more features, more SLAM
 features, time shift 8.8-13.8 ms) all tie within run-to-run spread; `up_*_sigma_px 1.0` is worse.
 Light and calibration mattered, estimator knobs did not - until the triangulation limits (2026-11-21):
@@ -129,7 +153,8 @@ true, the estimate flew off as soon as the bench stood still after a walk (87 m 
 **Open:**
 - Height climb on rec_20261121_124946 (102 m, flat floor): +3 cm/s whenever walking, in every heading
   and at every distance from the start, with both triangulation settings and live (+2.3 m). Carry pitch
-  (+0.5 deg) and speed (0.83 m/s) match the 70 m loop an hour earlier, which closed within 0.2 m. Not
+  (+0.5 deg) and speed (0.83 m/s) match the 70 m loop an hour earlier, which closed within 0.2 m. VINS-Fusion
+  (+2.9 m) and Basalt (+2.4 m) climb too, so it is in the data (IMU or calibration), not the estimator. Not
   explained; next: an out-and-back straight line, and a loop walked backwards.
 - Re-check the conclusions drawn from laptop replays before the leftover-node fix (above), e.g. the
   2026-11-20 knob sweep and the time-shift / gravity tests on rec_20261121_092048.

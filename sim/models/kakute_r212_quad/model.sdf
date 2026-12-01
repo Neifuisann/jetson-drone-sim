@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  kakute_r212_quad: a copy of kakute_quad on model://kakute_r212_frame (2026-11-26, T810 rate-gain check;
+  sim/tools/make_frame.py). The description below is kakute_quad's.
+
+  The Kakute H7 stage of the drone (2026-11-26): same airframe as x500_full (2.8 kg, 30 cm square,
+  3115 motors, 4S; ASSUMED unchanged), re-fitted to the Kakute's hover thrust 0.35
+  (model://kakute_frame, from sim/tools/make_frame.py with name kakute_frame, hover 0.39), carrying only
+  what PX4 uses on that drone: the MTF-01P flow camera and rangefinder. No lidar or cameras, so it
+  runs faster than x500_full.
+
+  The MTF-01P's timing (image 36 ms behind the FC gyro, its own gyro 6 ms behind, 1.11x flow
+  scale) is added in PX4's sim bridge (SIM_OF_*, sim/patches/px4-gz_bridge-vibration.patch), and the
+  prop vibration too (SIM_VIB_*). Airframe 4052_gz_kakute_quad sets both and loads the real
+  drone's tuning (sim/tools/make_kakute_airframe.py).
+
+  Link and sensor names marked "PX4 name" are hard-coded in PX4's gz_bridge.
+-->
+<sdf version='1.9'>
+  <model name='kakute_r212_quad'>
+    <self_collide>false</self_collide>
+    <include merge='true'>
+      <uri>model://kakute_r212_frame</uri>
+    </include>
+
+    <!-- ===== MTF-01P: optical flow (PMW3901-class, 42 deg FOV, 50 Hz) ===== -->
+    <!-- 12 cm behind the IMU on the centreline, like the Kakute drone (EKF2_OF_POS_X / EKF2_RNG_POS_X
+         = -0.12). The real sensor is 4 cm below the IMU (EKF2_*_POS_Z 0.04); here it hangs 10 cm
+         below so the frame does not block the view. At 0.3 rad/s that lever-arm difference is
+         0.02 m/s, small against the timing error being tested. -->
+    <include merge='true'>
+      <uri>model://optical_flow</uri>
+      <pose relative_to="base_link">-0.12 0 -0.1 0 0 0</pose>
+    </include>
+    <joint name="optical_flow_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>flow_link</child> <!-- PX4 name: flow_link / sensor optical_flow -->
+      <pose relative_to="base_link">-0.12 0 -0.1 0 1.5707 0</pose>
+    </joint>
+
+    <!-- ===== MTF-01P: ToF rangefinder, facing down ===== -->
+    <joint name="rangefinder_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>lidar_sensor_link</child>
+    </joint>
+    <link name="lidar_sensor_link"> <!-- PX4 name: lidar_sensor_link / sensor lidar -->
+      <!-- Same spot as the flow camera, just below it: above it, the beam hits the camera model. -->
+      <pose relative_to="base_link">-0.12 0 -0.12 0 1.57 0</pose>
+      <inertial>
+        <mass>0.001</mass>
+        <inertia>
+          <ixx>0.00001</ixx>
+          <iyy>0.00001</iyy>
+          <izz>0.00001</izz>
+          <ixy>0.0</ixy>
+          <ixz>0.0</ixz>
+          <iyz>0.0</iyz>
+        </inertia>
+      </inertial>
+      <sensor name='lidar' type='gpu_lidar'>
+        <gz_frame_id>lidar_sensor_link</gz_frame_id>
+        <pose>0 0 0 3.14 0 0</pose>
+        <update_rate>100</update_rate> <!-- real MTF-01P range: 100 Hz (Kakute logs 2026-11-25) -->
+        <ray>
+          <scan>
+            <horizontal>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.02</min> <!-- real MTF-01P reports 0.02-12 m -->
+            <max>12.0</max> <!-- ASSUMED: MTF-01P rated range -->
+            <resolution>0.01</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+        </ray>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+
+  </model>
+</sdf>

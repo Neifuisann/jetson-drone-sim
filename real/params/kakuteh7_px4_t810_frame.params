@@ -24,6 +24,9 @@
 # Not covered: the arm's first bending mode, ~88-91 Hz on 250 mm tubes, sits between the descent
 # (70 Hz) and hover (111 Hz) once-per-rev, inside the FFT notch range (30-250 Hz). Check the
 # first hover log's gyro FFT for a fixed peak there; then run autotune (MC_AT_EN is already 1).
+# Sim check 2026-11-26 (t810_quad vs kakute_r212_quad, journal): roll/pitch match the old frame;
+# yaw with the old gains lags 250-320 ms at gain 0.63-0.72, with these 220 ms / 0.82 (old frame
+# 194 ms / 0.97); yaw x1.8 adds overshoot. Tracking degrades from 1.5x these gains (margin 1.5-2x).
 # Back to the old-frame tune: P 0.15, I 0.2, D 0.003, yaw P 0.2, I 0.1.
 # Backup before the change: fc_backup/kakuteh7_px4_1170_20261126_1758.params.
 #

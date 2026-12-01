@@ -1,0 +1,39 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - stiffer horizontal hold against pushes (2026-11-28 night)
+#
+# Usage (QGC closed, props off; back up first):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_xy_hold.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: the user's two hand pulls in sess140/log101 (sticks centred) took the drone 1.26 / 1.49 m
+# away; it came back in 3.0-3.2 s and then ran 0.26-0.46 m past its lock point and crept back
+# (real/laptop/px4_push_response.py). The sim push test (scripts/kakute_push_test.py, gz_t810_quad,
+# 8 pulls per run shaped like the real ones; journal 2026-11-28 "hand-pull A/B") showed the
+# overshoot comes from the soft velocity loop: at VEL_P 1.2 a 0.5 m/s overspeed on the way back
+# only asks for 0.5 m/s2 (~3 deg) of braking. Medians per run, today's FC gains -> this file:
+#   pulled away 1.20 -> 0.59-0.62 m, back within 0.15 m 1.8 -> 1.0-1.1 s,
+#   past the lock point 0.53-0.54 -> 0.12-0.13 m, settled within 0.10 m 7.7-8.4 -> 4.7-5.5 s,
+#   hands-off hover tilt std 0.20-0.38 -> 0.20-0.52 deg (no more jitter beyond run-to-run spread).
+# Stick moves (scripts/kakute_hagl_test.py, px4_stick_response.py, 2 runs each): lag 0.44-0.46 s,
+# coast 0.11-0.12 m, pull-back 0.09-0.11 m/s mean are unchanged; tilt max 10.1-10.4 -> 11.3-12.1 deg.
+# Margin: VEL_P 3.0, 3.6 and 4.8 still flew every pull without ringing in the sim (one run each).
+#  - MPC_XY_VEL_P_ACC 1.2 -> 2.4. 1.2 was set after Flight 1 (2026-11-25) against a 0.7 Hz
+#    +-13.5 deg wobble that came from a 200 ms roll lag; the roll lag is 20 ms now.
+#  - MPC_XY_P 0.55 -> 0.8: faster return; on its own it did not cut the overshoot.
+#  - MPC_XY_VEL_I_ACC stays 0.4: 0.2 made the final creep slower (settle 11.9 s), 0.6 gave little.
+# Hands-off hover (2026-11-29, scripts/kakute_hover_test.py: 10 pilot-like flicks, 15 s hands-off after each,
+# scored by real/laptop/px4_hover_hold.py, journal 2026-11-29 "hover hold"): the stop after a stick release is
+# the largest hold error on the real drone (sess140: the lock engages at 0.06-0.10 m/s, the drone runs
+# 0.14-0.36 m past it and crawls back for 5-10 s). After a 0.6 m/s flick the lock now engages at 0.01-0.03 m/s
+# (was 0.06-0.08). On real-like flow (SIM_OF_QUANT 0.00213 + SIM_OF_NOISE 0.075, 2 runs each): true steady hold
+# 0.084-0.088 -> 0.075-0.086 m rms, pulls 1.20-1.26 -> 0.59-0.60 m away, overshoot 0.48-0.49 -> 0.13 m (true
+# 0.50-0.51 -> 0.05-0.13), hold tilt std 0.15-0.23 -> 0.24-0.42 deg (fast part 0.09-0.10 -> 0.13-0.15 deg).
+# Not modelled in the sim: the real flow's extra noise (sim rms 0.11 vs real 0.11-0.26 rad/s) and
+# its rotation leak (real 0.36-0.38 in sess140); a stiffer loop turns more of that into tilt. First
+# flight: hands-off hover 20 s, watch for a fast (1-3 Hz) twitch, then one pull. Revert with
+# fc_backup/kakuteh7_px4_1170_20261129_1619.params (MPC_XY_VEL_P_ACC 1.2, MPC_XY_P 0.55; applied 2026-11-29 16:20).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_XY_VEL_P_ACC	2.4	9
+1	1	MPC_XY_P	0.8	9

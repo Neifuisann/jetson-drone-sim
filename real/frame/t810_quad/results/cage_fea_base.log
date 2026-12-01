@@ -1,0 +1,19 @@
+Running as unit: run-u223.service; invocation ID: 09f8e77a42124858bfb28b7185d0b642
+union: 51106 triangles, 196.6 cm3, watertight True
+clean surface: 60000 faces, 197.0 cm3, watertight False
+tets: dropped 20 degenerate, flipped 0
+Transforming over 1000 vertices to C_CONTIGUOUS.
+Transforming over 1000 elements to C_CONTIGUOUS.
+mesh: 95304 tets (cf 35987, petg 44386, fr4 14931, alu 0), 31727 nodes
+payload nodes: {'jetson': 97, 'ups': 402, 'battery': 214, 'd430': 804, 'wfb': 113, 'buck': 42}
+structure mass in the model 286 g (plate + walls + tray), payload 1365 g
+dofs 566538, held 60258
+landing_10g_down   f   98.1 Hz | PETG vM max   6.31 (99.5 %  2.15) MPa | FR4   9.46 | CF   6.96 | max displ. 0.616 mm
+side_5g_x          f  139.5 Hz | PETG vM max   7.53 (99.5 %  1.69) MPa | FR4   2.32 | CF   5.80 | max displ. 0.088 mm
+fore_aft_5g_y      f  188.2 Hz | PETG vM max   2.13 (99.5 %  0.98) MPa | FR4   2.87 | CF   1.08 | max displ. 0.053 mm
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 9min 48.660s
+CPU time consumed: 9min 50.789s
+Memory peak: 256.0K
+Memory swap peak: 0B

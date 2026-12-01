@@ -1,0 +1,16 @@
+# Kakute H7 sim A/B (2026-11-28): the real baro read +47 hPa over 75 s on 2026-11-28
+# (sess136/log100: 1004 -> 1052 hPa while the board warmed 29.6 -> 39.2 C, as if its vent were sealed),
+# so the EKF height (EKF2_HGT_REF 0 = baro) reset by 62-84 m every 10-15 s and vz read +0.13 m/s.
+# SIM_BARO_DRF_F/S push the sim baro up by up to ~0.66 x (10 + 50) hPa at hover (scaled by motor
+# command / 0.5), the closest the sim gets to that ramp.
+# Is EKF2_BARO_CTRL 0 (rangefinder height only) the fix, and does it cost anything with a good baro?
+# All cases: airframe 4052, indoor_1k, EKF2_TERR_NOISE 0.5 + MPC_JERK_MAX 8 as on the FC.
+# Flight: scripts/kakute_hagl_test.py (36 stick steps, throttle centred, then Land).
+good_1          indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8
+sealed_1        indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 SIM_BARO_DRF_F=10 SIM_BARO_DRF_S=50
+sealed_nobaro_1 indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 SIM_BARO_DRF_F=10 SIM_BARO_DRF_S=50 EKF2_BARO_CTRL=0
+good_nobaro_1   indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 EKF2_BARO_CTRL=0
+good_2          indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8
+sealed_2        indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 SIM_BARO_DRF_F=10 SIM_BARO_DRF_S=50
+sealed_nobaro_2 indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 SIM_BARO_DRF_F=10 SIM_BARO_DRF_S=50 EKF2_BARO_CTRL=0
+good_nobaro_2   indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 EKF2_BARO_CTRL=0

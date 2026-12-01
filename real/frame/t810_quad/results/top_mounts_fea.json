@@ -1,0 +1,106 @@
+{
+ "lidar": {
+  "dofs": 461196,
+  "tets": 84703,
+  "part_cm3": 12.66,
+  "part_g": 16.1,
+  "payload_g": 70.0,
+  "bolts": {
+   "10g_x": {
+    "load_N": 8.45,
+    "mode_hz": 225,
+    "defl_mm": 0.061,
+    "vm_p995_MPa": 0.87,
+    "vm_max_MPa": 13.42
+   },
+   "10g_y": {
+    "load_N": 8.45,
+    "mode_hz": 249,
+    "defl_mm": 0.04,
+    "vm_p995_MPa": 0.84,
+    "vm_max_MPa": 6.58
+   },
+   "10g_z": {
+    "load_N": 8.45,
+    "mode_hz": 374,
+    "defl_mm": 0.01,
+    "vm_p995_MPa": 0.26,
+    "vm_max_MPa": 5.9
+   }
+  },
+  "carbon": {
+   "10g_x": {
+    "load_N": 8.45,
+    "mode_hz": 264,
+    "defl_mm": 0.044,
+    "vm_p995_MPa": 0.59,
+    "vm_max_MPa": 1.92
+   },
+   "10g_y": {
+    "load_N": 8.45,
+    "mode_hz": 281,
+    "defl_mm": 0.031,
+    "vm_p995_MPa": 0.8,
+    "vm_max_MPa": 3.87
+   },
+   "10g_z": {
+    "load_N": 8.45,
+    "mode_hz": 441,
+    "defl_mm": 0.008,
+    "vm_p995_MPa": 0.22,
+    "vm_max_MPa": 0.7
+   }
+  }
+ },
+ "gps": {
+  "dofs": 425799,
+  "payload_g": 16.0,
+  "part_g": 5.8,
+  "bolts": {
+   "10g_x": {
+    "load_N": 2.14,
+    "mode_hz": 514,
+    "defl_mm": 0.011,
+    "vm_p995_MPa": 0.28,
+    "vm_max_MPa": 0.89
+   },
+   "10g_y": {
+    "load_N": 2.14,
+    "mode_hz": 426,
+    "defl_mm": 0.014,
+    "vm_p995_MPa": 0.35,
+    "vm_max_MPa": 1.0
+   },
+   "10g_z": {
+    "load_N": 2.14,
+    "mode_hz": 702,
+    "defl_mm": 0.002,
+    "vm_p995_MPa": 0.09,
+    "vm_max_MPa": 0.32
+   }
+  },
+  "carbon": {
+   "10g_x": {
+    "load_N": 2.14,
+    "mode_hz": 514,
+    "defl_mm": 0.011,
+    "vm_p995_MPa": 0.28,
+    "vm_max_MPa": 0.89
+   },
+   "10g_y": {
+    "load_N": 2.14,
+    "mode_hz": 427,
+    "defl_mm": 0.014,
+    "vm_p995_MPa": 0.35,
+    "vm_max_MPa": 1.0
+   },
+   "10g_z": {
+    "load_N": 2.14,
+    "mode_hz": 700,
+    "defl_mm": 0.001,
+    "vm_p995_MPa": 0.09,
+    "vm_max_MPa": 0.32
+   }
+  }
+ }
+}

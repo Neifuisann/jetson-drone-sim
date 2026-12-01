@@ -39,3 +39,12 @@ real/frame/t810_quad/out/plate_*_quad.stl
 real/frame/t810_quad/out/plate_*_quad.step
 real/frame/t810_quad/out/*.zip
 real/frame/t810_quad/out/t810_quad_print/
+real/frame/t810_quad/out/topo_*/
+real/frame/t810_quad/out/clamp_envelope.stl
+real/frame/t810_quad/results/topo_check/*.npz
+real/frame/t810_quad/results/topo_check/*.stl
+real/frame/t810_quad/results/topo_check/r8/
+real/frame/t810_quad/out/t810_quad_print (*)/
+real/frame/t810_quad/tetgen-tmpfile*
+real/frame/t810_quad/**/*.npz
+/still.json

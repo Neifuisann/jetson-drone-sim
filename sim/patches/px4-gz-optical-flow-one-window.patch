@@ -1,0 +1,32 @@
+diff --git a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+index 4c0dac7..1620d97 100644
+--- a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
++++ b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+@@ -99,8 +99,13 @@ bool OpticalFlowSensor::Load(const sdf::Sensor &_sdf)
+ 
+ 	// Assume pinhole camera and 1:1 aspect ratio
+ 	float focal_length = (image_width / 2.0f) / tan(hfov / 2.0f);
++	// Output rate = 2 x the camera rate, so the library's rate limiter (publish when more than
++	// 1/rate has passed since the last output) lets every frame through as one 1/camera-rate window.
++	// At output = camera rate it published every other frame as a 40 ms window AND we sent the frame
++	// in between (quality -1, read as 255 by PX4) on its own: every image reached the EKF twice
++	// (jetson repo, journal 2026-11-29 "hover hold"). The MTF-01P sends one 20 ms window per frame.
+ 	_optical_flow = std::make_shared<OpticalFlowOpenCV>(focal_length, focal_length,
+-			update_rate, image_width, image_height);
++			2 * update_rate, image_width, image_height);
+ 
+ 	return true;
+ }
+@@ -151,6 +156,12 @@ bool OpticalFlowSensor::Update(const std::chrono::steady_clock::duration &_now)
+ 	int quality = _optical_flow->calcFlow(_last_image_gray.data, _last_image_timestamp,
+ 					      _integration_time_us, flow_x, flow_y);
+ 
++	if (quality < 0) {
++		// rate limiter holding this frame back for the next window: do not send it on its own
++		_new_image_available = false;
++		return true;
++	}
++
+ 	msg.set_integrated_x(flow_x);
+ 	msg.set_integrated_y(flow_y);
+ 	msg.set_integration_time_us(_integration_time_us);

@@ -1,0 +1,70 @@
+{
+ "lidar_mast": {
+  "volume_cm3": 12.66,
+  "mass_g_solid": 16.1,
+  "watertight": true,
+  "bodies": 1,
+  "size_mm": [
+   52.4,
+   99.5,
+   53.0
+  ]
+ },
+ "lidar_fit_ring": {
+  "volume_cm3": 3.62,
+  "mass_g_solid": 4.6,
+  "watertight": true,
+  "bodies": 1,
+  "size_mm": [
+   74.8,
+   108.2,
+   3.0
+  ]
+ },
+ "gps_pedestal": {
+  "volume_cm3": 4.54,
+  "mass_g_solid": 5.8,
+  "watertight": true,
+  "bodies": 1,
+  "size_mm": [
+   40.4,
+   43.8,
+   45.0
+  ]
+ },
+ "overlap_mm3": {
+  "lidar_vs_mast": 0.0,
+  "motor+2mm_vs_mast": 0.0,
+  "gps_vs_cradle": 0.0,
+  "hex_key_vs_mast": 0.0,
+  "washer_head_vs_mast": 0.0
+ },
+ "bolt_axis_to_nearest_pad_mm": 3.45,
+ "mast_overhang_gt50deg": [
+  3.5,
+  [
+   53.5,
+   54.7,
+   54.8,
+   54.9,
+   55.0
+  ]
+ ],
+ "gps_overhang_gt50deg": [
+  344.4,
+  [
+   17.1,
+   18.9,
+   51.9,
+   53.4,
+   55.0
+  ]
+ ],
+ "scan_z": 74.5,
+ "ear_z": 67.5,
+ "mast_height_above_plate": 53.0,
+ "gps_top_below_scan_mm": 8.5,
+ "gps_below_beam_deg": 6.6,
+ "motor_to_gps_mm": 132.0,
+ "lidar_disc_top_elev_from_gps_deg": 17.2
+}

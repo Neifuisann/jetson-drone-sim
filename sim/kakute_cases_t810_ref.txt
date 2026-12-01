@@ -1,0 +1,6 @@
+# T810 rate-gain check (2026-11-26). Airframe 4052, indoor_1k, flight scripts/rate_step_test.py.
+# All: EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 (as on the FC). Gains: old = 30 cm frame tune; new = kakuteh7_px4_t810_frame.params;
+# x1.5 / x2 = new gains x1.5 / x2 (margin check).
+# model gz_kakute_r212_quad (30 cm frame, T810 parts list)
+ref_old_1 indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 MC_ROLLRATE_P=0.15 MC_ROLLRATE_I=0.2 MC_ROLLRATE_D=0.003 MC_PITCHRATE_P=0.15 MC_PITCHRATE_I=0.2 MC_PITCHRATE_D=0.003 MC_YAWRATE_P=0.2 MC_YAWRATE_I=0.1
+ref_old_2 indoor_1k EKF2_TERR_NOISE=0.5 MPC_JERK_MAX=8 MC_ROLLRATE_P=0.15 MC_ROLLRATE_I=0.2 MC_ROLLRATE_D=0.003 MC_PITCHRATE_P=0.15 MC_PITCHRATE_I=0.2 MC_PITCHRATE_D=0.003 MC_YAWRATE_P=0.2 MC_YAWRATE_I=0.1

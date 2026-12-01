@@ -1,0 +1,37 @@
+Running as unit: run-u221.service; invocation ID: 46493c14d3e64e25871effbef08333e0
+union: 51106 triangles, 196.6 cm3, watertight True
+clean surface: 60000 faces, 197.0 cm3, watertight False
+tets: dropped 20 degenerate, flipped 0
+Transforming over 1000 vertices to C_CONTIGUOUS.
+Transforming over 1000 elements to C_CONTIGUOUS.
+mesh: 94648 tets (cf 35567, petg 44430, fr4 14651), 31618 nodes
+payload nodes: {'jetson': 95, 'ups': 392, 'battery': 208, 'd430': 813, 'wfb': 112, 'buck': 39}
+structure mass in the model 286 g (plate + walls + tray), payload 1365 g
+dofs 563907, held 46164
+/home/neifui/Desktop/jetson/real/frame/t810_quad/layout/cage_fea.py:223: UserWarning: Exited at iteration 400 with accuracies 
+[1424.5247531   351.12952543 1908.67535332 3353.47249236 1768.40032596
+  299.08890882 1467.12513039  883.09393945]
+not reaching the requested tolerance 1e-05.
+Use iteration 401 instead with accuracy 
+1431.9388036041455.
+
+  w2, V = spl.lobpcg(Kc, X0, B=Mc, M=Pc, largest=False, tol=1e-5, maxiter=400)
+/home/neifui/Desktop/jetson/real/frame/t810_quad/layout/cage_fea.py:223: UserWarning: Exited postprocessing with accuracies 
+[1424.52474932  351.1295933  1908.675149   3353.472416   1768.40068602
+  299.08889504 1467.1251393   883.09392411]
+not reaching the requested tolerance 1e-05.
+  w2, V = spl.lobpcg(Kc, X0, B=Mc, M=Pc, largest=False, tol=1e-5, maxiter=400)
+mode 1:   74.4 Hz  kinetic energy x/y/z [0.   0.   0.99]
+mode 2:  115.8 Hz  kinetic energy x/y/z [0.01 0.01 0.98]
+mode 3:  127.6 Hz  kinetic energy x/y/z [0.54 0.01 0.44]
+mode 4:  147.7 Hz  kinetic energy x/y/z [0.4 0.  0.6]
+mode 5:  149.2 Hz  kinetic energy x/y/z [0.02 0.02 0.96]
+mode 6:  169.2 Hz  kinetic energy x/y/z [0.   0.73 0.27]
+mode 7:  198.3 Hz  kinetic energy x/y/z [0.   0.19 0.81]
+mode 8:  206.5 Hz  kinetic energy x/y/z [0.   0.03 0.97]
+Finished with result: success
+Main processes terminated with: code=killed/status=TERM
+Service runtime: 25min 48.541s
+CPU time consumed: 25min 50.307s
+Memory peak: 5.6G
+Memory swap peak: 0B

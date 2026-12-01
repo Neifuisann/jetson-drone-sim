@@ -31,7 +31,8 @@ runs in [journal](journal/2026-11_kakute-h7-px4.md)):
   table the drone flew ~0.2 m higher than the lock (1.57-1.63 m median clearance for 1.4 m), and the
   true height above the table passed the 1.75 m hard ceiling. `2.0` behaves like stock over the
   table and holds 0.26 m on the flat floor (both runs).
-- The MTF-01P timing (image ~30 ms behind its own gyro) is real but did not move the height in
+- The MTF-01P timing (image ~30 ms behind arrival, while PX4's FC-gyro window is centred 10 ms
+  before it; the sensor sends no gyro, corrected 2026-11-29) is real but did not move the height in
   the sim: with the image in time and the flow delay matched, results equalled stock. The sim did
   not reproduce the +0.5 m excursions of sess113 either (max 0.2-0.46 m), so part of that is
   still unexplained (vibration rectification, real flow noise, rangefinder glitches).
@@ -113,6 +114,10 @@ x1.59; the body-inertia guess moves these to 1.13-1.30 and 1.45-1.7, so the low 
 
 File `real/params/kakuteh7_px4_t810_frame.params`, verified after reboot; backup before it
 `fc_backup/kakuteh7_px4_1170_20261126_1758.params`. Angle gains and filters unchanged. Not flown.
+**Sim check (`t810_quad` vs `kakute_r212_quad`, journal 2026-11-26):** roll/pitch score the same as
+the old frame with the old tune (lag 34-38 ms, gain 0.95, tilt rise 270 ms). Yaw on the T810 frame
+with the old gains lags 250-320 ms at gain 0.63-0.72; the new gains give 220 ms / 0.82, the
+reference 194 ms / 0.97. Tracking degrades from x1.5 of the new gains, so there is 1.5-2x margin.
 First flight: short hover, then check the rate tracking and the gyro FFT for a fixed peak at the
 arm mode (~88-91 Hz on 250 mm tubes, docs/frame-t810-quad.md), then autotune.
 
@@ -129,10 +134,90 @@ arm mode (~88-91 Hz on 250 mm tubes, docs/frame-t810-quad.md), then autotune.
   Score real or sim logs with `real/laptop/px4_stick_response.py`. **Set on the FC 2026-11-26 17:38**
   (4 -> 8, `real/params/kakuteh7_px4_flight9_jerk.params`, verified after reboot; backup before it
   `fc_backup/kakuteh7_px4_1170_20261126_1737.params`). Not flown yet: watch for wobble when stopping.
+- **Position hold against a push (2026-11-28).** The user's hand pulls in sess140/log101 came back in
+  3.0-3.2 s, then ran 0.26-0.46 m past the lock point and crept back. The sim push test
+  (`scripts/kakute_push_test.py`, scored by `real/laptop/px4_push_response.py`) traced the overshoot to
+  the soft velocity loop (`MPC_XY_VEL_P_ACC` 1.2, set after Flight 1), not to integrator windup.
+  `MPC_XY_VEL_P_ACC` 2.4 + `MPC_XY_P` 0.8 in the sim: pulled away 1.20 -> 0.59-0.62 m, back 1.8 ->
+  1.0-1.1 s, overshoot 0.53 -> 0.12-0.13 m, hover jitter and stick feel unchanged, no ringing up to
+  VEL_P 4.8. Prepared `real/params/kakuteh7_px4_xy_hold.params`; not applied, not flown (journal
+  2026-11-28 "hand-pull A/B"; hover results and test card in item 8).
+- **Flow rotation leak (2026-11-29, sim-tested, nothing changed).** The MTF-01P sends no gyro, so
+  PX4 compensates with the FC gyro over [arrival - 20 ms, arrival] while the image is ~30 ms before
+  arrival. On sess140 log101 that gap leaves ~0.03 rad/s of rotation in the flow (~0.04 m/s at
+  1.26 m), 2-3 % of the flow's error. Patch `flow_fc_gyro_delay.patch` (`SENS_FLOW_GDLY 40`) or stock
+  `EKF2_OF_GYR_SRC 1` removes it in the sim (EKF flow innovation 0.10 -> 0.04 rad/s), but velocity
+  error (0.055-0.063 m/s once the scorer rotates truth into the EKF's heading), hold and HAGL did
+  not change (22 runs, journal 2026-11-29 "flow leak" and "hover hold"). Not worth flashing.
 - Rangefinder `signal_quality` is always -1; 7-42 steps > 0.10 m per flight.
 - Thermal calibration is off (`TC_G_ENABLE 0`); the ICM runs at 47-55 °C. The post-flight `Gyro 0
   inconsistent` warning in sess113 came 0.4 s after the automatic offset save, at 0.062 rad/s
   against a 0.25 rad/s limit.
+
+## 8. Hands-off hover hold (2026-11-29; xy_hold.params applied 16:20, flown sess142)
+
+What limits the POSCTL hover with the sticks centred, ranked by evidence (sess139 / sess140 logs, EKF only;
+sim with truth; journal 2026-11-29 "hover hold"). Score any log with `real/laptop/px4_hover_hold.py`.
+
+1. **The stop after each stick release.** PX4 locks the position when its braking velocity setpoint
+   reaches zero; with `MPC_XY_VEL_P_ACC` 1.2 the drone is still moving then (0.06-0.10 m/s, medians per
+   log), runs 0.14-0.27 m past the lock point and crawls back for 5-10 s under `MPC_XY_P` 0.55. This was
+   most of the 0.02-0.10 m rms "wander"; the steady hold after it is 0.044-0.070 m rms (EKF).
+   **Fix: `real/params/kakuteh7_px4_xy_hold.params`** (`MPC_XY_VEL_P_ACC` 2.4, `MPC_XY_P` 0.8). Sim on
+   real-like flow: lock speed after a 0.6 m/s flick 0.055 -> 0.025 m/s (medians), true distance past the
+   lock 0.11 -> 0.09 m, pulls 1.20-1.26 -> 0.59-0.60 m away with 0.48-0.49 -> 0.13 m overshoot, hold tilt
+   std 0.15-0.23 -> 0.24-0.42 deg. The sim's stop is milder than the real one, so expect more on the drone.
+2. **Yawing moves the drone without the EKF noticing.** The flow reads 0.05-0.23 rad/s of bias while the
+   drone yaws at 0.5-2 rad/s, its sign following the yaw direction; no lever arm or mount tilt fits it, so
+   no EKF parameter removes it. Sim: each 1 s full-stick yaw (90 deg/s) left a 0.06-0.25 m true position
+   error; at 45 deg/s 0.01-0.12 m. **Fly the hold without yawing**, or optionally
+   `real/params/kakuteh7_px4_yaw_slow.params` (`MPC_MAN_Y_MAX` 90 -> 45; slower turns).
+3. **Flow resolution is the floor.** The MTF-01P flow comes in steps of 0.096 rad/s per 20 ms sample
+   (0.115 m/s at 1.2 m) and the hover noise is about one step (robust sigma 0.09 rad/s; bursts to
+   1-4 rad/s). That walks the true position ~0.06 m in 15 s and ~0.12 m in 60 s at 1.2 m, less when
+   lower; below ~0.5 m the flow breaks down (bursts to +-4 rad/s). Sim with real-like flow: true steady
+   hold 0.074-0.103 m rms in every case. Changing `EKF2_OF_N_MIN/N_MAX` helped only on the clean sim
+   flow (0.061-0.066 -> 0.038-0.042 m), not on real-like flow (inside the spread): left as is.
+4. Not limiting: flow quality at the hover spot, trim (steady accel setpoint within +-0.06 m/s2 on
+   sess140), accel bias, height (vz within 0.05 m/s, z std <= 0.065 m in holds), flow leak, `EKF2_OF_DELAY`.
+
+**Flown sess142 (2026-11-29 evening, journal "sess142"):** push 1.04 m away from a 4.26 m/s impulse
+(sess140 1.26-1.49 m from 2.7-2.9 m/s), back in 2.1 s (3.0-3.2), 0.27 m past (0.26-0.46), settles in
+9.6 s; velocity tracking error halved (vx 0.246 -> 0.125 m/s rms). Stop after a flick not improved:
+lock speed 0.08-0.12 m/s, 0.14 m past (median), but now settles in 4.7-10 s. Weight drop of ~+14 % mass:
+0.31 m sag, back in 5.2 s, xy < 0.05 m.
+
+### Test card for the next flight (with xy_hold.params applied)
+
+Props off: apply `kakuteh7_px4_xy_hold.params` after a backup (`fc_backup/`), check both values after
+reboot. Fly over the usual textured floor at 1.0-1.3 m (not below 0.6 m), throttle centred, no yaw unless
+the step says so. Mark the floor under the drone with tape at each "let go".
+
+1. Take off, hover 10 s, then **let go for 30 s**. Watch for a fast (1-3 Hz) twitch: if any, land and
+   revert (fc_backup of the flight before).
+2. Four flicks, each **full stick for ~1 s then let go for 15 s**: forward, back, right, left. Look at how
+   far it runs past where it stopped and how long it takes to sit still.
+3. Two slow 90 deg yaws (half stick, ~2 s), letting go for 15 s after each; then two full-stick yaws.
+   Watch whether it slides away after the yaw (item 2).
+4. One hand pull (like sess140), let go, 15 s.
+5. Last: **60 s hands-off**, then land.
+
+After the flight, `python3 -W ignore real/laptop/px4_hover_hold.py <log> --events` and
+`real/laptop/px4_push_response.py <log>`. Targets from the sim: lock speed <= 0.03 m/s after the full-stick
+flicks (sess140: 0.06-0.10), past the lock point <= 0.10 m (sess140: 0.14-0.27), steady hold <= 0.05 m
+EKF rms, hold tilt std < 0.5 deg, pull overshoot ~0.15 m (sess140: 0.26-0.46). Tape marks against the
+drone's final spot give the only real truth: compare them after the 60 s hold.
+
+## 9. Height hold against a weight (2026-11-29; z_hold.params applied 18:20, not flown)
+
+sess142/log100: a heavy object put on the hovering drone (+16.5 % thrust) made it sink 0.37 m, back within
+0.05 m in 4.0 s, then 0.20 m high; the hover thrust estimator took 23 s. Sim weight test (docs/sim.md
+weight drop, 2 runs per case) says the soft height loop (`MPC_Z_VEL_P_ACC` 2.5, `I` 1.5, `MPC_Z_P` 1.0) is the
+cause. **`real/params/kakuteh7_px4_z_hold.params`** (P 4.0, I 3.0, `MPC_Z_P` 1.5): sag 0.42-0.44 -> 0.21-0.22 m
+at +14.5 % and 0.84-0.85 -> 0.43-0.44 m at +30 %, back 3.5 -> 2.0 s. Faster hover thrust learning
+(`HTE_HT_NOISE` 0.01: 23 -> 9-13 s) does not change the sag. Risk not in the sim: rangefinder glints at the
+1.5 m ceiling (Flight 3 bounced at 0.79 Hz with P 4.0 and `EKF2_RNG_NOISE` 0.05; 0.15 now). First flight:
+20 s hands-off at 1.0-1.2 m, watch for a slow up-down bounce, then a weight drop and one pass near the ceiling.
 
 ## Log-analysis trap
 

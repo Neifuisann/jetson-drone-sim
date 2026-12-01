@@ -1,0 +1,34 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - T810 frame re-check after the flow pod moved (2026-11-28)
+#
+# Usage (QGC closed, props off):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_t810_flow_fix.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why, from the live dump fc_backup/kakuteh7_px4_1170_20261128_1017.params (905 params):
+# - SENS_FLOW_ROT 0 -> 4 (yaw 180). The MTF-01P now points its arrow to the nose (was the tail,
+#   where 0 tested right twice). Rock test 2026-11-28 10:2x (real/laptop/px4_flow_rot_check.py,
+#   55 samples > 0.3 rad/s, quality med 84, 0.24 m): ROT 4 gives flow/gyro +0.99 x / +0.90 y,
+#   rms 0.456 rad/s; the old ROT 0 gives -0.99 / -0.90, rms 1.027: both axes reversed, which
+#   would turn flow position hold into a runaway.
+# - EKF2_OF_POS_X / EKF2_RNG_POS_X -0.12 -> +0.12 m. The pod is now 12 cm in front of the FC (user),
+#   still 4 cm below it (Z +0.04 kept, PX4 z is down).
+# - EKF2_MIN_RNG 0.22 -> 0.25 m. On its legs on the table the MTF-01P reads 0.24-0.26 m (med 0.25,
+#   108 samples) while the tape says 0.17 m: it reads ~8 cm long at this range. MIN_RNG is the
+#   reading expected on the ground, so it takes the sensor value.
+# - CA_ROTOR0..3_KM not in this file: the build is props-in (user), which the live PX4 default
+#   signs already match (front-right + rear-left CCW +0.05, front-left + rear-right CW -0.05).
+#   The 09:51 backup had them props-out. Check PWM_MAIN_FUNC1-4 104/102/103/101 and the spin
+#   directions in the QGC Actuators motor test, props off.
+# - CAL_ACC0_PRIO 75 / CAL_ACC1_PRIO 50. Today's QGC accel calibration again gave the external
+#   BMI088 75 and the onboard ICM42688P 50 (known trap, docs/kakute-h7-handoff.md); the gyro
+#   priorities were still right (75 / 50).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	SENS_FLOW_ROT	4	6
+1	1	EKF2_OF_POS_X	0.12	9
+1	1	EKF2_RNG_POS_X	0.12	9
+1	1	EKF2_MIN_RNG	0.25	9
+1	1	CAL_ACC0_PRIO	75	6
+1	1	CAL_ACC1_PRIO	50	6

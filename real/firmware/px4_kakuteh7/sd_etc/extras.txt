@@ -1,0 +1,12 @@
+# ONLY for the MAVLink mode of the PB04 (MAV_1_CONFIG 300). With the native pb04 driver
+# (pb04_bamu_driver.patch, SENS_PB04_CFG 300, 2026-12-02) remove this file from the card:
+# it would switch the module out of BAMU 3 s after boot.
+# Run by PX4 rcS at the end of every boot (/fs/microsd/etc/extras.txt).
+# PB04 flow + ToF module on USART6 (/dev/ttyS4, MAV_1 at 115200): it forgets <Agreement:2>
+# (MAVLink PX4) at every power-off and boots in its BAMU protocol, which PX4 cannot read
+# (2026-12-01, two power cycles). Resend it after the module's <= 3 s start-up, twice.
+# The command is in pb04_px4.txt with CR LF, as the vendor's tool sends it.
+sleep 3
+cat /fs/microsd/etc/pb04_px4.txt > /dev/ttyS4
+sleep 2
+cat /fs/microsd/etc/pb04_px4.txt > /dev/ttyS4

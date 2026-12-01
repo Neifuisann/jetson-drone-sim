@@ -1,0 +1,28 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - PB04 read by the native `pb04` driver in its BAMU protocol (2026-12-02)
+#
+# Only for firmware with real/firmware/px4_kakuteh7/pb04_bamu_driver.patch. On older firmware
+# SENS_PB04_CFG does not exist.
+#
+# Usage (QGC closed, props off, back up first):
+#   python3 real/laptop/px4_flow_rot_check.py params real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_pb04_bamu.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+# and remove the SD boot script that switches the module to MAVLink (MAVLink shell):
+#   rm /fs/microsd/etc/extras.txt
+#
+# Why:
+# - MAV_1_CONFIG 300 -> 0: MAVLink no longer owns USART6 (/dev/ttyS4, the "RC" port).
+# - SENS_PB04_CFG 0 -> 300: the pb04 driver opens that port at 115200 itself. The module boots in
+#   BAMU (it forgets <Agreement:N> at power-off, 2026-12-01), so no boot script is needed; if it was
+#   left in another protocol the driver sends <Agreement:0> after 1.5 s without frames.
+# - PB04_CONF_MIN stays -1 (default): only "no return" (5.00 m) is marked invalid, as before. Set it
+#   after the bench shows what confidence a good reading has (`pb04 status` prints min/max).
+#
+# Rollback without reflashing: MAV_1_CONFIG 300, SENS_PB04_CFG 0, copy
+# real/firmware/px4_kakuteh7/sd_etc/* back to the card's etc/.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MAV_1_CONFIG	0	6
+1	1	SENS_PB04_CFG	300	6

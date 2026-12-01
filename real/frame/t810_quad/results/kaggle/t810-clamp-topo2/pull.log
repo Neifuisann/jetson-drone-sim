@@ -1,0 +1,33 @@
+Downloading summary.json to results/kaggle/t810-clamp-topo2/run/gpu0
+  0%|          | 0.00/1.07k [00:00<?, ?B/s]100%|██████████| 1.07k/1.07k [00:00<00:00, 4.73MB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu0/summary.json
+Downloading topo.log to results/kaggle/t810-clamp-topo2/run/gpu0
+  0%|          | 0.00/34.7k [00:00<?, ?B/s]100%|██████████| 34.7k/34.7k [00:00<00:00, 72.0kB/s]100%|██████████| 34.7k/34.7k [00:00<00:00, 71.9kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu0/topo.log
+Downloading topo_6.5.npz to results/kaggle/t810-clamp-topo2/run/gpu0
+  0%|          | 0.00/450k [00:00<?, ?B/s]100%|██████████| 450k/450k [00:25<00:00, 18.0kB/s]100%|██████████| 450k/450k [00:25<00:00, 18.0kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu0/topo_6.5.npz
+Downloading topo_9.5.npz to results/kaggle/t810-clamp-topo2/run/gpu0
+  0%|          | 0.00/389k [00:00<?, ?B/s]100%|██████████| 389k/389k [00:03<00:00, 113kB/s]100%|██████████| 389k/389k [00:03<00:00, 113kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu0/topo_9.5.npz
+Downloading summary.json to results/kaggle/t810-clamp-topo2/run/gpu1
+  0%|          | 0.00/1.07k [00:00<?, ?B/s]100%|██████████| 1.07k/1.07k [00:00<00:00, 4.43MB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu1/summary.json
+Downloading topo.log to results/kaggle/t810-clamp-topo2/run/gpu1
+  0%|          | 0.00/34.7k [00:00<?, ?B/s]100%|██████████| 34.7k/34.7k [00:00<00:00, 58.3kB/s]100%|██████████| 34.7k/34.7k [00:00<00:00, 58.2kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu1/topo.log
+Downloading topo_11.npz to results/kaggle/t810-clamp-topo2/run/gpu1
+  0%|          | 0.00/360k [00:00<?, ?B/s]100%|██████████| 360k/360k [00:04<00:00, 89.1kB/s]100%|██████████| 360k/360k [00:04<00:00, 89.1kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu1/topo_11.npz
+Downloading topo_8.npz to results/kaggle/t810-clamp-topo2/run/gpu1
+  0%|          | 0.00/436k [00:00<?, ?B/s]100%|██████████| 436k/436k [00:04<00:00, 109kB/s]100%|██████████| 436k/436k [00:04<00:00, 109kB/s]
+
+Output file downloaded to results/kaggle/t810-clamp-topo2/run/gpu1/topo_8.npz
+Kernel log downloaded to results/kaggle/t810-clamp-topo2/t810-clamp-topo2.log 

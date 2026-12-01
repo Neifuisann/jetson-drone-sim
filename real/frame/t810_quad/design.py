@@ -34,7 +34,11 @@ COLLAR_END = 117.0     # half-collar keeps supporting the tube past the block
 TUBE_STOP = 55.0       # tube end sits here; wire hole through the stop wall
 WIRE_D = 10.0
 HALF_W_IN, HALF_W_OUT = 19.5, 16.5
-COLLAR_R = 12.3
+# weight cut (v4, 2026-11-26): waist between the inner and outer bolt bosses leaves a 3 mm wall
+# beside the groove, rounded ends; collar wall 3.5 mm. 14.9 cm3 per half (v2 solid block 19.3).
+# clamp_fea.py: flight stress at 1.5 x max thrust 7.9 MPa peak (v2 7.8). None = v2 block
+WAIST = dict(s0=60.0, s1=86.0, half_w=11.0, r=5.0)
+COLLAR_R = 11.5       # v2 12.3
 COLLAR_FLAT_HW = 9.0  # half width of the collar's flat bottom (print bed / plate contact)
 
 

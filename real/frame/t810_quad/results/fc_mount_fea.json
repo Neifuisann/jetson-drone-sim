@@ -1,0 +1,57 @@
+{
+ "mesh_nodes": 3659,
+ "dofs": 64362,
+ "stack_mass_g": 50.0,
+ "feet": {
+  "modes": [
+   {
+    "hz": 230.0,
+    "dominant": "z"
+   },
+   {
+    "hz": 331.0,
+    "dominant": "z"
+   },
+   {
+    "hz": 510.0,
+    "dominant": "z"
+   },
+   {
+    "hz": 556.0,
+    "dominant": "x"
+   }
+  ],
+  "landing_10g": {
+   "load_N": 4.91,
+   "max_defl_mm": 0.0525,
+   "vm_p995_MPa": 0.73,
+   "vm_max_MPa": 1.55
+  }
+ },
+ "carbon": {
+  "modes": [
+   {
+    "hz": 540.0,
+    "dominant": "z"
+   },
+   {
+    "hz": 553.0,
+    "dominant": "x"
+   },
+   {
+    "hz": 696.0,
+    "dominant": "z"
+   },
+   {
+    "hz": 723.0,
+    "dominant": "x"
+   }
+  ],
+  "landing_10g": {
+   "load_N": 4.91,
+   "max_defl_mm": 0.0114,
+   "vm_p995_MPa": 0.35,
+   "vm_max_MPa": 0.96
+  }
+ }
+}

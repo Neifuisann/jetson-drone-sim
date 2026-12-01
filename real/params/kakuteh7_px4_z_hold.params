@@ -1,0 +1,35 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - stiffer height hold against a weight put on / taken off (2026-11-29)
+#
+# Usage (QGC closed, props off; back up first):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_z_hold.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: in sess142/log100 (2026-11-29) a heavy object put on the hovering drone (thrust 0.333 -> 0.388,
+# +16.5 %) made it sink 0.37 m and it was back within 0.05 m only after 4.0 s, then sat 0.20 m high
+# (real/laptop/px4_weight_response.py). The sag is set by the soft height loop: at MPC_Z_VEL_P_ACC 2.5 a
+# 0.5 m/s sink asks for only +0.04 thrust. The hover thrust estimator needs ~23 s, too slow to help.
+# Sim weight test (scripts/kakute_weight_test.py, gz_t810_quad, real-like flow, all FC params, +14.5 % and
+# +30 % weight on for 30 s then off; journal 2026-11-29 "weight drop A/B"; 2 runs each, per run):
+#                          sag +14.5 %     sag +30 %      back +14.5 / +30 %   z rms +8..15 s
+#   today (2.5 / 1.5 / 1.0)  0.42-0.44 m   0.84-0.85 m     3.5-3.6 / 6.2-6.4 s   0.02-0.12 m
+#   this file (4 / 3 / 1.5)  0.21-0.22 m   0.43-0.44 m     1.9-2.0 / 2.8-3.7 s   0.01-0.14 m
+# (sim real-match: today's gains sink 0.42-0.44 m in the sim vs 0.37 m real, back 3.5 s vs 4.0 s).
+#  - MPC_Z_VEL_P_ACC 2.5 -> 4.0 (PX4 default). On its own (I 1.5) it cut the sag but the return got slower
+#    (4.8-6.2 s) and the height wandered: the I/P ratio must rise with it.
+#  - MPC_Z_VEL_I_ACC 1.5 -> 3.0: back in 2.3-2.7 s instead of 3.5 s (I 2.0: 3.1-4.2 s).
+#  - MPC_Z_P 1.0 -> 1.5: same sag, back 2.0 s instead of 2.5 s, z rms 0.03 instead of 0.06 (medians).
+# Margin: P 5 / I 4 and P 6 / I 5 still flew without oscillating in the sim, but the hold got worse (z rms
+# 0.06-0.07 m, height wandering 0.2 m between runs), so more is not better.
+# Not in the sim: rangefinder glints. Flight 3 (sess107, 2026-11-25) bounced at 0.79 Hz with
+# MPC_Z_VEL_P_ACC 4.0 + I 2.0 while riding the 1.5 m ceiling with EKF2_RNG_NOISE 0.05; RNG_NOISE is 0.15
+# since then and sess142 had only 3-6 single-sample spikes (<= 0.17 m) per flight. First flight: hover
+# at 1.0-1.2 m (not at the ceiling) 20 s hands-off, watch for a slow (0.5-1 Hz) up-down bounce; if any,
+# land and revert. Revert with fc_backup/kakuteh7_px4_1170_20261129_1819.params (MPC_Z_VEL_P_ACC 2.5,
+# MPC_Z_VEL_I_ACC 1.5, MPC_Z_P 1.0). Applied 2026-11-29 18:20, 3/3 read back after a reboot, not flown.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_Z_VEL_P_ACC	4.0	9
+1	1	MPC_Z_VEL_I_ACC	3.0	9
+1	1	MPC_Z_P	1.5	9

@@ -1,0 +1,102 @@
+{
+ "date": "2026-11-30",
+ "parts": {
+  "pin": {
+   "volume_mm3": 1071.9,
+   "mass_g": 1.36,
+   "watertight": true,
+   "extents_mm": [
+    23.0,
+    17.0,
+    11.4
+   ]
+  },
+  "screw": {
+   "volume_mm3": 1042.9,
+   "mass_g": 1.32,
+   "watertight": true,
+   "extents_mm": [
+    23.0,
+    17.0,
+    11.4
+   ]
+  }
+ },
+ "checks": [
+  {
+   "check": "roof gap over the connector",
+   "value": 0.6,
+   "need": ">= 0.4",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "pin in hole, worst case (pin +0.15, hole pos +-0.1)",
+   "value": 0.0,
+   "need": ">= 0",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "pin proud of a 1.6 mm PCB (stake stock)",
+   "value": 1.0,
+   "need": ">= 0.8",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "boss edge to nearest top part",
+   "value": 0.55,
+   "need": ">= 0.3",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "screw/stake head to nearest bottom part",
+   "value": 0.5,
+   "need": ">= 0.2",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "board edge to wall (incl. print error)",
+   "value": 0.15,
+   "need": ">= 0.1",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "connector body inside the slot (per side)",
+   "value": 1.05,
+   "need": ">= 0.5",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "skirt end below the lens (protection)",
+   "value": 0.5,
+   "need": "0.3-1.0",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "optical cones clear of the skirt (worst aperture, either way round)",
+   "value": 2.98,
+   "need": ">= 1.0",
+   "unit": "mm",
+   "ok": true
+  },
+  {
+   "check": "case / board-envelope overlap",
+   "value": 0.0,
+   "need": "0 (pins sit in the holes)",
+   "unit": "mm3",
+   "ok": true
+  }
+ ],
+ "height_mm": 11.4,
+ "footprint_mm": [
+  23.0,
+  17.0
+ ]
+}

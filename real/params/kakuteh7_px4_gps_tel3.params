@@ -1,0 +1,22 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - BLITZ M10 GPS on the T3/R3 pads (USART3 = TELEM3) (2026-12-02)
+#
+# Only for firmware with real/firmware/px4_kakuteh7/usart3_tel3.patch (USART3 is a normal port,
+# TELEM3 = /dev/ttyS2, no NuttX console). On older firmware TELEM3 does not exist.
+#
+# Usage (QGC closed, props off, back up first):
+#   python3 real/laptop/px4_flow_rot_check.py params real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_gps_tel3.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why:
+# - GPS_1_CONFIG 101 -> 103 (TELEM1 -> TELEM3). The GPS stays wired to T3/R3; T1/R1 sit on the HD
+#   connector, which is hard to reach on this build.
+# - SER_TEL3_BAUD 0 = auto: the gps driver tries the usual u-blox rates and sets the receiver
+#   itself. The 57600 default would pin it to one rate.
+# SYS_HAS_GPS / EKF2_GPS_CTRL stay 0: GPS not fused until it is tested outdoors.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	GPS_1_CONFIG	103	6
+1	1	SER_TEL3_BAUD	0	6

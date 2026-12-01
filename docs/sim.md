@@ -225,10 +225,10 @@ they fly ([kakute-h7-improvements.md](kakute-h7-improvements.md)).
 |---|---|
 | Same frame as the PX4 drone (2.8 kg, 30 cm, 3115, 4S; ASSUMED unchanged), hover 0.35 (sim frame built for 0.39, reads 0.35) | `kakute_frame`: `make_frame.py --name kakute_frame --hover 0.39` |
 | Tuning: 311 EKF2 / MPC / MC / IMU / flow / fence / land / mode params | copied from `real/params/fc_backup/kakuteh7_px4_1170_20261126_1424.params` by `sim/tools/make_kakute_airframe.py` |
-| MTF-01P flow 50 Hz, image 36 ms behind the FC gyro, its gyro 6 ms behind, reads 1.12x | sim bridge `SIM_OF_GYRO 1`, `SIM_OF_IDLY 20`, `SIM_OF_GDLY 0` (the sim adds ~16 / ~6 ms itself; measured 32 / 12 ms, leak gain 0.41-0.45 vs real 0.34-0.60), `SIM_OF_SCALE 1.11` |
+| MTF-01P flow 50 Hz, image 28-38 ms behind the FC gyro, reads 1.12x, **no gyro of its own**: PX4 compensates with the FC gyro over [arrival - 20 ms, arrival] (sess140 log101: `delta_angle` = FC gyro, corr 0.99-1.00) | sim bridge `SIM_OF_GYRO 0` (no sensor gyro; until 2026-11-29 it was 1, a clean gyro that does not exist), `SIM_OF_IDLY 20` (the sim adds ~16 ms itself; measured 32 ms), `SIM_OF_SCALE 1.11`. One 20 ms window per frame since 2026-11-29 (before: every image sent twice, see below). Optional real-like resolution/noise: `SIM_OF_QUANT 0.00213` (the MTF-01P's count) + `SIM_OF_NOISE 0.075` |
 | MTF-01P range 100 Hz, 12 cm behind the IMU | `lidar_sensor_link` at x -0.12 m, 100 Hz |
 | ICM42688P vibration: accel var x/y/z 52-63 / 79-125 / 37-47 (m/s²)², tones 82-93 / 169-185 Hz | `SIM_VIB_*` incl. axis weights `SIM_VIB_AXW/AYW/AZW/GZW`; needs `indoor_1k` |
-| Firmware: ceiling, SmoothVel lock, `EKF2_OF_TERR` | same PX4 tree, so SITL runs the same code |
+| Firmware: ceiling, SmoothVel lock, `EKF2_OF_TERR`, `SENS_FLOW_GDLY` | same PX4 tree, so SITL runs the same code |
 
 `--vibration kakute` matters: `sim.sh` sets `SIM_VIB_*` on every start and would otherwise zero
 the airframe's vibration. Not modelled: the BMI088 (one sim IMU, so one EKF instance), the gyro FFT notch (SITL has no
@@ -241,6 +241,16 @@ python3 sim/tools/make_kakute_airframe.py && scripts/install_model.sh
 
 ```bash
 scripts/sim.sh gz_kakute_quad --world indoor_1k --no-gcs --vibration kakute
+```
+
+The T810-plate frame (motors at r 280 mm, docs/frame-t810-quad.md) is `t810_quad` on `t810_frame`;
+`kakute_r212_quad` on `kakute_r212_frame` is the 30 cm frame with the same parts list, its
+reference (`make_frame.py` commands in its usage block). Rate-tune checks fly
+`scripts/rate_step_test.py` (Altitude-mode doublets) with full-rate rate topics, scored by
+`real/laptop/px4_rate_track.py` (results: journal 2026-11-26):
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=rate_step_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics_rate.txt scripts/sim_batch.sh logs/kakute_sim/t810 sim/kakute_cases_t810.txt 3
 ```
 
 A/B runs fly `scripts/kakute_hagl_test.py` (Flight 6's kind of flight: 1.0 m, throttle centred,
@@ -259,6 +269,98 @@ Stick response (lag, coast, pull-back after release; real logs too):
 ```bash
 python3 -W ignore real/laptop/px4_stick_response.py logs/kakute_sim/jerk/*.ulg
 ```
+
+Hand-pull test (position hold against a push, like the user's pulls in sess140 log101):
+`scripts/kakute_push_test.py` hovers at 1.2 m with the sticks centred and pulls the model 8 times
+through Gazebo's ApplyLinkWrench (loaded by PX4's `server.config`): the real "snatch" (3.4 m/s2
+for 0.5 s, then 1.4 m/s2 for 1.0 s) and "drag" (1.25 m/s2 for 2.3 s) towards N, S, E, W, 12 s
+hands-off after each. Forces are those specific forces times the model mass read from its SDF
+files (2.58 kg for `t810_quad`). `real/laptop/px4_push_response.py` finds the pulls from the
+accelerometer, so it scores real logs the same way. Do not copy the FC's `THR_MDL_FAC 0` /
+`MPC_THR_HOVER 0.35` into the sim: with them the model never lifts off (the airframe's 0.75 fits
+the sim motors). Cases and results: `sim/kakute_cases_push_ab.txt`, journal 2026-11-28.
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=kakute_push_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/push_ab sim/kakute_cases_push_ab.txt 3
+```
+
+```bash
+python3 -W ignore real/laptop/px4_push_response.py logs/kakute_sim/push_ab/*.ulg
+```
+
+Flow rotation leak A/B (`SENS_FLOW_GDLY`, `EKF2_OF_GYR_SRC`, `EKF2_OF_DELAY`; journal 2026-11-29):
+`sim/kakute_cases_flowgyro.txt` on the same flight, scored against ground truth by
+`real/laptop/px4_flow_leak_score.py` (leak, timing shift, flow error, EKF flow innovation,
+velocity error against truth rotated into the EKF's heading, hands-off drift). Until 2026-11-29 the
+Gazebo flow sensor sent every image twice (a 20 ms single frame with quality -1, read as 255, plus the
+same frame again inside the next 40 ms window); `sim/patches/px4-gz-optical-flow-one-window.patch` fixes
+that, so results before then used doubled flow.
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=kakute_hagl_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/flowgyro sim/kakute_cases_flowgyro.txt 3
+```
+
+```bash
+python3 -W ignore real/laptop/px4_flow_leak_score.py logs/kakute_sim/flowgyro/*.ulg
+```
+
+Hands-off hover hold (journal 2026-11-29 "hover hold"): `scripts/kakute_hover_test.py` hovers at 1.2 m
+and lets go for 15 s after each of 10 pilot-like flicks (full-stick pitch/roll, half-stick, diagonal,
+full-stick yaw), with 30 s / 40 s holds at the ends. `real/laptop/px4_hover_hold.py` scores each release
+(speed when PX4 locks the position, distance past the lock point, settle time, steady hold; truth and
+estimator drift on sim logs; same columns on real logs). Cases `sim/kakute_cases_hover.txt`; the rf cases
+add the MTF-01P's resolution and noise (`SIM_OF_QUANT`, `SIM_OF_NOISE`), which make the sim's EKF-side
+hold read like the real one (0.055-0.064 vs 0.044-0.129 m).
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=kakute_hover_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/hover sim/kakute_cases_hover.txt 3
+```
+
+```bash
+python3 -W ignore real/laptop/px4_hover_hold.py logs/kakute_sim/hover/*.ulg
+```
+
+Weight drop (height hold, journal 2026-11-29 "weight drop A/B"): `scripts/kakute_weight_test.py` hovers at
+1.2 m and puts a downward force of +14.5 % and then +30 % of the model's weight on it for 30 s each (off for
+20 s after each), sticks centred. `real/laptop/px4_weight_response.py` finds the steps from the thrust
+setpoint (a lasting change > 6 %) and scores sag, return time, overshoot and the hover thrust estimator on
+real and sim logs alike. With the FC's gains the sim sinks 0.42-0.44 m at +14.5 % (real sess142: 0.37 m).
+Cases `sim/kakute_cases_weight.txt`.
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=kakute_weight_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/weight sim/kakute_cases_weight.txt 3
+```
+
+```bash
+python3 -W ignore real/laptop/px4_weight_response.py logs/kakute_sim/weight/*.ulg
+```
+
+Loaded drone (2026-12-01, journal 2026-12 "loaded sim model"): `t810_loaded_quad` on `t810_loaded_frame`
+is the drone with its full payload (3.087 kg, layout inertia), fitted to the real sess144 flight with
+`real/laptop/px4_sysid.py` (torque -> angular acceleration gain, lag and delay per axis, and
+thrust -> acceleration; works on real and sim logs alike). Roll/pitch match the real drone (closed-loop
+lag 44-48 vs 46 ms, hover thrust 0.43); yaw does not (178 vs 86 ms; Gazebo has no prop spin-up torque),
+so don't tune yaw on it. The frame command is in the model's header.
+
+```bash
+python3 -W ignore real/laptop/px4_sysid.py <real.ulg>@<t0>,<t1> logs/kakute_sim/<dir>/<case>.ulg
+```
+
+A case line may carry `SIM_MODEL=gz_<model>` to fly that case on another model, so model variants run
+side by side in one batch (`sim/kakute_cases_loaded_yaw.txt`).
+
+Gain search: `scripts/kakute_param_opt.py` runs a cross-entropy search over multipliers on the FC's
+gains, one `sim_batch.sh` call per generation, scored by `px4_rate_track.py` (stage `rate`: roll/pitch
+rate P/I/D + MC_ROLL_P/PITCH_P on `rate_step_test.py`) or `px4_weight_response.py` (stage `z`:
+MPC_Z_VEL_P/I_ACC + MPC_Z_P on `kakute_weight_test.py`). The cost and its motor-noise guard are in the
+usage block. Results go to `<out>/opt.json`; one run takes ~1 h with 3 sims at a time.
+
+```bash
+python3 -W ignore scripts/kakute_param_opt.py rate logs/kakute_sim/opt_loaded/rate --gens 5 --pop 6 --par 3
+```
+
+Two `sim_batch.sh` runs at the same time share instance numbers 1..N and kill each other's runs: run
+them one after the other.
 
 `scripts/kakute_obstacle_test.py` crosses the room's 0.8 m table four times at 1.4 m (at 1.0 m the
 frame hits the table's side before the rangefinder, 12 cm behind the centre, sees it); score it

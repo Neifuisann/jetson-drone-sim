@@ -1,0 +1,27 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - gentler climb for a spring-centred throttle (2026-11-28 night)
+#
+# Usage (QGC closed):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_centred_throttle.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00
+#
+# Why: the user fitted a centring spring to the Pocket's throttle (2026-11-28) and asked that the
+# drone not "turn into a rocket". The flight-mode switch only has POSCTL / ALTCTL / LAND
+# (COM_FLTMODE1-6 = 2 2 1 1 11 11) and MPC_THR_CURVE 0 maps the centre to hover thrust, so the
+# centred stick itself holds height. The fast part is full stick: until now the pilot nudged a
+# free throttle (+0.64 -> 0.36 m/s climb in sess139/log100); with a spring, full up gives
+# MPC_Z_VEL_MAX_UP at up to MPC_ACC_UP_MAX, i.e. 1.0 m/s at 4 m/s2, floor to the 1.5 m ceiling in
+# ~1.3 s. PX4's stick-to-climb map: deadzone 0.14, then expo 0.6, times MPC_Z_VEL_MAX_UP.
+#  - MPC_Z_VEL_MAX_UP 1.0 -> 0.7 m/s: full stick 0.7 m/s (floor to ceiling ~1.8 s); stick +0.65
+#    gives 0.25 m/s. Not lower: take-off triggers at stick +0.3 (FlightTaskManualAltitude.cpp:334),
+#    and a slow climb out of 0.25-0.45 m was the bad take-off of sess138/log100.
+#  - MPC_ACC_UP_MAX 4 -> 2 m/s2: the climb starts softer (vertical setpoint smoothing in POSCTL,
+#    MPC_POS_MODE 4). Thrust authority is not limited by this.
+#  - MAN_DEADZONE stays 0.14 (shared with roll / pitch / yaw); MPC_Z_VEL_MAX_DN stays 0.6.
+# Pilot note: after touchdown hold the throttle down until it disarms; at centre PX4 holds the
+# height it is at and may not detect the landing.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_Z_VEL_MAX_UP	0.7	9
+1	1	MPC_ACC_UP_MAX	2.0	9

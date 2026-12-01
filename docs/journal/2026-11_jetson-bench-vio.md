@@ -937,3 +937,326 @@ map, but too rare mid-walk: at 1-2 Hz, 6-18 fixes per 100 s, with 20-44 s gaps i
 day would likely be worse. Three things could change the verdict: a map built over several walks
 (multi-session), keyframes from the drone's own viewpoints, or a better place-recognition front end. The
 limit measured here is cross-session BoW matching (6 vs 15 needed), not PnP or latency.
+
+## 2026-11-29: Basalt VIO vs OpenVINS on the bench loops (GPU / "better than OpenVINS" question)
+
+Question: is there something better than OpenVINS for the D430 IR pair on the Jetson, ideally on its GPU?
+- GPU: NVIDIA cuVSLAM (Isaac ROS Visual SLAM) is the one GPU stereo-inertial tracker with a real
+  accuracy case, but it needs JetPack 5/6+ on Xavier/Orin. Isaac ROS was never qualified on the original
+  Nano (Maxwell, JetPack 4.6.1). GPU front-ends that do build on the Nano (VINS-Fusion-GPU, ORB-SLAM3 with
+  CUDA tracking, VPI) only speed feature tracking; OpenVINS already uses 31-33 ms of the 66 ms per frame,
+  and VINS / ORB-SLAM3 odometry tied it (sections above). Not tested.
+- CPU: Basalt (TUM, square-root sliding-window VIO) was the one estimator not tried. Tested here.
+
+Setup: Basalt's official Linux release 0.1.7 (2026-03-21, Ubuntu 22.04 build, sha256 8ab56b2a...),
+unpacked in `~/src/basalt_bin/release` (upstream master builds every dependency through vcpkg, hours on
+the ~65 KB/s Wi-Fi of that night; a Docker build stalled on the base image). Bags converted with
+`real/basalt/bag_to_euroc.py`: Kalibr radtan removed by undistorting onto the same K (Basalt then uses a
+plain pinhole), image stamps moved into IMU time by td = 14.8 ms (10.8 ms for rec_20261120_112708, as in
+the VINS test), header stamps for both streams. Calibration from `real/basalt/make_calib.py`:
+`T_imu_cam = inv(T_cam_imu)` from `imucam_kalibr_20261120.yaml`, biases 0, Basalt's upstream EuRoC VIO
+config unchanged (50 px detection grid, 3 states + 7 keyframes). Two IMU noise sets: **ov** = OpenVINS's
+bench values (accel 0.008, gyro 0.0011, walks 0.0012 / 0.00006), **bas** = Basalt's EuRoC values (0.016,
+0.000282, 0.001, 0.0001). Runs offline as fast as possible (17-21 s per ~3 min bag, 4 threads, laptop),
+so repeats are identical (a / b within 0.01 m); run by `data_bench/opt_basalt/batch.sh`, scored with
+`real/laptop/ov_loop_score.py`.
+
+End-to-start drift:
+
+| recording | OpenVINS (clean replays) | Basalt, bas noise | Basalt, ov noise |
+|---|---|---|---|
+| rec_20261120_112708, 56 m | 0.87 m (1.6 %), z +0.80 | 1.13 m (2.0 %), z +1.06 | **0.71 m (1.2 %)**, z +0.63, yaw -6.0 deg |
+| rec_20261121_120344, 70 m | **0.83-0.92 m (1.2-1.3 %)** | 2.44 m (3.5 %) | 2.13 m (3.0 %) |
+| rec_20261121_124946, 102 m (the climb) | **3.04-3.14 m (3.0 %)**, z +2.7..+2.9 | 3.50 m (3.0 %), z +2.44 | 4.96 m (4.2 %), z +0.73, xy 4.91 |
+| rec_20261121_132942, 74 m | 1.93-2.40 m (2.7-3.3 %) | **1.69 m (2.3 %)**, yaw +7.7 deg | diverged (314 m) |
+
+- Basalt beats OpenVINS on 1 of 4 loops with either noise set, is worse on the rest (by 1.2-1.5 m on
+  rec_20261121_120344), and diverged once (ov noise on rec_20261121_132942). OpenVINS: 0 of 17 clean replays.
+- The +2.4 m climb on rec_20261121_124946 appears in Basalt too (bas noise), a third estimator after
+  OpenVINS and VINS-Fusion: it is in the data (IMU or calibration), not in any estimator. With ov noise
+  the climb shrinks to +0.73 m but xy grows to 4.9 m, so that noise set does not fix it either.
+- Not tuned (upstream EuRoC config only); OpenVINS was tuned over many sessions. The gap on
+  rec_20261121_120344 is larger than any knob has moved OpenVINS.
+
+Verdict: keep OpenVINS. Basalt is no better out of the box, and porting it to the Nano (18.04, aarch64,
+vcpkg) is a large job for no measured gain. A GPU estimator needs an Orin-class board (cuVSLAM).
+
+## 2026-11-30: learned relocalisation (DINOv2 + SuperPoint/LightGlue) vs ORB-SLAM3 test B
+
+Question: the 2026-11-23 verdict said a laptop relocalisation map failed on place recognition (BoW: a
+median of 6 matches across sessions, 15 needed). Does a learned front end fix that? Use: the Jetson
+sends a 1 Hz IR keyframe over wfb-ng, the laptop returns a pose fix (latency-tolerant).
+
+Setup: `real/loopclose/lc.py` on the laptop CPU (torch 2.15 CPU from `rl/.torch`, LightGlue + kornia +
+torchvision 0.29.2 in `~/src/lc_deps`; SuperPoint 1024 points, LightGlue, DINOv2 ViT-S/14). Same
+recordings, queries and scorer as ORB test B: maps of rec_20261121_132942 (OpenVINS NEW_a, 2.40 m
+unclosed) and rec_20261121_120344 (opt_clean 120344_NEW_a, 0.83 m), the other recording as query at 1 Hz
+with JPEG q90 before CLAHE, `real/orbslam3/reloc_score.py`, plus `real/loopclose/pair_check.py` (fix
+pairs 0.5-3 s apart vs OpenVINS's own motion). Map: every 5th IR pair (3 Hz, 497-548 keyframes), points
+triangulated from the IR pair (median 207-221 per keyframe), pose from OpenVINS. Query: top 5 map
+keyframes by DINOv2 (CLS + GeM), LightGlue each, PnP RANSAC 3 px, fix at >= 30 inliers. Map closing
+(`lc.py close`): the map's own recording queried against it with keyframes within 30 s excluded
+(121 / 124 fixes), 4-DoF pose graph, loop edges with residual > 5 sigma dropped after a plain first
+pass (110 / 112 kept). End-to-start of the closed maps 2.40 -> 0.02 m and 0.83 -> 0.02 m (the end is
+closed against the start view, so that number is by construction). Runs in `data_bench/opt_lc/`
+(`batch.sh`; closed-map queries and inlier cuts re-run by hand afterwards).
+
+| map -> query, 1 Hz q90 | ORB-SLAM3 | learned, >= 30 inliers | learned, >= 120 inliers |
+|---|---|---|---|
+| 132942 -> 120344 (ORB: unclosed map; learned: closed) walking fixed | 11 % (10 fixes) | **84 % (83)** | 51 % (50) |
+| max gap while walking | 29.7 s | **5.0 s** | 12.0 s |
+| fix pairs > 0.5 m off / p99 | 7.1 % / - (unclosed) | 10.6 % / 1.31 m | 1.4 % / 0.50 m |
+| vs the query's own closed trajectory (SE3 fit), median / p90 | - | 0.34 / 0.71 m | 0.23 / 0.61 m |
+| 120344 -> 132942 (both closed) walking fixed | 7 % (6 fixes) | **82 % (79)** | 44 % (42) |
+| max gap while walking | 36.9 s | **9.0 s** | 19.0 s |
+| fix pairs > 0.5 m off / p99 | 0 % / 0.22 m | 6.2 % / 0.70 m | 1.8 % / 0.53 m |
+| vs the query's own closed trajectory, median / p90 | - | 0.22 / 0.62 m | 0.14 / 0.59 m |
+
+- **Place recognition is solved for this route**: 82-84 % of walking keyframes get a fix (ORB 7-11 %),
+  gaps of 5-9 s instead of 30-37 s. 0 fixes > 3 m off. On the mark: end vs start 0.02-0.03 m, query vs
+  the map recording's start 0.02-0.03 m (ORB 0.01-0.03).
+- **Single fixes are less precise than ORB's**: errors sit in the low-inlier fixes (forward: 30-80
+  inliers 43-50 % of fixes > 0.5 m off; >= 200 inliers 0 %). With a 120-inlier cut, 44-51 % of walking
+  frames still fix (4-7x ORB) with p99 0.50-0.53 m between fix pairs. ORB's few fixes agreed to p99 0.22 m.
+  Likely cause: map points come from the 50 mm IR baseline only, so a point 5 m away is ~0.6 m
+  uncertain in depth (0.5 px). ORB's points are multi-view.
+- Tried and removed: re-triangulating map points between keyframes 1 s apart with the OpenVINS
+  relative pose. OpenVINS is right at the median (0.55 deg / 1.9 px on near points) but off in some
+  pairs (p90 4.6 deg, 0.2 m), so the 1.5 px gate kept almost nothing (median 0-26 points per keyframe
+  changed, no change in the scores). Needs a local bundle adjustment instead.
+- Unclosed maps (same queries): 77-82 % fixed, but 17.6-18.9 % of fix pairs > 0.5 m off: the map holds
+  the start area twice. Close the map first, as with ORB.
+- Cost on the laptop (8 threads): 1.7 s per query (DINOv2 + SuperPoint + 5 LightGlue), so not yet 1 Hz
+  live; map 2.4 s per keyframe (548 keyframes in 22 min). The winning keyframe is spread over the 5
+  DINOv2 ranks (27 / 27 / 23 / 12 / 11 %): generic DINOv2 is a weak place recogniser here.
+- "vs the query's own closed trajectory" uses the other recording's loop-closed OpenVINS, which is only
+  closed at the revisits, not ground truth mid-lap; the pair check is the cleaner measure.
+
+Verdict: the 2026-11-23 blocker (place recognition) is gone. Worth building on. Next, in order:
+1. a descriptor trained for place recognition (MegaLoc / SALAD / BoQ) and the VIO-predicted position
+   to cut candidates from 5 to 1-2: < 1 s per query, live 1 Hz;
+2. multi-view map points (local bundle adjustment over the closed map) for per-fix precision;
+3. fuse the fixes into the OpenVINS trajectory (pose graph or EKF prior, sigma ~0.3 m) and score a long
+   loop that is NOT the map's own route segment end;
+4. live: keyframe + VIO pose over the wfb tunnel, fix back (the drone keeps flying without them).
+
+## 2026-11-30 (evening): learned relocalisation on all laptop cores, SuperPoint at native resolution
+
+Question: the morning runs used one process with 8 torch threads, one step after another. The laptop is
+a Ryzen 5 7530U, 6 cores / 12 threads, 15 GB. How much faster can `real/loopclose/lc.py` go?
+
+Per-step time per query (6 queries of rec_20261121_120344 against M132942, JPEG q90, 5 candidates):
+
+| torch threads | SuperPoint | DINOv2 | 5 x LightGlue | total |
+|---|---|---|---|---|
+| 1 | 2.06 s | 0.50 s | 1.69 s | 4.26 s |
+| 2 | 1.31 s | 0.28 s | 0.99 s | 2.58 s |
+| 4 | 0.99 s | 0.20 s | 0.74 s | 1.92 s |
+| 6 | 0.98 s | 0.15 s | 0.57 s | 1.69 s |
+| 8 (morning runs) | 1.06 s | 0.18 s | 0.63 s | 1.87 s |
+| 12 | 1.07 s | 0.18 s | 0.68 s | 1.93 s |
+
+- Threads past 4-6 add nothing. Worker processes (spawned, frames shared out in order, same output
+  files): wall time per query 1 x 6 threads 1.72 s, 3 x 2 1.27 s, 4 x 3 1.26 s, 6 x 1 1.23 s, all 51/56
+  fixes (every 45th frame). Only 1.4x from processes. A 166-query rerun of fwd_closed with 6 x 2
+  reproduced the morning output exactly (149 / 166, positions identical).
+- 12 x 1 ran the laptop out of memory: each worker holds its own nets and the whole map (~1 GB), and the
+  kernel OOM killer started killing processes (a Firefox tab first). Default is now 3 x 2 (same speed as
+  6 x 1, half the memory).
+- SuperPoint was the largest cost because LightGlue's extractor resizes to a 1024 px edge by default:
+  the 640 x 480 IR image is upscaled 2.6x. At native size: 0.33 vs 0.91 s at 6 threads, 2.8x faster,
+  ~12 % fewer keypoints (427-582 vs 473-730). `--sp-resize` (map only, saved in map.json; queries follow
+  the map), default 0 = native.
+
+Full rerun at native size, 3 x 2 workers (`data_bench/opt_lc/batch_native.sh`, outputs `N_*`, 27 min for
+both maps, closures and cross queries vs ~60 min in the morning):
+
+| closed map -> query, 1 Hz q90, >= 30 inliers | 1024 px (morning) | native 640 px |
+|---|---|---|
+| 132942 -> 120344 walking fixed / max gap | 84 fixes / 5.0 s | 81 / 8.0 s |
+| fix pairs median / p99 / > 0.5 m | 0.085 / 1.31 m / 10.6 % | 0.090 / 1.20 m / 9.0 % |
+| 120344 -> 132942 walking fixed / max gap | 76 / 9.0 s | 72 / 9.0 s |
+| fix pairs median / p99 / > 0.5 m | 0.042 / 0.70 m / 6.2 % | 0.046 / 0.92 m / 4.6 % |
+| on the mark, end vs start | 0.02-0.03 m | 0.01-0.03 m |
+| map build | 2.4 s per keyframe, 1 process | 0.72-0.74 s per keyframe wall |
+| query | 1.84 s wall | 0.72 s wall (2.05 s per worker) |
+
+- Closing the maps with the native size: 115 / 121 and 108 / 120 loop edges kept, end-to-start 0.01 m
+  (closed by construction).
+- Native costs 3-5 % of walking fixes and makes fix-pair errors neither clearly better nor worse (differences
+  within what one query set can show). Kept as the default for the 2.5x speed.
+- A single live query (1 process, 6 threads, native): SuperPoint 0.33 + DINOv2 0.15 + 5 x LightGlue 0.57 =
+  ~1.05 s. LightGlue on 5 candidates is now the largest part, so step 1 of the morning's list (VIO prior or a
+  trained place descriptor to cut 5 candidates to 1-2) is what brings it under 1 s.
+
+## 2026-11-30 (night): VIO prior picks the LightGlue candidates
+
+Question: with SuperPoint at native size, LightGlue on 5 DINOv2 candidates was the largest part of a live
+query (~1.05 s on 6 threads). Can the drone's own VIO choose 1-2 candidates instead, as live use would?
+
+Setup: `lc.py query --prior <query recording's OpenVINS est.txt>` (`data_bench/opt_lc/batch_prior.sh`, outputs
+`P_k<k>_*`). Fixes of the last 20 s give the map <- VIO transform (gravity-aligned both: yaw = circular median of
+per-fix yaw offsets, translation = per-axis median). The query's VIO camera pose is mapped across; candidates are
+map keyframes within 1.5 m (+ 0.1 m per s since the newest fix) facing within 60 deg, best k by DINOv2. Fewer than
+3 fixes or none near: global top 5. Causal, one process, 6 threads, frames in order. Same native-640 closed maps and
+1 Hz q90 queries as the evening runs (`N_fwd_closed`, `N_rev_closed` = global top 5).
+
+| closed map -> query | global top 5 | prior, k 2 | prior, k 1 |
+|---|---|---|---|
+| 132942 -> 120344 walking fixed / max gap | 81 / 8.0 s | 76 / 8.0 s | 57 / 14.0 s |
+| fix pairs median / p99 / > 0.5 m | 0.090 / 1.20 m / 9.0 % | 0.081 / 0.93 m / 7.9 % | 0.060 / 0.78 m / 5.2 % |
+| 120344 -> 132942 walking fixed / max gap | 72 / 9.0 s | 68 / 9.0 s | 51 / 15.0 s |
+| fix pairs median / p99 / > 0.5 m | 0.046 / 0.92 m / 4.6 % | 0.045 / 0.69 m / 3.7 % | 0.040 / 0.77 m / 5.9 % |
+| s per query, 6 threads, median / p90 | ~0.9-1.05 | 0.65 / 0.72 | 0.59 / 0.64 |
+| on the mark, end vs start | 0.01-0.03 m | 0.01-0.03 m | 0.02-0.04 m |
+
+- The prior took over after the first 3-8 queries and never lost lock: 163 / 166 and 175 / 183 queries used it.
+- k 2 is the pick: under 1 s per query (p90 0.72 s), 5-6 % fewer walking fixes than the global top 5, and the
+  fix pairs are a little cleaner (p99 0.69-0.93 vs 0.92-1.20 m), since keyframes far from where VIO says the
+  bench is can no longer win the PnP. k 1 saves 0.06 s and loses 30 % of the fixes.
+- Caveat: here the prior comes from the query recording's offline OpenVINS. Live it is the Jetson's own estimate,
+  which was close to the replays on the bench (2026-11-21), but a VIO jump would show up as a lost prior (falls
+  back to global top 5 once the radius has grown or the fixes age out after 20 s).
+- What is left of the 0.65 s: SuperPoint 0.33 s, DINOv2 0.15 s, 2 x LightGlue ~0.15 s. With the prior, DINOv2 only
+  ranks a handful of near keyframes; dropping it (rank by distance + heading) would be the next ~0.15 s.
+
+## 2026-11-30 (night): relocalisation fixes fused into the OpenVINS trajectory
+
+Question: do the 1 Hz fixes (VIO prior, k 2) turn OpenVINS into a drift-free pose in the map, causally, as the
+drone would use them? And on a loop that leaves the mapped route?
+
+Setup: `real/loopclose/fuse.py` (`data_bench/opt_lc/batch_fuse.sh`, outputs `F_*`). It estimates only the map <- VIO
+transform (x, y, z, yaw; random walk), not the pose: fused pose = transform x OpenVINS pose, so it is as smooth as
+OpenVINS between fixes. Fix noise from PnP inliers (0.3 m x sqrt(100 / inliers), clipped 0.08-0.6 m), each fix
+applied 0.7 s after its image time (one live query), chi2 gate 18.5, 5 rejections in a row re-start it. Scores:
+held-out (every other fix left out, the moving ones with >= 80 inliers are the reference), outage (fixes dropped in
+every other 20 s window after the first 30 s), size of the fused step at each fix, end-to-start (ov_loop_score.py).
+"VIO only" = transform frozen at the first fixes. Long-loop queries: `batch_124946.sh` (rec_20261121_124946, the
+102 m loop up to 20 m out, against both native closed maps, prior k 2).
+
+Tuning the process noise on the 70-74 m loops (held-out median, fwd / rev): q-p 0.03 m/sqrt(s) 0.54 / 0.55 m (it
+averaged ~100 s of fixes and lagged), 0.1 0.27 / 0.32 m, **0.3 0.19 / 0.23 m**, 1.0 0.17-0.18 m with bigger
+steps (p90 0.39-0.49 vs 0.30-0.31 m). q-yaw 0.1-1.0 deg/sqrt(s) within the noise (10-21 reference fixes per
+run). Default 0.3 / 0.3. The map <- VIO transform has to move this freely because the map is another session's
+closed OpenVINS: it bends along the route, not only drifts.
+
+| query -> map | end-to-start VIO -> fused | held-out fixes, fused vs VIO only (med / p90) | outage 10-20 s blind, fused vs VIO only (med) | step at a fix, med / p90 / max |
+|---|---|---|---|---|
+| 120344 -> 132942 (70 m) | 0.83 -> **0.06 m** | **0.19 / 0.41** vs 0.74 / 0.83 m | 0.57 vs 0.79 m (n 15) | 0.05 / 0.20 / 0.53 m |
+| 132942 -> 120344 (74 m) | 2.40 -> **0.03 m** | **0.23 / 0.31** vs 1.26 / 1.80 m | 0.59 vs 1.88 m (n 4) | 0.03 / 0.19 / 0.91 m |
+| 124946 -> 120344 (102 m) | 3.04 -> **0.04 m** | 0.08 / 0.19 vs 0.23 / 3.15 m (n 12) | - | 0.02 / 0.09 / **3.10 m** |
+| 124946 -> 132942 (102 m) | 3.04 -> **0.04 m** | 0.09 / 0.44 vs 0.72 / 3.10 m (n 10) | - | 0.03 / 0.09 / **3.69 m** |
+
+- On the mapped route the fused pose stays at ~0.2 m from the held-out fixes all lap (VIO only 0.7-1.3 m and
+  growing), and ends on the mark at 3-6 cm. The z band while moving shrinks from 1.22 to 0.55 m on the 74 m loop.
+- The 102 m loop leaves the mapped route: only 19-20 % of walking keyframes fix, one gap of 107-109 s. The prior
+  aged out and the queries went back to the global top 5 (110 of 196), without wrong fixes (pairs > 0.5 m 7-9 %,
+  0 fixes > 3 m off). In the gap the fused pose is plain OpenVINS; it climbs its usual +3 m, and the first fix
+  after the gap pulls it back **in one 3.1-3.7 m step**, mostly z. Harmless for a score, not for a flight controller.
+- Held-out fixes are themselves noisy (fix pairs p99 0.7-1.4 m), so the 0.2 m is an upper bound on the fused
+  error, and the reference sets are small (10-21 per run). The outage bins have 2-15 fixes each.
+- The fused path is 3-8 % longer than OpenVINS's (the steps at fixes).
+
+Next: (1) spread a big correction over time (rate-limit the fused output, e.g. 0.3 m/s, and a separate jump flag) so
+the FC never sees a 3 m step; (2) map the whole hall, not one 70 m route, so a 100 m loop is not 107 s blind; (3)
+live over wfb.
+
+## 2026-12-01: rate-limited fused output, big corrections as flagged jumps
+
+Question: the raw fused pose steps at every fix (p90 0.19-0.20 m, max 0.53-1.17 m on the mapped loops) and by
+3.1-3.7 m when the 102 m loop comes back onto the map. What should a flight controller be given?
+
+Setup: `fuse.py` output stage (same filter, same P_k2_* fixes). The output transform moves toward the filter's at
+most `--rate` m/s (position of the bench) and 3 deg/s; a correction > `--jump` m is applied at once and counted as
+a jump (live: reset_counter + 1 in VISION_POSITION_ESTIMATE, so the FC resets instead of flying it). Scored on the
+fused output: largest change within one 15 Hz OpenVINS sample, held-out fixes (moving, >= 80 inliers), end-to-start.
+
+| output | largest step / 15 Hz sample | held-out med fwd / rev (70-74 m) | held-out med / p90, 102 m loop (2 maps) | jumps |
+|---|---|---|---|---|
+| raw filter | 0.55 / 1.17 / 3.11 / 2.98 m | 0.19 / 0.23 m | 0.08-0.09 / 0.19-0.44 m | - |
+| 0.3 m/s, no jump | 0.02 m | 0.31 / 0.32 m | 0.14-0.36 / **1.93-2.24 m** (10 s ramp after the gap) | - |
+| **0.3 m/s, jump > 1.0 m** | 0.02 m | 0.31 / 0.32 m | 0.08-0.15 / 0.28-0.54 m | rev 1 (1.2 m), 102 m 1 (3.1 m) / 2 (3.0 + 1.1 m) |
+| 0.15 m/s, jump > 1.0 m | 0.01 m | 0.40 / 0.37 m | 0.09-0.18 / 0.32-0.57 m | same |
+| 0.5 m/s, jump > 1.0 m | 0.03 m | 0.28 / 0.30 m | 0.08-0.13 / 0.24-0.49 m | same |
+
+- End-to-start unchanged in every mode (0.03-0.06 m): the bench stands still on the mark long enough to catch up.
+- The ramp costs ~0.1 m of median error on the mapped loops (it lags a filter that moves ~0.2 m per fix). Still
+  2.5-4x better than VIO alone (0.74-1.26 m).
+- Default 0.3 m/s + jump at 1.0 m. Two jumps 2 s apart on 124946 -> 132942 (3.0 m, then 1.1 m as the filter settled):
+  the FC side should accept a reset no more often than every few seconds. Not tested on a FC; vio_mavlink.py would
+  need the fused pose and a reset_counter bump per jump.
+
+## 2026-12-01: Jetson-sized relocaliser and the laptop + Jetson twin
+
+Question: what is the nearest relocaliser a Jetson Nano can run (CPU or GPU), and does it keep the fused pose
+good when wfb-ng drops the laptop's fixes?
+
+Compute (estimated, the Jetson was not on the cable): SuperPoint 26 GMAC at 640 x 480 (6.5 at 320 x 240),
+DINOv2 ViT-S/14 at 448 x 336 22 GMAC, LightGlue ~12 GMAC per pair. Nano CPU: one A57 core is ~10x slower than
+a laptop core (SuperPoint ~6-9 s) and OpenVINS uses them: no. Nano GPU (Maxwell, FP16 236 GMAC/s peak,
+TensorRT 8.2 on JetPack 4.6.1): SuperPoint ~0.2-0.3 s; DINOv2 maybe; LightGlue's ONNX/TensorRT exports target
+newer TensorRT than 8.2: doubtful.
+
+Variants, laptop, VIO prior, native maps, 6 threads (`data_bench/opt_lc/batch_jetsonlike.sh`, `J_*`):
+
+| variant (rank / matcher / k) | walking fixed fwd / rev | max gap | fix pairs p99 / > 0.5 m | fused held-out med fwd / rev | s per query (SP / rank / match) |
+|---|---|---|---|---|---|
+| dino / LightGlue / 2 (`P_k2`, laptop) | 76 / 68 | 8 / 9 s | 0.93 / 0.69 m, 7.9 / 3.7 % | 0.31 / 0.32 m | 0.65 |
+| geo / LightGlue / 2 | 80 / 64 | 5 / 10 s | 0.96 / 0.73 m | 0.21 / 0.27 m | 0.61 (0.41 / 0 / 0.12) |
+| geo / NN / 2 | 70 / 52 | 10 / 12 s | 0.75 / 0.63 m | 0.22 / 0.29 m | 0.50 (0.39 / 0 / 0.07) |
+| **geo / NN / 3** | **75 / 64** | 7 / 10 s | 0.84 / 0.67 m | 0.24 / 0.32 m | 0.52 (0.38 / 0 / 0.10) |
+| dino / NN / 2 | 63 / 56 | 11 / 12 s | 0.71 / 0.81 m | 0.43 / 0.32 m | 0.66 |
+
+- Under the prior, DINOv2 adds nothing: geo ranking ties or beats it. LightGlue -> NN costs 8-24 % of fixes at k 2,
+  1-6 % at k 3 (NN is cheap, so the third candidate is free). Pick for the Jetson: geo / NN / 3.
+- Two geo runs (geo/LG/2 rev, geo/NN/3 rev) put the fixes on the mark at the end 0.38-0.41 m from those at the start
+  (others 0.01-0.06 m): the nearest-by-prediction keyframe at the end of the closed map is a worse view. Watch it.
+
+Twin (`fuse.py --twin J_geo_nn_k3_* --wfb-down 40-120`): laptop fixes P_k2 dropped from 40 to 120 s after the first
+fix (80 s, half the lap), Jetson fixes at noise x 1.5 and 0.4 s latency; reference = the dropped laptop fixes,
+moving, >= 80 inliers (21 / 17).
+
+| fused, wfb down 40-120 s | fwd held-out med / p90 | rev med / p90 | end-to-start fwd / rev |
+|---|---|---|---|
+| laptop only | 1.25 / 1.51 m | 0.79 / 1.26 m | 0.06 / 0.03 m |
+| twin, Jetson always | 0.23 / 0.48 m | 0.29 / 0.42 m | 0.03 / 0.03 m |
+| twin, Jetson after 3 s stale | 0.23 / 0.48 m | 0.29 / 0.42 m | 0.06 / 0.03 m |
+| twin, Jetson noise x 1 | 0.19 / 0.47 m | 0.27 / 0.37 m | 0.02 / 0.03 m |
+| Jetson only (all 160-180 s) | 0.22 / 0.48 m | 0.25 / 0.40 m | 0.02 / **0.43 m** |
+| VIO only | 0.73 / 0.82 m | 1.44 / 2.19 m | 0.83 / 2.40 m |
+
+- An 80 s outage without the twin is worse than VIO alone on the 70 m loop (1.25 vs 0.73 m): the transform fitted
+  on one stretch is wrong further along, because the map (another session's closed OpenVINS) bends.
+- With the twin the outage is invisible in these numbers. "Stale" and "always" tie; stale is the design choice
+  (laptop fixes in charge, the Jetson's compared for health). Design in docs/reloc-twin.md.
+- All of this is offline with the laptop computing the "Jetson" fixes; the Nano GPU time is not measured.
+
+## 2026-12-01: twin build step 1, SuperPoint as ONNX + numpy post-processing
+
+`real/loopclose/sp_onnx.py`. TensorRT 8.2 (JetPack 4.6.1) reads ONNX up to opset 13, so only the convolutions go
+into the graph (opset 13, Conv / MaxPool / Relu only; outputs the 65-channel detector logits and the raw 256-channel
+descriptor map at 1/8 size; 5.2 MB, `data_bench/opt_lc/superpoint_480x640.onnx` and `_240x320.onnx`). Softmax, 8x8
+unshuffle, NMS radius 4 (cv2.dilate), border 4, threshold 0.0005, top 1024 and bilinear descriptor sampling are numpy,
+Python 3.6-safe. Export needed `onnx` (`pip install --target ~/src/lc_deps --no-deps onnx==1.16.2`; 1.23.2 needs
+protobuf >= 5 and Ubuntu 24.04 has 4.21).
+
+Per frame, 40 frames of rec_20261121_120344 (1 Hz, JPEG q90, CLAHE) against lightglue's SuperPoint at native size:
+
+| path | keypoints in the same place | descriptor cosine min / median | laptop s per frame |
+|---|---|---|---|
+| torch convs + numpy post | 100 % | 1.00000 / 1.000000 | 0.29-0.43 |
+| ONNX in cv2.dnn + numpy post | 100 % | 1.00000 / 1.000000 | 0.27 |
+| FP16 emulated (weights, inputs, outputs of every conv rounded) | 98.6 % (worst frame 96.1 %) | 0.99991 / 0.999995 | - |
+
+Twin query (geo / NN / k 3, `batch_sp_onnx.sh`, `S_*`) vs J_geo_nn_k3 (lightglue's SuperPoint):
+
+| | walking fixed fwd / rev | max gap | fix pairs p99 fwd / rev |
+|---|---|---|---|
+| lightglue SuperPoint (J) | 75 / 64 | 7 / 10 s | 0.84 / 0.67 m |
+| sp_onnx fp32 | 75 / 63 | 7 / 12 s | 0.86 / 0.63 m |
+| sp_onnx fp16 emulated | 76 / 64 | 7 / 10 s | 0.82 / 0.75 m |
+
+- fp32 is not bit-identical to J over a whole run (115 vs 120 fixes of 183 on rev) although every frame's features
+  match to 1e-6: a near-tie at the NN cosine or RANSAC changes one fix, the prior then picks other candidates. The
+  differences are within what the runs show between themselves.
+- FP16 costs nothing measurable. Next: step 2, the TensorRT engine on the Nano (commands in docs/reloc-twin.md).

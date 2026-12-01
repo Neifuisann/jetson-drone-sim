@@ -21,6 +21,18 @@ The Kakute H7 stage of the same drone (same frame, motors, battery; BLHeli_S on 
 --hover 0.39 makes PX4's hover thrust estimate read 0.35 in the sim (0.35 gave 0.311: the sim's
 SIM_GZ_EC_MIN 150 rad/s offset and THR_MDL_FAC 0.75 curve do not map exactly):
     python3 sim/tools/make_frame.py --name kakute_frame --hover 0.39
+The T810-plate frame (docs/frame-t810-quad.md: 250 mm arms, motors at r ~280 mm) and a reference
+copy of today's 30 cm frame with the same parts list (117 g per motor + prop + mount, 16 x 14 mm
+CF tubes), so that the two differ only in arm length (rate-gain check, 2026-11-26):
+    python3 sim/tools/make_frame.py --name t810_frame --hover 0.39 --arm-xy 0.198 --motor-mass 0.117 --tube 0.073
+    python3 sim/tools/make_frame.py --name kakute_r212_frame --hover 0.39 --motor-mass 0.117 --tube 0.073
+
+The fully loaded drone (2026-12-01, fitted to the real sess144 flight with real/laptop/px4_sysid.py:
+3087 g and inertia from docs/drone-layout.md, motor lag +10 ms, yaw moment x1.5; t810_quad carries
+only 0.051 kg of sensor links, hence --sensor-links):
+    python3 sim/tools/make_frame.py --name t810_loaded_frame --mass 3.087 --sensor-links 0.051 \
+        --inertia 0.0370 0.0328 0.0551 --hover 0.44 --arm-xy 0.198 --motor-mass 0.117 --tube 0.073 \
+        --tau 0.035 0.045 --moment 0.024
 
 Propeller vibration is not modelled here (Gazebo's IMU noise is random, not a tone); it is added
 inside PX4's sim bridge instead: scripts/sim.sh --vibration real.
@@ -34,28 +46,50 @@ PX4_MODELS = ROOT / "PX4-Autopilot/Tools/simulation/gz/models"
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--name", default="quad_frame", help="model name and folder under sim/models")
 _ap.add_argument("--hover", type=float, default=None, help="hover thrust (fraction of max)")
+_ap.add_argument("--arm-xy", type=float, default=0.15,
+                 help="motor centre offset in x and y, m (0.15 = 30 cm square, motor r 212 mm)")
+_ap.add_argument("--motor-mass", type=float, default=0.09, help="motor mass at each arm tip, kg")
+_ap.add_argument("--tube", type=float, default=0.0,
+                 help="arm tube mass per metre, kg/m, from r 55 mm to 20 mm past the motor (0 = none)")
+_ap.add_argument("--mass", type=float, default=2.8,
+                 help="all-up mass of the sim model, kg (frame + the sensor links it carries)")
+_ap.add_argument("--sensor-links", type=float, default=None,
+                 help="mass of the sensor links the model adds on top of this frame, kg "
+                      "(default 0.271 = x500_full's; 0.051 = t810_quad's flow + rangefinder)")
+_ap.add_argument("--inertia", type=float, nargs=3, default=None, metavar=("IXX", "IYY", "IZZ"),
+                 help="base_link inertia, kg m^2, instead of the parts-breakdown estimate")
+_ap.add_argument("--tau", type=float, nargs=2, default=None, metavar=("UP", "DOWN"),
+                 help="motor time constants, s (default 0.025 0.035)")
+_ap.add_argument("--moment", type=float, default=None,
+                 help="yaw moment constant, m (default 0.016, the x500's)")
 _args = _ap.parse_args()
 NAME = _args.name
 OUT = ROOT / "sim/models" / NAME
 
 G = 9.81
-MASS_TOTAL = 2.8  # kg, ready to fly
+MASS_TOTAL = _args.mass  # kg, ready to fly (2.8 default)
 SENSOR_LINKS = 0.05 + 0.001 + 0.19 + 0.03  # flow, rangefinder, lidar, camera links in x500_full
+if _args.sensor_links is not None:
+    SENSOR_LINKS = _args.sensor_links
 ROTOR_LINK = 0.016  # prop mass per rotor link (kept from x500)
-ARM_XY = 0.15  # m, motor centre offset from the middle in x and y (30 cm square)
+ARM_XY = _args.arm_xy  # m, motor centre offset from the middle in x and y (0.15: 30 cm square)
 PROP_IN = 10.0  # ASSUMED
 HOVER_THRUST = 0.43  # real logs: hover_thrust_estimate 0.41-0.45 over six flights
 if _args.hover is not None:
     HOVER_THRUST = _args.hover
 W_MAX = 1100.0  # rad/s at full command: 900KV x 14.8 V ~ 1390 rad/s unloaded, ~80% loaded
-TAU_UP, TAU_DOWN = 0.025, 0.035  # s, ASSUMED: 10" props spin up slower than the x500's
-MOMENT_CONST = 0.016  # yaw torque / thrust, kept from x500
+TAU_UP, TAU_DOWN = _args.tau if _args.tau else (0.025, 0.035)  # s, ASSUMED: 10" props spin up slower than the x500's
+MOMENT_CONST = _args.moment if _args.moment else 0.016  # yaw torque / thrust, kept from x500
 
 # ---- inertia from a parts breakdown (base_link only; sensor links add their own) ----
 base_mass = MASS_TOTAL - SENSOR_LINKS - 4 * ROTOR_LINK
-motors = 4 * 0.09  # 3115 motor + bell, at the arm tips
+motors = 4 * _args.motor_mass  # 3115 motor + bell (+ prop mount), at the arm tips
+r_mot = ARM_XY * 2 ** 0.5
+r_in, r_out = 0.055, r_mot + 0.020  # arm tube: from the clamp stop to 20 mm past the motor
+tubes = 4 * _args.tube * (r_out - r_in)
+i_tubes = tubes * (r_out ** 3 - r_in ** 3) / (3 * (r_out - r_in))  # about z; half of it on x and y
 battery, bat_box = 0.65, (0.16, 0.05, 0.045)  # 4S 6200 mAh, lengthwise along x
-rest = base_mass - motors - battery
+rest = base_mass - motors - tubes - battery
 rest_box = (0.20, 0.15, 0.08)  # frame centre, FC, Jetson, ESCs, wiring
 
 
@@ -67,7 +101,10 @@ ixx, iyy, izz = (sum(v) for v in zip(
     box(battery, *bat_box),
     box(rest, *rest_box),
     (motors * ARM_XY ** 2, motors * ARM_XY ** 2, motors * 2 * ARM_XY ** 2),
+    (i_tubes / 2, i_tubes / 2, i_tubes),
 ))
+if _args.inertia:
+    ixx, iyy, izz = _args.inertia
 
 t_max = MASS_TOTAL * G / (4 * HOVER_THRUST)  # N per motor
 motor_const = t_max / W_MAX ** 2

@@ -1,0 +1,30 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - small tune from sess140 (2026-11-28 night)
+#
+# Usage (QGC closed):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_sess140_tune.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why: sess140 log100 / log101 (86.7 / 193.6 s in the air, pilot: flies well; log102 ended with
+# the battery slipping out, not used for the trim) on the IMU split + accel alignment +
+# centred-throttle params. Sticks-centred hover accel setpoint fwd / right -0.07 / +0.05 and
+# -0.07 / +0.04 m/s2, hover thrust estimate 0.335 / 0.347 (log102 0.357), EKF accel bias x within
+# +-0.04 through 7 yaw turns of 300-1076 deg but y swung to -0.21 in one (log101 75-95 s).
+#  - SENS_BOARD_X_OFF +0.45 -> +0.70 deg: the X step sess137 -> sess138 (+1.65 deg) moved the
+#    accel setpoint right by -0.29 m/s2 (0.18 per deg); +0.045 / 0.18 = +0.25.
+#  - SENS_BOARD_Y_OFF +0.30 -> +0.62 deg: the Y step sess138/log101 -> sess139/log100 (-0.82 deg)
+#    moved it forward by -0.18 m/s2 (0.22 per deg); +0.07 / 0.22 = +0.32.
+#  - MPC_THR_HOVER 0.365 -> 0.35: start value of the hover thrust estimator (MPC_USE_HTE 1),
+#    measured 0.335-0.357 (it moves with battery voltage). Less height error right after take-off.
+#  - EKF2_ACC_B_NOISE 0.01 -> 0.003 (PX4 default): raised in Flight 2 (2026-11-25) so the EKF
+#    could follow the ICM42688P's vibration error in z. The EKF now runs on the BMI088 (in-flight
+#    error -0.010 ... +0.012 m/s2), so the faster bias only lets it swing in yaw turns.
+# Unchanged on purpose: rate gains (roll / pitch rate error 0.059-0.079 rad/s, corr 0.88-0.94, no
+# motor above 0.95), MPC_JERK_MAX / MPC_ACC_HOR (sim A/B 2026-11-26), MAN_DEADZONE.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	SENS_BOARD_X_OFF	0.70	9
+1	1	SENS_BOARD_Y_OFF	0.62	9
+1	1	MPC_THR_HOVER	0.35	9
+1	1	EKF2_ACC_B_NOISE	0.003	9

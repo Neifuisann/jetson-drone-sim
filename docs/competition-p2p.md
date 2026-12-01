@@ -303,6 +303,26 @@ projector and an 850 nm flood are not modelled), depth is Gazebo's perfect depth
 (no holes on blank surfaces, no sun washout), one run per case for most variants, the field
 layout is the page-10 drawing at an assumed 10 px/m, belly camera FOV assumed 90 deg, no GPS.
 
+## Straight return breaks T6 (2026-11-29, batch 10, [journal](journal/2026-11_competition-p2p.md))
+
+The batch 8-9 numbers (10/10 clean) flew back through the course. With the straight return (the
+rule since 2026-11-24, now the default) the same T6 setup passed **3 of 10** runs with the level
+D430 (`logs/p2p_tilt`, lv_*). Every failure is the same chain:
+
+1. return1, pad -> box straight over the open field (no buildings in lidar or depth range): flow
+   only, the estimate drifts 3.3-4.7 m (1.1-1.5 m in the runs that passed);
+2. pick2: the box's ArUco is not seen from 3-5 m off, so nothing snaps the estimate back (the T3
+   search pattern does not run at the box);
+3. course2 starts ~4 m off and the drone hits building 1 (clearance -0.36 m, "fell / landed").
+
+Course 1 itself is fine in all 20 runs: estimate error mean 0.20 m, max 0.9-1.2 m, closest 0.32 m.
+Fix needed in the mission (search for the box marker when the estimate may be off, or keep a
+building in lidar range on the way back); not done yet.
+
+D430 tilted 12 deg down (the T810 build, `--cam-pitch 12`, t12_*): course 1 the same as level
+(error mean 0.21 vs 0.20 m, closest 0.40 vs 0.41 m mean, depth matches 98 vs 97 per course);
+1/10 passed, the 9 failures the same return1 chain, within the +-2 run-to-run spread.
+
 ## Open questions
 
 - The real layout, marker sizes and positions (published before the final).

@@ -1,0 +1,785 @@
+diff --git a/src/drivers/drv_sensor.h b/src/drivers/drv_sensor.h
+index 1f74122..b2da074 100644
+--- a/src/drivers/drv_sensor.h
++++ b/src/drivers/drv_sensor.h
+@@ -260,6 +260,9 @@
+ 
+ #define DRV_INS_DEVTYPE_SBG		0xEC
+ 
++#define DRV_FLOW_DEVTYPE_PB04		0xED
++#define DRV_DIST_DEVTYPE_PB04		0xEE
++
+ #define DRV_DEVTYPE_UNUSED		0xff
+ 
+ #endif /* _DRV_SENSOR_H */
+diff --git a/src/drivers/optical_flow/pb04/CMakeLists.txt b/src/drivers/optical_flow/pb04/CMakeLists.txt
+new file mode 100644
+index 0000000..14d7bec
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/CMakeLists.txt
+@@ -0,0 +1,43 @@
++############################################################################
++#
++#   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++#
++# Redistribution and use in source and binary forms, with or without
++# modification, are permitted provided that the following conditions
++# are met:
++#
++# 1. Redistributions of source code must retain the above copyright
++#    notice, this list of conditions and the following disclaimer.
++# 2. Redistributions in binary form must reproduce the above copyright
++#    notice, this list of conditions and the following disclaimer in
++#    the documentation and/or other materials provided with the
++#    distribution.
++# 3. Neither the name PX4 nor the names of its contributors may be
++#    used to endorse or promote products derived from this software
++#    without specific prior written permission.
++#
++# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++# COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++# OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++# AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++# POSSIBILITY OF SUCH DAMAGE.
++#
++############################################################################
++
++px4_add_module(
++	MODULE drivers__optical_flow__pb04
++	MAIN pb04
++	SRCS
++		PB04.cpp
++		PB04.hpp
++		pb04_parser.hpp
++	MODULE_CONFIG
++		module.yaml
++	)
+diff --git a/src/drivers/optical_flow/pb04/Kconfig b/src/drivers/optical_flow/pb04/Kconfig
+new file mode 100644
+index 0000000..40cdbcc
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/Kconfig
+@@ -0,0 +1,5 @@
++menuconfig DRIVERS_OPTICAL_FLOW_PB04
++	bool "pb04"
++	default n
++	---help---
++		Enable support for the Bamu PB04 optical flow + dTOF module (BAMU serial protocol)
+diff --git a/src/drivers/optical_flow/pb04/PB04.cpp b/src/drivers/optical_flow/pb04/PB04.cpp
+new file mode 100644
+index 0000000..bdff597
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/PB04.cpp
+@@ -0,0 +1,399 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++#include "PB04.hpp"
++
++#include <fcntl.h>
++#include <termios.h>
++#include <string.h>
++#include <inttypes.h>
++
++#include <drivers/device/device.h>
++#include <px4_platform_common/getopt.h>
++#include <px4_platform_common/log.h>
++
++using namespace time_literals;
++
++// One byte at 115200 8N1 (10 bits) takes 86.8 us.
++static constexpr hrt_abstime BYTE_TIME_US = 87;
++// Poll often enough that a frame waits at most ~4 ms in the UART buffer (frames come every ~20 ms).
++static constexpr hrt_abstime POLL_INTERVAL = 4_ms;
++// The module starts in <= 3 s (spec 2.2). Without frames for this long it is probably in another
++// protocol (it keeps <Agreement:N> until power-off), so ask it for BAMU again.
++static constexpr hrt_abstime NO_FRAME_TIMEOUT = 1500_ms;
++static constexpr hrt_abstime COMMAND_INTERVAL = 2_s;
++// The module reports "no return" / out of range as exactly 5000 mm (spec 5.1.1).
++static constexpr uint16_t NO_RETURN_MM = 5000;
++
++PB04::PB04(const char *port) :
++	ModuleParams(nullptr),
++	ScheduledWorkItem(MODULE_NAME, px4::serial_port_to_wq(port))
++{
++	strncpy(_port, port, sizeof(_port) - 1);
++	_port[sizeof(_port) - 1] = '\0';
++
++	device::Device::DeviceId id{};
++	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SERIAL;
++
++	// bus number from the trailing digit of /dev/ttySx
++	const size_t len = strlen(_port);
++
++	if (len > 0 && _port[len - 1] >= '0' && _port[len - 1] <= '9') {
++		id.devid_s.bus = _port[len - 1] - '0';
++	}
++
++	id.devid_s.devtype = DRV_FLOW_DEVTYPE_PB04;
++	_flow_device_id = id.devid;
++	id.devid_s.devtype = DRV_DIST_DEVTYPE_PB04;
++	_dist_device_id = id.devid;
++}
++
++PB04::~PB04()
++{
++	if (_fd >= 0) {
++		::close(_fd);
++	}
++
++	perf_free(_frame_perf);
++	perf_free(_bad_perf);
++	perf_free(_interval_perf);
++}
++
++int PB04::init()
++{
++	if (!open_port()) {
++		// keep running: Run() retries the port every second
++		PX4_WARN("could not open %s yet", _port);
++	}
++
++	ScheduleNow();
++	return PX4_OK;
++}
++
++bool PB04::open_port()
++{
++	_fd = ::open(_port, O_RDWR | O_NOCTTY | O_NONBLOCK);
++
++	if (_fd < 0) {
++		return false;
++	}
++
++	struct termios cfg {};
++
++	if (tcgetattr(_fd, &cfg) != 0) {
++		::close(_fd);
++		_fd = -1;
++		return false;
++	}
++
++	// raw 115200 8N1, no flow control
++	cfg.c_cflag |= (CLOCAL | CREAD);
++	cfg.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
++	cfg.c_cflag |= CS8;
++	cfg.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++	cfg.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	cfg.c_oflag &= ~OPOST;
++	cfg.c_cc[VMIN] = 0;
++	cfg.c_cc[VTIME] = 0;
++
++	if (cfsetispeed(&cfg, B115200) != 0 || cfsetospeed(&cfg, B115200) != 0 || tcsetattr(_fd, TCSANOW, &cfg) != 0) {
++		::close(_fd);
++		_fd = -1;
++		return false;
++	}
++
++	tcflush(_fd, TCIOFLUSH);
++	return true;
++}
++
++void PB04::send_protocol_command()
++{
++	// <Agreement:0> = BAMU. CR LF as the vendor's XCOM tool sends it. The module answers with
++	// "<Ready Agreement:...>" text, which the parser skips (no 0xFE in ASCII).
++	static const char cmd[] = "<Agreement:0>\r\n";
++	const ssize_t n = ::write(_fd, cmd, sizeof(cmd) - 1);
++
++	if (n == (ssize_t)(sizeof(cmd) - 1)) {
++		_commands_sent++;
++	}
++}
++
++void PB04::Run()
++{
++	if (should_exit()) {
++		ScheduleClear();
++		exit_and_cleanup();
++		return;
++	}
++
++	if (_fd < 0 && !open_port()) {
++		ScheduleDelayed(1_s);
++		return;
++	}
++
++	uint8_t buf[64];
++
++	for (int reads = 0; reads < 8; reads++) {
++		const ssize_t n = ::read(_fd, buf, sizeof(buf));
++
++		if (n <= 0) {
++			break;
++		}
++
++		const hrt_abstime t_read = hrt_absolute_time();
++
++		for (ssize_t i = 0; i < n; i++) {
++			pb04::Frame f;
++			const uint32_t bad_before = _parser.bad_frames();
++
++			if (_parser.parse(buf[i], f)) {
++				// the frame ended when its last byte arrived; later bytes of this read came after it
++				const hrt_abstime t_frame = t_read - (hrt_abstime)(n - 1 - i) * BYTE_TIME_US;
++
++				// keep the raw bytes for `pb04 status` (checks the int32 sign encoding on the bench)
++				memcpy(_last_raw, _parser.raw(), pb04::FRAME_SIZE);
++				publish(f, t_frame);
++
++			} else if (_parser.bad_frames() != bad_before) {
++				perf_count(_bad_perf);
++			}
++		}
++
++		if (n < (ssize_t)sizeof(buf)) {
++			break;
++		}
++	}
++
++	const hrt_abstime now = hrt_absolute_time();
++
++	if ((now - _last_frame > NO_FRAME_TIMEOUT) && (now - _last_command > COMMAND_INTERVAL)) {
++		send_protocol_command();
++		_last_command = now;
++	}
++
++	ScheduleDelayed(POLL_INTERVAL);
++}
++
++void PB04::publish(const pb04::Frame &f, hrt_abstime t)
++{
++	perf_count(_frame_perf);
++	perf_count_interval(_interval_perf, t);
++	_last_frame = t;
++
++	if (_parameter_update_sub.updated()) {
++		parameter_update_s pupdate;
++		_parameter_update_sub.copy(&pupdate);
++		updateParams();
++	}
++
++	const bool no_return = (f.distance_mm >= NO_RETURN_MM);
++
++	if (no_return) {
++		_no_return++;
++	}
++
++	_last_confidence = f.confidence;
++	_min_confidence = math::min(_min_confidence, f.confidence);
++	_max_confidence = math::max(_max_confidence, f.confidence);
++
++	// Flow. Same fields as the module's own MAVLink PX4 mode (spec 5.3: integrated_x/y = BAMU
++	// value / 1e6, quality = valid), so SENS_FLOW_* and EKF2_OF_* keep their meaning. No gyro in
++	// the frame: delta_angle stays unavailable (EKF2_OF_GYR_SRC 1 or auto uses the FC gyro).
++	// Limits left NaN like the MAVLink path, so SENS_FLOW_MAXR / MINHGT / MAXHGT apply.
++	sensor_optical_flow_s flow{};
++	flow.timestamp_sample = t;
++	flow.device_id = _flow_device_id;
++	flow.pixel_flow[0] = (float)f.flow_x_urad * 1e-6f;
++	flow.pixel_flow[1] = (float)f.flow_y_urad * 1e-6f;
++	flow.delta_angle[0] = NAN;
++	flow.delta_angle[1] = NAN;
++	flow.delta_angle[2] = NAN;
++	flow.delta_angle_available = false;
++
++	if (!no_return) {
++		flow.distance_m = (float)f.distance_mm * 1e-3f;
++		flow.distance_available = true;
++
++	} else {
++		flow.distance_m = NAN;
++	}
++
++	flow.integration_timespan_us = f.timespan_us;
++	flow.quality = f.valid;
++	flow.error_count = _parser.bad_frames();
++	flow.max_flow_rate = NAN;
++	flow.min_ground_distance = NAN;
++	flow.max_ground_distance = NAN;
++	flow.mode = sensor_optical_flow_s::MODE_UNKNOWN;
++	flow.timestamp = hrt_absolute_time();
++	_flow_pub.publish(flow);
++
++	// Range. min/max/variance as the module's MAVLink DISTANCE_SENSOR (2 cm, 500 cm, 1 cm^2).
++	// signal_quality: 0 (EKF2 rejects it) on "no return" or confidence below PB04_CONF_MIN;
++	// otherwise the module's confidence, clamped to 1..100 so it is logged without ever reading
++	// as 0 = invalid.
++	distance_sensor_s ds{};
++	ds.timestamp = t;
++	ds.device_id = _dist_device_id;
++	ds.min_distance = 0.02f;
++	ds.max_distance = 5.0f;
++	ds.current_distance = (float)f.distance_mm * 1e-3f;
++	ds.variance = 1e-4f;
++	ds.type = distance_sensor_s::MAV_DISTANCE_SENSOR_LASER;
++	ds.orientation = distance_sensor_s::ROTATION_DOWNWARD_FACING;
++	ds.h_fov = math::radians(21.f);
++	ds.v_fov = math::radians(21.f);
++	ds.q[0] = NAN;
++	ds.q[1] = NAN;
++	ds.q[2] = NAN;
++	ds.q[3] = NAN;
++
++	const int conf_min = _param_conf_min.get();
++
++	if (no_return || (conf_min >= 0 && f.confidence < conf_min)) {
++		ds.signal_quality = 0;
++
++	} else {
++		ds.signal_quality = (int8_t)math::constrain((int)f.confidence, 1, 100);
++	}
++
++	_dist_pub.publish(ds);
++}
++
++int PB04::print_status()
++{
++	PX4_INFO("port %s, fd %d", _port, _fd);
++	PX4_INFO("frames %" PRIu32 ", bad %" PRIu32 ", last %.2f s ago, <Agreement:0> sent %" PRIu32,
++		 _parser.good_frames(), _parser.bad_frames(),
++		 _last_frame ? (double)((float)(hrt_absolute_time() - _last_frame) * 1e-6f) : -1.0,
++		 _commands_sent);
++	PX4_INFO("no-return frames %" PRIu32 ", confidence last %u min %u max %u, PB04_CONF_MIN %" PRId32,
++		 _no_return, _last_confidence, _min_confidence, _max_confidence, _param_conf_min.get());
++
++	char hex[pb04::FRAME_SIZE * 3 + 1] {};
++
++	for (size_t i = 0; i < pb04::FRAME_SIZE; i++) {
++		snprintf(&hex[i * 3], 4, "%02X ", _last_raw[i]);
++	}
++
++	PX4_INFO("last frame: %s", hex);
++	perf_print_counter(_frame_perf);
++	perf_print_counter(_bad_perf);
++	perf_print_counter(_interval_perf);
++	return 0;
++}
++
++int PB04::task_spawn(int argc, char *argv[])
++{
++	int ch;
++	int myoptind = 1;
++	const char *myoptarg = nullptr;
++	const char *device = nullptr;
++
++	while ((ch = px4_getopt(argc, argv, "d:", &myoptind, &myoptarg)) != EOF) {
++		switch (ch) {
++		case 'd':
++			device = myoptarg;
++			break;
++
++		default:
++			print_usage("unknown option");
++			return PX4_ERROR;
++		}
++	}
++
++	if (device == nullptr || device[0] == '\0') {
++		print_usage("no device given (-d)");
++		return PX4_ERROR;
++	}
++
++	PB04 *instance = new PB04(device);
++
++	if (instance == nullptr) {
++		PX4_ERR("alloc failed");
++		return PX4_ERROR;
++	}
++
++	_object.store(instance);
++	_task_id = task_id_is_work_queue;
++
++	if (instance->init() == PX4_OK) {
++		return PX4_OK;
++	}
++
++	delete instance;
++	_object.store(nullptr);
++	_task_id = -1;
++	return PX4_ERROR;
++}
++
++int PB04::custom_command(int argc, char *argv[])
++{
++	(void)argc;
++	(void)argv;
++	return print_usage("unknown command");
++}
++
++int PB04::print_usage(const char *reason)
++{
++	if (reason) {
++		PX4_WARN("%s\n", reason);
++	}
++
++	PRINT_MODULE_DESCRIPTION(
++		R"DESCR_STR(
++### Description
++Serial driver for the Bamu (八目科技) PB04 optical flow + dTOF module in its native BAMU protocol
++(18-byte frames, 115200 baud, ~50 Hz). Publishes sensor_optical_flow and a downward
++distance_sensor. If no frame arrives for 1.5 s it sends <Agreement:0> every 2 s, so a module left
++in a MAVLink or MSP mode is switched back to BAMU.
++
++Started on the port set by SENS_PB04_CFG.
++
++### Examples
++$ pb04 start -d /dev/ttyS4
++$ pb04 status
++)DESCR_STR");
++
++	PRINT_MODULE_USAGE_NAME("pb04", "driver");
++	PRINT_MODULE_USAGE_SUBCATEGORY("optical_flow");
++	PRINT_MODULE_USAGE_COMMAND("start");
++	PRINT_MODULE_USAGE_PARAM_STRING('d', nullptr, "<file:dev>", "Serial device", false);
++	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
++	return 0;
++}
++
++extern "C" __EXPORT int pb04_main(int argc, char *argv[])
++{
++	return PB04::main(argc, argv);
++}
+diff --git a/src/drivers/optical_flow/pb04/PB04.hpp b/src/drivers/optical_flow/pb04/PB04.hpp
+new file mode 100644
+index 0000000..0123def
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/PB04.hpp
+@@ -0,0 +1,109 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++/**
++ * @file PB04.hpp
++ *
++ * Serial driver for the PB04 optical flow + dTOF module in its native BAMU protocol.
++ * Publishes sensor_optical_flow and a downward distance_sensor from each frame.
++ */
++
++#pragma once
++
++#include <px4_platform_common/px4_config.h>
++#include <px4_platform_common/module.h>
++#include <px4_platform_common/module_params.h>
++#include <px4_platform_common/px4_work_queue/ScheduledWorkItem.hpp>
++#include <drivers/drv_hrt.h>
++#include <lib/mathlib/mathlib.h>
++#include <lib/perf/perf_counter.h>
++#include <uORB/SubscriptionInterval.hpp>
++#include <uORB/topics/parameter_update.h>
++#include <uORB/PublicationMulti.hpp>
++#include <uORB/topics/distance_sensor.h>
++#include <uORB/topics/sensor_optical_flow.h>
++
++#include "pb04_parser.hpp"
++
++using namespace time_literals;
++
++class PB04 : public ModuleBase<PB04>, public ModuleParams, public px4::ScheduledWorkItem
++{
++public:
++	PB04(const char *port);
++	~PB04() override;
++
++	static int task_spawn(int argc, char *argv[]);
++	static int custom_command(int argc, char *argv[]);
++	static int print_usage(const char *reason = nullptr);
++
++	int init();
++	int print_status() override;
++
++private:
++	void Run() override;
++
++	bool open_port();
++	void send_protocol_command();
++	void publish(const pb04::Frame &f, hrt_abstime t);
++
++	char _port[20] {};
++	int _fd{-1};
++
++	pb04::Parser _parser{};
++	uint8_t _last_raw[pb04::FRAME_SIZE] {};
++
++	hrt_abstime _last_frame{0};
++	hrt_abstime _last_command{0};
++	uint32_t _commands_sent{0};
++	uint32_t _no_return{0};
++	uint8_t _last_confidence{0};
++	uint8_t _min_confidence{255};
++	uint8_t _max_confidence{0};
++
++	uint32_t _flow_device_id{0};
++	uint32_t _dist_device_id{0};
++
++	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
++
++	uORB::PublicationMulti<sensor_optical_flow_s> _flow_pub{ORB_ID(sensor_optical_flow)};
++	uORB::PublicationMulti<distance_sensor_s> _dist_pub{ORB_ID(distance_sensor)};
++
++	perf_counter_t _frame_perf{perf_alloc(PC_COUNT, MODULE_NAME": frames")};
++	perf_counter_t _bad_perf{perf_alloc(PC_COUNT, MODULE_NAME": bad frames")};
++	perf_counter_t _interval_perf{perf_alloc(PC_INTERVAL, MODULE_NAME": interval")};
++
++	DEFINE_PARAMETERS(
++		(ParamInt<px4::params::PB04_CONF_MIN>) _param_conf_min
++	)
++};
+diff --git a/src/drivers/optical_flow/pb04/module.yaml b/src/drivers/optical_flow/pb04/module.yaml
+new file mode 100644
+index 0000000..1707c39
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/module.yaml
+@@ -0,0 +1,23 @@
++module_name: PB04 optical flow + dTOF (BAMU protocol)
++serial_config:
++    - command: pb04 start -d ${SERIAL_DEV}
++      port_config_param:
++        name: SENS_PB04_CFG
++        group: Sensors
++
++parameters:
++    - group: Sensors
++      definitions:
++          PB04_CONF_MIN:
++              description:
++                  short: PB04 minimum dTOF confidence
++                  long: |
++                      Range readings whose dTOF confidence (percent, from the BAMU frame) is below
++                      this value are published with signal_quality 0, so EKF2 ignores them.
++                      -1 disables the check: then only the module's "no return" value (5.00 m)
++                      is marked invalid, as with the MAVLink mode plus the range_max_invalid patch.
++              type: int32
++              default: -1
++              min: -1
++              max: 100
++              unit: '%'
+diff --git a/src/drivers/optical_flow/pb04/pb04_parser.hpp b/src/drivers/optical_flow/pb04/pb04_parser.hpp
+new file mode 100644
+index 0000000..c6a0883
+--- /dev/null
++++ b/src/drivers/optical_flow/pb04/pb04_parser.hpp
+@@ -0,0 +1,145 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++/**
++ * @file pb04_parser.hpp
++ *
++ * Byte-wise parser for the BAMU frame of the 八目科技 (Bamu) PB04 optical flow + dTOF module
++ * (spec "PB04 规格书 V1.1.5", section 5.1). 18 bytes, little endian, 115200 8N1, ~50 Hz:
++ *
++ *   0      0xFE                header
++ *   1      0x0E                payload length (14)
++ *   2..5   int32  flow_x       integrated flow, micro-radians
++ *   6..9   int32  flow_y       integrated flow, micro-radians
++ *   10..11 uint16 timespan     integration time since the previous frame, us
++ *   12..13 uint16 distance     dTOF range, mm (5000 = out of range / no return)
++ *   14     uint8  valid        0 = flow invalid, 245 = flow valid
++ *   15     uint8  confidence   dTOF confidence, percent
++ *   16     uint8  xor          XOR of bytes 2..15
++ *   17     0x55                footer
++ *
++ * No PX4 dependencies, so it can be unit-tested on the host.
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++
++namespace pb04
++{
++
++static constexpr uint8_t HEADER = 0xFE;
++static constexpr uint8_t LENGTH = 0x0E;
++static constexpr uint8_t FOOTER = 0x55;
++static constexpr size_t FRAME_SIZE = 18;
++
++struct Frame {
++	int32_t flow_x_urad;
++	int32_t flow_y_urad;
++	uint16_t timespan_us;
++	uint16_t distance_mm;
++	uint8_t valid;
++	uint8_t confidence;
++};
++
++class Parser
++{
++public:
++	/**
++	 * Feed one byte. Returns true when it completed a frame with a good length, checksum and
++	 * footer; the frame is then in `out`. Bad frames bump bad_frames() and resynchronise on the
++	 * next 0xFE.
++	 */
++	bool parse(uint8_t c, Frame &out)
++	{
++		if (_index == 0) {
++			if (c == HEADER) {
++				_buf[_index++] = c;
++			}
++
++			return false;
++		}
++
++		if (_index == 1 && c != LENGTH) {
++			_bad_frames++;
++			// the byte may itself be the start of the next frame
++			_index = (c == HEADER) ? 1 : 0;
++			return false;
++		}
++
++		_buf[_index++] = c;
++
++		if (_index < FRAME_SIZE) {
++			return false;
++		}
++
++		_index = 0;
++
++		uint8_t x = 0;
++
++		for (size_t i = 2; i <= 15; i++) {
++			x ^= _buf[i];
++		}
++
++		if (x != _buf[16] || _buf[17] != FOOTER) {
++			_bad_frames++;
++			return false;
++		}
++
++		out.flow_x_urad = (int32_t)((uint32_t)_buf[2] | ((uint32_t)_buf[3] << 8) | ((uint32_t)_buf[4] << 16) | ((uint32_t)_buf[5] << 24));
++		out.flow_y_urad = (int32_t)((uint32_t)_buf[6] | ((uint32_t)_buf[7] << 8) | ((uint32_t)_buf[8] << 16) | ((uint32_t)_buf[9] << 24));
++		out.timespan_us = (uint16_t)(_buf[10] | (_buf[11] << 8));
++		out.distance_mm = (uint16_t)(_buf[12] | (_buf[13] << 8));
++		out.valid = _buf[14];
++		out.confidence = _buf[15];
++		_good_frames++;
++		return true;
++	}
++
++	/** The last frame's 18 raw bytes; valid right after parse() returned true. */
++	const uint8_t *raw() const { return _buf; }
++
++	/** Bytes of the frame in progress (0 = waiting for a header). */
++	size_t pending() const { return _index; }
++	uint32_t good_frames() const { return _good_frames; }
++	uint32_t bad_frames() const { return _bad_frames; }
++
++private:
++	uint8_t _buf[FRAME_SIZE] {};
++	size_t _index{0};
++	uint32_t _good_frames{0};
++	uint32_t _bad_frames{0};
++};
++
++} // namespace pb04
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -18,6 +18,7 @@
+ CONFIG_COMMON_LIGHT=y
+ CONFIG_COMMON_MAGNETOMETER=y
+ CONFIG_COMMON_OPTICAL_FLOW=y
++CONFIG_DRIVERS_OPTICAL_FLOW_PB04=y
+ CONFIG_DRIVERS_POWER_MONITOR_INA226=y
+ CONFIG_DRIVERS_PWM_OUT=y
+ CONFIG_DRIVERS_RC_INPUT=y

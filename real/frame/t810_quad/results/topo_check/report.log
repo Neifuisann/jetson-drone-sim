@@ -1,0 +1,31 @@
+out/arm_clamp_A.stl: 14.95 cm3 on the grid (mesh 14.94 cm3), 0 columns with an odd hit count
+out/topo_9.5/arm_clamp_A.stl: 10.60 cm3 on the grid (mesh 10.68 cm3), 0 columns with an odd hit count
+out/topo_11/arm_clamp_A.stl: 11.71 cm3 on the grid (mesh 11.77 cm3), 0 columns with an odd hit count
+results/topo_check/v4.npz
+  upper_preload+flight clamp vM 99.5 %  6.42 MPa (max  15.1) | plate 99.5 %  52.8 MPa | groove mean  24.68 um, worst   69.9 um
+  lower_preload+flight clamp vM 99.5 %  7.20 MPa (max  16.0) | plate 99.5 %  64.0 MPa | groove mean  27.17 um, worst   68.1 um
+  flight_lower         clamp vM 99.5 %  0.87 MPa (max   2.0) | plate 99.5 %   6.8 MPa | groove mean   3.71 um, worst    7.5 um
+  flight_upper         clamp vM 99.5 %  2.92 MPa (max   4.4) | plate 99.5 %  25.1 MPa | groove mean  35.00 um, worst   93.8 um
+  lower_crash          clamp vM 99.5 % 10.11 MPa (max  36.2) | plate 99.5 %  50.1 MPa | groove mean 111.09 um, worst  349.8 um
+  upper_crash          clamp vM 99.5 %  1.83 MPa (max   4.3) | plate 99.5 %  13.6 MPa | groove mean   7.92 um, worst   16.1 um
+  lateral              clamp vM 99.5 %  3.55 MPa (max  11.9) | plate 99.5 %   7.2 MPa | groove mean  26.81 um, worst  127.5 um
+  lower_preload_x2     clamp vM 99.5 % 12.79 MPa (max  28.1) | plate 99.5 % 114.0 MPa | groove mean  47.96 um, worst  121.8 um
+results/topo_check/topo_9.5.npz
+  upper_preload+flight clamp vM 99.5 %  6.37 MPa (max  11.4) | plate 99.5 %  57.9 MPa | groove mean  26.66 um, worst   85.3 um
+  lower_preload+flight clamp vM 99.5 %  7.13 MPa (max  12.4) | plate 99.5 %  67.9 MPa | groove mean  28.71 um, worst   73.7 um
+  flight_lower         clamp vM 99.5 %  0.85 MPa (max   1.6) | plate 99.5 %   7.3 MPa | groove mean   3.82 um, worst    8.0 um
+  flight_upper         clamp vM 99.5 %  3.17 MPa (max   4.0) | plate 99.5 %  28.3 MPa | groove mean  40.32 um, worst  113.3 um
+  lower_crash          clamp vM 99.5 % 12.06 MPa (max  40.7) | plate 99.5 %  57.8 MPa | groove mean 131.71 um, worst  404.8 um
+  upper_crash          clamp vM 99.5 %  1.79 MPa (max   3.5) | plate 99.5 %  14.7 MPa | groove mean   8.15 um, worst   17.0 um
+  lateral              clamp vM 99.5 %  4.05 MPa (max  13.5) | plate 99.5 %   8.5 MPa | groove mean  30.92 um, worst  164.1 um
+  lower_preload_x2     clamp vM 99.5 % 12.88 MPa (max  21.5) | plate 99.5 % 121.8 MPa | groove mean  51.01 um, worst  132.0 um
+results/topo_check/topo_11.npz
+  upper_preload+flight clamp vM 99.5 %  5.84 MPa (max  11.4) | plate 99.5 %  54.4 MPa | groove mean  24.08 um, worst   80.0 um
+  lower_preload+flight clamp vM 99.5 %  6.42 MPa (max  12.2) | plate 99.5 %  63.5 MPa | groove mean  25.72 um, worst   66.4 um
+  flight_lower         clamp vM 99.5 %  0.77 MPa (max   1.5) | plate 99.5 %   6.8 MPa | groove mean   3.41 um, worst    7.2 um
+  flight_upper         clamp vM 99.5 %  2.99 MPa (max   4.3) | plate 99.5 %  26.5 MPa | groove mean  37.07 um, worst  103.9 um
+  lower_crash          clamp vM 99.5 % 10.52 MPa (max  37.6) | plate 99.5 %  54.0 MPa | groove mean 118.47 um, worst  362.8 um
+  upper_crash          clamp vM 99.5 %  1.62 MPa (max   3.3) | plate 99.5 %  13.6 MPa | groove mean   7.28 um, worst   15.5 um
+  lateral              clamp vM 99.5 %  3.61 MPa (max  12.3) | plate 99.5 %   7.6 MPa | groove mean  27.10 um, worst  138.9 um
+  lower_preload_x2     clamp vM 99.5 % 11.57 MPa (max  21.3) | plate 99.5 % 114.3 MPa | groove mean  45.71 um, worst  119.0 um
+REPORT_DONE

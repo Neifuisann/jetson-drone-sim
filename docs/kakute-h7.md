@@ -52,6 +52,14 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   `rc.board_sensors` and flashed. Axis check (20 s hand-rocked in pitch, roll, yaw, after a
   power cycle): BMI088 vs ICM42688P gyro correlation x +0.97, y +0.97, z +0.99, std 156/159/309
   vs 155/159/311 mrad/s, peaks within 30 mrad/s: all three signs are right.
+- **Remounted 2026-11-28 -> `-R 2` (YAW_90)**: chip up, Y arrow forward, X arrow right. The QGC
+  accel calibration failed with the old `-R 6`. `CAL_ACC1_ROT` cannot carry the fix: PX4's accel
+  calibration calls `Reset()`, which sets an external sensor's ROT back to 0. So the rotation
+  lives in `rc.board_sensors` (patch updated). Params backed up first to
+  `fc_backup/kakuteh7_px4_1170_20261128_0951.params` (904/904); flashed, verify 100 %, 25.7 s
+  (image 1,597,708 B, also carries `EKF2_OF_TERR` at its stock default 1). Check, 25 s hand-rocked,
+  1225 pairs at 50 Hz: BMI088 vs ICM42688P corr gyro x/y/z +0.99/+0.99/+0.99, accel x/y
+  +0.99/+0.98. Level at rest: BMI088 -999 mG z, ICM42688P -1006 mG.
 - **Stock driver was the noise, not the chip.** Stock `bmi088_i2c` left the gyro at its 2000 Hz
   default ODR while integrating with a 400 Hz dt, polled accel every 625 us at 1600 Hz ODR, and
   read at most 6 frames per run. On `wq:I2C1` it only ran ~110 Hz, so the FIFO stayed full
@@ -107,6 +115,74 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   - Before (not logging, 2 kHz, DNF off): **60.9% busy** (`39.1%` idle).
   - After (actively logging 69.3 KiB/s on non-DMA SPI1 + 1 kHz + FFT DNF on): **65.9% busy**
     (`34.1%` idle; `log_writer_file` 21.0%, core flight tasks **~44%** vs 61% before).
+- **PB04 flow + ToF (PAA3905E1) replaces the MTF-01P (2026-12-01)**: pod 20 cm BEHIND the FC, 4 cm
+  below, on USART6 (`/dev/ttyS4`, `MAV_1_CONFIG 300`, 115200). Switched from its BAMU protocol with
+  `<Agreement:2>`; the module FORGETS it at every power-off, so `/fs/microsd/etc/extras.txt` resends it
+  3 s and 5 s after each boot (files in `real/firmware/px4_kakuteh7/sd_etc/`). No-return range = 5.00 m
+  is rejected by the flashed `range_max_invalid.patch` (2026-12-01). It sends its gyro as
+  0.0, not NaN, so `EKF2_OF_GYR_SRC 1` (EKF gyro) is required. Rock test 2026-12-01 over texture at
+  1.08 m: **`SENS_FLOW_ROT 4`** (rms 0.31 rad/s, gains +1.10 / +1.11 with scale 0.90 included; next
+  best flips an axis). Still noise over texture 0.05-0.08 rad/s std; over a plain white surface
+  2.6-2.9 rad/s with quality still 245 (the module's quality never drops, so PX4 cannot reject it). Applied
+  `real/params/kakuteh7_px4_pb04_gps.params` 17:45 (OF/RNG_POS_X -0.20, GYR_SRC 1, old compass off,
+  `GPS_1_CONFIG 101`; backup `fc_backup/kakuteh7_px4_1170_20261201_1745.params`), not flown. `EKF2_MIN_RNG 0.18`
+  (PB04 on its legs). Still from the MTF-01P: `SENS_FLOW_SCALE 0.90` (rock gain hints ~0.82), `EKF2_OF_DELAY
+  100 ms`; fit both from a hover log.
+  Journal `journal/2026-12_kakute-h7-px4.md`.
+- **PB04 native BAMU driver (2026-12-02, built, not flashed)**: `pb04` driver
+  (`pb04_bamu_driver.patch`) reads the module's own protocol, so it works from power-on without the
+  SD boot script (the module forgets `<Agreement:2>` at every power-off, and an in-flight reset of
+  the module would have lost flow + range until the FC rebooted). Same flow values as MAVLink mode;
+  adds the dTOF confidence (`PB04_CONF_MIN`, -1 = off until the bench shows good values). Params
+  `real/params/kakuteh7_px4_pb04_bamu.params` (`MAV_1_CONFIG 0`, `SENS_PB04_CFG 300`); remove
+  `/fs/microsd/etc/extras.txt`. Before flying: rock test (`SENS_FLOW_ROT`, the spec draws BAMU's
+  default heading 180 deg from the MAVLink modes' heading) and `pb04 status` raw frame (int32 sign check).
+- **GPS on T3/R3 = TELEM3 (2026-12-02, built, not flashed)**: stock PX4 uses USART3 (T3/R3) as the
+  NuttX console, so no driver can open it. `usart3_tel3.patch` makes it TELEM3 (`/dev/ttyS2`); then
+  `real/params/kakuteh7_px4_gps_tel3.params` sets `GPS_1_CONFIG 103`, `SER_TEL3_BAUD 0` (auto).
+  Ports after it: USART1 = TEL1 (T1/R1, HD connector, free), USART2 = TEL2 (ESP32-C3 Bluetooth on
+  the v1.5, not usable), USART3 = TEL3 (GPS), UART4 = ELRS, USART6 = flow, UART7 = DShot telemetry.
+  No serial console any more: use QGC MAVLink Console over USB. Do not re-apply
+  `kakuteh7_px4_pb04_gps.params` after this: it sets `GPS_1_CONFIG 101` (TEL1).
+- **Flow pod moved to the front (2026-11-28)**: 12 cm in front of the FC, 4 cm below, arrow to
+  the nose. Rock test (`real/laptop/px4_flow_rot_check.py flow`) -> **`SENS_FLOW_ROT 4`** (flow/gyro
+  +0.99 / +0.90; the old 0 gave -0.99 / -0.90). Set with `EKF2_OF_POS_X` / `EKF2_RNG_POS_X` +0.12 m,
+  `EKF2_MIN_RNG 0.25` (reads 0.25 m on its legs, tape 0.17 m) and the accel priorities 75 / 50:
+  `real/params/kakuteh7_px4_t810_flow_fix.params`, applied 10:25. The 2026-11-25 test below is for
+  the old rear mount.
+- **IMU split (2026-11-28 night): BMI088 accel for the EKF, ICM42688P gyro for the rate loop.**
+  `real/params/kakuteh7_px4_imu_split.params` (backup `fc_backup/kakuteh7_px4_1170_20261128_1846.params`):
+  `SENS_IMU_MODE 1` (one EKF; accel and gyro voted separately), `CAL_ACC0/1_PRIO 50 / 75`,
+  `CAL_GYRO0/1_PRIO 75 / 50`, `IMU_INTEG_RATE 100`, `IMU_GYRO_RATEMAX 1000 -> 800` (rate loop
+  990 -> 792 Hz), level trim `SENS_BOARD_X/Y_OFF +0.45 / -1.78 deg` (estimate). Why: the ICM accel
+  reads 0.05-0.21 m/s2 light in flight (vibration), which no filter removes and which biased EKF vz;
+  its gyro is fine (`real/laptop/px4_imu_compare.py`, journal "IMU split"). The two rate params
+  keep accel and gyro steps both 10 ms; otherwise the EKF counts BMI088 accel time x2 (`IMU_INTEG_RATE
+  200`) or x0.85 (`IMU_GYRO_RATEMAX 1000`). Bench-checked (99 Hz, 10.1 / 9.2-10.0 ms, hand-rocked);
+  not flown. Check on the first flight: hover vz vs rangefinder < 0.03 m/s, sticks-centred accel
+  setpoint < 0.1 m/s2, and that the FFT notch updates with motors running.
+  **Flown sess139 (2026-11-28): vz error -0.001 m/s, hover accel sp +0.01 / +0.04 m/s2.** A 360 deg
+  yaw spin made the EKF learn the 2.7 deg BMI088-accel / ICM-gyro angle as a -0.40 m/s2 x bias (and
+  `SENS_IMU_AUTOCAL` saved it), so `real/params/kakuteh7_px4_accel_align.params` aligns the BMI088 accel
+  to the ICM with `CAL_ACC1_XOFF -0.523` and moves `SENS_BOARD_Y_OFF` to +0.30 deg (estimate), applied
+  2026-11-28 19:17, bench-checked, not flown. A QGC accel calibration resets `CAL_ACC1_XOFF`: re-derive
+  it as old offset - (ICM - BMI088 accel x on the ground) after one.
+- **Spring-centred throttle (2026-11-28 night):** `real/params/kakuteh7_px4_centred_throttle.params`,
+  `MPC_Z_VEL_MAX_UP 0.7 m/s` (was 1.0), `MPC_ACC_UP_MAX 2 m/s2` (was 4), applied 19:48, not flown.
+  Take-off triggers at throttle > +0.3; after touchdown hold the throttle down until it disarms.
+- **sess140 (2026-11-28 night): flies well on the full set.** vz error <= 0.005 m/s, hover accel
+  setpoint -0.07 / +0.04 m/s2, bias x within +-0.04 m/s2 through 7 yaw turns. Small tune applied 20:15
+  (`real/params/kakuteh7_px4_sess140_tune.params`: trim X +0.70 / Y +0.62 deg, `MPC_THR_HOVER 0.35`,
+  `EKF2_ACC_B_NOISE 0.003`), not flown.
+- **Hover hold (2026-11-29 16:20):** `real/params/kakuteh7_px4_xy_hold.params` applied
+  (`MPC_XY_VEL_P_ACC` 1.2 -> 2.4, `MPC_XY_P` 0.55 -> 0.8; backup `fc_backup/kakuteh7_px4_1170_20261129_1619.params`,
+  900/900), read back after a reboot. Flown sess142 (2026-11-29 evening): push 1.04 m from a 4.26 m/s
+  impulse, back in 2.1 s, 0.27 m past, settles in 9.6 s; a ~+14 % mass drop sank 0.31 m, back in 5.2 s.
+  Autocal committed ACC1 [-0.371 -0.113 0.077] at the last disarm (journal "sess142").
+- **Height hold (2026-11-29):** `real/params/kakuteh7_px4_z_hold.params` (`MPC_Z_VEL_P_ACC` 2.5 -> 4.0,
+  `MPC_Z_VEL_I_ACC` 1.5 -> 3.0, `MPC_Z_P` 1.0 -> 1.5) halves the sag under a weight in the sim; applied 18:20
+  (backup `fc_backup/kakuteh7_px4_1170_20261129_1819.params`, 900/900), read back after a reboot, not flown
+  (docs/kakute-h7-improvements.md item 9).
 - **Optical flow orientation test under PX4 (2026-11-25, props off, 25 s hand-rocked, 1207/1207
   valid samples, quality 63-142 med 117, distance 0.22-1.26 m med 0.50 m)**: **`SENS_FLOW_ROT 0`
   confirmed right** (best of all 4 yaw rotations and flips, `rms_err 0.400 rad/s` vs `0.609-1.046`
@@ -121,6 +197,12 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
     `EKF2_BARO_CTRL 1`, `MPC_ALT_MODE 1` (terrain following: holds rangefinder height above floor,
     reverts to baro/EKF height if rangefinder drops). Live verified: `dist_bottom_valid: True`
     (`0.27 m`), both `rng_hgt` and `baro_hgt` `fused: True` on both EKF2 instances.
+    **2026-11-28 17:24 to evening `EKF2_BARO_CTRL 0` (rangefinder only, no baro backup):** from boot
+    sess127 the baro reads board temperature (`1004 -> 1052 hPa` over `29.6 -> 39.2 C`), which
+    reset the EKF height by `62-84 m` every `10-15 s` and biased vz `+0.13 m/s`
+    (`real/params/kakuteh7_px4_baro_off.params`, journal 2026-11-28). The user fixed the baro the
+    same evening (`1008.4-1008.5 hPa` flat over `32 -> 36 C`) and `EKF2_BARO_CTRL 1` is back
+    (`kakuteh7_px4_baro_on.params`). If the pressure moves with temperature again, use baro_off.
   - **1.5 m ceiling**: `SENS_FLOW_MAXHGT 1.67` -> live `hagl_max_xy = 1.503 m` (enforced in
     **Position** mode via `FlightTaskManualAcceleration::_respectMaxAltitude`). `GF_MAX_VER_DIST`
     also set to `1.5 m` (`GF_ACTION 5`), but note PX4 `GF_MAX_VER_DIST` does not fire without GPS

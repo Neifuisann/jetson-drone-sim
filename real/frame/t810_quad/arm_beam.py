@@ -40,7 +40,7 @@ def clamp_regions(kind):
     raise ValueError(kind)
 
 
-def model(kind, motor_r, e_tube=E_TUBE, k_scale=1.0, n_el=120):
+def model(kind, motor_r, e_tube=E_TUBE, k_scale=1.0, n_el=120, thrust=None, full=False):
     s_start = D.TUBE_STOP / 1000
     s_end = motor_r + MOTOR_INSET
     nodes = np.linspace(s_start, s_end, n_el + 1)
@@ -68,15 +68,21 @@ def model(kind, motor_r, e_tube=E_TUBE, k_scale=1.0, n_el=120):
     im = int(np.argmin(np.abs(nodes - motor_r)))
     M[2 * im, 2 * im] += M_TIP; M[2 * im + 1, 2 * im + 1] += J_TIP
     # the tube's inner end butts the stop wall: no extra constraint; foundation holds it
-    F = np.zeros(2 * n); F[2 * im] = T_MAX
+    T = T_MAX if thrust is None else thrust
+    F = np.zeros(2 * n); F[2 * im] = T
     u = np.linalg.solve(K, F)
     w, V = eigh(K, M)
     f = np.sqrt(np.abs(w[:3])) / (2 * np.pi)
     # root moment where the tube leaves the clamp
     s_exit = regs[-1][1]
-    M_exit = T_MAX * (motor_r - s_exit)
+    M_exit = T * (motor_r - s_exit)
     sigma = M_exit * (OD / 2) / I_TUBE / 1e6
-    return dict(f1=f[0], f2=f[1], tip_mm=u[2 * im] * 1000, sigma_MPa=sigma, free_mm=(motor_r - s_exit) * 1000)
+    out = dict(f1=f[0], f2=f[1], tip_mm=u[2 * im] * 1000, sigma_MPa=sigma, free_mm=(motor_r - s_exit) * 1000)
+    if full:
+        # clamp line load on the tube (N/m, + = tube pushed up by... i.e. tube presses the upper half)
+        kf = np.array([sum(k for a, b, k in regs if a - 1e-9 <= x <= b + 1e-9) * k_scale for x in nodes])
+        out.update(nodes=nodes, w=u[0::2], q=kf * u[0::2])
+    return out
 
 
 def rpm_bands(prop_in, hover_N, max_N, ct=0.11):

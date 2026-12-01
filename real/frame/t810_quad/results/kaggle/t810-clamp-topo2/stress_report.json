@@ -1,0 +1,266 @@
+{
+ "topo_6.5.npz": {
+  "upper_preload+flight": {
+   "clamp_vm_max": 13.77,
+   "clamp_vm_995": 10.32,
+   "plate_vm_max": 188.2,
+   "plate_vm_995": 76.9,
+   "uz_max_mm": 0.9577,
+   "cg": 59
+  },
+  "lower_preload+flight": {
+   "clamp_vm_max": 15.65,
+   "clamp_vm_995": 11.71,
+   "plate_vm_max": 227.4,
+   "plate_vm_995": 87.9,
+   "uz_max_mm": 0.9133,
+   "cg": 64
+  },
+  "flight_lower": {
+   "clamp_vm_max": 2.09,
+   "clamp_vm_995": 1.49,
+   "plate_vm_max": 26.6,
+   "plate_vm_995": 9.3,
+   "uz_max_mm": 0.0133,
+   "cg": 63
+  },
+  "flight_upper": {
+   "clamp_vm_max": 5.91,
+   "clamp_vm_995": 4.32,
+   "plate_vm_max": 99.3,
+   "plate_vm_995": 36.3,
+   "uz_max_mm": 0.3103,
+   "cg": 62
+  },
+  "lower_crash": {
+   "clamp_vm_max": 65.6,
+   "clamp_vm_995": 19.58,
+   "plate_vm_max": 194.4,
+   "plate_vm_995": 68.1,
+   "uz_max_mm": 0.6734,
+   "cg": 65
+  },
+  "upper_crash": {
+   "clamp_vm_max": 4.85,
+   "clamp_vm_995": 3.11,
+   "plate_vm_max": 55.6,
+   "plate_vm_995": 18.7,
+   "uz_max_mm": 0.0282,
+   "cg": 59
+  },
+  "lateral": {
+   "clamp_vm_max": 21.18,
+   "clamp_vm_995": 6.61,
+   "plate_vm_max": 34.4,
+   "plate_vm_995": 9.8,
+   "uz_max_mm": 0.3312,
+   "cg": 65
+  },
+  "lower_preload_x2": {
+   "clamp_vm_max": 28.82,
+   "clamp_vm_995": 20.99,
+   "plate_vm_max": 401.5,
+   "plate_vm_995": 158.7,
+   "uz_max_mm": 1.8216,
+   "cg": 64
+  }
+ },
+ "topo_8.npz": {
+  "upper_preload+flight": {
+   "clamp_vm_max": 10.56,
+   "clamp_vm_995": 7.66,
+   "plate_vm_max": 161.8,
+   "plate_vm_995": 65.0,
+   "uz_max_mm": 0.1817,
+   "cg": 57
+  },
+  "lower_preload+flight": {
+   "clamp_vm_max": 11.66,
+   "clamp_vm_995": 8.62,
+   "plate_vm_max": 198.8,
+   "plate_vm_995": 76.0,
+   "uz_max_mm": 0.0929,
+   "cg": 60
+  },
+  "flight_lower": {
+   "clamp_vm_max": 1.59,
+   "clamp_vm_995": 1.03,
+   "plate_vm_max": 23.7,
+   "plate_vm_995": 8.2,
+   "uz_max_mm": 0.0101,
+   "cg": 60
+  },
+  "flight_upper": {
+   "clamp_vm_max": 4.87,
+   "clamp_vm_995": 3.84,
+   "plate_vm_max": 91.5,
+   "plate_vm_995": 32.4,
+   "uz_max_mm": 0.1809,
+   "cg": 61
+  },
+  "lower_crash": {
+   "clamp_vm_max": 57.82,
+   "clamp_vm_995": 17.39,
+   "plate_vm_max": 188.8,
+   "plate_vm_995": 63.4,
+   "uz_max_mm": 0.5813,
+   "cg": 62
+  },
+  "upper_crash": {
+   "clamp_vm_max": 3.39,
+   "clamp_vm_995": 2.16,
+   "plate_vm_max": 49.4,
+   "plate_vm_995": 16.2,
+   "uz_max_mm": 0.0216,
+   "cg": 57
+  },
+  "lateral": {
+   "clamp_vm_max": 18.32,
+   "clamp_vm_995": 5.92,
+   "plate_vm_max": 30.2,
+   "plate_vm_995": 8.8,
+   "uz_max_mm": 0.2828,
+   "cg": 60
+  },
+  "lower_preload_x2": {
+   "clamp_vm_max": 21.07,
+   "clamp_vm_995": 15.64,
+   "plate_vm_max": 350.3,
+   "plate_vm_995": 136.3,
+   "uz_max_mm": 0.1672,
+   "cg": 60
+  }
+ },
+ "topo_9.5.npz": {
+  "upper_preload+flight": {
+   "clamp_vm_max": 11.39,
+   "clamp_vm_995": 6.47,
+   "plate_vm_max": 147.5,
+   "plate_vm_995": 58.8,
+   "uz_max_mm": 0.2557,
+   "cg": 58
+  },
+  "lower_preload+flight": {
+   "clamp_vm_max": 12.33,
+   "clamp_vm_995": 7.23,
+   "plate_vm_max": 180.0,
+   "plate_vm_995": 68.3,
+   "uz_max_mm": 0.0795,
+   "cg": 60
+  },
+  "flight_lower": {
+   "clamp_vm_max": 1.62,
+   "clamp_vm_995": 0.86,
+   "plate_vm_max": 21.2,
+   "plate_vm_995": 7.4,
+   "uz_max_mm": 0.0086,
+   "cg": 60
+  },
+  "flight_upper": {
+   "clamp_vm_max": 4.38,
+   "clamp_vm_995": 3.42,
+   "plate_vm_max": 84.3,
+   "plate_vm_995": 29.1,
+   "uz_max_mm": 0.2563,
+   "cg": 59
+  },
+  "lower_crash": {
+   "clamp_vm_max": 50.09,
+   "clamp_vm_995": 14.1,
+   "plate_vm_max": 175.9,
+   "plate_vm_995": 59.0,
+   "uz_max_mm": 0.5357,
+   "cg": 62
+  },
+  "upper_crash": {
+   "clamp_vm_max": 3.45,
+   "clamp_vm_995": 1.81,
+   "plate_vm_max": 44.3,
+   "plate_vm_995": 14.8,
+   "uz_max_mm": 0.0183,
+   "cg": 57
+  },
+  "lateral": {
+   "clamp_vm_max": 15.05,
+   "clamp_vm_995": 4.84,
+   "plate_vm_max": 25.6,
+   "plate_vm_995": 8.1,
+   "uz_max_mm": 0.2203,
+   "cg": 60
+  },
+  "lower_preload_x2": {
+   "clamp_vm_max": 21.43,
+   "clamp_vm_995": 13.02,
+   "plate_vm_max": 317.7,
+   "plate_vm_995": 123.2,
+   "uz_max_mm": 0.1428,
+   "cg": 60
+  }
+ },
+ "topo_11.npz": {
+  "upper_preload+flight": {
+   "clamp_vm_max": 11.44,
+   "clamp_vm_995": 5.9,
+   "plate_vm_max": 136.5,
+   "plate_vm_995": 55.0,
+   "uz_max_mm": 0.0892,
+   "cg": 56
+  },
+  "lower_preload+flight": {
+   "clamp_vm_max": 12.18,
+   "clamp_vm_995": 6.47,
+   "plate_vm_max": 165.5,
+   "plate_vm_995": 63.9,
+   "uz_max_mm": 0.07,
+   "cg": 58
+  },
+  "flight_lower": {
+   "clamp_vm_max": 1.55,
+   "clamp_vm_995": 0.78,
+   "plate_vm_max": 19.3,
+   "plate_vm_995": 6.9,
+   "uz_max_mm": 0.0076,
+   "cg": 57
+  },
+  "flight_upper": {
+   "clamp_vm_max": 4.42,
+   "clamp_vm_995": 3.12,
+   "plate_vm_max": 79.1,
+   "plate_vm_995": 26.8,
+   "uz_max_mm": 0.1138,
+   "cg": 58
+  },
+  "lower_crash": {
+   "clamp_vm_max": 42.69,
+   "clamp_vm_995": 11.36,
+   "plate_vm_max": 168.4,
+   "plate_vm_995": 54.8,
+   "uz_max_mm": 0.3916,
+   "cg": 59
+  },
+  "upper_crash": {
+   "clamp_vm_max": 3.31,
+   "clamp_vm_995": 1.64,
+   "plate_vm_max": 40.4,
+   "plate_vm_995": 13.7,
+   "uz_max_mm": 0.0162,
+   "cg": 56
+  },
+  "lateral": {
+   "clamp_vm_max": 12.94,
+   "clamp_vm_995": 3.91,
+   "plate_vm_max": 23.3,
+   "plate_vm_995": 7.4,
+   "uz_max_mm": 0.1729,
+   "cg": 57
+  },
+  "lower_preload_x2": {
+   "clamp_vm_max": 21.26,
+   "clamp_vm_995": 11.69,
+   "plate_vm_max": 292.3,
+   "plate_vm_995": 114.8,
+   "uz_max_mm": 0.1256,
+   "cg": 58
+  }
+ }
+}

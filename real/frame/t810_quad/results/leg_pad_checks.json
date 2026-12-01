@@ -1,0 +1,59 @@
+{
+ "leg_pad_40": {
+  "plate_mm": 40.0,
+  "watertight": true,
+  "volume_cm3": 9.11,
+  "mass_g_solid": 11.6,
+  "bed_area_mm2": 1557.0,
+  "overhang_area_mm2_steeper_than_45": 28.3,
+  "bbox_print_mm": [
+   40.0,
+   40.0,
+   32.0
+  ],
+  "rib_interference_mm": [
+   0.1,
+   0.4
+  ],
+  "core_clearance_mm": 0.15,
+  "collar_overhang_on_tube_wall_mm": 2.0,
+  "collar_height_min_max_mm": [
+   2.0,
+   6.25
+  ],
+  "screw": "M3 x 25 socket head, self-tapping; pilot printed 2.2 mm, drill to 2.5; seat 2.4 mm under the tube end, tip 22.6 mm into the plug, 0.9 mm of PETG over the pilot",
+  "ground_drop_below_tube_end_mm_plate_bottom": 6.44
+ },
+ "mounted": {
+  "foam_30_rise_vs_rubber_cap_mm": 33.4,
+  "note": "the drone stands this much taller: battery clearance 150 -> ~184 mm, CG 224 -> ~258 mm",
+  "tip_side_deg_foam_half_width_15": 30.4,
+  "tip_side_deg_foam_half_width_20": 31.2,
+  "tip_side_deg_old": 30.6
+ },
+ "leg_pad_50": {
+  "plate_mm": 50.0,
+  "watertight": true,
+  "volume_cm3": 11.29,
+  "mass_g_solid": 14.3,
+  "bed_area_mm2": 2457.0,
+  "overhang_area_mm2_steeper_than_45": 28.3,
+  "bbox_print_mm": [
+   50.0,
+   50.0,
+   32.0
+  ],
+  "rib_interference_mm": [
+   0.1,
+   0.4
+  ],
+  "core_clearance_mm": 0.15,
+  "collar_overhang_on_tube_wall_mm": 2.0,
+  "collar_height_min_max_mm": [
+   2.0,
+   6.25
+  ],
+  "screw": "M3 x 25 socket head, self-tapping; pilot printed 2.2 mm, drill to 2.5; seat 2.4 mm under the tube end, tip 22.6 mm into the plug, 0.9 mm of PETG over the pilot",
+  "ground_drop_below_tube_end_mm_plate_bottom": 6.44
+ }
+}

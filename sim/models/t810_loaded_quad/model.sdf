@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  t810_loaded_quad: the Kakute drone fully loaded (Jetson, D430, UPS, lidar, GPS, PB04 pod; ~3.1 kg),
+  fitted 2026-12-01 to the real sess144 flight (2026-11-30). Same sensors as t810_quad (flow +
+  rangefinder only) on model://t810_loaded_frame:
+    python3 sim/tools/make_frame.py --name t810_loaded_frame --mass 3.087 --sensor-links 0.051 \
+      --inertia 0.0370 0.0328 0.0551 --hover 0.44 --arm-xy 0.198 --motor-mass 0.117 --tube 0.073 \
+      --tau 0.035 0.045 --moment 0.024
+  mass and inertia: docs/drone-layout.md (3087 g, CAD inertia). Hover 0.44 -> PX4 hover estimate ~0.43
+  as in sess144. Motor lag +10 ms over t810_frame and yaw moment x1.5: real/laptop/px4_sysid.py says
+  the real drone's torque->angular-acceleration delay is ~10 ms longer than the sim's and its yaw
+  authority ~4x with almost no lag (likely prop spin-up reaction torque, which Gazebo's motor model
+  leaves out); x4 here oscillates (yaw acts through the motor lag), x1.5 is stable but slower than
+  the real yaw (178 vs 86 ms), so do not tune yaw gains on this model.
+  Fit and check: docs/journal/2026-12_kakute-h7-px4.md "loaded sim model".
+-->
+<sdf version='1.9'>
+  <model name='t810_loaded_quad'>
+    <self_collide>false</self_collide>
+    <include merge='true'>
+      <uri>model://t810_loaded_frame</uri>
+    </include>
+
+    <!-- ===== MTF-01P: optical flow (PMW3901-class, 42 deg FOV, 50 Hz) ===== -->
+    <!-- 12 cm behind the IMU on the centreline, like the Kakute drone (EKF2_OF_POS_X / EKF2_RNG_POS_X
+         = -0.12). The real sensor is 4 cm below the IMU (EKF2_*_POS_Z 0.04); here it hangs 10 cm
+         below so the frame does not block the view. At 0.3 rad/s that lever-arm difference is
+         0.02 m/s, small against the timing error being tested. -->
+    <include merge='true'>
+      <uri>model://optical_flow</uri>
+      <pose relative_to="base_link">-0.12 0 -0.1 0 0 0</pose>
+    </include>
+    <joint name="optical_flow_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>flow_link</child> <!-- PX4 name: flow_link / sensor optical_flow -->
+      <pose relative_to="base_link">-0.12 0 -0.1 0 1.5707 0</pose>
+    </joint>
+
+    <!-- ===== MTF-01P: ToF rangefinder, facing down ===== -->
+    <joint name="rangefinder_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>lidar_sensor_link</child>
+    </joint>
+    <link name="lidar_sensor_link"> <!-- PX4 name: lidar_sensor_link / sensor lidar -->
+      <!-- Same spot as the flow camera, just below it: above it, the beam hits the camera model. -->
+      <pose relative_to="base_link">-0.12 0 -0.12 0 1.57 0</pose>
+      <inertial>
+        <mass>0.001</mass>
+        <inertia>
+          <ixx>0.00001</ixx>
+          <iyy>0.00001</iyy>
+          <izz>0.00001</izz>
+          <ixy>0.0</ixy>
+          <ixz>0.0</ixz>
+          <iyz>0.0</iyz>
+        </inertia>
+      </inertial>
+      <sensor name='lidar' type='gpu_lidar'>
+        <gz_frame_id>lidar_sensor_link</gz_frame_id>
+        <pose>0 0 0 3.14 0 0</pose>
+        <update_rate>100</update_rate> <!-- real MTF-01P range: 100 Hz (Kakute logs 2026-11-25) -->
+        <ray>
+          <scan>
+            <horizontal>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.02</min> <!-- real MTF-01P reports 0.02-12 m -->
+            <max>12.0</max> <!-- ASSUMED: MTF-01P rated range -->
+            <resolution>0.01</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+        </ray>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+
+  </model>
+</sdf>

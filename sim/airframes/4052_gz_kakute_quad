@@ -29,7 +29,7 @@ param set-default BAT1_V_EMPTY 3.2
 param set-default SIM_BAT_DRAIN 2100
 
 # MTF-01P timing and scale (sim bridge).
-param set-default SIM_OF_GYRO 1
+param set-default SIM_OF_GYRO 0
 param set-default SIM_OF_IDLY 20
 param set-default SIM_OF_GDLY 0
 param set-default SIM_OF_SCALE 1.11

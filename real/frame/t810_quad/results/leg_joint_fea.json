@@ -1,0 +1,371 @@
+{
+ "params": {
+  "W": 1.6,
+  "H_BOSS": 6.0,
+  "R_BOSS": 4.0,
+  "ARM_X": [
+   -13.0,
+   15.0
+  ],
+  "SOCKET": 22.0,
+  "H_FL": 6.0,
+  "R_FL": 14.0,
+  "FIL": 5.0,
+  "TOP_Z": 12.0,
+  "TOP_X": [
+   -9.0,
+   11.0
+  ],
+  "BOT_U": 12.0,
+  "BOT_DT": 4.5
+ },
+ "volume_cm3_half": 4.325,
+ "mass_g_pair": 10.99,
+ "tets": 30695,
+ "dofs": 167265,
+ "facets": {
+  "arm": 984,
+  "leg": 994,
+  "washers": [
+   166,
+   172,
+   172,
+   166
+  ]
+ },
+ "preload": {
+  "vm_p995": 23.69,
+  "vm_max": 52.6,
+  "body_vm_p995": 22.74,
+  "body_vm_p999": 25.87,
+  "body_layer_tension_p995": 2.43,
+  "body_hot_xyz": [
+   [
+    [
+     8,
+     6,
+     14
+    ],
+    35.8
+   ],
+   [
+    [
+     15,
+     6,
+     8
+    ],
+    32.0
+   ],
+   [
+    [
+     15,
+     0,
+     -29
+    ],
+    31.8
+   ],
+   [
+    [
+     -13,
+     6,
+     8
+    ],
+    31.6
+   ]
+  ],
+  "away_vm_p995": 17.6,
+  "away_vm_max": 32.0,
+  "away_layer_tension_p995": 2.81
+ },
+ "grip": {
+  "bolt_share_arm_leg_N": [
+   794.0,
+   806.0
+  ],
+  "turn_on_arm_Nm_min": 3.17,
+  "side_force_at_foot_to_turn_N_min": 12.7,
+  "leg_pull_out_N_min": 403.0,
+  "leg_turn_in_socket_Nm_min": 3.23,
+  "mu": 0.25
+ },
+ "landing": {
+  "moment_Nm_per_half": 3.9,
+  "shear_N_per_half": 15.6,
+  "sign+1": {
+   "alone": {
+    "vm_p995": 23.15,
+    "vm_max": 48.1,
+    "body_vm_p995": 23.08,
+    "body_vm_p999": 26.8,
+    "body_layer_tension_p995": 3.05,
+    "body_hot_xyz": [
+     [
+      [
+       15,
+       4,
+       -8
+      ],
+      37.6
+     ],
+     [
+      [
+       -11,
+       6,
+       -17
+      ],
+      32.8
+     ],
+     [
+      [
+       0,
+       6,
+       -32
+      ],
+      32.4
+     ],
+     [
+      [
+       8,
+       8,
+       -23
+      ],
+      29.1
+     ]
+    ],
+    "away_vm_p995": 25.0,
+    "away_vm_max": 37.6,
+    "away_layer_tension_p995": 4.4
+   },
+   "with_preload": {
+    "vm_p995": 26.5,
+    "vm_max": 54.3,
+    "body_vm_p995": 25.63,
+    "body_vm_p999": 30.49,
+    "body_layer_tension_p995": 3.99,
+    "body_hot_xyz": [
+     [
+      [
+       14,
+       6,
+       -29
+      ],
+      53.8
+     ],
+     [
+      [
+       -9,
+       6,
+       -26
+      ],
+      50.0
+     ],
+     [
+      [
+       15,
+       4,
+       -8
+      ],
+      37.5
+     ],
+     [
+      [
+       8,
+       6,
+       14
+      ],
+      35.8
+     ]
+    ],
+    "away_vm_p995": 26.13,
+    "away_vm_max": 53.8,
+    "away_layer_tension_p995": 5.3
+   }
+  },
+  "sign-1": {
+   "alone": {
+    "vm_p995": 21.58,
+    "vm_max": 43.3,
+    "body_vm_p995": 21.61,
+    "body_vm_p999": 25.13,
+    "body_layer_tension_p995": 2.98,
+    "body_hot_xyz": [
+     [
+      [
+       15,
+       4,
+       -8
+      ],
+      34.0
+     ],
+     [
+      [
+       -11,
+       6,
+       -17
+      ],
+      30.9
+     ],
+     [
+      [
+       0,
+       6,
+       -32
+      ],
+      30.1
+     ],
+     [
+      [
+       19,
+       6,
+       -21
+      ],
+      27.7
+     ]
+    ],
+    "away_vm_p995": 23.36,
+    "away_vm_max": 34.0,
+    "away_layer_tension_p995": 4.14
+   },
+   "with_preload": {
+    "vm_p995": 25.66,
+    "vm_max": 55.0,
+    "body_vm_p995": 24.88,
+    "body_vm_p999": 28.72,
+    "body_layer_tension_p995": 3.85,
+    "body_hot_xyz": [
+     [
+      [
+       -1,
+       6,
+       -32
+      ],
+      55.0
+     ],
+     [
+      [
+       19,
+       6,
+       -21
+      ],
+      47.2
+     ],
+     [
+      [
+       8,
+       6,
+       14
+      ],
+      35.8
+     ],
+     [
+      [
+       15,
+       4,
+       -8
+      ],
+      34.1
+     ]
+    ],
+    "away_vm_p995": 24.9,
+    "away_vm_max": 55.0,
+    "away_layer_tension_p995": 5.2
+   }
+  }
+ },
+ "lateral": {
+  "foot_side_force_N": 19.0,
+  "socket_end": {
+   "force_N": 331.0,
+   "vm_p995": 13.41,
+   "vm_max": 61.0,
+   "body_vm_p995": 13.86,
+   "body_vm_p999": 21.43,
+   "body_layer_tension_p995": 10.35,
+   "body_hot_xyz": [
+    [
+     [
+      13,
+      5,
+      -25
+     ],
+     61.0
+    ],
+    [
+     [
+      -2,
+      6,
+      -31
+     ],
+     59.2
+    ],
+    [
+     [
+      -2,
+      6,
+      -27
+     ],
+     38.8
+    ],
+    [
+     [
+      21,
+      6,
+      -23
+     ],
+     32.2
+    ]
+   ],
+   "away_vm_p995": 10.72,
+   "away_vm_max": 18.5,
+   "away_layer_tension_p995": 3.65,
+   "max_open_mm": 0.151
+  },
+  "by_arm": {
+   "force_N": 312.0,
+   "vm_p995": 28.09,
+   "vm_max": 104.4,
+   "body_vm_p995": 28.71,
+   "body_vm_p999": 42.59,
+   "body_layer_tension_p995": 19.64,
+   "body_hot_xyz": [
+    [
+     [
+      -3,
+      5,
+      -26
+     ],
+     104.4
+    ],
+    [
+     [
+      17,
+      6,
+      -20
+     ],
+     101.1
+    ],
+    [
+     [
+      -7,
+      6,
+      -25
+     ],
+     81.9
+    ],
+    [
+     [
+      19,
+      0,
+      -21
+     ],
+     81.6
+    ]
+   ],
+   "away_vm_p995": 26.05,
+   "away_vm_max": 42.2,
+   "away_layer_tension_p995": 7.17,
+   "max_open_mm": 0.597
+  }
+ },
+ "seconds": 108.8
+}

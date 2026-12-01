@@ -4,8 +4,10 @@ Checks the printed parts (valid STL, printable without supports, holes where the
 the assembly (no part runs into another, every bolt has a clear path, washers and nuts sit on
 carbon, clamps clear of the nut flanges) and the drill jig (holes on the plate's holes).
 Prints PASS/FAIL per check.
+Usage: python3 verify.py [parts dir]   (clamp STLs + assembly.stl from there; default out/, e.g.
+       out/topo_7 from build_topo.py)
 """
-import os
+import os, sys
 import numpy as np
 import trimesh
 import shapely.geometry as sg
@@ -14,6 +16,7 @@ import plates
 from fea_plate import footprints
 
 HERE = os.path.dirname(os.path.abspath(__file__)); OUT = os.path.join(HERE, 'out')
+PARTS = sys.argv[1] if len(sys.argv) > 1 else OUT
 S0 = D.CLAMP_INNER[0][0]
 fails = []
 
@@ -34,23 +37,51 @@ def ring_hits(m, x, y, r, n=12):
 
 
 # ---------- printed parts ----------
+def bridges(m, sel):
+    """Connected patches of near-horizontal downward faces: (area, span) per patch, span = the
+    shorter side of the patch's bounding box in plan (what the slicer has to bridge)."""
+    idx = np.where(sel)[0]
+    if not len(idx):
+        return []
+    import networkx as nx
+    adj = m.face_adjacency
+    keep = np.isin(adj, idx).all(1)
+    g = nx.Graph(); g.add_nodes_from(idx); g.add_edges_from(adj[keep])
+    out = []
+    for comp in nx.connected_components(g):
+        c = np.fromiter(comp, int)
+        p = m.triangles[c].reshape(-1, 3)
+        ext = p.max(0) - p.min(0)
+        out.append((m.area_faces[c].sum(), min(ext[0], ext[1])))
+    return out
+
+
 for nm in ('arm_clamp_A', 'arm_clamp_B', 'drill_jig'):
-    m = trimesh.load(os.path.join(OUT, nm + '.stl'))
+    m = trimesh.load(os.path.join(OUT if nm == 'drill_jig' else PARTS, nm + '.stl'))
     n = m.face_normals; z = m.triangles_center[:, 2]
-    over = m.area_faces[(n[:, 2] < -0.707) & (z > 0.3)].sum()
     bed = m.area_faces[(n[:, 2] < -0.99) & (z < 0.05)].sum()
     check(m.is_watertight and m.is_winding_consistent, f'{nm}: closed solid, {m.volume / 1000:.1f} cm3, {np.round(m.extents, 1)} mm')
-    check(over < 5, f'{nm}: overhang steeper than 45 deg = {over:.0f} mm2 (bed contact {bed:.0f} mm2), no supports needed')
+    # overhang: faces more than 50 deg from vertical (45 deg design limit + smoothing facets), not
+    # counting flat ceilings, which the slicer bridges; those are checked for span instead
+    # every patch of faces more than 50 deg from vertical (45 deg design limit + smoothing facets),
+    # flat ceilings included, must be narrow enough for the slicer to bridge: a roof over a
+    # tunnel a few mm wide prints whatever its angle; a wide one needs supports
+    steep = (n[:, 2] < -0.766) & (z > 0.3)
+    br = bridges(m, steep)
+    span = max([s for a_, s in br], default=0.0); area = sum(a_ for a_, s in br)
+    check(span <= 8.0, f'{nm}: {area:.0f} mm2 steeper than 50 deg in {len(br)} patch(es), widest {span:.1f} mm '
+          f'(bridged; PETG bridges <= 8 mm clean), bed contact {bed:.0f} mm2: no supports needed')
 
 for nm, sgn in (('arm_clamp_A', 1), ('arm_clamp_B', -1)):
-    m = trimesh.load(os.path.join(OUT, nm + '.stl'))
+    m = trimesh.load(os.path.join(PARTS, nm + '.stl'))
     ok = all(ray_clear(m, b['s'] - S0, sgn * b['l']) and ring_hits(m, b['s'] - S0, sgn * b['l'], 2.6) == 12 for b in D.BOLTS)
     check(ok, f'{nm}: 4 bolt holes open at the design positions, >=0.9 mm plastic all round')
     # tube groove: cross-section at the clamp middle
     sec = m.section(plane_origin=[(D.TUBE_STOP + D.BLOCK_END) / 2 - S0, 0, 0], plane_normal=[1, 0, 0])
     pts = sec.vertices[:, 1:]
     zc = D.HALF_H + D.CLAMP_GAP
-    rr = np.hypot(pts[:, 0], pts[:, 1] - zc); arc = rr[(np.abs(pts[:, 0]) < 7.5) & (pts[:, 1] < D.HALF_H - 0.05) & (rr < 10)]
+    # groove surface only (r < 8.5): an organic part has its outer wall within 2 mm of the groove
+    rr = np.hypot(pts[:, 0], pts[:, 1] - zc); arc = rr[(np.abs(pts[:, 0]) < 7.5) & (pts[:, 1] < D.HALF_H - 0.05) & (rr < 8.5)]
     check(abs(arc.max() - 8.0) < 0.05 and arc.min() > 7.9, f'{nm}: groove radius {arc.min():.3f}-{arc.max():.3f} mm (tube 16.0), axis {D.CLAMP_GAP} mm above parting face '
           f'-> halves {2 * D.CLAMP_GAP:.1f} mm apart on the tube, bolts squeeze it')
     wall = D.HALF_H + D.CLAMP_GAP - 8.0
@@ -61,7 +92,7 @@ for nm, sgn in (('arm_clamp_A', 1), ('arm_clamp_B', -1)):
         check(sq >= 0.3, f'{nm}: groove printed {e:+.2f} mm in radius -> halves {sq:.2f} mm apart on the tube (still squeezes)')
 
 # ---------- assembly ----------
-sc = trimesh.load(os.path.join(OUT, 'assembly.stl'))
+sc = trimesh.load(os.path.join(PARTS, 'assembly.stl'))
 asm = sc if isinstance(sc, trimesh.Trimesh) else sc.dump(concatenate=True)
 bodies = asm.split(only_watertight=False)
 check(len(bodies) == 14, f'assembly: {len(bodies)} bodies (2 plates + 8 clamp halves + 4 tubes)')

@@ -1,0 +1,25 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - level trim from hover (2026-11-28 evening)
+#
+# Usage (QGC closed, props off):
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_hover_trim.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why: the level calibration done on the T810 frame today (SENS_BOARD_X_OFF +0.24 -> -0.57,
+# SENS_BOARD_Y_OFF -1.21 -> +0.77 deg, first seen in sess127) leaves the drone needing a steady
+# 2.3-2.4 deg tilt to hover in place: in POSCTL with the sticks centred the position controller
+# held +0.26..+0.33 m/s2 forward and +0.25..+0.29 m/s2 right (sess136/log100, sess137/log100;
+# sess117-119 with the old offsets: 0.2-0.8 deg). So at zero tilt command the drone slides back-left
+# at ~0.4 m/s2, and the velocity integrator (MPC_XY_VEL_I_ACC 0.4) has to win it back after every
+# stick move. Median estimated attitude in those hovers: roll +1.48 / +1.81, pitch -1.87 / -1.59
+# deg (sess136 / sess137; sess118-119: roll -0.19..-0.33, pitch -0.58..-0.82).
+# PX4's level calibration stores the measured attitude as the offset (level_calibration.cpp:154-166),
+# so adding the hover attitude makes the hover read level:
+#   X_OFF = -0.57 + 1.65 = +1.08 deg,  Y_OFF = +0.77 - 1.73 = -0.96 deg   (means of the two flights)
+# Backup of the live set first (fc_backup/). Check after the next flight with
+# tilt bias ~0 (accel setpoint < 0.1 m/s2 in a sticks-centred hover).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	SENS_BOARD_X_OFF	1.08	9
+1	1	SENS_BOARD_Y_OFF	-0.96	9

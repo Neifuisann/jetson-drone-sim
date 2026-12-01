@@ -1,0 +1,14 @@
+results/topo_check/topo_8.npz
+  upper_preload+flight clamp vM 99.5 %  7.41 MPa (max  10.5) | plate 99.5 %  63.8 MPa | groove mean  31.04 um, worst   95.2 um
+  lower_preload+flight clamp vM 99.5 %  8.41 MPa (max  11.7) | plate 99.5 %  74.3 MPa | groove mean  33.50 um, worst   85.0 um
+  flight_lower         clamp vM 99.5 %  1.01 MPa (max   1.6) | plate 99.5 %   8.0 MPa | groove mean   4.40 um, worst    8.9 um
+  flight_upper         clamp vM 99.5 %  3.48 MPa (max   4.4) | plate 99.5 %  31.1 MPa | groove mean  44.72 um, worst  126.0 um
+  lower_crash          clamp vM 99.5 % 13.38 MPa (max  43.7) | plate 99.5 %  63.2 MPa | groove mean 146.91 um, worst  459.6 um
+  upper_crash          clamp vM 99.5 %  2.11 MPa (max   3.4) | plate 99.5 %  15.9 MPa | groove mean   9.38 um, worst   18.9 um
+  lateral              clamp vM 99.5 %  4.70 MPa (max  15.0) | plate 99.5 %   9.3 MPa | groove mean  36.24 um, worst  202.9 um
+  lower_preload_x2     clamp vM 99.5 % 15.24 MPa (max  21.2) | plate 99.5 % 133.2 MPa | groove mean  59.65 um, worst  152.6 um
+Traceback (most recent call last):
+  File "/home/neifui/Desktop/jetson/real/frame/t810_quad/topo_gpu.py", line 371, in <module>
+    json.dump(rep, open(os.path.join(a.out, 'stress_report.json'), 'w'), indent=1)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'results/topo_check/r8/stress_report.json'

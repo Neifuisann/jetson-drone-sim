@@ -1,0 +1,18 @@
+diff --git a/src/modules/mavlink/mavlink_receiver.cpp b/src/modules/mavlink/mavlink_receiver.cpp
+index 49ce052..7f877a2 100644
+--- a/src/modules/mavlink/mavlink_receiver.cpp
++++ b/src/modules/mavlink/mavlink_receiver.cpp
+@@ -989,6 +989,13 @@ MavlinkReceiver::handle_message_distance_sensor(mavlink_message_t *msg)
+ 	// signal quality is normalised between 0 and 100.
+ 	ds.signal_quality = dist_sensor.signal_quality == 0 ? -1 : 100 * (dist_sensor.signal_quality - 1) / 99;
+ 
++	// Some modules report "no return" as exactly their max_distance (PB04: 5.00 m, 2026-12-01) instead
++	// of an out-of-range value. EKF2 accepts rng <= max as valid, so mark it bad quality: EKF2 then
++	// ignores the rangefinder until EKF2_RNG_QLTY_T after the last such reading.
++	if ((dist_sensor.max_distance > 0) && (dist_sensor.current_distance >= dist_sensor.max_distance)) {
++		ds.signal_quality = 0;
++	}
++
+ 	_distance_sensor_pub.publish(ds);
+ }
+ 

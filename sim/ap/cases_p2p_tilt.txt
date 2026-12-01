@@ -1,0 +1,24 @@
+# Batch 10 (2026-11-28): D430 tilted 12 deg nose-down (the T810 build, docs/drone-layout.md "D430 tilt")
+# vs level, batch 9's vio_* setup, same seeds. lv_* = level control (old logs gone, code changed since).
+# Camera stays at the sim's spot (0.14 m ahead, 0.10 m up) to isolate the tilt.
+#   python3 sim/ap/batch.py sim/ap/cases_p2p_tilt.txt --p2p --parallel 3 --out logs/p2p_tilt
+lv_s1   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 1
+t12_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 1
+lv_s2   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 2
+t12_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 2
+lv_s3   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 3
+t12_s3  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 3
+lv_s4   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 4
+t12_s4  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 4
+lv_s5   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 5
+t12_s5  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 5
+lv_s6   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 6
+t12_s6  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 6
+lv_s7   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 7
+t12_s7  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 7
+lv_s8   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --seed 8
+t12_s8  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --cam-pitch 12 --seed 8
+lv_wind_s1   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 1
+t12_wind_s1  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --cam-pitch 12 --seed 1
+lv_wind_s2   --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --seed 2
+t12_wind_s2  --task t6 --fast --speed 3 --speed-open 4 --a-lat 2.5 --flow-max 4 --anchors both --depth-anchor --vio-realign --wind 3 --fans --cam-pitch 12 --seed 2

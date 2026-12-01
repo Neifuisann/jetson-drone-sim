@@ -1,0 +1,39 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - PB04 flow module, new pod position, BLITZ M10 GPS + compass (2026-12-01)
+#
+# Usage (QGC closed, props off, back up first):
+#   python3 real/laptop/px4_flow_rot_check.py params real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/params/px4_set_params.py real/params/kakuteh7_px4_pb04_gps.params \
+#     --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 --reboot
+#
+# Why (journal docs/journal/2026-12_kakute-h7-px4.md):
+# - EKF2_OF_GYR_SRC 0 -> 1 (EKF2 uses its own gyro for flow compensation). The PB04 in MAVLink PX4
+#   mode sends integrated_x/y/zgyro = 0.0, not the NaN its spec says, so PX4 marks a sensor gyro as
+#   available and auto mode (0) compensates the flow with a zero rate: every tilt or yaw would read
+#   as velocity. Sim A/B 2026-11-29 on the MTF-01P: source 1 cut flow innovation 0.10 -> 0.04 rad/s,
+#   hold unchanged, so no downside.
+# - EKF2_OF_POS_X / EKF2_RNG_POS_X 0.12 -> -0.20 m: pod now 20 cm BEHIND the FC (user, 2026-12-01).
+#   Z stays +0.04 m (4 cm below the FC; PX4 z is down). docs/drone-layout.md still draws it in front.
+# - CAL_MAG0_PRIO 75 -> 0 (disabled): old QMC5883P at I2C1 0x2C, noise 9-16.5 mG per axis, and
+#   it sits closer to the power wiring. The BLITZ M10's QMC5883L (0x0D, CAL_MAG1, noise 1.6-2.0 mG)
+#   stays at 75 and becomes the only compass. Needs a QGC compass calibration after this (outdoors,
+#   battery in, away from steel); SENS_MAG_AUTOROT 1 picks its rotation. EKF2_MAG_TYPE stays 5 (no
+#   mag fusion indoors).
+# - GPS_1_CONFIG 0 -> 101 (TELEM1 = USART1, T1/R1 on the 6-pin JST-SH HD connector). Only after the
+#   GPS wires move there from USART3 (the PX4 console). SER_TEL1_BAUD 0 = auto (driver finds 115200/
+#   230400 u-blox). SYS_HAS_GPS / EKF2_GPS_CTRL left at 0: GPS not fused until it is tested outdoors.
+#
+# - EKF2_MIN_RNG 0.25 -> 0.18 m: the PB04 reads 0.18 m with the drone on its legs on the bench (user,
+#   2026-12-01; the 0.25 was the MTF-01P's ground reading). Added after the first apply.
+#
+# Not changed, still fitted to the MTF-01P: SENS_FLOW_SCALE 0.90, EKF2_OF_DELAY 100 ms.
+# SENS_FLOW_ROT 4 confirmed for the PB04 by the 2026-12-01 rock test.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_OF_GYR_SRC	1	6
+1	1	EKF2_OF_POS_X	-0.20	9
+1	1	EKF2_RNG_POS_X	-0.20	9
+1	1	CAL_MAG0_PRIO	0	6
+1	1	GPS_1_CONFIG	101	6
+1	1	EKF2_MIN_RNG	0.18	9
