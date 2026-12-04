@@ -1,9 +1,43 @@
 #!/bin/bash
 # Test-bench VIO on the Jetson: bench FC's IMU (ArduPilot, USB MAVLink) + D430 IR pair -> OpenVINS,
 # all in the drone-ros:vio container. Run on the Jetson from ~/drone_ws (sync.sh --vio puts it there):
-#   ./vio_bench.sh [--calib kalibr|factory] [--imu-rot ...] [--timeshift S] [--rs "..."] [--record SECONDS] [--to-fc]
-#                  [--view "..."]
+#   ./vio_bench.sh [--calib kalibr|factory] [--imu-rot ...] [--timeshift S] [--rs "..."] [--record SECONDS] [--lidar] [--to-fc]
+#                  [--view "..."] [--px4 [--px4-dev DEV] [--obstacles] [--lidar-map FILE]]
 #
+# --px4       the Kakute H7 drone on PX4 v1.17 (docs/vio-px4.md): the FC's IMU and state arrive over
+#             uXRCE-DDS from TEL1 (T1/R1) through a USB-TTL adapter on the Jetson (2026-12-02; the
+#             Kakute's USB-C stays free for the laptop). MicroXRCEAgent runs here (log data/xrce_agent.log),
+#             px4_imu_to_ros.py turns the filtered gyro + accel into /fmu_imu, vio_px4.py sends OpenVINS's
+#             pose to /fmu/in/vehicle_visual_odometry (CSV in data/vio_px4/) and the FC state to
+#             /ov_msckf/init_state, which OpenVINS (drone-ros:vio with sim/patches/openvins-init-state.patch)
+#             uses to restart in the air. FC side: UXRCE_DDS_CFG 101,
+#             SER_TEL1_BAUD 921600 (real/params/kakuteh7_px4_uxrce_tel1.params), EKF2_EV_* last
+#             (docs/vio-px4.md). Implies --calib kalibr with the drone's own Kalibr file
+#             (openvins_bench/imucam_kalibr_drone_20261202.yaml) and --timeshift 0.0098 unless given:
+#             on loop rec_20261202_111348 it drifted xy 0.18-0.46 m / z <0.1 m / yaw ~3 deg in 4 runs
+#             vs 0.25-0.63 m / z 0.21 m / yaw -0.2..+9.5 deg with factory + fwd_down12 (docs/calibration.md).
+#             --calib factory gives the factory intrinsics + --imu-rot (default fwd_down12).
+#             CYCLONEDDS_URI raises MaxAutoParticipantIndex to 32 for every run: with
+#             ROS_LOCALHOST_ONLY Cyclone discovers by unicast over participant indices 0-9 only, so
+#             the 11th DDS participant on the Jetson fails ("Failed to find a free participant
+#             index"); --px4 --lidar --lidar-map runs 10 nodes before any ros2 tool (2026-12-02:
+#             13 nodes, 4 failed without it, 0 with it).
+# --obstacles (on by default with --px4; --no-obstacles to drop it) obstacle_px4.py: depth (+ lidar with
+#             --lidar) as obstacle_distance for PX4 collision prevention. The FC has CP_DIST 0.8 since
+#             2026-12-02, and PX4 then holds instead of moving sideways in Position mode once the
+#             obstacle data stops, so a flight needs it. CPU: 47 % of a Nano core; with
+#             --px4 --lidar and this, OpenVINS 13.6 Hz, vio_px4.py 15 Hz at 70-115 ms, load 6.4 (still
+#             drone, 2026-12-02 evening). The first such run that afternoon gave load 7 and OpenVINS
+#             7-9 Hz (cause of the difference not known); watch the OpenVINS rate in flight logs.
+# --px4-dev   the adapter, default the one /dev/serial/by-id/*-port0 entry (CP210x, FTDI and CH34x
+#             adapters end in -port0; the Kakute's own USB and the RealSense do not).
+# --lidar-map (with --px4 --lidar) a map from real/loopclose/scan_loc.py map, in ~/drone_ws/data:
+#             with --supervisor, pos_supervisor.py runs scan-to-map ICP directly and uses VIO as backup;
+#             without --supervisor, lidar_loc.py takes the drift out of VIO before vio_px4.py (legacy).
+#             --lidar-mount "x y z" = lidar in the IMU frame, m (default 0 0 0.23).
+# --supervisor (with --px4) run real/jetson/pos_supervisor.py as the sole /fmu/in/vehicle_visual_odometry
+#             publisher (slow 8 Hz rate-limited position+yaw correction, lidar > VIO > none, hover-hold
+#             mode; replaces lidar_loc.py + vio_px4.py, keeps obstacle_px4.py running for CP_DIST > 0).
 # --to-fc     the drone (MicoAir743v2 on the Jetson's USB, 2026-11-20; docs/vio-flow-fusion.md): also
 #             feed the FC. fc_mavlink_imu.py becomes the MAVLink router (UDP 14600, on all
 #             interfaces so a GCS on the laptop can connect over Wi-Fi) and records the FC's
@@ -16,6 +50,7 @@
 #             translation from Kalibr, 2026-11-20 (openvins_bench/imucam_kalibr_20261120.yaml; fx ~394
 #             where the factory says 385). 640x480 only. Replays: bounded on the recent recordings,
 #             in-place run ended 0.07 m from the start vs 0.29 m with factory (docs/calibration.md).
+#             With --px4 the drone file instead (imucam_kalibr_drone_20261202.yaml, fx ~373).
 #             factory: the D430's factory intrinsics (no distortion) + --imu-rot rotation + zero
 #             translation, written by rs_ir_pub.py. Do not mix the two (Kalibr's intrinsics with the
 #             old rotation replayed worse than either).
@@ -41,8 +76,19 @@
 #             docs/bench-vio.md).
 #             The camera runs 640x480 @ 15 fps native, IR pair + depth (/camera/depth/image_rect_raw),
 #             sized for USB 2 next to Wi-Fi (docs/jetson.md); --rs "--no-depth" for IR only.
+#             --rs "--exposure 0 --alternate" (USB 3, the D430 since 2026-12-03): 30 fps with the projector
+#             on every other frame; OpenVINS still gets 15 Hz of clean IR, depth comes from the dotted
+#             frames (active stereo, 15 Hz). Console checkbox "dots", on by default since 2026-12-03
+#             (rs_ir_pub.py docstring: camera AE with a raised target, no exposure writes).
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
 #             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
+# --lidar     also run the YDLIDAR S2 Pro node (ydlidar_s2.py, /scan, ~6 Hz, docs/lidar.md) in this
+#             container, and with --record also record /scan (~6 KB/s). For testing the lidar as a
+#             map-relative position fix (real/loopclose/scan_loc.py, docs/lidar-loc.md): walk a loop
+#             twice, map one recording, localise the other. Needs setup_lidar_pins.sh done once.
+# --record N  (with --px4 also the FC's own estimate over DDS: vehicle_attitude, vehicle_local_position_v1,
+#             vehicle_odometry, ~10 KB/s, so a replay can be compared with what the FC flew on; needs
+#             px4_msgs on the laptop to read: ros2_ws)
 # --record N  record-only: FC IMU + IR pair for N seconds to ~/drone_ws/data/rec_<time> (plus the
 #             camera file), no OpenVINS; replay it offline. ~9 MB/s (two 640x480 streams at
 #             15 Hz): an open-ended bag next to live OpenVINS wrote 5 GB in 10 min and stalled the
@@ -63,6 +109,13 @@ REC=0
 RS_ARGS="--exposure 0"
 TOFC=0
 VIEW_ARGS=
+LIDAR=0
+PX4=0
+PX4_DEV=
+OBSTACLES=
+LIDAR_MAP=
+LIDAR_MOUNT="0 0 0.23"
+SUPERVISOR=0
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -74,14 +127,49 @@ while [ $# -gt 0 ]; do
 	--record) REC=$2; shift 2 ;;
 	--rs) RS_ARGS=$2; shift 2 ;;
 	--view) VIEW_ARGS=$2; shift 2 ;;
+	--lidar) LIDAR=1; shift ;;
+	--px4) PX4=1; shift ;;
+	--px4-dev) PX4_DEV=$2; shift 2 ;;
+	--obstacles) OBSTACLES=1; shift ;;
+	--no-obstacles) OBSTACLES=0; shift ;;
+	--lidar-map) LIDAR_MAP=$2; shift 2 ;;
+	--lidar-mount) LIDAR_MOUNT=$2; shift 2 ;;
+	--supervisor) SUPERVISOR=1; shift ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
-if [ "$TOFC" = 1 ]; then
+if [ "$TOFC" = 1 ] && [ "$PX4" = 1 ]; then echo "--to-fc (ArduPilot) or --px4, not both"; exit 1; fi
+if [ "$PX4" = 1 ]; then
+	if [ -z "$PX4_DEV" ]; then
+		set -- /dev/serial/by-id/*-port0
+		[ "$#" = 1 ] && [ -e "$1" ] || { echo "--px4: need exactly one USB-TTL adapter (/dev/serial/by-id/*-port0), found: $*; give --px4-dev"; exit 1; }
+		PX4_DEV=$1
+	fi
+	[ -e "$PX4_DEV" ] || { echo "--px4-dev $PX4_DEV: no such device"; exit 1; }
+	if [ -n "$LIDAR_MAP" ]; then
+		[ "$LIDAR" = 1 ] || { echo "--lidar-map needs --lidar"; exit 1; }
+		[ -f "data/$LIDAR_MAP" ] || { echo "no map data/$LIDAR_MAP"; exit 1; }
+	fi
+	echo "PX4 over uXRCE-DDS on $PX4_DEV"
+fi
+if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
 	[ "$CALIB_SET" = 1 ] || CALIB=factory
 	[ "$ROT_SET" = 1 ] || ROT=fwd
+	[ "$PX4" = 1 ] && [ "$ROT_SET" = 0 ] && ROT=fwd_down12
 fi
+# drone: obstacles on unless --no-obstacles: with CP_DIST > 0 (0.8 since 2026-12-02) PX4 holds instead of
+# moving sideways in Position mode when obstacle_distance stops
+[ -n "$OBSTACLES" ] || { [ "$PX4" = 1 ] && OBSTACLES=1 || OBSTACLES=0; }
+# drone: restart a diverging OpenVINS after 0.5 s above 2.5 m/s (vio_view.py default 5 m/s, for the bench).
+# vio_px4.py drops poses above the same speed (its --speed-max; rec_20261202_121922, docs/vio-px4.md)
+if [ "$PX4" = 1 ]; then case " $VIEW_ARGS " in *" --reset-speed "*) ;; *) VIEW_ARGS="$VIEW_ARGS --reset-speed 2.5" ;; esac; fi
 KALIBR_FILE=imucam_kalibr_20261120.yaml
+if [ "$PX4" = 1 ]; then
+	# the drone (Kakute H7) has its own Kalibr set; the 2026-11-20 one is the bench FC's
+	KALIBR_FILE=imucam_kalibr_drone_20261202.yaml
+	[ "$CALIB_SET" = 1 ] || CALIB=kalibr
+	[ -n "$TIMESHIFT" ] || TIMESHIFT=0.0098
+fi
 case "$CALIB" in
 kalibr)
 	[ -f "openvins_bench/$KALIBR_FILE" ] || { echo "missing openvins_bench/$KALIBR_FILE (sync.sh)"; exit 1; }
@@ -109,8 +197,10 @@ exec docker run $TTY --init --rm --name drone-ros-vio \
 	--network host --ipc host --privileged -v /dev:/dev \
 	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" -e PYTHONPATH=/opt/rs \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
+	-e CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>" \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
-	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" \
+	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
+	-e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" \
 	drone-ros:vio bash -c '
 set -e
 # always: resets the camera and checks it; writes the factory calibration file
@@ -121,14 +211,63 @@ if [ "$CALIB" = kalibr ]; then
 else
 	echo "calibration: factory, --imu-rot $ROT, timeshift $TIMESHIFT s"
 fi
-if [ "$TOFC" = 1 ]; then
+if [ "$PX4" = 1 ]; then
+	# the DDS participant of the agent (Fast-DDS) stays on lo like the nodes here only with UXRCE_DDS_PTCFG 1 on the FC
+	# watchdog: no "session established" 15 s after a start = restart the agent (max 5 tries). 2026-12-03:
+	# one start sat 150 s with no session while the FC client was sending create_client (92 B in 4 s
+	# on the adapter); the next start connected at once. No IMU from the FC = OpenVINS never starts.
+	stty -F "$PX4_DEV" raw -echo 921600 2>/dev/null || true
+	: > /data/xrce_agent.log
+	(set +e; for try in 1 2 3 4 5 6; do
+		MicroXRCEAgent serial --dev "$PX4_DEV" -b 921600 >> /data/xrce_agent.log 2>&1 &
+		apid=$!
+		for i in $(seq 15); do sleep 1; grep -q "session established" /data/xrce_agent.log && break; done
+		if grep -q "session established" /data/xrce_agent.log || [ "$try" = 6 ]; then wait $apid; exit 0; fi
+		echo "xrce agent: no session after 15 s, restarting (try $try)" | tee -a /data/xrce_agent.log
+		kill $apid 2>/dev/null; wait $apid 2>/dev/null
+	done; true) &
+	if [ -x /usr/local/bin/px4_imu_to_ros ]; then
+		/usr/local/bin/px4_imu_to_ros --source filtered &
+	else
+		python3 /scripts/px4_imu_to_ros.py --source filtered &
+	fi
+elif [ "$TOFC" = 1 ]; then
 	python3 /scripts/fc_mavlink_imu.py --ros --quiet --udp 14600 --udp-bind 0.0.0.0 --dflog /data/fclog &
 else
 	python3 /scripts/fc_mavlink_imu.py --ros --quiet &
 fi
 python3 /scripts/rs_ir_pub.py --no-reset $RS_ARGS &
 python3 /scripts/vio_view.py $VIEW_ARGS &
+SCAN_TOPIC=
+FC_TOPICS=
+if [ "$PX4" = 1 ]; then FC_TOPICS="/fmu/out/vehicle_attitude /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_odometry"; fi
+if [ "$LIDAR" = 1 ]; then
+	python3 /scripts/ydlidar_s2.py &
+	SCAN_TOPIC=/scan
+fi
 python3 /scripts/ir_tap.py &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
+if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
+	rm -f /data/.vio_px4.json /data/.obstacles.json  # state for bench_ctl.py /flight (stale = not running)
+	if [ "$SUPERVISOR" = 1 ]; then
+		SUP_MAP=
+		if [ -n "$LIDAR_MAP" ]; then
+			SUP_MAP="--lidar-map /data/$LIDAR_MAP --lidar-mount $LIDAR_MOUNT"
+		fi
+		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /data/.vio_px4.json &
+	else
+		POSE_TOPIC=/ov_msckf/poseimu
+		if [ -n "$LIDAR_MAP" ]; then
+			python3 /scripts/lidar_loc.py --map "/data/$LIDAR_MAP" --mount $LIDAR_MOUNT --log /data/lidar_loc_$(date +%Y%m%d_%H%M%S).csv &
+			POSE_TOPIC=/lidar_loc/poseimu
+		fi
+		python3 /scripts/vio_px4.py --pose-topic "$POSE_TOPIC" --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /data/.vio_px4.json &
+	fi
+	if [ "$OBSTACLES" = 1 ]; then
+		OBST=; [ "$LIDAR" = 1 ] || OBST=--no-lidar
+		case " $RS_ARGS " in *" --no-depth "*) OBST="$OBST --no-depth" ;; esac
+		case "$OBST" in *--no-lidar*--no-depth*) ;; *) python3 /scripts/obstacle_px4.py $OBST --state-file /data/.obstacles.json & ;; esac
+	fi
+fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
 	python3 /scripts/vio_mavlink.py --log /data/vio_fc &
 	case " $RS_ARGS " in *" --no-depth "*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
@@ -141,7 +280,7 @@ if [ "$REC" -gt 0 ]; then
 	# < /dev/null: timeout puts the recorder in a background process group; from a terminal
 	# (ssh -t) it touched the tty, got SIGTTIN and sat stopped, writing nothing (2026-11-20).
 	timeout -s INT "$REC" ros2 bag record -o "$out" /fmu_imu \
-		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw /camera/infra1/exposure < /dev/null > /dev/null 2>&1 || true
+		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw /camera/infra1/exposure $SCAN_TOPIC $FC_TOPICS < /dev/null > /dev/null 2>&1 || true
 	cp /config/*.yaml "$out/"
 	echo "RECORDING DONE: $out"
 	exit 0
@@ -150,16 +289,23 @@ fi
 # hovering can pass the disparity-only ZUPT test while drifting. Same directory, so the
 # kalibr_*.yaml files next to it are found.
 OVCFG=/config/estimator_config.yaml
-if [ "$TOFC" = 1 ]; then
+INIT_ARGS=
+if [ "$PX4" = 1 ]; then INIT_ARGS="-p topic_init_state:=/ov_msckf/init_state"; fi
+if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
 	sed "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" /config/estimator_config.yaml > /config/estimator_config_fc.yaml
 	OVCFG=/config/estimator_config_fc.yaml
 fi
 # in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
-# re-initialises once the bench is held still
+# re-initialises once the bench is held still.
+# publish_*_tf:=false: stops 245 Hz x 3 unused /tf broadcasts in ROS2Visualizer::visualize_odometry.
+# max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
+# instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
 while true; do
 	ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
-		-p use_stereo:=true -p max_cameras:=2 || true
+		-p use_stereo:=true -p max_cameras:=2 \
+		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
+		-p max_camera_queue:=2 $INIT_ARGS || true
 	echo "OPENVINS EXITED - restarting (hold the bench still)"
 	sleep 1
 done

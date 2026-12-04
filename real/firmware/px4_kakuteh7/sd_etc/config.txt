@@ -1,0 +1,1 @@
+param set-default SENS_IMU_MODE 1

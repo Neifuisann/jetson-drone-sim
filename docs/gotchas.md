@@ -7,6 +7,10 @@ Grouped by where they bite. Each was hit at least once in this project.
 - **`pkill -f <pattern>` kills your own shell** when the pattern is also in your command line (the
   Bash tool's `bash -c`, or `ssh host 'pkill -f ...'`). Use a bracket pattern
   (`pgrep -f "[r]ecord_loop.sh" | xargs -r kill`) or anchor it (`pkill -f "^/usr/bin/python3.6 -u ..."`).
+  The bracket trick does not protect other processes whose command line contains the name: the VIO
+  container's `docker run` carries vio_bench.sh's whole inline script, so `pgrep -f "[b]ench_ctl.py"` or
+  `"[o]bstacle_px4.py"` on the Jetson also hits it and stops VIO (2026-12-03, twice). Kill a service by
+  `systemctl show -p MainPID --value <unit>`, a node by its exact PID.
 - **sudo needs a password** on the laptop, Jetson and Pi: hand the user a one-line command.
 - Jetson 18.04: `setsid -f` silently does nothing; use `(setsid sh -c "..." </dev/null >/dev/null 2>&1 &)`.
 - `timeout ... ros2 bag record` started from `ssh -t` stops on SIGTTIN and writes nothing: give it

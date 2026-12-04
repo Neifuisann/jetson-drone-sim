@@ -32,6 +32,43 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   Actuators tab, verify `OPTICAL_FLOW_RAD` + EKF2 fusion, and test `GF_MAX_VER_DIST 0.9 m` fence.
   Note `CBRK_USB_CHK 197848` allows arming on USB (keep props off while plugged in).
 
+### ESCs: Bluejay 0.21.0 (flashed 2026-12-03)
+
+4-in-1 ESC, all four channels `J-H-30` (EFM8BB21). Was BLHeli_S 16.7 with demag compensation
+**Low**, timing Medium, startup power 0.50, direction Reversed on all 4. Changed because of the log67
+motor-1 stop (likely desync, `docs/journal/2026-12_sensor-fusion.md` 2026-12-03).
+
+| Setting | Value | Why |
+|---|---|---|
+| Firmware | Bluejay 0.21.0, 24 kHz PWM | lower PWM: more low-RPM torque on the 3115 900KV / 10" |
+| Motor direction | Reversed (all 4, as before) | spin directions checked 2026-11-23 |
+| Demag compensation | High | the setting against desync on a sudden throttle step |
+| Motor timing | 22.5 deg (Medium-High) | large low-KV motor |
+| RPM power protection (rampup) | 4x | |
+| Startup power min / max | 1010 / 1020 | Bluejay's 4S suggestion |
+| Power rating | 2S+ | |
+| Temperature protection | Disabled | a power cut in the air is a crash; ~4.5 A per motor in hover |
+| Brake on stop | off | |
+
+**How to flash or change them (PX4 has no ESC passthrough):** back up the PX4 params
+(`real/laptop/px4_params.py dump`), `px4_params.py shell "reboot -b"` and at once
+`~/src/ardupilot-473/Tools/scripts/uploader.py --port '/dev/serial/by-id/usb-*' build/KakuteH7/bin/arducopter.apj`
+(ArduCopter 4.7.3; the bootloader stays). After the first boot the USB did not enumerate until the cable
+was replugged. Set `FRAME_CLASS 1`, `FRAME_TYPE 1`, `MOT_PWM_TYPE 5`, `SERVO_BLH_AUTO 1`, reboot. Battery
+in, props off, https://esc-configurator.com in **Brave** (Firefox snap has no Web Serial; Brave needs
+the serial flag in `brave://flags`). The first Read Settings found no ESCs; the next read worked. Flash
+with both checkboxes off (no cross-firmware migration), set the values by hand, Write, Read back. Then
+close the tab and `PX4-Autopilot/Tools/px_uploader.py --port '/dev/serial/by-id/usb-*' <image>.px4`
+(23.8 s). The PX4 params survived the ArduPilot round trip on 2026-12-03 (931/931 equal to the
+backup `fc_backup/kakuteh7_px4_1170_20261203_1702.params`; ArduPilot's storage did not overwrite them).
+
+**No ESC RPM telemetry with PX4 on this board.** Bluejay sends eRPM over bidirectional DShot (and
+EDT), but PX4 v1.17's STM32 DShot driver runs bidirectional on one timer only ("only one timer will be
+used", `platforms/nuttx/src/px4/stm/stm32_common/dshot/dshot.c`). The motors are on TIM3 (outputs 1-2)
+and TIM2 (outputs 3-4), so `DSHOT_BIDIR_EN 1` would stop motors 3 and 4: keep it 0. BLHeli_S boards have
+no serial telemetry wire (`dshot status`: telemetry on `/dev/ttyS5`, 0 frames). RPM would need a PX4
+driver change (sequential capture per timer) or ArduPilot's `KakuteH7-bdshot` build.
+
 
 ### External BMI088 on I2C1 (2026-11-25)
 
@@ -129,21 +166,42 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   (PB04 on its legs). Still from the MTF-01P: `SENS_FLOW_SCALE 0.90` (rock gain hints ~0.82), `EKF2_OF_DELAY
   100 ms`; fit both from a hover log.
   Journal `journal/2026-12_kakute-h7-px4.md`.
-- **PB04 native BAMU driver (2026-12-02, built, not flashed)**: `pb04` driver
+- **PB04 native BAMU driver (2026-12-02, flashed 2026-12-02 12:50, params applied)**: `pb04` driver
   (`pb04_bamu_driver.patch`) reads the module's own protocol, so it works from power-on without the
   SD boot script (the module forgets `<Agreement:2>` at every power-off, and an in-flight reset of
   the module would have lost flow + range until the FC rebooted). Same flow values as MAVLink mode;
   adds the dTOF confidence (`PB04_CONF_MIN`, -1 = off until the bench shows good values). Params
   `real/params/kakuteh7_px4_pb04_bamu.params` (`MAV_1_CONFIG 0`, `SENS_PB04_CFG 300`); remove
-  `/fs/microsd/etc/extras.txt`. Before flying: rock test (`SENS_FLOW_ROT`, the spec draws BAMU's
-  default heading 180 deg from the MAVLink modes' heading) and `pb04 status` raw frame (int32 sign check).
-- **GPS on T3/R3 = TELEM3 (2026-12-02, built, not flashed)**: stock PX4 uses USART3 (T3/R3) as the
+  `/fs/microsd/etc/extras.txt` (renamed to `extras.txt.pb04_mavlink_mode` 2026-12-02). Bench after the
+  flash: 49.6 Hz frames, 1 bad in 688, range 0.196 m on its legs, flow quality 245, `<Agreement:0>`
+  sent once (the module was still in MAVLink mode from the last boot). The first build never received a
+  byte (port opened in the wrong NuttX task, fixed; real/firmware/px4_kakuteh7/README.md).
+  **Rock test on BAMU (2026-12-02 evening): `SENS_FLOW_ROT 0`** (`real/params/kakuteh7_px4_pb04_flowrot.params`,
+  applied 20:07). With the MAVLink mode's 4, flow vs gyro while rotating was corr -0.97 / -0.88 (x / y),
+  slope -1.00 / -1.03: EKF2's gyro compensation doubled the rotation, 1.44 m/s rms fake velocity, and
+  the EKF jumped 1.8 m while VIO was out (log sess152/log100). With 0: corr +0.97 / +0.97, slope
+  +1.17 / +1.08 (hand pivot), 0.31 m/s rms. The flow follows the gyro linearly through both signs, so
+  the int32 parsing is right. 49.2 Hz, quality 245, 0 errors.
+- **GPS on T3/R3 = TELEM3 (2026-12-02, flashed + applied 12:50)**: stock PX4 uses USART3 (T3/R3) as the
   NuttX console, so no driver can open it. `usart3_tel3.patch` makes it TELEM3 (`/dev/ttyS2`); then
   `real/params/kakuteh7_px4_gps_tel3.params` sets `GPS_1_CONFIG 103`, `SER_TEL3_BAUD 0` (auto).
   Ports after it: USART1 = TEL1 (T1/R1, HD connector, free), USART2 = TEL2 (ESP32-C3 Bluetooth on
   the v1.5, not usable), USART3 = TEL3 (GPS), UART4 = ELRS, USART6 = flow, UART7 = DShot telemetry.
   No serial console any more: use QGC MAVLink Console over USB. Do not re-apply
-  `kakuteh7_px4_pb04_gps.params` after this: it sets `GPS_1_CONFIG 101` (TEL1).
+  `kakuteh7_px4_pb04_gps.params` after this: it sets `GPS_1_CONFIG 101` (TEL1). Bench after the flash:
+  `gps status` UBX at 115200 on `/dev/ttyS2`, 1354 B/s, position 9.3 Hz (no fix indoors).
+- **TEL1 = uXRCE-DDS to the Jetson (2026-12-02, params applied, adapter not wired yet)**: T1/R1 (HD
+  connector) to a 3.3 V USB-TTL adapter on the Jetson; the USB-C stays for the laptop (QGC, params,
+  flashing). Chosen over DDS on the USB-C: PX4 runs MAVLink or DDS on its USB port, not both, and its
+  USB auto-start cannot detect a DDS agent (it never speaks first). `real/params/kakuteh7_px4_uxrce_tel1.params`:
+  `UXRCE_DDS_CFG 101`, `SER_TEL1_BAUD 921600`, `UXRCE_DDS_PTCFG 1` (needed for the Jetson's
+  localhost-only ROS nodes, docs/vio-px4.md). `usart1_dma.patch` gives USART1 RX + TX DMA. Wiring:
+  adapter TX -> R1, RX -> T1, GND -> GND, adapter VCC unconnected; check the HD connector's pinout
+  first (it also carries the video transmitter supply). `uxrce_dds_client status` = "Running,
+  disconnected" until the agent runs. CPU after the flash, disarmed, not logging: 26.2 % busy.
+- **Params and shell without QGC (2026-12-02)**: `real/laptop/px4_params.py dump|get|apply [--dry-run]|shell|reboot`,
+  on the laptop's USB or through the Jetson (`fc_tcp_relay.py` there, `--port tcp:192.168.55.1:5760`).
+  `CBRK_USB_CHK` is 197848 on this FC, so a MAVLink session on its USB does not block arming.
 - **Flow pod moved to the front (2026-11-28)**: 12 cm in front of the FC, 4 cm below, arrow to
   the nose. Rock test (`real/laptop/px4_flow_rot_check.py flow`) -> **`SENS_FLOW_ROT 4`** (flow/gyro
   +0.99 / +0.90; the old 0 gave -0.99 / -0.90). Set with `EKF2_OF_POS_X` / `EKF2_RNG_POS_X` +0.12 m,
@@ -152,7 +210,9 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   the old rear mount.
 - **IMU split (2026-11-28 night): BMI088 accel for the EKF, ICM42688P gyro for the rate loop.**
   `real/params/kakuteh7_px4_imu_split.params` (backup `fc_backup/kakuteh7_px4_1170_20261128_1846.params`):
-  `SENS_IMU_MODE 1` (one EKF; accel and gyro voted separately), `CAL_ACC0/1_PRIO 50 / 75`,
+  `SENS_IMU_MODE 1` (one EKF; accel and gyro voted separately; since 2026-12-04 pinned by
+  `/fs/microsd/etc/config.txt` = `param set-default SENS_IMU_MODE 1`, because `param save` cannot keep it,
+  journal 2026-12_kakute-h7-px4 '2026-12-04'), `CAL_ACC0/1_PRIO 50 / 75`,
   `CAL_GYRO0/1_PRIO 75 / 50`, `IMU_INTEG_RATE 100`, `IMU_GYRO_RATEMAX 1000 -> 800` (rate loop
   990 -> 792 Hz), level trim `SENS_BOARD_X/Y_OFF +0.45 / -1.78 deg` (estimate). Why: the ICM accel
   reads 0.05-0.21 m/s2 light in flight (vibration), which no filter removes and which biased EKF vz;
@@ -183,6 +243,13 @@ Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability und
   `MPC_Z_VEL_I_ACC` 1.5 -> 3.0, `MPC_Z_P` 1.0 -> 1.5) halves the sag under a weight in the sim; applied 18:20
   (backup `fc_backup/kakuteh7_px4_1170_20261129_1819.params`, 900/900), read back after a reboot, not flown
   (docs/kakute-h7-improvements.md item 9).
+- **log67 fixes (2026-12-03 18:42):** `real/params/kakuteh7_px4_smooth_move.params` applied through the flight
+  console's Fix (backup `fc_backup/kakuteh7_px4_1170_20261203_1842.params`, 930/930), all 8 read back:
+  `CP_GUIDE_ANG` 30 -> 0, `CP_DIST` 0.8 -> 0.7 m, `CP_DELAY` 0.4 -> 0.25 s, `EKF2_EV_CTRL` 13 -> 9 (no EV
+  velocity: the log67 crash trigger), `MPC_MAN_Y_MAX` 90 -> 50 deg/s, `MPC_MAN_Y_TAU` 0.08 -> 0.20 s,
+  `MPC_JERK_MAX` 8 -> 3.5, `MPC_XY_VEL_P_ACC` 2.4 -> 1.8. The last one undoes part of the hover-hold tune
+  above (1.2 -> 2.4, flown sess142): expect a softer push recovery; back to 2.4 if hold drift grows. SITL-tested
+  (docs/vio-px4.md), not flown.
 - **Optical flow orientation test under PX4 (2026-11-25, props off, 25 s hand-rocked, 1207/1207
   valid samples, quality 63-142 med 117, distance 0.22-1.26 m med 0.50 m)**: **`SENS_FLOW_ROT 0`
   confirmed right** (best of all 4 yaw rotations and flips, `rms_err 0.400 rad/s` vs `0.609-1.046`

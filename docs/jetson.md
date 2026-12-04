@@ -32,7 +32,16 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
 
 ## RealSense D430
 
-- On **USB 2 on purpose** (USB 3 not trusted under vibration). All four USB-A ports share one
+- **Now on USB 3** (2026-12-03: `lsusb -t` 5000M, rs_ir_pub "on USB 3.2"). The notes below are from when it was
+  on USB 2. `rs_ir_pub.py --alternate` (console checkbox "dots", `--rs "--exposure 0 --alternate"`): 30 fps, projector
+  on every other frame, clean IR pair 15 Hz to OpenVINS, depth from the dotted frames 15 Hz; exposure by the
+  camera's AE capped at 6 ms (firmware 5.17 refuses writes while alternating; our controller's write bursts
+  starved the clean frames), with its target raised to 2000 (`--alt-ae-setpoint`; it meters on the dotted
+  frames, and at the factory 1536 the clean frames were black in a dim room). Desk A/B, 2 runs each: depth fill
+  86 / 86 % vs passive 54 / 47 %, obstacles to PX4 9.1-9.4 vs 7.5 Hz. Night desk with OpenVINS running
+  (2026-12-03): fill 44-47 % vs passive 27-30 %, 75 clean / 75 dotted per 5 s, 0 drops, OpenVINS 15 Hz,
+  quality 100, lag 84-114 ms. Default in the flight console since then. Not yet checked: a walked loop, outdoor light.
+- Was on **USB 2 on purpose** (USB 3 not trusted under vibration). All four USB-A ports share one
   480 Mbit hub with the Wi-Fi card and the FC. Budget: 640x480 @ 15 fps IR pair + passive depth =
   18.4 MB/s, clean next to ~19 MB/s of Wi-Fi; the bus fails between ~37 and ~43 MB/s total and the
   camera loses, not Wi-Fi. Projector alternation needs 30 fps and does not fit (only 480x270 would).

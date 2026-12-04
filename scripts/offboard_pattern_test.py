@@ -13,6 +13,11 @@ Usage (simulation and DDS agent already running):
 The square is centred on the take-off point, so the drone never gets further than
 side * 0.71 m from where it started. In the indoor room the nearest obstacle is about 4 m
 from the spawn point: keep --side at 4 or less there.
+
+--route "x,y;x,y;..." flies these points instead of the square (metres from the take-off point,
+Gazebo world axes: x east, y north; the EKF's north is the world's +y in the PX4 gz worlds), then
+returns to the start. --route room is a 68 m loop around the indoor room's walls, pillars, crate,
+partition and table (>= 0.75 m from each, never over the table), for lidar/VIO loop tests.
 """
 import argparse
 import math
@@ -42,12 +47,26 @@ def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
+# indoor room loop (sim/models/indoor_room), world x east / y north from the spawn point
+ROUTES = {
+    "room": [(2.5, -5.3), (8.7, -5.3), (8.7, 5.5), (5.5, 5.5), (5.5, 3.2), (-3.0, 3.2), (-3.0, 5.5),
+             (-8.3, 5.5), (-8.3, -5.3), (-1.0, -5.3)],
+}
+
+
+def parse_route(text):
+    if text in ROUTES:
+        return ROUTES[text]
+    return [tuple(float(v) for v in pt.split(",")) for pt in text.split(";") if pt.strip()]
+
+
 class PatternTest(Node):
-    def __init__(self, alt, side, speed, timeout_s, sim_time=False):
+    def __init__(self, alt, side, speed, timeout_s, sim_time=False, route=None):
         # sim_time: run the 20 Hz loop on /clock, so setpoints move at the right speed in worlds
         # slower than real time (indoor_1k runs at about 0.25x)
         super().__init__("offboard_pattern_test", parameter_overrides=[Parameter("use_sim_time", value=sim_time)])
         self.alt, self.side, self.speed, self.timeout_s = alt, side, speed, timeout_s
+        self.route = route
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -116,6 +135,8 @@ class PatternTest(Node):
         self.home = (x0, y0)
         self.z0 = self.pos.z
         corners = [(h, -h), (h, h), (-h, h), (-h, -h), (h, -h)]
+        if self.route:
+            corners = [(wy, wx) for wx, wy in self.route]  # world east/north -> NED north/east
         self.waypoints = [(x0 + dx, y0 + dy) for dx, dy in corners] + [(x0, y0)]
         self.sp_xy = [x0, y0]
         self.sp_yaw = self.pos.heading  # keep the current heading during the climb
@@ -228,7 +249,8 @@ class PatternTest(Node):
             if not armed:
                 self.result = (
                     True,
-                    f"flew a {self.side:.1f} m square at {self.alt:.1f} m and {self.speed:.1f} m/s "
+                    (f"flew the {len(self.route)}-point route" if self.route else f"flew a {self.side:.1f} m square") +
+                    f" at {self.alt:.1f} m and {self.speed:.1f} m/s "
                     f"(max {self.max_cross_track:.2f} m off the path, max height error {self.max_alt_err:.2f} m, "
                     f"{self.home_err:.2f} m from the start before landing), landed and disarmed",
                 )
@@ -243,10 +265,12 @@ def main():
     ap.add_argument("--speed", type=float, default=0.7, help="speed along each leg in m/s")
     ap.add_argument("--timeout", type=float, default=180.0, help="overall time limit in seconds")
     ap.add_argument("--sim-time", action="store_true", help="time the loop on /clock (needed for indoor_1k)")
+    ap.add_argument("--route", help='"x,y;x,y;..." (world east, north from take-off) or a name: ' + ", ".join(ROUTES))
     args = ap.parse_args()
 
     rclpy.init()
-    node = PatternTest(args.alt, args.side, args.speed, args.timeout, args.sim_time)
+    node = PatternTest(args.alt, args.side, args.speed, args.timeout, args.sim_time,
+                       parse_route(args.route) if args.route else None)
     while rclpy.ok() and node.result is None:
         rclpy.spin_once(node, timeout_sec=0.2)
     ok, msg = node.result if node.result else (False, "interrupted")

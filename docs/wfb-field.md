@@ -26,11 +26,24 @@ The same by hand, at the desk with the cable in:
 
 1. Jetson services are installed and enabled at boot (`wfb-link`, `belly-cam`, `bench-ctl`;
    `sudo bash ~/drone_ws/scripts/install_wfb.sh`, once). Check them with `ssh jetson systemctl status wfb-link belly-cam bench-ctl`.
-2. Laptop end: `sudo real/laptop/wfb_gs.sh start` (after each laptop boot; `stop` gives the card back
+2. Laptop end: starts by itself when the radio is plugged in (or is in at boot) once
+   `sudo real/laptop/install_wfb_gs_autostart.sh` has run (2026-12-03; a udev rule on the radio's driver
+   pulls in `wfb-gs.service`, `systemctl status wfb-gs`). Without it: `sudo real/laptop/wfb_gs.sh start`
+   (after each laptop boot; `stop` gives the card back
    to NetworkManager, `status` prints the link stats). It runs a supervisor that every 2 s puts a
    replugged or reset radio back in monitor mode and restarts dead wfb processes. Replugging the
    radio on 2026-11-21 had killed wfb_rx/tx and left the link dead; with the supervisor, the card
    was back 4 s after it reappeared.
+   **Wi-Fi fallback** (no wfb radio, 2026-12-03): the Jetson's wfb card (`wlan0`, RTL8812EU; the old
+   RTL8821CU dongle is gone) can join the laptop's Wi-Fi as a client instead. Over the cable, once:
+   `ssh -t jetson "sudo systemctl stop wfb-link && sudo nmcli dev set wlan0 managed yes && sleep 4 && sudo nmcli con up Mikudayo ifname wlan0"`
+   (profiles B4-520, B4-520 5G and Mikudayo are saved). Lasts until the Jetson reboots (wfb-link takes the card
+   back). For good: `ssh -t jetson "sudo systemctl disable wfb-link && sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi"`
+   (also reloads the driver with normal Wi-Fi power settings; done 2026-12-03 with the laptop radio broken).
+   Back to the radio: `sudo systemctl enable wfb-link && sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb`. bench_ctl then also answers its own Wi-Fi /24; the laptop tools find the Jetson there through
+   `real/laptop/jetson_link.py` (address cached in `~/.cache/bench-field/jetson_wifi` from bench_ctl's
+   /status, ssh with the cable's host key). No belly video on this link. Measured 2026-12-03 on Mikudayo
+   (5745 MHz): ping 4-35 ms, Jetson 10.118.80.181.
 3. `python3 real/laptop/bench_gui.py`. "Control link" turns green ("radio") once the tunnel
    answers. It falls back to the cable (orange) if the radio is not up.
 4. Leave exposure on **auto** (the default, rs_ir_pub.py's controller) or pick a fixed preset, press

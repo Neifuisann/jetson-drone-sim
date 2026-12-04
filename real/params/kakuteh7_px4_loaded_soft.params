@@ -1,0 +1,9 @@
+# Lower roll/pitch gains for the ~3 kg loaded drone (2026-12-03, NOT applied).
+# Why: sess159/log105 had a 5 Hz roll/pitch wobble (3-8 Hz band 0.073 rad/s vs 0.054-0.065 on sess144), rate error
+# 0.09-0.15 rad/s larger than the rate setpoint, and 50 ms from torque command to angular acceleration (22-26 ms
+# light). With that delay rate P 0.18 / att P 7 ring; cut P ~22 % and att P ~14 %. I and D unchanged.
+# Fly first with IMU_GYRO_FFT_EN 1 (airframe_pin) to see if the notch alone changes it. Old values: fc_backup.
+1	1	MC_ROLLRATE_P	0.14	9
+1	1	MC_PITCHRATE_P	0.14	9
+1	1	MC_ROLL_P	6.0	9
+1	1	MC_PITCH_P	6.0	9

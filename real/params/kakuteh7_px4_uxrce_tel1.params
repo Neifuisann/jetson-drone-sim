@@ -1,0 +1,16 @@
+# uXRCE-DDS to the Jetson on TEL1 (USART1 = /dev/ttyS0, pads T1/R1 on the HD connector) through a
+# USB-TTL adapter on the Jetson (2026-12-02, docs/vio-px4.md). Needs the usart3_tel3.patch firmware
+# (GPS_1_CONFIG 103, so TEL1 is free) and usart1_dma.patch (RX + TX DMA on USART1).
+# 921600: ~90 KB/s; the DDS stream is mostly FC -> Jetson (filtered IMU, attitude, local position).
+# UXRCE_DDS_SYNCT 1: the client syncs its clock offset with the agent (timesync_status), so the
+# Jetson's clock need not match the FC's.
+# UXRCE_DDS_PTCFG 1: the agent's DDS participant for PX4 stays on 127.0.0.1. vio_bench.sh runs the ROS
+# nodes with ROS_LOCALHOST_ONLY=1 (CycloneDDS on lo, unicast discovery); with the default 0 the agent's
+# Fast-DDS participant announced the Jetson's other addresses and no /fmu topic reached them (tested
+# 2026-12-02 with SITL over UDP into the agent on the Jetson: 0 topics with 0, 67 topics with 1, both
+# directions). Takes effect after a reboot.
+# Vehicle-Id Component-Id Name Value Type
+1	1	UXRCE_DDS_CFG	101	6
+1	1	SER_TEL1_BAUD	921600	6
+1	1	UXRCE_DDS_SYNCT	1	6
+1	1	UXRCE_DDS_PTCFG	1	6

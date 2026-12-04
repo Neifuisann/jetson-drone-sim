@@ -324,7 +324,9 @@ class Bridge:
         self.last_vel = vel
         q, why = 100, ""
         fresh = [c for (t, c) in self.feats.values() if now - t < 0.5]
-        if fresh:
+        if fresh or self.feats:
+            # no feature count for 0.5 s after there was one = 0 features, not "unknown": on the drone
+            # facing a dark wall (12 image corners) quality read 100 with no count (2026-12-02)
             n = sum(fresh)
             qf = int(100 * min(1.0, max(0.0, (n - self.feat_min) / float(self.feat_good - self.feat_min))))
             if qf < q:

@@ -1,5 +1,8 @@
 # Lidar: YDLIDAR S2 Pro on the Jetson (ROS 2)
 
+What the scans are used for (map-relative position fixes, obstacles for PX4): [lidar-loc.md](lidar-loc.md).
+Record them with the bench: `vio_bench.sh --record N --lidar`.
+
 Set up and measured Nov 16 2026. Node `real/jetson/ydlidar_s2.py`, viewer `real/jetson/scan_view.py`.
 
 Wiring on the Jetson Nano 40-pin header (the lidar has no RX and takes no commands):
@@ -53,6 +56,23 @@ Stop it with `ssh jetson docker rm -f lidar-view`.
 
 Checked on the Jetson (Nov 16): 3-byte samples with intensity; default 6.05 Hz with ~290-330 points
 per revolution, or 18.5 Hz with ~70 (`-p duty:=50`); 0 bad packets.
+
+Check on the drone (2026-12-02, lidar on the top mast, `real/jetson/lidar_check.py`: host Python, no ROS,
+10 s per run; the port must be free):
+
+| M-C | Turns | Samples / turn | No echo | 1-deg bins with an echo | Bad packets |
+|---|---|---|---|---|---|
+| not driven (pwm2 not exported after boot) | 18.52 Hz | 162 | 85 % | 7 % | 0 of 1089 |
+| held high (node default) | 6.08 Hz | 493 | 80 % | 22 % | 0 of 852 |
+
+The link is clean. Only ~100 valid points per turn at 6 Hz (290-330 on the bench, Nov 16), and the
+lidar's front 330-30 deg had 0 % echoes in both runs; no hand seen. Recheck (15 s, 6.08 Hz, 0 bad of
+1276): a hand at ~30 cm in front was seen in 96-97 % of turns at 340-30 deg, 0.18-0.43 m (median
+0.29 m), ~13 echoes per 10 deg per turn, and the share without echo fell to 72.5 %. So the front was not
+blocked: the empty sectors (front in the first runs, 210-270 deg in the recheck) faced nothing within
+range (half the ranges here were 7-11 m, the edge of what it reaches) or glass / dark surfaces. The low
+point count follows the room, not the lidar.
+Note: after a Jetson boot pwm2 is not exported, so the lidar spins at ~18.5 Hz until ydlidar_s2.py runs.
 
 ## Motor speed: two speeds only, 10 Hz needs a buffer on M-C
 

@@ -40,7 +40,7 @@ import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-HOSTS = [("radio", "10.5.0.2"), ("cable", "192.168.55.1")]
+import jetson_link  # noqa: E402  links that exist here (radio / cable / Wi-Fi fallback), best first
 PORT = 8093
 WFB_LOG = "/run/wfb-gs"
 def video_pipe(port):
@@ -81,7 +81,8 @@ class Link:
 
     def get(self, path, timeout=2.0, raw=False):
         # /status always tries the radio first, so the window moves back to it from the cable
-        alls = ["http://%s:%d" % (h, PORT) for _, h in HOSTS]
+        hs = jetson_link.hosts()
+        alls = ["http://%s:%d" % (h, PORT) for _, h in hs]
         bases = alls if path == "/status" else ([self.base] if self.base else []) + alls
         seen = set()
         for b in bases:
@@ -95,10 +96,13 @@ class Link:
             with self.lock:
                 if b != self.base or path == "/status":
                     self.base = b
-                    self.name = [n for n, h in HOSTS if h in b][0]
+                    self.name = [n for n, h in hs if "//%s:" % h in b][0]
                     if path == "/status":
                         self.rtt = dt
-            return data if raw else json.loads(data.decode())
+            o = data if raw else json.loads(data.decode())
+            if path == "/status" and isinstance(o, dict):
+                jetson_link.remember_wifi(o.get("wifi_ip"))
+            return o
         with self.lock:
             self.base, self.name, self.rtt = None, "none", None
         return None
@@ -107,7 +111,7 @@ class Link:
         if not self.base:
             self.get("/status")
         if not self.base:
-            return {"ok": False, "msg": "Jetson not reachable (radio or cable)"}
+            return {"ok": False, "msg": "Jetson not reachable (radio, cable or Wi-Fi)"}
         req = urllib.request.Request(self.base + path, data=json.dumps(obj).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
         try:
@@ -560,7 +564,7 @@ class Main(QtWidgets.QWidget):
         self.st = st
         L = self.lbl
         if st is None:
-            L["link"].setText("Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1)")
+            L["link"].setText("Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1 / Wi-Fi)")
             L["link"].setStyleSheet("color:#e53935")
             self.update_buttons()
             return

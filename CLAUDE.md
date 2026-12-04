@@ -37,11 +37,16 @@ python3 real/laptop/ov_loop_score.py <out dir>               # drift of a closed
 scripts/sim.sh x500_full --world indoor --no-gcs             # simulator; scripts/vio_test.sh for VIO tests
 ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'          # on the drone: VIO + depth into the FC (docs/vio-flow-fusion.md)
 python3 real/laptop/sitl_vio_test.py                         # ArduCopter SITL test of the VIO + flow hold
+scripts/vio_px4_test.sh --ev vio --mag-type 6 --ev-ctrl 13 --route room   # PX4 SITL: VIO into EKF2 (docs/vio-px4.md)
+python3 real/loopclose/scan_loc.py loc run2.npz map1.npz      # lidar map localisation (docs/lidar-loc.md)
 python3 sim/ap/run_test.py --scenario shiny                  # ArduPilot + Gazebo + real OpenVINS, one floor (docs/sim-ap.md)
 python3 sim/ap/batch.py sim/ap/cases_sweep.txt --parallel 3  # many scenarios; --table re-prints results
 real/laptop/field_start.sh                                   # field walk, all in one (desktop icon "Bench Field Test"): clock, link both ends, window
-sudo real/laptop/wfb_gs.sh start                             # laptop end of the wfb-ng link (docs/wfb-field.md)
+sudo real/laptop/wfb_gs.sh start                             # laptop end of the wfb-ng link (docs/wfb-field.md); auto on plug-in after sudo real/laptop/install_wfb_gs_autostart.sh
+python3 real/laptop/preflight.py                             # pre-flight checks (desktop icon "Drone Flight Console" = field_start.sh --flight, docs/flight-console.md)
 python3 real/laptop/bench_gui.py                             # field walk: belly video, VIO, start/stop recording over wfb
+python3 real/laptop/jetson_link.py                           # which link reaches the Jetson: cable / wfb radio / Wi-Fi fallback (docs/wfb-field.md)
+scripts/gemini.sh "question with file paths"               # hand bulk reading to Gemini (Google quota); skill gemini-delegate, docs/gemini-colab.md
 ```
 
 Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.

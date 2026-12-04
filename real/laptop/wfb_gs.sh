@@ -7,6 +7,8 @@
 #   sudo real/laptop/wfb_gs.sh start [--channel 165]   start the supervisor (detached) and the link
 #   sudo real/laptop/wfb_gs.sh stop                    stop it all, card back to NetworkManager
 #   real/laptop/wfb_gs.sh status                       link stats (no sudo)
+# Auto-start (2026-12-03): sudo real/laptop/install_wfb_gs_autostart.sh once, then plugging the radio in
+# starts wfb-gs.service (this script's "run"); start/stop above then go through that service.
 # Defaults must match the Jetson's /etc/default/wfb-link: channel 165 (5825 MHz, 20 MHz, non-DFS;
 # the only clear one at the lab on 2026-11-21), MCS 1, link id 7669. Uses ~/.config/wfb/gs.key.
 # Logs (one stats line per second): /run/wfb-gs/*.log, read by bench_gui.py.
@@ -30,6 +32,7 @@ H=$(getent passwd "$U" | cut -d: -f6)
 KEY=${WFB_KEY:-$H/.config/wfb/gs.key}
 LOG=/run/wfb-gs
 PIDF=$LOG/supervisor.pid
+UNIT=/etc/systemd/system/wfb-gs.service   # install_wfb_gs_autostart.sh
 bin() { for d in /usr/local/bin "$H/src/wfb-ng"; do [ -x "$d/$1" ] && { echo "$d/$1"; return; }; done; echo "missing $1" >&2; exit 1; }
 nic() {
   for i in /sys/class/net/*; do
@@ -45,7 +48,11 @@ start)
   [ -f "$KEY" ] || { echo "no $KEY (real/laptop/wfb_build_jetson.sh makes it)"; exit 1; }
   "$0" stop >/dev/null 2>&1 || true
   mkdir -p $LOG; chmod 755 $LOG
-  (setsid "$0" run --channel "$CH" --mcs "$MCS" >> $LOG/supervisor.log 2>&1 < /dev/null &)
+  if [ -f "$UNIT" ] && [ "$CH$MCS" = 1651 ]; then
+    systemctl start wfb-gs.service   # installed auto-start: the service owns the supervisor
+  else
+    (setsid "$0" run --channel "$CH" --mcs "$MCS" >> $LOG/supervisor.log 2>&1 < /dev/null &)
+  fi
   for _ in $(seq 10); do ip -br a show wfb-gs 2>/dev/null | grep -q 10.5.0.1 && break; sleep 1; done
   echo "wfb link: channel $CH, MCS $MCS, supervisor $(cat $PIDF 2>/dev/null); tunnel $(ip -br a show wfb-gs 2>/dev/null | awk '{print $3}')"
   [ -n "$(nic)" ] || echo "no RTL8812 USB card plugged in yet: the supervisor waits for it"
@@ -103,6 +110,9 @@ run)
   ;;
 stop)
   [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+  # by hand: stop the auto-start service too (it starts again at the next plug-in or boot).
+  # INVOCATION_ID is set when systemd itself runs this as the service's ExecStopPost: no recursion.
+  [ -f "$UNIT" ] && [ -z "$INVOCATION_ID" ] && systemctl stop wfb-gs.service 2>/dev/null
   sup_alive && kill "$(cat $PIDF)" && sleep 1
   pgrep -f "[w]fb_rx -K $KEY|[w]fb_tx -K $KEY|[w]fb_tun -t wfb-gs" | xargs -r kill
   rm -f $PIDF
@@ -115,6 +125,7 @@ stop)
   ;;
 status)
   sup_alive && echo "supervisor $(cat $PIDF) running" || echo "supervisor NOT running (sudo $0 start)"
+  [ -f "$UNIT" ] && echo "auto-start installed: wfb-gs.service $(systemctl is-active wfb-gs.service)"
   pgrep -af "[w]fb_(rx|tx|tun) " || echo "no wfb processes"
   for f in $LOG/video_rx.log $LOG/tun_rx.log; do
     [ -f "$f" ] && echo "$(basename "$f"): $(grep -P '\tPKT\t' "$f" | tail -1)  $(grep -P '\tRX_ANT\t' "$f" | tail -2 | awk -F'\t' '{split($5,a,":"); printf "ant %s rssi %s  ", $4, a[3]}')"

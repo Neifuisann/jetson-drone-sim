@@ -14,6 +14,10 @@ beyond ~15 Hz of target views and its run time grows with the frame count).
 --stretch rescales each image's grey levels (1st..99.5th percentile -> 0..255; no pixel moves): Kalibr's
 tag detector found no tag at all on 2026-11-20 (school, 3000 us) where the target spanned only
 25..44 grey, and 8 of 10 frames after the stretch.
+--clahe C local contrast (OpenCV CLAHE, clip C, 8x8 tiles; no pixel moves): the drone's first target run
+(2026-12-02, rec_20261202_115024, lit hall at night, 12 ms / gain 248, grey ~48, target on a chair 0.5-2 m
+away) gave 0 detections raw and 4 of 24 frames stretched, but 11 of 24 with up to 85 of 96 corners at
+--clahe 4. Only the camera and /fmu_imu topics are read, so a vio_bench.sh --px4 bag needs no px4_msgs.
 """
 import argparse
 import os
@@ -36,11 +40,14 @@ def main():
     ap.add_argument("--start", type=float, default=0, help="drop the first N seconds")
     ap.add_argument("--end", type=float, default=0, help="drop the last N seconds")
     ap.add_argument("--stretch", action="store_true", help="per-image contrast stretch (dim target)")
+    ap.add_argument("--clahe", type=float, default=0, help="CLAHE clip limit (dark, low-contrast target; 4 worked)")
     a = ap.parse_args()
 
     r = rosbag2_py.SequentialReader()
     r.open(rosbag2_py.StorageOptions(uri=a.rec, storage_id="sqlite3"), rosbag2_py.ConverterOptions("cdr", "cdr"))
-    types = {t.name: get_message(t.type) for t in r.get_all_topics_and_types()}
+    want = ["/fmu_imu"] + list(TOPICS)
+    types = {t.name: get_message(t.type) for t in r.get_all_topics_and_types() if t.name in want}
+    r.set_filter(rosbag2_py.StorageFilter(topics=want))
     imu, frames = [], {"cam0": [], "cam1": []}
     while r.has_next():
         topic, data, _ = r.read_next()
@@ -70,6 +77,8 @@ def main():
                 if a.stretch:
                     lo, hi = np.percentile(img, 1), np.percentile(img, 99.5)
                     img = np.clip((img.astype(np.float32) - lo) * 255.0 / max(hi - lo, 1), 0, 255).astype(np.uint8)
+                if a.clahe > 0:
+                    img = cv2.createCLAHE(a.clahe, (8, 8)).apply(np.ascontiguousarray(img))
                 cv2.imwrite(os.path.join(a.out, cam, "%d.png" % ns), img)
     with open(os.path.join(a.out, "imu0.csv"), "w") as f:
         f.write("timestamp,omega_x,omega_y,omega_z,alpha_x,alpha_y,alpha_z\n")

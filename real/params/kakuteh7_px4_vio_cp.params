@@ -1,0 +1,15 @@
+# VIO into EKF2 + collision prevention for the first real flights with the Jetson (2026-12-02,
+# docs/vio-px4.md). Before: EKF2_EV_CTRL 0 / EV_QMIN 0 (VIO not fused), CP_DIST -1 (off).
+# EKF2_EV_CTRL 13: horizontal position + velocity + yaw from VIO (SITL best: EKF error 0.089 m vs 0.331 m
+#   flow only). No compass here (EKF2_MAG_TYPE 5), so EV yaw is the only yaw reference; vio_px4.py aligns
+#   each OpenVINS session to the FC's yaw, so the frames agree. Height stays on baro + rangefinder.
+# EKF2_EV_QMIN 50: vio_px4.py sends quality 0 for diverged VIO (faster than 2.5 m/s, jumps) and 30 while
+#   its sigma grows or features are few; with 0 EKF2 would fuse all of it. Below 50 the flow carries.
+# CP_DIST 0.8: at MPC_XY_VEL_MAX 1.0 m/s the stop takes CP_DELAY 0.4 s x 1 m/s + 1^2 / (2 x 2.5) = 0.6 m.
+#   Position mode only. If the Jetson's obstacle_distance stops (> 0.5 s), PX4 holds instead of moving
+#   horizontally: switch to Altitude mode to fly on. A lidar beam with no echo counts as clear to 8 m
+#   (glass, black surfaces); CP_GO_NO_DATA stays 0 (bins with no data block).
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_EV_CTRL	13	6
+1	1	EKF2_EV_QMIN	50	6
+1	1	CP_DIST	0.8	9

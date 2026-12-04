@@ -32,13 +32,28 @@ RUN grep -l packages.ros.org /etc/apt/sources.list.d/* | xargs -r rm -f \
  && rm -rf /var/lib/apt/lists/*
 
 # OpenVINS: ov_core, ov_init, ov_msckf only (ov_eval/ov_data are left out of the context).
-# No aruco: the container's OpenCV 4.5 has no contrib modules. -j2: ov_msckf units need
-# ~1.2 GB each and the Nano has 4 GB.
+# No aruco: the container's OpenCV 4.5 has no contrib modules.
+# ov_core + ov_init at -j2 (~19 min). ov_msckf at -j1 in its own layer: its units need ~1.2 GB each,
+# and with the boot services the Jetson now runs (wfb-link, belly-cam, bench-ctl) two of them at once
+# ran the Nano's 4 GB + 2 GB swap out and cc1plus was OOM-killed, twice on 2026-12-02 (once even with
+# the depth supervisor stopped). Own layer: a failure there no longer rebuilds ov_core/ov_init.
 COPY ov_src /ov_ws/src
+ARG CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release -DENABLE_ARUCO_TAGS=OFF -DBUILD_TESTING=OFF"
 RUN source /opt/ros/humble/install/setup.bash && source /ws/install/setup.bash && cd /ov_ws \
- && MAKEFLAGS=-j2 colcon build --parallel-workers 1 --packages-up-to ov_msckf \
-      --cmake-args -DCMAKE_BUILD_TYPE=Release -DENABLE_ARUCO_TAGS=OFF -DBUILD_TESTING=OFF \
+ && MAKEFLAGS=-j2 colcon build --parallel-workers 1 --packages-up-to ov_init --cmake-args $CMAKE_ARGS \
+ && rm -rf build log
+RUN source /opt/ros/humble/install/setup.bash && source /ws/install/setup.bash && cd /ov_ws \
+ && MAKEFLAGS=-j1 colcon build --parallel-workers 1 --packages-select ov_msckf --cmake-args $CMAKE_ARGS \
  && rm -rf build log
 
 RUN sed -i 's|^exec "\$@"|source /ov_ws/install/setup.bash\nexec "$@"|' /ros_entrypoint.sh \
  && echo 'source /ov_ws/install/setup.bash' >> /root/.bashrc
+
+# Fast C++ px4_imu_to_ros (replaces Python rclpy node on --px4: ~1-2 % of a Nano core vs 68 %).
+# Placed at the end so updating it never invalidates the Ceres/OpenVINS layers above.
+COPY px4_imu_cpp /tmp/px4_imu_cpp
+RUN source /opt/ros/humble/install/setup.bash && source /ws/install/setup.bash \
+ && cmake -S /tmp/px4_imu_cpp -B /tmp/px4_imu_cpp/build -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /tmp/px4_imu_cpp/build -j2 \
+ && install -m 755 /tmp/px4_imu_cpp/build/px4_imu_to_ros /usr/local/bin/px4_imu_to_ros \
+ && rm -rf /tmp/px4_imu_cpp

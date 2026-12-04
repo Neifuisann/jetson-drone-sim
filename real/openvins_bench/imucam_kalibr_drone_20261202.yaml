@@ -1,0 +1,37 @@
+%YAML:1.0
+# D430 IR pair (640x480 only) + drone FC IMU (Kakute H7, PX4 v1.17, /fmu_imu FLU from
+# px4_imu_to_ros.py --source filtered) from Kalibr on the drone, 2026-12-02: recording
+# rec_20261202_115024, real/kalibr/work/drone1c-camchain-imucam.yaml (docs/calibration.md).
+# fx ~373 (factory 385, bench Kalibr 394), baseline 48.8 mm, camera 8.6 deg down from the FC
+# (design 12), left IR camera 71 mm forward, 15 left, 19 below the FC IMU, reprojection 0.57 px.
+# vio_bench.sh --px4 copies this to kalibr_imucam_chain.yaml with timeshift_cam_imu set from
+# --timeshift (default 0.0098: Kalibr 9.8 ms, targetless 9.3-11.1 ms).
+# Re-calibrate after moving the camera or the FC on the drone.
+cam0:
+  T_cam_imu:
+    - [0.008564756, -0.999649266, -0.025059741, 0.014222000]
+    - [-0.150234596, 0.023489845, -0.988371283, -0.008251257]
+    - [0.988613277, 0.012229999, -0.149980718, -0.073109840]
+    - [0.000000000, 0.000000000, 0.000000000, 1.000000000]
+  cam_overlaps: [1]
+  camera_model: pinhole
+  distortion_coeffs: [-0.024973055508986864, 0.011781658685981234, -0.001762267329378541, 0.001313335556004771]
+  distortion_model: radtan
+  intrinsics: [372.90702456758163, 372.9392155170283, 315.6035851031656, 232.21326462261524]
+  resolution: [640, 480]
+  rostopic: /camera/infra1/image_rect_raw
+  timeshift_cam_imu: 0.0098
+cam1:
+  T_cam_imu:
+    - [0.007638010, -0.999650647, -0.025303061, -0.034477600]
+    - [-0.151253177, 0.023857726, -0.988207107, -0.008277991]
+    - [0.988465547, 0.011375104, -0.151018111, -0.072741193]
+    - [0.000000000, 0.000000000, 0.000000000, 1.000000000]
+  cam_overlaps: [0]
+  camera_model: pinhole
+  distortion_coeffs: [-0.02834292162255731, 0.026745568091526298, -0.0015659767805019595, -0.00041894373886408067]
+  distortion_model: radtan
+  intrinsics: [374.365620635995, 374.3661875478686, 316.4264570103885, 232.29690870967974]
+  resolution: [640, 480]
+  rostopic: /camera/infra2/image_rect_raw
+  timeshift_cam_imu: 0.0098

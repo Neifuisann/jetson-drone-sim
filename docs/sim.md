@@ -418,6 +418,8 @@ OpenVINS (stereo VIO, pinned commit; the patch makes it build against Jazzy, whi
 
 ```bash
 git clone https://github.com/rpng/open_vins.git ros2_ws/src/open_vins && git -C ros2_ws/src/open_vins checkout 69488123ed93 && git -C ros2_ws/src/open_vins apply ../../../sim/patches/open_vins-jazzy-headers.patch
+# in-flight restart from the FC's state (topic_init_state, docs/vio-px4.md); the Jetson image gets it from this tree
+git -C ros2_ws/src/open_vins apply ../../../sim/patches/openvins-init-state.patch
 ```
 
 ```bash

@@ -1,0 +1,323 @@
+diff -ruN a/ov_core/src/track/Grider_FAST.h b/ov_core/src/track/Grider_FAST.h
+--- a/ov_core/src/track/Grider_FAST.h	2026-12-04 02:45:58.996955754 +0700
++++ b/ov_core/src/track/Grider_FAST.h	2026-12-04 02:45:59.000238483 +0700
+@@ -119,7 +119,12 @@
+                       cv::FAST(img(img_roi), pts_new, threshold, nonmaxSuppression);
+ 
+                       // Now lets get the top number from this
+-                      std::sort(pts_new.begin(), pts_new.end(), Grider_FAST::compare_response);
++                      if (pts_new.size() > (size_t)num_features_grid) {
++                        std::partial_sort(pts_new.begin(), pts_new.begin() + num_features_grid, pts_new.end(),
++                                          Grider_FAST::compare_response);
++                      } else {
++                        std::sort(pts_new.begin(), pts_new.end(), Grider_FAST::compare_response);
++                      }
+ 
+                       // Append the "best" ones to our vector
+                       // Note that we need to "correct" the point u,v since we extracted it in a ROI
+diff -ruN a/ov_core/src/track/TrackKLT.cpp b/ov_core/src/track/TrackKLT.cpp
+--- a/ov_core/src/track/TrackKLT.cpp	2026-12-04 02:45:59.006956307 +0700
++++ b/ov_core/src/track/TrackKLT.cpp	2026-12-04 02:45:59.008956419 +0700
+@@ -58,9 +58,7 @@
+     if (histogram_method == HistogramMethod::HISTOGRAM) {
+       cv::equalizeHist(message.images.at(msg_id), img);
+     } else if (histogram_method == HistogramMethod::CLAHE) {
+-      double eq_clip_limit = 10.0;
+-      cv::Size eq_win_size = cv::Size(8, 8);
+-      cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(eq_clip_limit, eq_win_size);
++      thread_local cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(10.0, cv::Size(8, 8));
+       clahe->apply(message.images.at(msg_id), img);
+     } else {
+       img = message.images.at(msg_id);
+diff -ruN a/ov_msckf/src/core/VioManager.cpp b/ov_msckf/src/core/VioManager.cpp
+--- a/ov_msckf/src/core/VioManager.cpp	2026-12-04 02:45:59.015956807 +0700
++++ b/ov_msckf/src/core/VioManager.cpp	2026-12-04 02:45:59.019421576 +0700
+@@ -269,12 +269,17 @@
+   ov_core::CameraData message = message_const;
+   for (size_t i = 0; i < message.sensor_ids.size() && params.downsample_cameras; i++) {
+     cv::Mat img = message.images.at(i);
+-    cv::Mat mask = message.masks.at(i);
+-    cv::Mat img_temp, mask_temp;
++    cv::Mat img_temp;
+     cv::pyrDown(img, img_temp, cv::Size(img.cols / 2.0, img.rows / 2.0));
+     message.images.at(i) = img_temp;
+-    cv::pyrDown(mask, mask_temp, cv::Size(mask.cols / 2.0, mask.rows / 2.0));
+-    message.masks.at(i) = mask_temp;
++    if (params.use_mask) {
++      cv::Mat mask = message.masks.at(i);
++      cv::Mat mask_temp;
++      cv::pyrDown(mask, mask_temp, cv::Size(mask.cols / 2.0, mask.rows / 2.0));
++      message.masks.at(i) = mask_temp;
++    } else {
++      message.masks.at(i) = cv::Mat::zeros(img_temp.rows, img_temp.cols, CV_8UC1);
++    }
+   }
+ 
+   // Perform our feature tracking!
+diff -ruN a/ov_msckf/src/ros/ROS2Visualizer.cpp b/ov_msckf/src/ros/ROS2Visualizer.cpp
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp	2026-12-04 02:45:59.064219460 +0700
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp	2026-12-04 02:45:59.038880139 +0700
+@@ -87,6 +87,9 @@
+   if (node->has_parameter("publish_calibration_tf")) {
+     node->get_parameter<bool>("publish_calibration_tf", publish_calibration_tf);
+   }
++  if (node->has_parameter("max_camera_queue")) {
++    node->get_parameter<int>("max_camera_queue", max_camera_queue);
++  }
+ 
+   // Load groundtruth if we have it and are not doing simulation
+   // NOTE: needs to be a csv ASL format file
+@@ -283,6 +286,11 @@
+   if (!_app->initialized() || (timestamp - _app->initialized_time()) < 1)
+     return;
+ 
++  // Skip 200-250 Hz covariance propagation + TF work when nothing subscribes to odomimu or TF
++  bool want_odom = (pub_odomimu->get_subscription_count() != 0);
++  if (!want_odom && !publish_global2imu_tf && !publish_calibration_tf)
++    return;
++
+   // Get fast propagate state at the desired timestamp
+   std::shared_ptr<State> state = _app->get_state();
+   Eigen::Matrix<double, 13, 1> state_plus = Eigen::Matrix<double, 13, 1>::Zero();
+@@ -291,7 +299,7 @@
+     return;
+ 
+   // Publish our odometry message if requested
+-  if (pub_odomimu->get_subscription_count() != 0) {
++  if (want_odom) {
+ 
+     // Our odometry message
+     nav_msgs::msg::Odometry odomIinM;
+@@ -338,23 +346,23 @@
+   // Publish our transform on TF
+   // NOTE: since we use JPL we have an implicit conversion to Hamilton when we publish
+   // NOTE: a rotation from GtoI in JPL has the same xyzw as a ItoG Hamilton rotation
+-  auto odom_pose = std::make_shared<ov_type::PoseJPL>();
+-  odom_pose->set_value(state_plus.block(0, 0, 7, 1));
+-  geometry_msgs::msg::TransformStamped trans = ROSVisualizerHelper::get_stamped_transform_from_pose(_node, odom_pose, false);
+-  trans.header.stamp = _node->now();
+-  trans.header.frame_id = "global";
+-  trans.child_frame_id = "imu";
+   if (publish_global2imu_tf) {
++    auto odom_pose = std::make_shared<ov_type::PoseJPL>();
++    odom_pose->set_value(state_plus.block(0, 0, 7, 1));
++    geometry_msgs::msg::TransformStamped trans = ROSVisualizerHelper::get_stamped_transform_from_pose(_node, odom_pose, false);
++    trans.header.stamp = _node->now();
++    trans.header.frame_id = "global";
++    trans.child_frame_id = "imu";
+     mTfBr->sendTransform(trans);
+   }
+ 
+   // Loop through each camera calibration and publish it
+-  for (const auto &calib : state->_calib_IMUtoCAM) {
+-    geometry_msgs::msg::TransformStamped trans_calib = ROSVisualizerHelper::get_stamped_transform_from_pose(_node, calib.second, true);
+-    trans_calib.header.stamp = _node->now();
+-    trans_calib.header.frame_id = "imu";
+-    trans_calib.child_frame_id = "cam" + std::to_string(calib.first);
+-    if (publish_calibration_tf) {
++  if (publish_calibration_tf) {
++    for (const auto &calib : state->_calib_IMUtoCAM) {
++      geometry_msgs::msg::TransformStamped trans_calib = ROSVisualizerHelper::get_stamped_transform_from_pose(_node, calib.second, true);
++      trans_calib.header.stamp = _node->now();
++      trans_calib.header.frame_id = "imu";
++      trans_calib.child_frame_id = "cam" + std::to_string(calib.first);
+       mTfBr->sendTransform(trans_calib);
+     }
+   }
+@@ -488,57 +496,60 @@
+   _app->feed_measurement_imu(message);
+   visualize_odometry(message.timestamp);
+ 
+-  // If the processing queue is currently active / running just return so we can keep getting measurements
+-  // Otherwise create a second thread to do our update in an async manor
+-  // The visualization of the state, images, and features will be synchronous with the update!
+-  if (thread_update_running)
+-    return;
+-  thread_update_running = true;
+-  std::thread thread([&] {
+-    // Lock on the queue (prevents new images from appending)
+-    std::lock_guard<std::mutex> lck(camera_queue_mtx);
+-
+-    // Count how many unique image streams
+-    std::map<int, bool> unique_cam_ids;
+-    for (const auto &cam_msg : camera_queue) {
+-      unique_cam_ids[cam_msg.sensor_ids.at(0)] = true;
+-    }
+-
+-    // If we do not have enough unique cameras then we need to wait
+-    // We should wait till we have one of each camera to ensure we propagate in the correct order
++  // If the processing queue is currently active / running, or no camera frames are waiting, return
++  // immediately (avoids spawning ~245 OS threads/s on empty queue).
++  latest_imu_timestamp.store(message.timestamp, std::memory_order_relaxed);
++  if (camera_queue_size.load(std::memory_order_relaxed) == 0)
++    return;
++  bool expected = false;
++  if (!thread_update_running.compare_exchange_strong(expected, true))
++    return;
++  std::thread thread([this] {
+     auto params = _app->get_params();
+     size_t num_unique_cameras = (params.state_options.num_cameras == 2) ? 1 : params.state_options.num_cameras;
+-    if (unique_cam_ids.size() == num_unique_cameras) {
++    while (true) {
++      ov_core::CameraData cam_msg;
++      double update_dt = 0.0;
++      {
++        std::lock_guard<std::mutex> lck(camera_queue_mtx);
++        std::map<int, bool> unique_cam_ids;
++        for (const auto &cm : camera_queue) {
++          unique_cam_ids[cm.sensor_ids.at(0)] = true;
++        }
++        double timestamp_imu_inC = latest_imu_timestamp.load(std::memory_order_relaxed) - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
++        if (unique_cam_ids.size() != num_unique_cameras || camera_queue.empty() ||
++            camera_queue.at(0).timestamp >= timestamp_imu_inC) {
++          camera_queue_size.store(camera_queue.size(), std::memory_order_relaxed);
++          break;
++        }
++        cam_msg = std::move(camera_queue.front());
++        camera_queue.pop_front();
++        camera_queue_size.store(camera_queue.size(), std::memory_order_relaxed);
++        update_dt = 100.0 * (timestamp_imu_inC - cam_msg.timestamp);
++      }
+ 
+-      // Loop through our queue and see if we are able to process any of our camera measurements
+-      // We are able to process if we have at least one IMU measurement greater than the camera time
+-      double timestamp_imu_inC = message.timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
+-      while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
+-        auto rT0_1 = boost::posix_time::microsec_clock::local_time();
+-        double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
+-        if (!_app->initialized() && !external_init_done && sub_init_state != nullptr) {
+-          // newest external state at least 10 ms before this frame (IMU samples to propagate with), at most 0.1 s
+-          std::lock_guard<std::mutex> lck2(init_states_mtx);
+-          double tc = camera_queue.at(0).timestamp + _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
+-          auto it = init_states.upper_bound(tc - 0.01);
+-          if (it != init_states.begin()) {
+-            --it;
+-            if (tc - it->first < 0.1) {
+-              _app->initialize_with_gt(it->second);
+-              PRINT_INFO(GREEN "[INIT]: started from the external state at %.3f (frame %.3f), v = %.2f %.2f %.2f\n" RESET,
+-                         it->first, tc, it->second(8), it->second(9), it->second(10));
+-              init_states.clear();
+-              external_init_done = true;
+-            }
++      auto rT0_1 = boost::posix_time::microsec_clock::local_time();
++      if (!_app->initialized() && !external_init_done && sub_init_state != nullptr) {
++        // newest external state at least 10 ms before this frame (IMU samples to propagate with), at most 0.1 s
++        std::lock_guard<std::mutex> lck2(init_states_mtx);
++        double tc = cam_msg.timestamp + _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
++        auto it = init_states.upper_bound(tc - 0.01);
++        if (it != init_states.begin()) {
++          --it;
++          if (tc - it->first < 0.1) {
++            _app->initialize_with_gt(it->second);
++            PRINT_INFO(GREEN "[INIT]: started from the external state at %.3f (frame %.3f), v = %.2f %.2f %.2f\n" RESET,
++                       it->first, tc, it->second(8), it->second(9), it->second(10));
++            init_states.clear();
++            external_init_done = true;
+           }
+         }
+-        _app->feed_measurement_camera(camera_queue.at(0));
+-        visualize();
+-        camera_queue.pop_front();
+-        auto rT0_2 = boost::posix_time::microsec_clock::local_time();
+-        double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
+-        PRINT_INFO(BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET, time_total, 1.0 / time_total, update_dt);
+       }
++      _app->feed_measurement_camera(cam_msg);
++      visualize();
++      auto rT0_2 = boost::posix_time::microsec_clock::local_time();
++      double time_total = (rT0_2 - rT0_1).total_microseconds() * 1e-6;
++      PRINT_INFO(BLUE "[TIME]: %.4f seconds total (%.1f hz, %.2f ms behind)\n" RESET, time_total, 1.0 / time_total, update_dt);
+     }
+     thread_update_running = false;
+   });
+@@ -589,6 +600,11 @@
+   std::lock_guard<std::mutex> lck(camera_queue_mtx);
+   camera_queue.push_back(message);
+   std::sort(camera_queue.begin(), camera_queue.end());
++  if (max_camera_queue > 0 && (int)camera_queue.size() > max_camera_queue) {
++    while ((int)camera_queue.size() > max_camera_queue)
++      camera_queue.pop_front();
++  }
++  camera_queue_size.store(camera_queue.size(), std::memory_order_relaxed);
+ }
+ 
+ void ROS2Visualizer::callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr msg0, const sensor_msgs::msg::Image::ConstSharedPtr msg1,
+@@ -643,6 +659,11 @@
+   std::lock_guard<std::mutex> lck(camera_queue_mtx);
+   camera_queue.push_back(message);
+   std::sort(camera_queue.begin(), camera_queue.end());
++  if (max_camera_queue > 0 && (int)camera_queue.size() > max_camera_queue) {
++    while ((int)camera_queue.size() > max_camera_queue)
++      camera_queue.pop_front();
++  }
++  camera_queue_size.store(camera_queue.size(), std::memory_order_relaxed);
+ }
+ 
+ void ROS2Visualizer::publish_state() {
+@@ -682,22 +703,25 @@
+   //=========================================================
+   //=========================================================
+ 
+-  // Append to our pose vector
+-  geometry_msgs::msg::PoseStamped posetemp;
+-  posetemp.header = poseIinM.header;
+-  posetemp.pose = poseIinM.pose.pose;
+-  poses_imu.push_back(posetemp);
+-
+-  // Create our path (imu)
+-  // NOTE: We downsample the number of poses as needed to prevent rviz crashes
+-  // NOTE: https://github.com/ros-visualization/rviz/issues/1107
+-  nav_msgs::msg::Path arrIMU;
+-  arrIMU.header.stamp = _node->now();
+-  arrIMU.header.frame_id = "global";
+-  for (size_t i = 0; i < poses_imu.size(); i += std::floor((double)poses_imu.size() / 16384.0) + 1) {
+-    arrIMU.poses.push_back(poses_imu.at(i));
++  // Only accumulate and publish pathimu when someone subscribes: otherwise poses_imu grows unbounded
++  // and copying/serializing up to 16384 PoseStamped (~1.5 MB) at 15 Hz degraded Nano VIO after ~30 min.
++  if (pub_pathimu->get_subscription_count() != 0) {
++    geometry_msgs::msg::PoseStamped posetemp;
++    posetemp.header = poseIinM.header;
++    posetemp.pose = poseIinM.pose.pose;
++    poses_imu.push_back(posetemp);
++
++    // Create our path (imu)
++    // NOTE: We downsample the number of poses as needed to prevent rviz crashes
++    // NOTE: https://github.com/ros-visualization/rviz/issues/1107
++    nav_msgs::msg::Path arrIMU;
++    arrIMU.header.stamp = _node->now();
++    arrIMU.header.frame_id = "global";
++    for (size_t i = 0; i < poses_imu.size(); i += std::floor((double)poses_imu.size() / 16384.0) + 1) {
++      arrIMU.poses.push_back(poses_imu.at(i));
++    }
++    pub_pathimu->publish(arrIMU);
+   }
+-  pub_pathimu->publish(arrIMU);
+ }
+ 
+ void ROS2Visualizer::publish_images() {
+@@ -889,6 +913,12 @@
+ 
+ void ROS2Visualizer::publish_loopclosure_information() {
+ 
++  // Skip active-track extraction and cam0 image copy when no loop-closure topic has subscribers
++  if (pub_loop_pose->get_subscription_count() == 0 && pub_loop_extrinsic->get_subscription_count() == 0 &&
++      pub_loop_intrinsics->get_subscription_count() == 0 && pub_loop_point->get_subscription_count() == 0 &&
++      it_pub_loop_img_depth.getNumSubscribers() == 0 && it_pub_loop_img_depth_color.getNumSubscribers() == 0)
++    return;
++
+   // Get the current tracks in this frame
+   double active_tracks_time1 = -1;
+   double active_tracks_time2 = -1;
+diff -ruN a/ov_msckf/src/ros/ROS2Visualizer.h b/ov_msckf/src/ros/ROS2Visualizer.h
+--- a/ov_msckf/src/ros/ROS2Visualizer.h	2026-12-04 02:45:59.063943519 +0700
++++ b/ov_msckf/src/ros/ROS2Visualizer.h	2026-12-04 02:45:59.029100340 +0700
+@@ -180,6 +180,9 @@
+ 
+   // Thread atomics
+   std::atomic<bool> thread_update_running;
++  std::atomic<size_t> camera_queue_size{0};
++  std::atomic<double> latest_imu_timestamp{0.0};
++  int max_camera_queue = 0; // 0 = unlimited (offline replays); >0 = drop oldest queued frame when busy
+ 
+   /// Queue up camera measurements sorted by time and trigger once we have
+   /// exactly one IMU measurement with timestamp newer than the camera measurement

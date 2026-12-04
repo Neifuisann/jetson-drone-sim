@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Self-verifying fast CDR parsers and packers for high-rate PX4 / ROS 2 messages on the Jetson Nano.
+
+Why this exists (2026-12-04):
+  On the Jetson Nano (4x Cortex-A57, Python 3.6, ROS 2 Humble), rclpy's Python message deserialization
+  and object creation costs ~1.5 ms per message. With PX4 uXRCE-DDS sending vehicle_angular_velocity
+  (245 Hz), vehicle_acceleration (100-250 Hz), vehicle_attitude (99 Hz), vehicle_local_position
+  (50 Hz), and manual_control_setpoint (25 Hz), Python deserialization alone burned ~175 % of 4 cores
+  across px4_imu_to_ros.py (68 %), vio_px4.py (63 %), and obstacle_px4.py (42 %), pushing Nano load
+  to 7-10 and VIO -> FC lag to 180-1000+ ms (EKF2_DELAY_MAX = 200 ms).
+
+  Subscribing with raw=True and unpacking fixed-layout CDR bytes via struct.unpack_from is 35-100x
+  faster (~0.15 us vs 5-15 us on laptop; proportional on Nano). Every offset is discovered and
+  round-trip verified ONCE at startup via rclpy.serialization.serialize_message on a sentinel message,
+  so this never depends on hardcoded magic offsets across ROS 2 distros or px4_msgs versions.
+
+Python 3.6-safe; stdlib + rclpy.serialization only.
+"""
+import math
+import struct
+
+_HDR_LE = b"\x00\x01\x00\x00"
+
+
+def _find_bytes(buf, pat, label):
+    idx = buf.find(pat)
+    if idx < 0:
+        raise RuntimeError("px4_cdr: failed to locate %s in CDR buffer (len=%d)" % (label, len(buf)))
+    if buf.find(pat, idx + 1) >= 0:
+        raise RuntimeError("px4_cdr: ambiguous offset for %s in CDR buffer" % label)
+    return idx
+
+
+def _find_bool(cls, field, _base_raw=None):
+    """Locate a bool field ignoring uninitialized CDR padding bytes by toggling 0/1/0/1."""
+    from rclpy.serialization import serialize_message
+    m = cls()
+    setattr(m, field, False)
+    r0a = serialize_message(m)
+    setattr(m, field, True)
+    r1a = serialize_message(m)
+    setattr(m, field, False)
+    r0b = serialize_message(m)
+    setattr(m, field, True)
+    r1b = serialize_message(m)
+    diffs = [i for i in range(len(r0a)) if r0a[i] == 0 and r0b[i] == 0 and r1a[i] == 1 and r1b[i] == 1]
+    if len(diffs) != 1:
+        raise RuntimeError("px4_cdr: failed to locate bool %s (diffs=%s)" % (field, diffs))
+    return diffs[0]
+
+
+def _find_u8(cls, field, _base_raw=None):
+    """Locate a uint8 field ignoring uninitialized CDR padding bytes by writing two distinct sentinels."""
+    from rclpy.serialization import serialize_message
+    m = cls()
+    setattr(m, field, 0x5A)
+    r1 = serialize_message(m)
+    setattr(m, field, 0xA5)
+    r2 = serialize_message(m)
+    diffs = [i for i in range(len(r1)) if r1[i] == 0x5A and r2[i] == 0xA5]
+    if len(diffs) != 1:
+        raise RuntimeError("px4_cdr: failed to locate uint8 %s (diffs=%s)" % (field, diffs))
+    return diffs[0]
+
+
+def cloud_count(b):
+    """width x height of a serialized (CDR) sensor_msgs/PointCloud2 without decoding points."""
+    e = "<" if b[1] == 1 else ">"
+    n = struct.unpack_from(e + "I", b, 12)[0]
+    o = 16 + n
+    o += (-(o - 4)) % 4  # CDR alignment relative to end of encapsulation header
+    h, w = struct.unpack_from(e + "II", b, o)
+    return h * w
+
+
+class AngularVelocityParser(object):
+    """Fast CDR unpacker for px4_msgs/VehicleAngularVelocity -> (timestamp, timestamp_sample, x, y, z)."""
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.timestamp_sample = 0x0102030405060708
+        m.xyz = [1.25, -2.5, 3.75]
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "VAV.timestamp")
+        o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VAV.timestamp_sample")
+        o_xyz = _find_bytes(raw, struct.pack("<3f", 1.25, -2.5, 3.75), "VAV.xyz")
+        if o_ts != 4 or o_tss != 12 or o_xyz != 20:
+            raise RuntimeError("px4_cdr: unexpected VAV layout (%d, %d, %d)" % (o_ts, o_tss, o_xyz))
+        self.min_len = len(raw)
+        self._st = struct.Struct("<QQ3f")
+        assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 1.25, -2.5, 3.75)
+
+    def unpack(self, raw):
+        return self._st.unpack_from(raw, 4)
+
+
+class AccelerationParser(object):
+    """Fast CDR unpacker for px4_msgs/VehicleAcceleration -> (timestamp, timestamp_sample, x, y, z)."""
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.timestamp_sample = 0x0102030405060708
+        m.xyz = [0.5, -1.5, -9.75]
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "VAC.timestamp")
+        o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VAC.timestamp_sample")
+        o_xyz = _find_bytes(raw, struct.pack("<3f", 0.5, -1.5, -9.75), "VAC.xyz")
+        if o_ts != 4 or o_tss != 12 or o_xyz != 20:
+            raise RuntimeError("px4_cdr: unexpected VAC layout (%d, %d, %d)" % (o_ts, o_tss, o_xyz))
+        self.min_len = len(raw)
+        self._st = struct.Struct("<QQ3f")
+        assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 0.5, -1.5, -9.75)
+
+    def unpack(self, raw):
+        return self._st.unpack_from(raw, 4)
+
+
+class SensorCombinedParser(object):
+    """Fast CDR unpacker for px4_msgs/SensorCombined -> (timestamp, gx, gy, gz, ax, ay, az)."""
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.gyro_rad = [0.125, -0.25, 0.5]
+        m.accelerometer_m_s2 = [1.25, -2.5, -9.75]
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        self._o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "SC.timestamp")
+        self._o_g = _find_bytes(raw, struct.pack("<3f", 0.125, -0.25, 0.5), "SC.gyro")
+        self._o_a = _find_bytes(raw, struct.pack("<3f", 1.25, -2.5, -9.75), "SC.acc")
+        self.min_len = len(raw)
+        self._st_q = struct.Struct("<Q")
+        self._st_3f = struct.Struct("<3f")
+        assert self.unpack(raw) == (m.timestamp, 0.125, -0.25, 0.5, 1.25, -2.5, -9.75)
+
+    def unpack(self, raw):
+        ts = self._st_q.unpack_from(raw, self._o_ts)[0]
+        gx, gy, gz = self._st_3f.unpack_from(raw, self._o_g)
+        ax, ay, az = self._st_3f.unpack_from(raw, self._o_a)
+        return (ts, gx, gy, gz, ax, ay, az)
+
+
+class AttitudeParser(object):
+    """Fast CDR unpacker for px4_msgs/VehicleAttitude -> (timestamp, timestamp_sample, qw, qx, qy, qz)."""
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.timestamp_sample = 0x0102030405060708
+        m.q = [1.0, 0.25, -0.5, 0.75]
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "VATT.timestamp")
+        o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VATT.timestamp_sample")
+        o_q = _find_bytes(raw, struct.pack("<4f", 1.0, 0.25, -0.5, 0.75), "VATT.q")
+        if o_ts != 4 or o_tss != 12 or o_q != 20:
+            raise RuntimeError("px4_cdr: unexpected VATT layout (%d, %d, %d)" % (o_ts, o_tss, o_q))
+        self.min_len = len(raw)
+        self._st = struct.Struct("<QQ4f")
+        assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 1.0, 0.25, -0.5, 0.75)
+
+    def unpack(self, raw):
+        return self._st.unpack_from(raw, 4)
+
+
+class LocalPositionParser(object):
+    """Fast CDR unpacker for px4_msgs/VehicleLocalPosition.
+
+    Returns tuple:
+      (timestamp, timestamp_sample, xy_valid, z_valid, v_xy_valid, v_z_valid,
+       x, y, z, xy_rst, vx, vy, vz, vxy_rst, hdg_rst, dist_bottom_valid, dist_bottom)
+    """
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        base = serialize_message(msg_cls())
+        if base[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.timestamp_sample = 0x0102030405060708
+        m.x, m.y, m.z = 11.25, -22.5, -3.75
+        m.vx, m.vy, m.vz = 1.25, -2.25, 0.5
+        m.dist_bottom = 1.75
+        raw = serialize_message(m)
+        self._o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "VLP.timestamp")
+        self._o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VLP.timestamp_sample")
+        self._o_xyv = _find_bool(msg_cls, "xy_valid", base)
+        self._o_zv = _find_bool(msg_cls, "z_valid", base)
+        self._o_vxyv = _find_bool(msg_cls, "v_xy_valid", base)
+        self._o_vzv = _find_bool(msg_cls, "v_z_valid", base)
+        self._o_xyz = _find_bytes(raw, struct.pack("<3f", 11.25, -22.5, -3.75), "VLP.xyz")
+        self._o_vxyz = _find_bytes(raw, struct.pack("<3f", 1.25, -2.25, 0.5), "VLP.vxyz")
+        self._o_xy_rst = _find_u8(msg_cls, "xy_reset_counter", base)
+        self._o_vxy_rst = _find_u8(msg_cls, "vxy_reset_counter", base)
+        self._o_hdg_rst = _find_u8(msg_cls, "heading_reset_counter", base)
+        self._o_dbv = _find_bool(msg_cls, "dist_bottom_valid", base)
+        self._o_db = _find_bytes(raw, struct.pack("<f", 1.75), "VLP.dist_bottom")
+        self.min_len = len(raw)
+        self._st_ts = struct.Struct("<QQ")
+        self._st_3f = struct.Struct("<3f")
+        self._st_f = struct.Struct("<f")
+        # Round-trip check with all fields populated
+        m.xy_valid = True
+        m.z_valid = False
+        m.v_xy_valid = True
+        m.v_z_valid = True
+        m.xy_reset_counter = 7
+        m.vxy_reset_counter = 9
+        m.heading_reset_counter = 11
+        m.dist_bottom_valid = True
+        raw2 = serialize_message(m)
+        got = self.unpack(raw2)
+        exp = (m.timestamp, m.timestamp_sample, True, False, True, True,
+               11.25, -22.5, -3.75, 7, 1.25, -2.25, 0.5, 9, 11, True, 1.75)
+        assert got == exp, "VLP verify mismatch: %r != %r" % (got, exp)
+
+    def unpack(self, raw):
+        ts, tss = self._st_ts.unpack_from(raw, self._o_ts) if self._o_tss == self._o_ts + 8 else (
+            struct.unpack_from("<Q", raw, self._o_ts)[0],
+            struct.unpack_from("<Q", raw, self._o_tss)[0],
+        )
+        x, y, z = self._st_3f.unpack_from(raw, self._o_xyz)
+        vx, vy, vz = self._st_3f.unpack_from(raw, self._o_vxyz)
+        db = self._st_f.unpack_from(raw, self._o_db)[0]
+        return (
+            ts, tss,
+            bool(raw[self._o_xyv]), bool(raw[self._o_zv]),
+            bool(raw[self._o_vxyv]), bool(raw[self._o_vzv]),
+            x, y, z, raw[self._o_xy_rst],
+            vx, vy, vz, raw[self._o_vxy_rst], raw[self._o_hdg_rst],
+            bool(raw[self._o_dbv]), db,
+        )
+
+
+class ManualControlParser(object):
+    """Fast CDR unpacker for px4_msgs/ManualControlSetpoint.
+
+    Returns tuple:
+      (timestamp, valid, data_source, roll, pitch, yaw, throttle, aux1, aux2, aux3, aux4, aux5, aux6)
+    """
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        base = serialize_message(msg_cls())
+        if base[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.roll, m.pitch, m.yaw, m.throttle = 0.125, -0.25, 0.375, -0.5
+        m.aux1, m.aux2, m.aux3, m.aux4, m.aux5, m.aux6 = 0.1, 0.2, 0.3, 0.4, 0.5, 0.6
+        raw = serialize_message(m)
+        self._o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "MC.timestamp")
+        self._o_val = _find_bool(msg_cls, "valid", base)
+        self._o_src = _find_u8(msg_cls, "data_source", base)
+        self._o_sticks = _find_bytes(raw, struct.pack("<4f", 0.125, -0.25, 0.375, -0.5), "MC.sticks")
+        self._o_aux = _find_bytes(raw, struct.pack("<6f", 0.1, 0.2, 0.3, 0.4, 0.5, 0.6), "MC.aux")
+        self.min_len = len(raw)
+        self._st_q = struct.Struct("<Q")
+        self._st_4f = struct.Struct("<4f")
+        self._st_6f = struct.Struct("<6f")
+        m.valid = True
+        m.data_source = 1
+        raw2 = serialize_message(m)
+        got = self.unpack(raw2)
+        assert got[0] == m.timestamp and got[1] is True and got[2] == 1
+        assert abs(got[3] - 0.125) < 1e-6 and abs(got[6] + 0.5) < 1e-6 and abs(got[12] - 0.6) < 1e-6
+
+    def unpack(self, raw):
+        ts = self._st_q.unpack_from(raw, self._o_ts)[0]
+        r, p, y, th = self._st_4f.unpack_from(raw, self._o_sticks)
+        a1, a2, a3, a4, a5, a6 = self._st_6f.unpack_from(raw, self._o_aux)
+        return (ts, bool(raw[self._o_val]), raw[self._o_src], r, p, y, th, a1, a2, a3, a4, a5, a6)
+
+
+class ImuPacker(object):
+    """Zero-allocation CDR packer for sensor_msgs/Imu with fixed frame_id and orientation_covariance[0]=-1.
+
+    Uses rclpy.serialization.serialize_message once to build a template buffer and verify exact field
+    offsets, then packs each sample with 3 struct.pack_into calls -> bytes for pub.publish(raw).
+    """
+
+    def __init__(self, frame_id="base_link"):
+        from rclpy.serialization import deserialize_message, serialize_message
+        from sensor_msgs.msg import Imu
+        m = Imu()
+        m.header.stamp.sec = 1700000123
+        m.header.stamp.nanosec = 456789000
+        m.header.frame_id = frame_id
+        m.orientation_covariance[0] = -1.0
+        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = 0.125, -0.25, 0.5
+        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = 1.25, -2.5, 9.75
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation for Imu")
+        self._o_stamp = _find_bytes(raw, struct.pack("<iI", 1700000123, 456789000), "Imu.stamp")
+        self._o_gyro = _find_bytes(raw, struct.pack("<3d", 0.125, -0.25, 0.5), "Imu.gyro")
+        self._o_acc = _find_bytes(raw, struct.pack("<3d", 1.25, -2.5, 9.75), "Imu.acc")
+        self._buf = bytearray(raw)
+        self._st_stamp = struct.Struct("<iI")
+        self._st_3d = struct.Struct("<3d")
+        # Round-trip verify
+        packed = self.pack(1700000999, 123000000, -0.5, 0.25, -0.125, 0.5, -1.5, 9.81)
+        chk = deserialize_message(packed, Imu)
+        assert chk.header.stamp.sec == 1700000999 and chk.header.stamp.nanosec == 123000000
+        assert chk.header.frame_id == frame_id and chk.orientation_covariance[0] == -1.0
+        assert math.isclose(chk.angular_velocity.x, -0.5) and math.isclose(chk.linear_acceleration.z, 9.81)
+
+    def pack(self, sec, nanosec, gx, gy, gz, ax, ay, az):
+        self._st_stamp.pack_into(self._buf, self._o_stamp, sec, nanosec)
+        self._st_3d.pack_into(self._buf, self._o_gyro, gx, gy, gz)
+        self._st_3d.pack_into(self._buf, self._o_acc, ax, ay, az)
+        return bytes(self._buf)

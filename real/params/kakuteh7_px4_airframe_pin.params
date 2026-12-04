@@ -1,0 +1,36 @@
+# Pin the airframe/board defaults as saved values (2026-12-03). Since the 2026-12-02 12:50 flash the FC loses its
+# 'param set-default' values (4001 quad geometry, MAV_TYPE, gyro FFT notch...) on some boots: control_allocator showed
+# 0 configured actuators after a USB reboot at 19:30. Values = fc_backup/kakuteh7_px4_1170_20261202_1239.params.
+# 2026-12-03 20:40: EKF2_MULTI_IMU 3 -> 0. The 3 brought back two EKFs (ICM + BMI) that switched primary in flight
+# (sess161 log79/80, both kills < 1 s after a switch); one EKF on BMI accel + ICM gyro (SENS_IMU_MODE 1) is wanted.
+1	1	CA_ROTOR0_KM	0.05000000074505806	9
+1	1	CA_ROTOR0_PX	1.0	9
+1	1	CA_ROTOR0_PY	1.0	9
+1	1	CA_ROTOR1_KM	0.05000000074505806	9
+1	1	CA_ROTOR1_PX	-1.0	9
+1	1	CA_ROTOR1_PY	-1.0	9
+1	1	CA_ROTOR2_KM	-0.05000000074505806	9
+1	1	CA_ROTOR2_PX	1.0	9
+1	1	CA_ROTOR2_PY	-1.0	9
+1	1	CA_ROTOR3_KM	-0.05000000074505806	9
+1	1	CA_ROTOR3_PX	-1.0	9
+1	1	CA_ROTOR3_PY	1.0	9
+1	1	CA_ROTOR_COUNT	4	6
+1	1	CBRK_SUPPLY_CHK	894281	6
+1	1	EKF2_MULTI_IMU	0	6
+1	1	EKF2_RNG_FOG	1.0	9
+1	1	IMU_GYRO_FFT_EN	1	6
+1	1	MAV_TYPE	2	6
+1	1	MC_AT_EN	1	6
+1	1	NAV_ACC_RAD	2.0	9
+1	1	RTL_DESCEND_ALT	10.0	9
+# 2026-12-03 night: SENS_IMU_MODE 1 pinned. The STM32H7 arch default is 0 (rc.board_arch_defaults: multi-EKF), and
+# 20:40 apply skipped it because the FC read 1 at the time, so log82 booted with 0 (EKF on the ICM accel -> vz bias).
+# Apply this file with --force, then `param save`. NOTE 2026-12-04: param save never stores a user 1 here (it equals
+# the firmware default), so the real pin is /fs/microsd/etc/config.txt (sd_etc/config.txt).
+1	1	SENS_IMU_MODE	1	6
+# 2026-12-04: board defaults (rc.board_defaults) SYS_HAS_MAG 0 + CBRK_BUZZER 782090 were missing at boot (read the
+# firmware defaults 1 / 0 -> "Found 0 compass" blocked arming). Pinned as user values; they differ from the firmware
+# defaults, so param save keeps them. Applied + saved 2026-12-04 ~16:05, held after a reboot.
+1	1	SYS_HAS_MAG	0	6
+1	1	CBRK_BUZZER	782090	6

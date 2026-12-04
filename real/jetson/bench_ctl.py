@@ -4,7 +4,8 @@ start/stop buttons, marks, and a light VIO + link status that fits through the w
 
 Runs on the Jetson host as the user (bench-ctl.service from install_wfb.sh, or by hand:
 python3 ~/drone_ws/scripts/bench_ctl.py). Port 8093, answers only the wfb tunnel (10.5.0.0/24),
-the USB cable (192.168.55.0/24) and localhost. Python 3.6, stdlib only.
+the USB cable (192.168.55.0/24), localhost, and the /24 of the Jetson's own Wi-Fi address (wlan0 as a
+client, the fallback when the wfb radio is not used: same network as the laptop). Python 3.6, stdlib only.
 
   GET  /status            VIO container, recording, system, radio uplink, camera health
   GET  /vio?since=T       pose, rates, resets + path points after T (<= 5 Hz; vio_view.py's
@@ -14,9 +15,19 @@ the USB cable (192.168.55.0/24) and localhost. Python 3.6, stdlib only.
   POST /apply             {"exposure": us, "gain": g, "depth": bool, "calib": "kalibr"} -> (re)start
                           vio_bench.sh with these, vio_view's 30 m reset off (field walks).
                           exposure 0 = rs_ir_pub.py's exposure controller (gain ignored)
+                          + "mode": "flight" -> vio_bench.sh --px4 (Kakute drone: VIO + obstacles into PX4
+                          over uXRCE-DDS), + "lidar": true -> --lidar. Default mode "bench" (walks).
+                          + "alternate": true -> rs_ir_pub.py --alternate (30 fps, dots on every other frame
+                          for depth, clean frames for VIO; USB 3 only)
+  GET  /flight            vio_px4.py + obstacle_px4.py state files (VIO quality, EKF position, attitude,
+                          obstacle bins, 80x60 depth preview), each with its age, for flight_console.py
+  GET  /checks            Jetson-side pre-flight checks [{name, level ok|warn|fail|info, detail, fix}]
+                          (real/laptop/preflight.py adds the laptop, link and FC checks)
   POST /vio_stop
   POST /rec_start         {"max_s": 900} -> ros2 bag record of the IMU, IR pair and the live VIO pose
-                          into ~/drone_ws/data/rec_<UTC time>, until /rec_stop or a safety stop
+                          into ~/drone_ws/data/rec_<UTC time>, until /rec_stop or a safety stop.
+                          In flight mode also the FC's estimate, what was sent to it and /scan
+                          (FLIGHT_TOPICS, +~40 KB/s): a crash can then be replayed against what the FC saw
   POST /mark              {"label": "go"} -> written to <rec>/marks.csv (unix time, label)
   POST /rec_stop
   GET  /recs              recordings with sizes
@@ -30,6 +41,7 @@ going when the radio link drops: the Jetson does not need the laptop to finish a
 """
 import argparse
 import json
+import math
 import os
 import shutil
 import socket
@@ -47,9 +59,33 @@ VIEW = "http://127.0.0.1:8091"
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
           "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
 ALLOWED = ("10.5.0.", "192.168.55.", "127.")
+WIFI_IF = "wlan0"  # the wfb card; as a Wi-Fi client (wfb-link stopped) it is the fallback link
+
+
+def wifi_addr(_c={"t": 0.0, "ip": None}):
+    """wlan0's IPv4 when it is a Wi-Fi client (None in wfb monitor mode), re-read every 10 s."""
+    if time.time() - _c["t"] > 10:
+        _c["t"] = time.time()
+        try:
+            out = subprocess.run(["ip", "-4", "-o", "addr", "show", WIFI_IF], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, universal_newlines=True, timeout=3).stdout.split()
+            _c["ip"] = out[out.index("inet") + 1].split("/")[0] if "inet" in out else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            _c["ip"] = None
+    return _c["ip"]
+
+
+def client_ok(ip):
+    if ip.startswith(ALLOWED):
+        return True
+    w = wifi_addr()
+    return bool(w) and ip.rsplit(".", 1)[0] == w.rsplit(".", 1)[0]  # same /24 as the Jetson's Wi-Fi
 IR_DEST = ("10.5.0.1", 5601)  # laptop end of the wfb tunnel (bench_gui.py decodes it)
 IR_KBPS = 1000  # 640x480 grey @ 15: through the tunnel's FEC 1/2 = 2 Mbit/s on air next to the
                 # belly camera's 4.5 (of ~13 at MCS 1)
+FLIGHT_TOPICS = TOPICS + ["/fmu/out/vehicle_attitude", "/fmu/out/vehicle_local_position_v1",
+                          "/fmu/out/vehicle_odometry", "/fmu/out/vehicle_status_v1",
+                          "/fmu/in/vehicle_visual_odometry", "/fmu/in/obstacle_distance", "/scan"]
 MIN_FREE_GB = 3.0
 MIN_MEM_MB = 300
 
@@ -163,7 +199,8 @@ def cam_health():
             for line in lines:
                 if "published" in line and "Hz" in line:
                     s["pub"] = line.strip()[-260:]
-                elif "successful initialization" in line:
+                elif "successful initialization" in line or "started from the external state" in line:
+                    # the 2nd: OpenVINS with openvins-init-state.patch, started from the FC's state (--px4)
                     s["init"] = True
                 elif "OPENVINS EXITED" in line:
                     s["restarts"] += 1
@@ -183,6 +220,7 @@ class Recorder:
         self.last = None  # summary of the last finished recording
         self.bytes = 0
         self.t_writing = None
+        self.topics = TOPICS
 
     def active(self):
         return self.proc is not None and self.proc.poll() is None
@@ -201,8 +239,10 @@ class Recorder:
             self.marks = [(time.time(), "start")]
             self.stop_reason = None
             self.bytes = 0
+            args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
+            self.topics = FLIGHT_TOPICS if args.get("mode") == "flight" else TOPICS
             script = ("echo $$ > /data/.rec_pid; exec timeout -s INT %d ros2 bag record -o /data/%s %s "
-                      "< /dev/null > /data/.rec_log 2>&1") % (self.max_s + 30, self.name, " ".join(TOPICS))
+                      "< /dev/null > /data/.rec_log 2>&1") % (self.max_s + 30, self.name, " ".join(self.topics))
             self.proc = subprocess.Popen(["docker", "exec", CONTAINER, "/ros_entrypoint.sh", "bash", "-c", script],
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
@@ -236,7 +276,7 @@ class Recorder:
             dur = time.time() - self.t0
             marks = "t_unix,label\n" + "".join("%.3f,%s\n" % m for m in self.marks)
             meta = json.dumps({"name": self.name, "duration_s": round(dur, 1), "stop": reason,
-                               "topics": TOPICS, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
+                               "topics": self.topics, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
                               indent=1)
             d = "/data/" + self.name
             dexec("cp /config/*.yaml %s/ 2>/dev/null; cat > %s/marks.csv" % (d, d), stdin_data=marks)
@@ -325,8 +365,13 @@ class Vio:
         calib = req.get("calib", "kalibr")
         if calib not in ("kalibr", "factory") or not (exp == 0 or 20 <= exp <= 33000) or not (16 <= gain <= 248):
             return False, "bad settings"
+        mode = req.get("mode", "bench")
+        if mode not in ("bench", "flight"):
+            return False, "bad mode"
         rs = ("--exposure %d --gain %d" % (exp, gain) if exp else "--exposure 0") + (
             "" if req.get("depth", True) else " --no-depth")
+        if req.get("alternate") and req.get("depth", True):
+            rs += " --alternate"  # 30 fps, projector on every other frame: active depth (rs_ir_pub.py)
         with self.lock:
             if container_running():
                 sh(["docker", "stop", "-t", "5", CONTAINER], timeout=30)
@@ -334,17 +379,24 @@ class Vio:
                 if not container_running():
                     break
                 time.sleep(0.5)
-            args = {"exposure": exp, "gain": gain, "calib": calib, "rs": rs, "t": time.time()}
+            args = {"exposure": exp, "gain": gain, "calib": calib, "rs": rs, "t": time.time(), "mode": mode,
+                    "lidar": bool(req.get("lidar", True)), "alternate": "--alternate" in rs,
+                    "supervisor": bool(req.get("supervisor", False))}
             json.dump(args, open(os.path.join(DATA, ".vio_args.json"), "w"))
             # vio_view's reset at 30 m from the start would cut a 100 m field walk: off here; the
             # 5 m/s speed reset stays (walking is ~1.5 m/s)
-            cmd = ("./vio_bench.sh --calib %s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
-                   % (calib, rs))
+            if mode == "flight":
+                # the drone: --px4 picks the drone's own Kalibr file, obstacles on, 2.5 m/s VIO reset
+                cmd = ("./vio_bench.sh --px4%s%s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
+                       % (" --lidar" if args["lidar"] else "", " --supervisor" if args["supervisor"] else "", rs))
+            else:
+                cmd = ("./vio_bench.sh --calib %s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
+                       % (calib, rs))
             subprocess.Popen(["setsid", "sh", "-c", cmd], cwd=WS, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self.msg = "started: %s" % rs
             print("VIO %s" % cmd, flush=True)
-            return True, "VIO starting (%s, %s): hold the bench still" % (rs, calib)
+            return True, "VIO starting (%s, %s, %s): hold still" % (mode, rs, calib if mode == "bench" else "drone kalibr")
 
     def stop(self, rec):
         if rec.active():
@@ -409,7 +461,17 @@ def ir_encoder():
             "iframeinterval=15 idrinterval=15 insert-sps-pps=true preset-level=1 maxperf-enable=1 "
             "! h264parse config-interval=-1 ! rtph264pay pt=96 mtu=1300 config-interval=-1 "
             "! udpsink host=%s port=%d sync=false async=false" % (IR_KBPS * 1000, IR_DEST[0], IR_DEST[1]))
+    # Encoders left by an earlier bench_ctl (Sync kills it by MainPID; its gst child lived on as an orphan
+    # holding port 5610, so every new one failed to bind and was relaunched each second, 2026-12-03).
+    # The bracket keeps pgrep from matching its own command line.
+    subprocess.run("pgrep -f '[t]cpserversrc host=127.0.0.1 port=%d' | xargs -r kill" % 5610, shell=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     while True:
+        # only with the wfb tunnel up: without it 10.5.0.1 routes out the default gateway, and on the Wi-Fi
+        # fallback the IR stream (IR_KBPS) would go into the hotspot for nobody, next to ssh + the dashboard
+        if not os.path.exists("/sys/class/net/wfb-tun"):
+            time.sleep(5.0)
+            continue
         try:
             p = subprocess.Popen(["gst-launch-1.0", "-q"] + pipe.split(" "), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -424,13 +486,140 @@ def belly_running():
     return rc == 0
 
 
+def state_file(name):
+    """A state JSON written by a node in the container, with its age (s) or None if missing."""
+    o = read_json(os.path.join(DATA, name))
+    if not isinstance(o, dict):
+        return None
+    o["age"] = round(time.time() - o.get("t", 0), 2)
+    return o
+
+
+def flight_state():
+    return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
+            "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": container_running()}
+
+
+def agent_state():
+    """uXRCE-DDS agent: did the FC's client open a session, and how long ago did the log move."""
+    path = os.path.join(DATA, "xrce_agent.log")
+    txt = tail(path, 2000000)  # the session line comes first, then one line per DDS entity
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except OSError:
+        age = None
+    return {"session": "session established" in txt or "create_client" in txt, "age": age,
+            "errors": sum(1 for l in txt.splitlines()[-40:] if "error" in l.lower())}
+
+
+def checks():
+    """Jetson-side pre-flight checks. Levels: ok, warn (fly only if you know why), fail (do not fly),
+    info. 'fix' names an action the laptop can run (preflight.py FIXES)."""
+    out = []
+
+    def add(name, level, detail, fix=None):
+        out.append({"name": name, "level": level, "detail": detail, "fix": fix})
+
+    rc, usb = sh(["lsusb"], timeout=5)
+    d4 = [l for l in usb.splitlines() if "8086:0ad" in l or "8086:0b0" in l]
+    add("D430 on USB", "ok" if d4 else "fail", d4[0].split("ID ")[-1] if d4 else "no Intel RealSense on lsusb: replug the D430")
+    ttl = [n for n in (os.listdir("/dev/serial/by-id") if os.path.isdir("/dev/serial/by-id") else []) if n.endswith("-port0")]
+    add("USB-TTL to FC TEL1 (DDS)", "ok" if len(ttl) == 1 else "fail",
+        ttl[0] if len(ttl) == 1 else "found %d -port0 adapters (need exactly 1): %s" % (len(ttl), ", ".join(ttl) or "none"))
+    add("Lidar UART /dev/ttyTHS1", "ok" if os.path.exists("/dev/ttyTHS1") else "warn",
+        "present" if os.path.exists("/dev/ttyTHS1") else "missing: setup_lidar_pins.sh")
+    rc, img = sh(["docker", "images", "-q", "drone-ros:vio"], timeout=10)
+    add("Docker image drone-ros:vio", "ok" if img.strip() else "fail", "present" if img.strip() else "missing: real/jetson/sync.sh --vio")
+    sy = system()
+    free = sy["disk_free_gb"]
+    add("Jetson disk free", "ok" if free >= 8 else ("warn" if free >= MIN_FREE_GB + 1 else "fail"),
+        "%.1f GB (recording ~9 MB/s, stops itself at %.0f GB)" % (free, MIN_FREE_GB))
+    t = sy["temp_c"] or 0
+    add("Jetson temperature", "ok" if t < 70 else ("warn" if t < 80 else "fail"), "%.0f C" % t)
+    wifi = wifi_addr()
+    units = ("belly-cam",) if wifi else ("wfb-link", "belly-cam")  # on Wi-Fi wfb-link is stopped on purpose
+    down = [u for u in units if sh(["systemctl", "is-active", "-q", u], timeout=5)[0] != 0]
+    add("Jetson services %s" % ", ".join(units), "ok" if not down else "fail",
+        "running" if not down else "down: %s" % " ".join(down), None if not down else "jetson_services")
+    if wifi:
+        add("Jetson link", "warn", "Wi-Fi client %s (wfb-link stopped): no belly video on the laptop, "
+            "range = the Wi-Fi's. Reboot or start wfb-link to go back to the radio" % wifi)
+    add("Belly camera encoder", "ok" if belly_running() else "warn", "running" if belly_running() else "not running")
+    running = container_running()
+    args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
+    flight = running and args.get("mode") == "flight"
+    if not running:
+        add("VIO (flight mode)", "fail", "not running: Start VIO", "start_vio")
+        return out
+    if not flight:
+        add("VIO (flight mode)", "fail", "running in bench mode (no FC link): Start VIO again in flight mode", "start_vio")
+        return out
+    add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
+                                                                      "on" if args.get("lidar") else "off"))
+    ag = agent_state()
+    add("uXRCE-DDS agent session", "ok" if ag["session"] else "fail",
+        ("session with the FC, %d recent error lines" % ag["errors"]) if ag["session"] else
+        "no session in data/xrce_agent.log: FC powered? UXRCE_DDS_CFG 101 / SER_TEL1_BAUD 921600, TX/RX wiring")
+    ch = cam_health()
+    add("OpenVINS initialised", "ok" if ch["initialised"] else "warn",
+        "yes" if ch["initialised"] else "not yet: hold the drone still on the ground")
+    v = state_file(".vio_px4.json")
+    if v is None or v["age"] > 2:
+        add("VIO -> FC (vio_px4)", "fail", "no state (%s)" % ("missing" if v is None else "%.0f s old" % v["age"]))
+    else:
+        lvl = "ok"
+        why = []
+        if v.get("waiting_fc"):
+            lvl, why = "fail", ["waiting for PX4 vehicle_attitude"]
+        min_rate = 5.0 if v.get("source") is not None else 8.0
+        if (v.get("rate_hz") or 0) < min_rate:
+            lvl = "fail" if lvl == "fail" or (v.get("rate_hz") or 0) < 4 else "warn"
+            why.append("rate %.1f Hz (< %.0f)" % (v.get("rate_hz") or 0, min_rate))
+        if v.get("lag_ms") is not None and v["lag_ms"] > 150:
+            lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
+            why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+        q = v.get("q")
+        if q is None or q < 50:
+            lvl = "warn" if lvl == "ok" else lvl
+            why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
+        add("VIO -> FC (vio_px4)", lvl, "%.1f Hz, lag %s ms, q %s, session %s%s" % (
+            v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("session"), ("; " + "; ".join(why)) if why else ""))
+        if v.get("ekf_pos") and v.get("vio_pos"):
+            d = math.hypot(v["ekf_pos"][0] - v["vio_pos"][0], v["ekf_pos"][1] - v["vio_pos"][1])
+            if q is not None and q >= 50:
+                add("EKF vs VIO position", "ok" if d < 0.3 else ("warn" if d < 1.0 else "fail"), "%.2f m apart" % d)
+            else:
+                # not fused (q < 50): VIO drifts on its own, the EKF ignores it
+                add("EKF vs VIO position", "warn" if d >= 0.3 else "ok", "%.2f m apart, VIO not fused (q %s)" % (d, q))
+    o = state_file(".obstacles.json")
+    if o is None or o["age"] > 2:
+        add("Obstacles -> FC", "fail", "no state: with CP_DIST > 0 PX4 will not move sideways without it")
+    else:
+        # Nano, 2026-12-03: depth 6-15 Hz in, ~7 Hz processed, lidar 5-6 Hz -> 6.6-9.3 Hz to PX4
+        r = o.get("rate_hz", 0)
+        lvl = "ok" if r >= 6 else ("warn" if r >= 3 else "fail")
+        if not o.get("depth") or (args.get("lidar") and not o.get("lidar")):
+            lvl = "warn" if lvl == "ok" else lvl
+        if o.get("depth_hz") is not None and o["depth_hz"] < 3:
+            # depth is the only sensor for things above/below the lidar plane (a 0.8 m table); 1.5 Hz at
+            # load 6.3 with OpenVINS on a featureless view (2026-12-03)
+            lvl = "warn" if lvl == "ok" else lvl
+        known = [b for b in o["bins"] if b < 65535]
+        near = min(known) if known else None
+        add("Obstacles -> FC", lvl, "%.1f Hz (lidar %s Hz, depth %s Hz), nearest %s" % (
+            r, o.get("lidar_hz", "on" if o.get("lidar") else "OFF"), o.get("depth_hz", "on" if o.get("depth") else "OFF"),
+            "%d cm" % near if near is not None else "-"))
+    add("Jetson load", "ok" if sy["load"] < 7 else "warn", "%.1f (OpenVINS slows above ~7)" % sy["load"])
+    return out
+
+
 def make_handler(rec, vio):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def allowed(self):
-            if not self.client_address[0].startswith(ALLOWED):
+            if not client_ok(self.client_address[0]):
                 self.send_error(403)
                 return False
             return True
@@ -452,7 +641,11 @@ def make_handler(rec, vio):
             if path == "/status":
                 self.reply({"vio_running": container_running(), "vio_args": read_json(os.path.join(DATA, ".vio_args.json")),
                             "rec": rec.status(), "sys": system(), "uplink": wfb_uplink(), "cam": cam_health(),
-                            "belly": belly_running(), "host": socket.gethostname()})
+                            "belly": belly_running(), "host": socket.gethostname(), "wifi_ip": wifi_addr()})
+            elif path == "/flight":
+                self.reply(flight_state())
+            elif path == "/checks":
+                self.reply(checks())
             elif path == "/vio":
                 self.reply(vio_state(float(args.get("since", "-1e18"))))
             elif path == "/ir.jpg":

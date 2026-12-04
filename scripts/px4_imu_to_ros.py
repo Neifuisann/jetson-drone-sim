@@ -28,6 +28,13 @@ measures the PX4-to-/clock offset once and removes it.
 """
 import argparse
 from collections import deque
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (_HERE, os.path.join(_HERE, "..", "real", "jetson")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import rclpy
 from px4_msgs.msg import SensorCombined, VehicleAcceleration, VehicleAngularVelocity
@@ -36,6 +43,11 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Imu
+
+try:
+    from px4_cdr import AccelerationParser, AngularVelocityParser, ImuPacker, SensorCombinedParser
+except Exception:
+    AccelerationParser = AngularVelocityParser = ImuPacker = SensorCombinedParser = None
 
 
 class Px4Imu(Node):
@@ -49,17 +61,56 @@ class Px4Imu(Node):
             depth=50,
         )
         self.pub = self.create_publisher(Imu, "/fmu_imu", 500)
+        # Fast raw-CDR path: avoids ~350-500 Hz Python message deserialization + serialization on the Nano
+        # (cut px4_imu_to_ros.py from ~68 % of a Nano core). Self-verifies offsets once at startup.
+        self._imu_packer = None
+        self._raw_pub_ok = True
+        self._msg = Imu()
+        self._msg.header.frame_id = "base_link"
+        self._msg.orientation_covariance[0] = -1.0
+        if ImuPacker is not None:
+            try:
+                self._imu_packer = ImuPacker("base_link")
+            except Exception as e:
+                self.get_logger().warn("ImuPacker disabled (%s), using object publish" % e)
+
         if source == "combined":
-            self.create_subscription(SensorCombined, "/fmu/out/sensor_combined", self.on_combined, qos)
+            self._sc_parser = None
+            if SensorCombinedParser is not None:
+                try:
+                    self._sc_parser = SensorCombinedParser(SensorCombined)
+                except Exception as e:
+                    self.get_logger().warn("SensorCombined raw CDR disabled (%s)" % e)
+            if self._sc_parser is not None:
+                self.create_subscription(SensorCombined, "/fmu/out/sensor_combined", self.on_combined_raw, qos, raw=True)
+            else:
+                self.create_subscription(SensorCombined, "/fmu/out/sensor_combined", self.on_combined, qos)
         else:
-            self.gyro = deque()  # (t_us, xyz) waiting for an accel sample at or after t_us
-            self.acc_prev = None  # (t_us, xyz)
-            self.create_subscription(VehicleAngularVelocity, "/fmu/out/vehicle_angular_velocity", self.on_gyro, qos)
-            self.create_subscription(VehicleAcceleration, "/fmu/out/vehicle_acceleration", self.on_accel, qos)
+            self.gyro = deque()  # (t_us, gx, gy, gz) waiting for an accel sample at or after t_us
+            self.acc_prev = None  # (t_us, ax, ay, az)
+            self._vav_parser = self._vac_parser = None
+            if AngularVelocityParser is not None and AccelerationParser is not None:
+                try:
+                    self._vav_parser = AngularVelocityParser(VehicleAngularVelocity)
+                    self._vac_parser = AccelerationParser(VehicleAcceleration)
+                except Exception as e:
+                    self.get_logger().warn("IMU raw CDR disabled (%s)" % e)
+                    self._vav_parser = self._vac_parser = None
+            if self._vav_parser is not None:
+                self.create_subscription(VehicleAngularVelocity, "/fmu/out/vehicle_angular_velocity",
+                                         self.on_gyro_raw, qos, raw=True)
+                self.create_subscription(VehicleAcceleration, "/fmu/out/vehicle_acceleration",
+                                         self.on_accel_raw, qos, raw=True)
+            else:
+                self.create_subscription(VehicleAngularVelocity, "/fmu/out/vehicle_angular_velocity", self.on_gyro, qos)
+                self.create_subscription(VehicleAcceleration, "/fmu/out/vehicle_acceleration", self.on_accel, qos)
             self.n_gyro = self.n_acc = self.n_out = 0
             # wall clock: with use_sim_time a sim-time timer fires at once when /clock first jumps
             self.flow_timer = self.create_timer(10.0, self.check_flow, clock=Clock(clock_type=ClockType.STEADY_TIME))
-        self.get_logger().info(f"source: {source}")
+        mode = "raw-CDR" if (self._imu_packer is not None and (
+            getattr(self, "_vav_parser", None) is not None or getattr(self, "_sc_parser", None) is not None
+        )) else "rclpy"
+        self.get_logger().info("source: %s (%s)" % (source, mode))
 
     def to_ros_us(self, t_us):
         if self.offset_us is None:
@@ -67,59 +118,91 @@ class Px4Imu(Node):
             if now_us == 0:
                 return None  # /clock not received yet
             self.offset_us = t_us - now_us
-            self.get_logger().info(f"PX4 time - ROS time = {self.offset_us / 1e6:.4f} s (removed from stamps)")
+            self.get_logger().info("PX4 time - ROS time = %.4f s (removed from stamps)" % (self.offset_us / 1e6))
         return t_us - self.offset_us
 
-    def publish(self, t_us, g, a):
+    def publish_xyz(self, t_us, gx, gy, gz, ax, ay, az):
         t_us = self.to_ros_us(t_us)
         if t_us is None:
             return
-        m = Imu()
-        m.header.frame_id = "base_link"
-        m.header.stamp.sec = int(t_us // 1_000_000)
-        m.header.stamp.nanosec = int(t_us % 1_000_000) * 1000
+        sec = int(t_us // 1000000)
+        nsec = int(t_us % 1000000) * 1000
         # FRD -> FLU
-        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = float(g[0]), -float(g[1]), -float(g[2])
-        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = float(a[0]), -float(a[1]), -float(a[2])
-        m.orientation_covariance[0] = -1.0  # no orientation in this message
+        if self._imu_packer is not None and self._raw_pub_ok:
+            try:
+                self.pub.publish(self._imu_packer.pack(sec, nsec, gx, -gy, -gz, ax, -ay, -az))
+                return
+            except TypeError:
+                self._raw_pub_ok = False
+                self.get_logger().warn("rclpy pub.publish(bytes) unsupported here; reusing Imu() object")
+        m = self._msg
+        m.header.stamp.sec = sec
+        m.header.stamp.nanosec = nsec
+        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = float(gx), -float(gy), -float(gz)
+        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = float(ax), -float(ay), -float(az)
         self.pub.publish(m)
+
+    def publish(self, t_us, g, a):
+        self.publish_xyz(t_us, float(g[0]), float(g[1]), float(g[2]), float(a[0]), float(a[1]), float(a[2]))
 
     def on_combined(self, s):
         self.publish(s.timestamp, s.gyro_rad, s.accelerometer_m_s2)
 
-    def on_gyro(self, s):
+    def on_combined_raw(self, raw):
+        ts, gx, gy, gz, ax, ay, az = self._sc_parser.unpack(raw)
+        self.publish_xyz(ts, gx, gy, gz, ax, ay, az)
+
+    def _push_gyro(self, t_us, gx, gy, gz):
         self.n_gyro += 1
-        self.gyro.append((s.timestamp_sample, tuple(s.xyz)))
+        self.gyro.append((t_us, gx, gy, gz))
         while len(self.gyro) > 100:  # accel stopped arriving
             self.gyro.popleft()
 
-    def on_accel(self, s):
+    def _push_accel(self, t1, a1x, a1y, a1z):
         self.n_acc += 1
-        t1, a1 = s.timestamp_sample, tuple(s.xyz)
         prev = self.acc_prev
-        self.acc_prev = (t1, a1)
+        self.acc_prev = (t1, a1x, a1y, a1z)
         if prev is None or t1 <= prev[0]:
             return
-        t0, a0 = prev
+        t0, a0x, a0y, a0z = prev
+        inv_dt = 1.0 / (t1 - t0)
+        dax, day, daz = a1x - a0x, a1y - a0y, a1z - a0z
         # Emit every gyro sample up to this accel sample, accel linearly interpolated.
         while self.gyro and self.gyro[0][0] <= t1:
-            tg, g = self.gyro.popleft()
+            tg, gx, gy, gz = self.gyro.popleft()
             if tg < t0:
                 continue  # older than the accel we have (startup / dropped packet)
-            w = (tg - t0) / (t1 - t0)
-            self.publish(tg, g, [a0[k] + w * (a1[k] - a0[k]) for k in range(3)])
+            w = (tg - t0) * inv_dt
+            self.publish_xyz(tg, gx, gy, gz, a0x + w * dax, a0y + w * day, a0z + w * daz)
             self.n_out += 1
+
+    def on_gyro(self, s):
+        g = s.xyz
+        self._push_gyro(s.timestamp_sample, float(g[0]), float(g[1]), float(g[2]))
+
+    def on_gyro_raw(self, raw):
+        _ts, t_s, gx, gy, gz = self._vav_parser.unpack(raw)
+        self._push_gyro(t_s, gx, gy, gz)
+
+    def on_accel(self, s):
+        a = s.xyz
+        self._push_accel(s.timestamp_sample, float(a[0]), float(a[1]), float(a[2]))
+
+    def on_accel_raw(self, raw):
+        _ts, t_s, ax, ay, az = self._vac_parser.unpack(raw)
+        self._push_accel(t_s, ax, ay, az)
 
     def check_flow(self):
         # Once, 10 s (wall clock) after start.
         self.flow_timer.cancel()
         if self.n_gyro == 0 or self.n_acc == 0:
             self.get_logger().warn(
-                f"received {self.n_gyro} vehicle_angular_velocity / {self.n_acc} vehicle_acceleration "
+                "received %d vehicle_angular_velocity / %d vehicle_acceleration "
                 "messages in 10 s: are both in PX4's DDS topic list (sim/patches/px4-dds-filtered-imu.patch)?"
+                % (self.n_gyro, self.n_acc)
             )
         else:
-            self.get_logger().info(f"publishing /fmu_imu, {self.n_out / 10:.0f} Hz")
+            self.get_logger().info("publishing /fmu_imu, %.0f Hz" % (self.n_out / 10.0))
 
 
 def main():

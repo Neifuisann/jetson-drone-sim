@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+"""Pre-flight checks for the Kakute H7 drone (PX4 v1.17 + Jetson VIO over uXRCE-DDS), with fixes.
+Engine of real/laptop/flight_console.py; also a terminal tool:
+
+  python3 real/laptop/preflight.py                 all checks, one line each (exit 1 if any FAIL)
+  python3 real/laptop/preflight.py --no-fc         skip the FC checks
+FC checks: over the Kakute's USB-C when it is on this laptop (bench: everything, incl. parameters, motor test,
+log download); otherwise (field, drone on the ground) over the Jetson's uXRCE-DDS link while VIO runs:
+arming, mode, pre-arm, failsafe flags, battery, level, rangefinder, EKF2, RC; parameter lines then repeat the
+last USB check (last_fc_usb.json), since DDS cannot read parameters.
+  python3 real/laptop/preflight.py --fix NAME      run one fix (names in the FIX column / FIXES below)
+  python3 real/laptop/preflight.py motortest       props OFF: spin each motor, check it draws current
+  python3 real/laptop/preflight.py fclog [--id N]  download the newest (or log N) FC log over MAVLink
+
+Levels: OK, WARN (fly only if you know why), FAIL (do not fly), INFO. Nothing here arms the FC or
+changes a parameter by itself: FC fixes run only on --fix / the console's Fix button, after a dump.
+
+Why each FC check exists (numbers from the logs that taught it):
+  EKF2_EV_CTRL     log67_flight.ulg (2026-12-02 night crash): with 13 (EV pos + vel + yaw) a VIO quality
+                   flicker back over EKF2_EV_QMIN during a full-stick yaw turn reset the EKF velocity by
+                   0.24 m/s at 1435.61 s -> 4 deg roll setpoint step -> motor 1 +0.27 / -0.20 within 20 ms,
+                   the largest motor step of the flight (the 2nd and 3rd largest were also EV velocity
+                   resets). Motor 1 then stopped (0.67 A total at full command: a BLHeli_S desync, not a
+                   lost prop). 9 (pos + yaw, no EV velocity) removes that reset; SITL: turn vxy resets 2 -> 0.
+  SENS_FLOW_ROT 0  PB04 in BAMU mode; 4 (right for its MAVLink mode) doubled rotation (2026-12-02).
+  EKF2_BARO_CTRL 1 rangefinder-only height + EV velocity never lands in SITL (docs/vio-px4.md).
+  UXRCE_DDS_*      the Jetson link (TEL1 921600, PTCFG 1 for the localhost-only ROS nodes).
+  CBRK_USB_CHK     a MAVLink session on the FC's USB (this tool) blocks arming until reboot otherwise.
+  motor test       after log67's motor-1 loss: a dead ESC channel or motor draws no current; run it
+                   (props off) before the first flight of the day. Results go to data_bench/flight_sessions.
+"""
+import argparse
+import glob
+import hashlib
+import json
+import math
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SESS_DIR = os.path.join(REPO, "data_bench", "flight_sessions")
+FC_USB = "/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00"
+import jetson_link  # noqa: E402  radio / cable / Wi-Fi: which links exist here, the Jetson's Wi-Fi address
+CTL_PORT = 8093
+PROFILE = os.path.join(REPO, "real", "params", "kakuteh7_px4_smooth_move.params")  # prepared log67 fixes
+# key Jetson-side files: laptop path -> path under ~/drone_ws (what real/jetson/sync.sh copies)
+SYNCED = [("real/jetson/%s" % f, "scripts/%s" % f) for f in (
+    "px4_cdr.py", "vio_px4.py", "pos_supervisor.py", "obstacle_px4.py", "vio_mavlink.py", "depth_obstacle.py",
+    "vio_view.py", "rs_ir_pub.py", "ydlidar_s2.py", "lidar_loc.py", "bench_ctl.py", "ir_tap.py",
+    "belly_cam.sh", "wfb_drone.sh")] + [
+    ("scripts/px4_imu_to_ros.py", "scripts/px4_imu_to_ros.py"), ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
+    ("real/jetson/vio_bench.sh", "vio_bench.sh"),
+    ("real/openvins_bench/imucam_kalibr_drone_20261202.yaml", "openvins_bench/imucam_kalibr_drone_20261202.yaml")]
+# name: (expected, level if different, why)
+CRITICAL = {
+    "SENS_FLOW_ROT": (0, "fail", "PB04 in BAMU mode: 4 doubles rotation into fake velocity"),
+    "EKF2_BARO_CTRL": (1, "fail", "rangefinder-only height with EV never lands (SITL)"),
+    "EKF2_EV_QMIN": (50, "warn", "vio_px4.py quality scale: < 50 = not usable"),
+    "UXRCE_DDS_CFG": (101, "fail", "DDS client on TEL1 (Jetson link)"),
+    "SER_TEL1_BAUD": (921600, "fail", "TEL1 baud for the DDS link"),
+    "UXRCE_DDS_PTCFG": (1, "fail", "localhost-only ROS nodes on the Jetson need it"),
+    "CBRK_USB_CHK": (197848, "warn", "else this USB session blocks arming until reboot"),
+    "COM_MOT_TEST_EN": (1, "warn", "needed for the motor test"),
+}
+OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
+
+
+def check(group, name, level, detail, fix=None):
+    return {"group": group, "name": name, "level": level, "detail": detail, "fix": fix}
+
+
+# ---------------------------------------------------------------- session log
+class SessionLog:
+    """One folder per console session: console.jsonl (checks, actions, 1 Hz status), motor tests."""
+
+    def __init__(self, path=None):
+        self.dir = path or os.path.join(SESS_DIR, time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(self.dir, exist_ok=True)
+        self.f = open(os.path.join(self.dir, "console.jsonl"), "a", buffering=1)
+
+    def write(self, kind, obj):
+        try:
+            self.f.write(json.dumps({"t": round(time.time(), 3), "kind": kind, "data": obj}) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+
+# ---------------------------------------------------------------- Jetson over HTTP / ssh
+def http_get(path, timeout=4.0):
+    """bench_ctl.py over the radio, the cable, then Wi-Fi (links whose laptop end exists). (reply, link) or (None, None)."""
+    for name, host in jetson_link.hosts():
+        try:
+            with urllib.request.urlopen("http://%s:%d%s" % (host, CTL_PORT, path), timeout=timeout) as r:
+                o = json.loads(r.read().decode())
+            if path == "/status" and isinstance(o, dict):
+                jetson_link.remember_wifi(o.get("wifi_ip"))
+            return o, name
+        except Exception:  # noqa: BLE001
+            continue
+    return None, None
+
+
+def http_post(path, obj, timeout=40.0):
+    for _name, host in jetson_link.hosts():
+        req = urllib.request.Request("http://%s:%d%s" % (host, CTL_PORT, path), data=json.dumps(obj).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode())
+        except (socket.timeout, OSError, ValueError):
+            continue
+    return {"ok": False, "msg": "Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1 / Wi-Fi %s)" % (
+        jetson_link.wifi_ip() or "address unknown")}
+
+
+def ssh_args():
+    """ssh options + destination: the cable when it is in, else the radio, else Wi-Fi (jetson_link.py)."""
+    return jetson_link.ssh_args() or ["jetson"]
+
+
+def ssh(cmd, timeout=15):
+    try:
+        p = subprocess.run(["ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes"] + ssh_args() + [cmd],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, universal_newlines=True)
+        return p.returncode, p.stdout
+    except subprocess.TimeoutExpired:
+        return -1, "timeout"
+
+
+def cable_up():
+    try:
+        socket.create_connection(("192.168.55.1", 22), timeout=1.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def laptop_checks():
+    out = []
+    pid = None
+    try:
+        pid = int(open("/run/wfb-gs/supervisor.pid").read().strip())
+        sup = os.path.exists("/proc/%d" % pid)  # root process: os.kill(pid, 0) would say EPERM
+    except (OSError, ValueError):
+        sup = False
+    names = [n for n, _ in jetson_link.hosts()]
+    wifi_mode = not sup and "wifi" in names and jetson_link.port_open(jetson_link.wifi_ip(), CTL_PORT, 1.0)
+    out.append(check("link", "Laptop wfb-ng end", OK if sup else (INFO if wifi_mode else FAIL),
+                     "supervisor pid %s" % pid if sup else ("not running: Jetson on Wi-Fi %s instead (no belly video)"
+                                                            % jetson_link.wifi_ip() if wifi_mode else "not running"),
+                     None if sup or wifi_mode else "wfb_gs"))
+    if wifi_mode:
+        return out
+    if sup:
+        try:
+            last = open("/run/wfb-gs/supervisor.log").read().splitlines()[-1]
+        except (OSError, IndexError):
+            last = ""
+        if "no RTL8812 card" in last:
+            out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it (the link comes back by itself)"))
+    try:
+        from bench_gui import wfb_local
+        v = wfb_local("video_rx")
+    except Exception:  # noqa: BLE001 - cv2/Qt missing is not a link fault
+        v = None
+    if v is None:
+        out.append(check("link", "Belly video over wfb", WARN if sup else INFO, "no receiver stats"))
+    elif v["age"] > 3 or not v["packets"]:
+        out.append(check("link", "Belly video over wfb", WARN, "no packets for %.0f s" % v["age"]))
+    else:
+        out.append(check("link", "Belly video over wfb", OK if v["lost"] == 0 else WARN,
+                         "rssi %s dBm, %d pkt/s, lost %d, fec %d" % (v["rssi"], v["packets"], v["lost"], v["fec"])))
+    return out
+
+
+def jetson_checks():
+    out = []
+    st, link = http_get("/status")
+    if st is None:
+        out.append(check("jetson", "Jetson control (bench_ctl)", FAIL, "no answer on radio or cable",
+                         "jetson_services" if cable_up() else None))
+        return out
+    out.append(check("jetson", "Jetson control (bench_ctl)", WARN if link == "cable" else OK,
+                     "over the %s%s" % (link, {"cable": " (radio / Wi-Fi not up: no field control)",
+                                               "wifi": " (fallback; the 'Jetson link' line says more)"}.get(link, ""))))
+    via = jetson_link.ssh_link_name(jetson_link.ssh_args()) or "no ssh link"
+    t0 = time.time()
+    rc, jt = ssh("date +%s.%N", timeout=8)
+    t1 = time.time()
+    try:
+        off = (t0 + t1) / 2 - float(jt.strip())
+        out.append(check("jetson", "Jetson clock", OK if abs(off) < 2 else WARN,
+                         "%+.1f s from the laptop (over the %s)%s" % (
+                             off, via, "" if abs(off) < 2 else ": recording and log names use it"),
+                         None if abs(off) < 2 else "jetson_clock"))
+    except ValueError:
+        out.append(check("jetson", "Jetson clock / scripts", WARN, "no ssh over the %s: %s" % (via, jt.strip()[-80:])))
+    stale = sync_diff()
+    if stale is not None:
+        out.append(check("jetson", "Jetson scripts = this repo", OK if not stale else FAIL,
+                         "in sync (%d files)" % len(SYNCED) if not stale else "differ: %s" % ", ".join(stale),
+                         None if not stale else "sync"))
+    chk, _ = http_get("/checks", timeout=12)
+    if isinstance(chk, list):
+        for c in chk:
+            out.append(check("jetson", c["name"], c["level"], c["detail"], c.get("fix")))
+    else:
+        out.append(check("jetson", "Jetson /checks", WARN, "bench_ctl.py too old (no /checks): sync + restart", "sync"))
+    return out
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+def sync_diff():
+    """Files whose copy on the Jetson differs from this repo, or None if ssh failed."""
+    rc, out = ssh("cd ~/drone_ws && md5sum %s 2>/dev/null; true" % " ".join(shlex.quote(r) for _l, r in SYNCED))
+    if rc != 0:
+        return None
+    remote = {}
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) == 2:
+            remote[p[1]] = p[0]
+    stale = []
+    for loc, rem in SYNCED:
+        lp = os.path.join(REPO, loc)
+        if os.path.exists(lp) and remote.get(rem) != md5(lp):
+            stale.append(os.path.basename(rem))
+    return stale
+
+
+# ---------------------------------------------------------------- FC over MAVLink
+class Fc:
+    """One MAVLink connection to the FC (its USB on this laptop, or tcp through fc_tcp_relay.py)."""
+
+    def __init__(self, port=None):
+        from pymavlink import mavutil
+        import px4_params
+        self.mavutil, self.pp = mavutil, px4_params
+        self.port = port or self.find_port()
+        if self.port is None:
+            raise RuntimeError("FC not found: not on this laptop's USB (%s)" % FC_USB)
+        try:
+            self.m = px4_params.connect(self.port)
+        except SystemExit as e:
+            raise RuntimeError(str(e))
+        self.last = {}
+
+    @staticmethod
+    def find_port():
+        return FC_USB if os.path.exists(FC_USB) else None
+
+    def close(self):
+        try:
+            self.m.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def request_rates(self):
+        L = self.mavutil.mavlink
+        for msg, hz in ((L.MAVLINK_MSG_ID_SYS_STATUS, 2), (L.MAVLINK_MSG_ID_BATTERY_STATUS, 2),
+                        (L.MAVLINK_MSG_ID_DISTANCE_SENSOR, 10), (L.MAVLINK_MSG_ID_OPTICAL_FLOW_RAD, 10),
+                        (L.MAVLINK_MSG_ID_ESTIMATOR_STATUS, 2), (L.MAVLINK_MSG_ID_RC_CHANNELS, 5),
+                        (L.MAVLINK_MSG_ID_ATTITUDE, 10), (L.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 5),
+                        (L.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 2), (L.MAVLINK_MSG_ID_VIBRATION, 2)):
+            self.m.mav.command_long_send(self.m.target_system, 1, L.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
+                                         msg, 1e6 / hz, 0, 0, 0, 0, 0)
+        self.m.mav.command_long_send(self.m.target_system, 1, L.MAV_CMD_REQUEST_MESSAGE, 0,
+                                     L.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+
+    def pump(self, secs):
+        """Read messages for secs; keep the newest of each type in self.last (+ a few lists)."""
+        t_end = time.time() + secs
+        while time.time() < t_end:
+            msg = self.m.recv_match(blocking=True, timeout=0.2)
+            if msg is None:
+                continue
+            t = msg.get_type()
+            if t == "BAD_DATA":
+                continue
+            if t == "HEARTBEAT" and msg.get_srcComponent() != 1:
+                continue
+            self.last[t] = msg
+            if t == "STATUSTEXT":
+                self.last.setdefault("_texts", []).append(msg.text)
+            if t == "DISTANCE_SENSOR":
+                self.last.setdefault("_rng", []).append(msg.current_distance)
+            if t == "OPTICAL_FLOW_RAD":
+                self.last.setdefault("_flowq", []).append(msg.quality)
+
+    def params(self, names):
+        out = {}
+        for n in names:
+            try:
+                out[n] = self.pp.get_param(self.m, n)[0]
+            except Exception:  # noqa: BLE001
+                out[n] = None
+        return out
+
+    def armed(self):
+        hb = self.last.get("HEARTBEAT")
+        return bool(hb and hb.base_mode & self.mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+
+
+PX4_MODES = {1: "Manual", 2: "Altitude", 3: "Position", 4: "Auto", 5: "Acro", 6: "Offboard", 7: "Stabilized"}
+SENSOR_BITS = [("gyro", 1), ("accel", 2), ("mag", 4), ("baro", 8), ("optical flow", 64), ("rangefinder", 256),
+               ("RC receiver", 65536), ("battery", 33554432), ("motor outputs", 32768), ("AHRS", 2097152)]
+
+
+def fc_checks(fc, log=None):
+    out = []
+    G = "fc"
+    L = fc.mavutil.mavlink
+    fc.request_rates()
+    fc.pump(3.0)
+    hb = fc.last.get("HEARTBEAT")
+    av = fc.last.get("AUTOPILOT_VERSION")
+    ver = ""
+    if av is not None:
+        v = av.flight_sw_version
+        ver = "PX4 %d.%d.%d git %s" % (v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF,
+                                       bytes(reversed(list(av.flight_custom_version))).hex()[:7] if av.flight_custom_version else "?")
+    out.append(check(G, "FC link", OK, "%s on %s" % (ver or "PX4", fc.port)))
+    out.append(check(G, "FC disarmed", OK if not fc.armed() else FAIL, "armed!" if fc.armed() else "disarmed"))
+    if hb is not None:
+        main = (hb.custom_mode >> 16) & 0xFF
+        out.append(check(G, "Flight mode", OK if main == 3 else WARN, "%s%s" % (
+            PX4_MODES.get(main, str(main)), "" if main == 3 else " (take off in Position)")))
+    ss = fc.last.get("SYS_STATUS")
+    if ss is not None:
+        bad = [n for n, b in SENSOR_BITS if (ss.onboard_control_sensors_enabled & b) and not (ss.onboard_control_sensors_health & b)]
+        out.append(check(G, "FC sensor health", OK if not bad else FAIL, "all enabled sensors healthy" if not bad else
+                         "unhealthy: " + ", ".join(bad)))
+        b = L.MAV_SYS_STATUS_PREARM_CHECK
+        pre = bool(ss.onboard_control_sensors_health & b)
+        texts = [t for t in fc.last.get("_texts", []) if "reflight" in t or "rming" in t]
+        out.append(check(G, "PX4 pre-arm checks", OK if pre else FAIL, "pass" if pre else
+                         "FAIL%s" % ((": " + "; ".join(texts[-3:])) if texts else
+                                                     " (reasons: the other FAIL lines; QGC lists all)")))
+        load = ss.load / 10.0
+        out.append(check(G, "FC CPU load", OK if load < 70 else WARN, "%.0f %%" % load))
+    p = fc.params(list(CRITICAL) + ["EKF2_EV_CTRL", "BAT1_N_CELLS", "RC_MAP_KILL_SW", "RC_KILLSWITCH_TH",
+                                    "DSHOT_BIDIR_EN", "CA_R0_SLEW", "CP_DIST"])
+    if log:
+        log.write("fc_params", p)
+    bat = fc.last.get("BATTERY_STATUS")
+    cells = p.get("BAT1_N_CELLS") or 4
+    if bat is not None:
+        mv = [x for x in bat.voltages if 0 < x < 65535]
+        v = sum(mv) / 1000.0 if mv else None
+        if v is None and ss is not None and 0 < ss.voltage_battery < 65535:
+            v = ss.voltage_battery / 1000.0
+        if v is None:
+            out.append(check(G, "Battery", FAIL, "no battery voltage (flight battery not connected?)"))
+        else:
+            per = v / cells
+            lvl = OK if per >= 3.85 else (WARN if per >= 3.7 else FAIL)
+            cur = bat.current_battery / 100.0 if bat.current_battery >= 0 else float("nan")
+            out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
+                v, per, cells, cur, "" if per < 4.25 else " (above 4.25 V/cell: BAT1_N_CELLS wrong?)")))
+    att = fc.last.get("ATTITUDE")
+    if att is not None:
+        r, pi = math.degrees(att.roll), math.degrees(att.pitch)
+        lvl = OK if max(abs(r), abs(pi)) < 5 else WARN
+        out.append(check(G, "Level on the ground", lvl, "roll %+.1f, pitch %+.1f deg" % (r, pi)))
+    rng = fc.last.get("_rng", [])
+    if rng:
+        d = sorted(rng)[len(rng) // 2]
+        out.append(check(G, "Rangefinder (PB04)", OK if 12 <= d <= 35 else WARN,
+                         "%d cm on the ground (standing reads ~20 cm), %d samples" % (d, len(rng))))
+    else:
+        out.append(check(G, "Rangefinder (PB04)", FAIL, "no DISTANCE_SENSOR: pb04 driver / SENS_PB04_CFG"))
+    fq = fc.last.get("_flowq", [])
+    if fq:
+        out.append(check(G, "Optical flow (PB04)", OK if max(fq) > 0 else WARN, "quality max %d over %d samples" % (max(fq), len(fq))))
+    else:
+        out.append(check(G, "Optical flow (PB04)", WARN, "no OPTICAL_FLOW_RAD on this link"))
+    es = fc.last.get("ESTIMATOR_STATUS")
+    if es is not None:
+        f = es.flags
+        miss = [n for n, b in (("attitude", L.ESTIMATOR_ATTITUDE), ("horizontal velocity", L.ESTIMATOR_VELOCITY_HORIZ),
+                               ("vertical velocity", L.ESTIMATOR_VELOCITY_VERT), ("relative position", L.ESTIMATOR_POS_HORIZ_REL))
+                if not f & b]
+        lvl = FAIL if (f & L.ESTIMATOR_ACCEL_ERROR or not f & L.ESTIMATOR_ATTITUDE) else (WARN if miss else OK)
+        out.append(check(G, "EKF2 solution", lvl, "attitude, velocity, position OK" if not miss else
+                         "missing: %s (VIO not fused yet?)" % ", ".join(miss)))
+    rc = fc.last.get("RC_CHANNELS")
+    ks = p.get("RC_MAP_KILL_SW")
+    if rc is None or rc.chancount == 0:
+        out.append(check(G, "RC link", FAIL, "no RC channels: transmitter on? ELRS bound?"))
+    else:
+        out.append(check(G, "RC link", OK, "%d channels, rssi %s" % (rc.chancount, rc.rssi)))
+        if ks:
+            raw = getattr(rc, "chan%d_raw" % int(ks), 0)
+            th = p.get("RC_KILLSWITCH_TH") or 0.75
+            norm = (raw - 1500) / 500.0
+            on = norm > th if th >= 0 else norm < th
+            out.append(check(G, "Kill switch (ch%d)" % ks, FAIL if on else OK, "%d us = %s" % (raw, "KILL ON" if on else "off")))
+    for n, (want, lvl, why) in CRITICAL.items():
+        got = p.get(n)
+        if got is None:
+            out.append(check(G, "Param " + n, WARN, "could not read"))
+        elif abs(float(got) - want) > 1e-6:
+            out.append(check(G, "Param " + n, lvl, "%s, want %s: %s" % (got, want, why)))
+    ev = p.get("EKF2_EV_CTRL")
+    if ev is not None and int(ev) & 4:
+        out.append(check(G, "EKF2_EV_CTRL", FAIL, "%d fuses EV velocity: VIO re-entry in a turn resets EKF velocity "
+                         "(log67 crash trigger). Profile has 9" % ev, "apply_profile"))
+    prof = read_params_file(PROFILE)
+    if prof:
+        got = fc.params(list(prof))
+        diff = ["%s %s->%s" % (k, fmt(got[k]), fmt(v)) for k, v in prof.items() if got.get(k) is None or abs(float(got[k]) - v) > 1e-4]
+        out.append(check(G, "Profile %s" % os.path.basename(PROFILE), OK if not diff else WARN,
+                         "all %d match" % len(prof) if not diff else "%d differ: %s" % (len(diff), "; ".join(diff)),
+                         None if not diff else "apply_profile"))
+    if p.get("CP_DIST") and p["CP_DIST"] > 0:
+        out.append(check(G, "Collision prevention", INFO, "CP_DIST %.2f m: PX4 will not move sideways without "
+                         "obstacle data (Jetson must run in flight mode)" % p["CP_DIST"]))
+    out.append(motor_test_check())
+    save_usb_snapshot([c for c in out if c["name"].startswith(SNAP_PREFIXES)], p)
+    return out
+
+
+def motor_test_check():
+    mt = last_motor_test()
+    if mt is None:
+        return check("fc", "Motor test (props off)", WARN, "never run: after log67's motor-1 loss, run it", "motortest")
+    age_h = (time.time() - mt["t"]) / 3600.0
+    lvl = FAIL if not mt["pass"] else (OK if age_h < 12 else WARN)
+    return check("fc", "Motor test (props off)", lvl, "%s %.1f h ago: %s" % (
+        "passed" if mt["pass"] else "FAILED", age_h, mt["summary"]), None if lvl == OK else "motortest")
+
+
+# ---------------------------------------------------------------- FC over the Jetson's DDS link (field)
+# On the drone the Kakute's USB-C is not on this laptop; its only link is TEL1 -> USB-TTL -> the Jetson's
+# MicroXRCEAgent, which runs with VIO. vio_px4.py puts the FC topics in its state file ("fc"), bench_ctl
+# serves it at /flight. Parameters cannot be read over DDS, so the parameter lines come from the last check
+# with the FC on this laptop's USB (SNAP_FILE): params change only over USB (this tool or QGC).
+SNAP_FILE = os.path.join(SESS_DIR, "last_fc_usb.json")
+SNAP_PREFIXES = ("Param ", "EKF2_EV_CTRL", "Profile ")
+SNAP_MAX_H = 48
+NAV_STATES = {0: "Manual", 1: "Altitude", 2: "Position", 3: "Mission", 4: "Hold", 5: "Return", 10: "Acro",
+              12: "Descend", 13: "Termination", 14: "Offboard", 15: "Stabilized", 17: "Takeoff", 18: "Land"}
+# failsafe_flags that are normal on this drone (no GPS lock indoors, no GCS on MAVLink, no mission)
+FS_NORMAL = {"gcs_connection_lost", "home_position_invalid", "global_position_invalid",
+             "global_position_invalid_relaxed", "auto_mission_missing", "offboard_control_signal_lost",
+             "position_accuracy_low"}
+FS_FAIL = {"fd_critical_failure", "fd_esc_arming_failure", "fd_imbalanced_prop", "fd_motor_failure",
+           "battery_unhealthy", "attitude_invalid", "angular_velocity_invalid", "manual_control_signal_lost",
+           "local_altitude_invalid"}
+
+
+def save_usb_snapshot(checks, params):
+    try:
+        os.makedirs(SESS_DIR, exist_ok=True)
+        with open(SNAP_FILE + ".tmp", "w") as f:
+            json.dump({"t": time.time(), "checks": checks, "params": params}, f)
+        os.replace(SNAP_FILE + ".tmp", SNAP_FILE)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def usb_snapshot_checks():
+    G = "fc"
+    try:
+        snap = json.load(open(SNAP_FILE))
+    except (OSError, ValueError):
+        return [check(G, "FC parameters", WARN, "never checked over USB on this laptop: plug the Kakute's USB-C "
+                      "in once (bench) and Run checks")]
+    age_h = (time.time() - snap["t"]) / 3600.0
+    when = "USB check %.1f h ago" % age_h
+    out = [check(G, "FC parameters", OK if age_h < SNAP_MAX_H else WARN, "from the last %s (DDS cannot read them)%s" % (
+        when, "" if age_h < SNAP_MAX_H else ": re-check over USB"))]
+    bad = [c for c in snap.get("checks", []) if c["level"] != OK]
+    for c in bad:
+        out.append(check(G, c["name"], c["level"], "%s (%s)" % (c["detail"], when), c.get("fix")))
+    if not bad:
+        out[0]["detail"] = "critical params + profile matched at the last %s (DDS cannot read them)" % when
+    return out
+
+
+def fc_dds_checks():
+    G = "fc"
+    fl, _ = http_get("/flight")
+    v = (fl or {}).get("vio_px4") or {}
+    fc = v.get("fc") or {}
+    out = []
+    if not (fl or {}).get("running") or not v or v.get("age", 1e9) > 5:  # age: Jetson clock vs Jetson clock
+        out.append(check(G, "FC link (DDS via the Jetson)", INFO, "read once VIO runs: drone still, Start VIO, "
+                         "then Run checks again (the FC's USB-C is not on this laptop)"))
+        return out + usb_snapshot_checks() + [motor_test_check()]
+    st = fc.get("status")
+    if not st or st["age"] > 3:
+        out.append(check(G, "FC link (DDS via the Jetson)", FAIL, "VIO runs but no vehicle_status from the FC%s: "
+                         "uXRCE-DDS session line above; FC powered?" % (
+                             "" if not st else " for %.0f s" % st["age"])))
+        return out + usb_snapshot_checks() + [motor_test_check()]
+    out.append(check(G, "FC link (DDS via the Jetson)", OK, "vehicle_status %.1f s old%s" % (
+        st["age"], ", FC USB connected (CBRK_USB_CHK)" if st.get("usb_connected") else "")))
+    armed = st["arming_state"] == 2
+    out.append(check(G, "FC disarmed", FAIL if armed else OK, "armed!" if armed else "disarmed"))
+    nav = st["nav_state"]
+    out.append(check(G, "Flight mode", OK if nav == 2 else WARN, "%s%s" % (
+        NAV_STATES.get(nav, str(nav)), "" if nav == 2 else " (take off in Position)")))
+    fs = fc.get("failsafe")
+    fs_set = [f for f in (fs or {}).get("set", []) if not f.startswith("mode_req_")]
+    odd = [f for f in fs_set if f not in FS_NORMAL]
+    if st["pre_flight_checks_pass"]:
+        out.append(check(G, "PX4 pre-arm checks", OK, "pass"))
+    else:
+        out.append(check(G, "PX4 pre-arm checks", FAIL, "FAIL%s" % (
+            (": failsafe flags " + ", ".join(odd)) if odd else
+            " (reasons: the other FAIL lines below; QGC lists all)")))
+    if fs is not None:
+        lvl = FAIL if any(f in FS_FAIL for f in odd) else (WARN if odd else OK)
+        out.append(check(G, "FC failsafe flags", lvl, ", ".join(odd) if odd else "none%s" % (
+            " (normal here: %s)" % ", ".join(f for f in fs_set) if fs_set else "")))
+    bat = fc.get("battery")
+    if not bat or not bat.get("connected") or not bat.get("voltage_v"):
+        out.append(check(G, "Battery", FAIL, "no battery voltage (flight battery not connected?)"))
+    else:
+        cells = bat.get("cell_count") or 4
+        per = bat["voltage_v"] / cells
+        lvl = OK if per >= 3.85 else (WARN if per >= 3.7 else FAIL)
+        rem = bat.get("remaining")
+        out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
+            bat["voltage_v"], per, cells, bat.get("current_a") or float("nan"),
+            ", %.0f %%" % (rem * 100) if rem is not None and rem >= 0 else "")))
+    att = v.get("att_deg")
+    if att:
+        out.append(check(G, "Level on the ground", OK if max(abs(att[0]), abs(att[1])) < 5 else WARN,
+                         "roll %+.1f, pitch %+.1f deg" % (att[0], att[1])))
+    ekf = fc.get("ekf") or {}
+    rng = fc.get("rng") or {}
+    if rng:
+        ok_r = rng.get("dist_bottom_valid") and ekf.get("cs_rng_hgt", True) is not False and not ekf.get("cs_rng_fault")
+        out.append(check(G, "Rangefinder (PB04)", OK if ok_r else WARN, "EKF distance to ground %.2f m, %s%s" % (
+            rng.get("dist_bottom", float("nan")), "valid" if rng.get("dist_bottom_valid") else "NOT valid",
+            ", fault" if ekf.get("cs_rng_fault") or ekf.get("cs_rng_stuck") else "")))
+    if ekf:
+        faults = [n for n in ("cs_baro_fault", "cs_rng_fault", "cs_rng_stuck", "fs_bad_acc_vertical",
+                              "fs_bad_acc_clipping") if ekf.get(n)]
+        aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("VIO vel", "cs_ev_vel"),
+                              ("flow", "cs_opt_flow"), ("range hgt", "cs_rng_hgt"), ("baro hgt", "cs_baro_hgt"))
+               if ekf.get(k)]
+        # no compass on this drone: yaw aligns from VIO yaw, so before VIO is fused only tilt must be aligned
+        tilt, yaw = ekf.get("cs_tilt_align"), ekf.get("cs_yaw_align")
+        lvl = FAIL if faults or not tilt else (OK if ekf.get("cs_ev_pos") and yaw else WARN)
+        out.append(check(G, "EKF2 solution", lvl, "%s; fusing %s%s" % (
+            "tilt + yaw aligned" if tilt and yaw else ("tilt NOT aligned" if not tilt else "yaw not aligned (waits for VIO yaw)"),
+            ", ".join(aid) or "nothing",
+            ("; faults " + ", ".join(faults)) if faults else ("" if ekf.get("cs_ev_pos") else
+                                                             " (no VIO position yet: OpenVINS initialised? quality >= 50?)"))))
+        if ekf.get("cs_ev_vel"):
+            out.append(check(G, "EKF2_EV_CTRL", FAIL, "EKF fuses EV velocity: VIO re-entry in a turn resets EKF "
+                             "velocity (log67 crash trigger). Profile has 9", "apply_profile"))
+    rc = fc.get("rc")
+    if not rc or rc["age"] > 1.5 or not rc.get("valid"):
+        out.append(check(G, "RC link", FAIL, "no manual_control_setpoint%s: transmitter on? ELRS bound?" % (
+            "" if not rc else " for %.0f s" % rc["age"])))
+    else:
+        out.append(check(G, "RC link", OK, "sticks arriving (source %s), throttle %+.2f" % (
+            rc.get("data_source"), rc.get("throttle") or 0)))
+    out.append(check(G, "Kill switch", INFO, "not on the DDS link: flip it once and check QGC / the motors stay off"))
+    return out + usb_snapshot_checks() + [motor_test_check()]
+
+
+def fmt(v):
+    return "-" if v is None else ("%g" % v)
+
+
+def read_params_file(path):
+    out = {}
+    try:
+        for line in open(path):
+            if line.startswith("#") or not line.strip():
+                continue
+            p = line.split()
+            if len(p) >= 4:
+                out[p[2]] = float(p[3])
+    except OSError:
+        return {}
+    return out
+
+
+def last_motor_test():
+    files = sorted(glob.glob(os.path.join(SESS_DIR, "*", "motor_test_*.json")), key=os.path.getmtime)
+    for f in reversed(files):
+        try:
+            return json.load(open(f))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def run_all(fc_on=True, log=None, fc=None):
+    res = laptop_checks() + jetson_checks()
+    if fc_on and (fc is not None or Fc.find_port()):
+        own = fc is None
+        try:
+            if own:
+                fc = Fc()
+            res += fc_checks(fc, log)
+        except Exception as e:  # noqa: BLE001
+            res.append(check("fc", "FC link", WARN, "%s (USB)" % e))
+        finally:
+            if own and fc is not None:
+                fc.close()
+    elif fc_on:  # field: FC on the drone, reached only through the Jetson
+        dds = fc_dds_checks()
+        res += dds
+        if log:
+            log.write("fc_dds", ((http_get("/flight")[0] or {}).get("vio_px4") or {}).get("fc"))
+    if log:
+        log.write("checks", res)
+    return res
+
+
+# ---------------------------------------------------------------- fixes
+def in_terminal(cmd, title):
+    """sudo steps need a password: run them in a terminal window (CLAUDE.md: never work around sudo)."""
+    full = "%s; echo; read -r -p 'Done. Press Enter to close' _" % cmd
+    subprocess.Popen(["gnome-terminal", "--title", title, "--", "bash", "-c", full])
+    return True, "opened a terminal: %s" % cmd
+
+
+def fix_sync():
+    st, _ = http_get("/status")
+    if st and (st.get("rec") or {}).get("active"):
+        return False, "a recording is running on the Jetson: stop it first"
+    p = subprocess.run([os.path.join(REPO, "real", "jetson", "sync.sh")], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True, timeout=600,
+                       env=dict(os.environ, JETSON_HOST=ssh_args()[-1], JETSON_SSH_OPTS=" ".join(ssh_args()[:-1])))
+    if p.returncode != 0:
+        return False, "sync.sh failed: %s" % p.stdout[-400:]
+    # bench-ctl.service has Restart=always (3 s): killing it as the user loads the new bench_ctl.py.
+    # Its MainPID only: `pgrep -f bench_ctl.py` also matches the VIO container's `docker run` (vio_bench.sh's
+    # inline script names bench_ctl.py in a comment) and stopped a running VIO (2026-12-03).
+    ssh("p=$(systemctl show -p MainPID --value bench-ctl); [ \"$p\" -gt 0 ] && kill $p")
+    for _ in range(20):
+        time.sleep(1)
+        if http_get("/status", timeout=2)[0] is not None:
+            break
+    return True, "synced; bench_ctl restarted. A running VIO keeps the old scripts until Start VIO."
+
+
+def fix_apply_profile(log=None):
+    """Dump all FC params to real/params/fc_backup first, then apply PROFILE (values that differ only)."""
+    import io
+    import contextlib
+    import px4_params
+    fc = Fc()
+    try:
+        if fc.m.armed:
+            return False, "FC is armed"
+        out = os.path.join(REPO, "real", "params", "fc_backup", "kakuteh7_px4_1170_%s.params" % time.strftime("%Y%m%d_%H%M"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                px4_params.dump(fc.m, out)
+            except SystemExit as e:
+                return False, "backup incomplete (%s): nothing applied" % e
+            try:
+                px4_params.apply(fc.m, PROFILE, False)
+            except SystemExit as e:
+                print("apply: %s" % e)
+        if log:
+            log.write("apply_profile", {"backup": out, "output": buf.getvalue()[-4000:]})
+        return True, "backup %s; applied %s:\n%s" % (os.path.relpath(out, REPO), os.path.basename(PROFILE),
+                                                     buf.getvalue()[-1500:])
+    finally:
+        fc.close()
+
+
+# D430 projector on every other frame (rs_ir_pub.py --alternate, active depth); the console's "dots"
+# default too. On since 2026-12-03 (docs/flight-console.md).
+VIO_ALTERNATE = True
+
+FIXES = {
+    "wfb_gs": ("Start the laptop radio end (sudo)", lambda log=None: in_terminal(
+        "sudo %s start" % os.path.join(REPO, "real/laptop/wfb_gs.sh"), "wfb-ng laptop end")),
+    "jetson_services": ("Start Jetson services (sudo on the Jetson)", lambda log=None: in_terminal(
+        "ssh -t jetson 'sudo systemctl start wfb-link belly-cam bench-ctl'", "Jetson services")),
+    "jetson_clock": ("Set the Jetson clock + services (field_start.sh)", lambda log=None: in_terminal(
+        os.path.join(REPO, "real/laptop/field_start.sh") + " --no-gui", "Jetson clock")),
+    "sync": ("Copy this repo's Jetson scripts (sync.sh) + restart bench_ctl", lambda log=None: fix_sync()),
+    "start_vio": ("Start VIO in flight mode (--px4 --lidar)", lambda log=None: (lambda r: (r.get("ok"), r.get("msg")))(
+        http_post("/apply", {"mode": "flight", "lidar": True, "exposure": 0, "gain": 160, "depth": True,
+                             "alternate": VIO_ALTERNATE}))),
+    "apply_profile": ("Back up FC params, then apply " + os.path.basename(PROFILE), fix_apply_profile),
+    "motortest": ("Motor test (props OFF): flight_console.py or `preflight.py motortest`",
+                  lambda log=None: (False, "run it from the console's Motor test button or `preflight.py motortest` (props off)")),
+}
+
+
+# ---------------------------------------------------------------- motor test
+def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
+    """Props OFF. Spins motor 1..4 one at a time with MAV_CMD_ACTUATOR_TEST and measures the battery current
+    rise. A dead ESC channel, open phase or stalled motor draws ~nothing (log67 motor 1: 0.67 A total at
+    full command). Pass: every motor adds >= 0.08 A over the 1 s idle baseline before it."""
+    L = fc.mavutil.mavlink
+    if fc.m.armed:
+        return {"pass": False, "summary": "FC armed"}
+    fc.request_rates()
+    res = []
+
+    def current(secs_):
+        vals = []
+        t_end = time.time() + secs_
+        while time.time() < t_end:
+            m = fc.m.recv_match(type="BATTERY_STATUS", blocking=True, timeout=0.3)
+            if m is not None and m.current_battery >= 0:
+                vals.append(m.current_battery / 100.0)
+        return sorted(vals)[len(vals) // 2] if vals else float("nan")
+
+    for i in range(4):
+        base = current(1.0)
+        say("motor %d" % (i + 1))
+        acks = []
+        t_end = time.time() + secs
+        vals = []
+        while time.time() < t_end:
+            # re-sent every 0.5 s with a 1 s timeout: if this tool dies the motor stops by itself
+            fc.m.mav.command_long_send(fc.m.target_system, 1, L.MAV_CMD_ACTUATOR_TEST, 0,
+                                       value, 1.0, 0, 0, 101 + i, 0, 0)
+            t_send = time.time()
+            while time.time() - t_send < 0.5:
+                m = fc.m.recv_match(type=["BATTERY_STATUS", "COMMAND_ACK"], blocking=True, timeout=0.2)
+                if m is None:
+                    continue
+                if m.get_type() == "COMMAND_ACK" and m.command == L.MAV_CMD_ACTUATOR_TEST:
+                    acks.append(m.result)
+                elif m.get_type() == "BATTERY_STATUS" and time.time() - (t_end - secs) > 0.6 and m.current_battery >= 0:
+                    vals.append(m.current_battery / 100.0)
+        fc.m.mav.command_long_send(fc.m.target_system, 1, L.MAV_CMD_ACTUATOR_TEST, 0, float("nan"), 0, 0, 0, 101 + i, 0, 0)
+        on = sorted(vals)[len(vals) // 2] if vals else float("nan")
+        d = on - base
+        ok_ack = bool(acks) and all(a == L.MAV_RESULT_ACCEPTED for a in acks)
+        res.append({"motor": i + 1, "base_a": round(base, 3), "on_a": round(on, 3), "delta_a": round(d, 3),
+                    "ack": acks[:3], "pass": ok_ack and d >= 0.08})
+        time.sleep(0.8)
+    passed = all(r["pass"] for r in res)
+    summary = ", ".join("M%d %+.2f A%s" % (r["motor"], r["delta_a"], "" if r["pass"] else " BAD") for r in res)
+    out = {"t": time.time(), "pass": passed, "summary": summary, "value": value, "motors": res}
+    os.makedirs(log_dir, exist_ok=True)
+    json.dump(out, open(os.path.join(log_dir, "motor_test_%s.json" % time.strftime("%H%M%S")), "w"), indent=1)
+    return out
+
+
+# ---------------------------------------------------------------- FC log download
+def fc_log_download(fc, log_id=None, out_dir=None, progress=print):
+    """LOG_REQUEST_LIST / LOG_REQUEST_DATA over the FC's USB (~120 KB/s: 28 MB in ~4 min)."""
+    m = fc.m
+    out_dir = out_dir or os.path.join(REPO, "data_bench", "fclog")
+    os.makedirs(out_dir, exist_ok=True)
+    m.mav.log_request_list_send(m.target_system, 1, 0, 0xFFFF)
+    entries = {}
+    t_end = time.time() + 5
+    while time.time() < t_end:
+        e = m.recv_match(type="LOG_ENTRY", blocking=True, timeout=0.5)
+        if e is None:
+            continue
+        entries[e.id] = e
+        t_end = time.time() + 1.0
+        if e.num_logs and len(entries) >= e.num_logs:
+            break
+    if not entries:
+        return None, "no logs on the FC"
+    lid = log_id if log_id is not None else max(entries)
+    if lid not in entries:
+        return None, "log %d not on the FC (have %s)" % (lid, sorted(entries))
+    size = entries[lid].size
+    buf = bytearray(size)
+    have = bytearray(size)  # 1 per byte received (simple; logs are < 200 MB)
+    got = 0
+    path = os.path.join(out_dir, "log%d_%s.ulg" % (lid, time.strftime("%Y%m%d_%H%M%S",
+                                                                        time.localtime(entries[lid].time_utc or time.time()))))
+    ofs = 0
+    t0 = time.time()
+    while got < size:
+        # next gap
+        while ofs < size and have[ofs]:
+            ofs += 1
+        if ofs >= size:
+            ofs = have.find(0)
+            if ofs < 0:
+                break
+        m.mav.log_request_data_send(m.target_system, 1, lid, ofs, min(size - ofs, 512 * 1024))
+        idle = time.time()
+        while time.time() - idle < 0.6:
+            d = m.recv_match(type="LOG_DATA", blocking=True, timeout=0.3)
+            if d is None or d.id != lid:
+                continue
+            idle = time.time()
+            n = min(d.count, size - d.ofs)
+            if n <= 0:
+                continue
+            if not have[d.ofs]:
+                got += sum(1 for j in range(d.ofs, d.ofs + n) if not have[j])
+                buf[d.ofs:d.ofs + n] = bytes(d.data[:n])
+                have[d.ofs:d.ofs + n] = b"\x01" * n
+            if d.ofs + n >= ofs + min(size - ofs, 512 * 1024):
+                break
+        progress("log %d: %.1f / %.1f MB (%.0f KB/s)" % (lid, got / 1e6, size / 1e6, got / 1e3 / max(time.time() - t0, 1e-3)))
+    m.mav.log_request_end_send(m.target_system, 1)
+    with open(path, "wb") as f:
+        f.write(buf)
+    return path, "log %d, %.1f MB in %.0f s" % (lid, size / 1e6, time.time() - t0)
+
+
+# ---------------------------------------------------------------- CLI
+COL = {OK: "\033[32m OK \033[0m", WARN: "\033[33mWARN\033[0m", FAIL: "\033[31mFAIL\033[0m", INFO: "\033[36mINFO\033[0m"}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", nargs="?", default="check", choices=["check", "motortest", "fclog"])
+    ap.add_argument("--no-fc", action="store_true")
+    ap.add_argument("--fix", choices=sorted(FIXES))
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--id", type=int, default=None, help="fclog: log id (default newest)")
+    a = ap.parse_args()
+    log = SessionLog()
+    if a.fix:
+        ok, msg = FIXES[a.fix][1](log=log)
+        log.write("fix", {"name": a.fix, "ok": ok, "msg": msg})
+        print(("OK  " if ok else "FAILED  ") + str(msg))
+        return 0 if ok else 1
+    if a.cmd == "motortest":
+        r = input("Motor test spins each motor at %d %% for 2 s. PROPS OFF? Type yes: " % 15)
+        if r.strip().lower() != "yes":
+            print("not run")
+            return 1
+        fc = Fc()
+        try:
+            res = motor_test(fc, log.dir)
+        finally:
+            fc.close()
+        print(("PASS  " if res["pass"] else "FAIL  ") + res["summary"])
+        return 0 if res["pass"] else 1
+    if a.cmd == "fclog":
+        fc = Fc()
+        try:
+            path, msg = fc_log_download(fc, a.id, progress=lambda s: print("\r" + s, end="", flush=True))
+        finally:
+            fc.close()
+        print("\n" + msg + ("  -> " + path if path else ""))
+        return 0 if path else 1
+    res = run_all(fc_on=not a.no_fc, log=log)
+    if a.json:
+        print(json.dumps(res, indent=1))
+    else:
+        grp = None
+        for c in res:
+            if c["group"] != grp:
+                grp = c["group"]
+                print("\n== %s" % {"link": "Laptop + radio link", "jetson": "Jetson", "fc": "Flight controller"}[grp])
+            print("  %s  %-34s %s%s" % (COL[c["level"]], c["name"], c["detail"], ("   [fix: %s]" % c["fix"]) if c["fix"] else ""))
+        nf = sum(c["level"] == FAIL for c in res)
+        nw = sum(c["level"] == WARN for c in res)
+        print("\n%s: %d FAIL, %d WARN  (session log %s)" % ("NOT READY" if nf else "READY", nf, nw,
+                                                          os.path.relpath(log.dir, REPO)))
+    return 1 if any(c["level"] == FAIL for c in res) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -75,3 +75,13 @@ cpuload 0 0
 battery_status 200 0
 input_rc 200 0
 control_allocator_status 200 0
+
+# --- VIO + obstacles from the Jetson (2026-12-02, docs/vio-px4.md) ---
+# ~8 KB/s more: VIO 15 Hz, EV fusion 10 Hz, obstacle map 6 Hz.
+vehicle_visual_odometry 0 0
+estimator_aid_src_ev_pos 100 0
+estimator_aid_src_ev_vel 100 0
+estimator_aid_src_ev_yaw 100 0
+obstacle_distance 0 0
+obstacle_distance_fused 100 0
+collision_constraints 100 0

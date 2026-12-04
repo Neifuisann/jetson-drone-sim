@@ -382,3 +382,229 @@ Open before flight:
 - Confidence values unknown (the spec example shows 0 on a 2.557 m reading): leave
   `PB04_CONF_MIN -1` until `pb04 status` shows them over texture, white floor and no return.
 
+
+## 2026-12-02 12:39-12:55: TEL3 + PB04 + TEL1 DMA flashed through the Jetson; DDS link on TEL1
+
+The Kakute's USB-C was in the Jetson (Jetson on the drone, on the USB cable to the laptop). The user
+chose a USB-TTL adapter on TEL1 for the uXRCE-DDS link and keeps the USB-C for the laptop; DDS on the
+USB-C was dropped because PX4's USB port carries MAVLink or DDS, not both, and `cdcacm_autostart` only
+detects MAVLink, nsh and u-blox (the DDS agent never sends first).
+
+- Firmware: clean `v1.17.0` + Kakute + `range_max_invalid` + `usart3_tel3` + `pb04_bamu_driver` + new
+  `usart1_dma.patch` (USART1 RX/TX DMA on DMA2, as `kakuteh7dualimu`). Tree WIP saved to
+  `tree_wip_backup_20261202b.patch`, restored byte-identical.
+- Flashed from the Jetson: `px_uploader.py` with the laptop's pyserial 3.5 copied to `~/drone_ws/pylib`
+  (the Jetson has neither pyserial nor pymavlink), 27.7 s, verify 100 %. Params backed up first through
+  `real/jetson/fc_tcp_relay.py` + `real/laptop/px4_params.py dump`: 926/926,
+  `real/params/fc_backup/kakuteh7_px4_1170_20261202_1239.params`.
+- Applied: `GPS_1_CONFIG 101 -> 103`, `SER_TEL3_BAUD 57600 -> 0`, `MAV_1_CONFIG 300 -> 0`,
+  `SENS_PB04_CFG 0 -> 300`, `UXRCE_DDS_CFG 0 -> 101`, `SER_TEL1_BAUD 57600 -> 921600`,
+  `UXRCE_DDS_PTCFG 0 -> 1`; `extras.txt` renamed to `extras.txt.pb04_mavlink_mode`.
+- GPS on TEL3 worked at once: UBX 115200 on `/dev/ttyS2`, 1354 B/s, 9.3 Hz position, no fix indoors.
+- **PB04 driver bug**: 0 frames, 0 bad, `<Agreement:0> sent 0`, while `work_queue status` showed `pb04`
+  at 246.7 Hz on `wq:ttyS4`. `init()` opened `/dev/ttyS4` from the task running `pb04 start`; `Run()`
+  used that fd on the work-queue thread, where it is not valid (NuttX fds are per task group), so every
+  read and write failed. The host parser test and the sim could not show this. Fix: the port is opened
+  in `Run()` only (patch updated, reflashed 12:50). Then: 688 frames in ~14 s (49.6 Hz, interval
+  20.2 ms, 16.1-24.5 ms), 1 bad, `<Agreement:0>` sent 1 (module was in MAVLink mode from the previous
+  boot's `extras.txt`), range 0.196 m on its legs, quality 245, confidence 100.
+- CPU after the flash, disarmed, not logging: 26.2 % busy.
+- DDS: see docs/vio-px4.md (`UXRCE_DDS_PTCFG 1` needed for the localhost-only ROS nodes; tested with
+  SITL over UDP into the agent on the Jetson).
+
+Open: USB-TTL adapter wiring + first link test; PB04 rock test (`SENS_FLOW_ROT`) and sign check in
+BAMU; `EKF2_OF_DELAY` from a hover log; `PB04_CONF_MIN` from bench values.
+
+## 2026-12-03 evening: sess159/log105 (first flight after Bluejay, ~3 kg) and lost airframe defaults
+
+FC log 77 = `data_bench/fclog/log77_20000101_071044.ulg` (SD `sess159/log105.ulg`), 183 s in Position mode, kill switch
+at the end.
+
+**Airframe/board defaults lost.** Since the 2026-12-02 12:50 flash every `param set-default` value from ROMFS
+(4001 geometry, `MAV_TYPE 2`, `IMU_GYRO_FFT_EN 1`, `CBRK_SUPPLY_CHK`, `EKF2_MULTI_IMU 3`, `EKF2_RNG_FOG 1`,
+`NAV_ACC_RAD 2`, `RTL_DESCEND_ALT 10`, `MC_AT_EN 1`) reads as the firmware default on some boots: backups 12-02 19:56,
+12-03 17:02/18:42 and log105 show `CA_ROTOR_COUNT 0`, all `CA_ROTORn_PX/PY 0`; log67 (12-02 night) had them. log105
+still mixed as a quad X (motor-torque correlation 0.4-0.6), so control_allocator had loaded them before they went.
+After a USB reboot at 19:15 `control_allocator status` said **Configured actuators: 0**. Root cause not found
+(`param status`: only 27 custom defaults). Fix: `real/params/kakuteh7_px4_airframe_pin.params` saves the 12-02 12:39
+values as user values; APPLIED 19:18 (backup `fc_backup/kakuteh7_px4_1170_20261203_1918.params`), after reboot
+4 actuators, quad X matrix (+-6.5 roll/pitch, +-0.325 yaw), FFT on.
+
+**Motor start.** Armed idle = DShot 109-113 (~3 %); Bluejay startup power Min 1010 / Max 1020 -> some motors don't
+start at idle with 10" props; all four ran within 0.5 s of throttle-up (6.6 s). Fix candidates: Bluejay Max
+Startup Power ~1040-1050 and/or `DSHOT_MIN` 0.055 -> ~0.07. Not changed.
+
+**Stutter.** 5 Hz roll/pitch oscillation (peak 5.0-5.3 Hz), 3-8 Hz band 0.073 rad/s vs sess144 (3 kg, BLHeli)
+0.054-0.065 and sess142 (light) 0.016-0.042; rate error 0.09-0.15 rad/s > rate setpoint 0.05-0.07 rad/s.
+Torque setpoint -> angular acceleration lag 50 ms (sess142 22-26 ms), effectiveness 143/122 rad/s2 per unit.
+Rate loop near crossover with that delay: lower gains (rate P 0.18 -> ~0.14, att P 7 -> ~6), not
+`kakuteh7_px4_loaded_att.params` (att P 8.7). FFT notch was off in this flight. Not changed.
+
+**Yaw split.** CCW motors (M1, M2) 0.51/0.50 vs CW 0.39/0.39 = split +0.11 (sess142 -0.01..-0.03, log67 +0.02),
+yaw torque setpoint mean +0.056: likely crash damage (motor tilt, arm turned in its T-joint, prop). Check the frame.
+
+Prepared: `real/params/kakuteh7_px4_loaded_soft.params` (not applied) (rate P 0.18 -> 0.14, att P 7 -> 6, roll and
+pitch) and `real/params/kakuteh7_px4_idle_up.params` (`DSHOT_MIN` 0.055 -> 0.07, ~DShot 140, instead of a Bluejay
+startup-power change, which needs the ArduPilot passthrough round trip): APPLIED 19:22 (backup `fc_backup/kakuteh7_px4_1170_20261203_1922.params`), props-on idle test still to do.
+
+## 2026-12-03 night: sess161 log100/log101 (FC log ids 79, 80), "stable on PID but drifting"
+
+Pulled over MAVLink LOG_REQUEST to `data_bench/fclog/log79_*.ulg` and `log80_*.ulg` (log 78 = sess160, 39 MB, not
+pulled: flight_console.py took the port). Two Position-mode hops of 18 s each at 0.2-0.7 m height, both ended by the
+kill switch.
+
+- **Attitude loop is fine now:** hover roll/pitch torque trim < 0.01, front-rear and left-right motor split < 0.011.
+  Yaw split CCW-CW +0.125 / +0.132 (sess159 +0.11, pre-crash -0.01..+0.02) = still the frame/motor damage.
+- **Two EKFs again, and they switch in flight.** Both logs run EKF instances 0 (ICM-42688, accel vib 3.4-3.8 m/s2,
+  learned accel bias -0.2..-0.4 / +0.4) and 1 (BMI088, vib 0.86). log67 ran one. Each kill came < 1 s after a primary
+  switch: log79 1->switch at 111.4 s, kill 112.0 s; log80 1->0 at ~138.9 s, position step +0.48 -> -0.30 m, vx -1.27 m/s,
+  accel setpoint 3.3 m/s2, kill 139.2 s. `kakuteh7_px4_airframe_pin.params` pins EKF2_MULTI_IMU 3 (from the 12-02 12:39
+  backup); log79 shows SENS_IMU_MODE 0, so the sess139 imu_split (one EKF, BMI accel + ICM gyro) was not in effect.
+- **VIO is not usable in the air yet.** vehicle_visual_odometry jumps ~1 m per second with quality 1-49 (log79 104 s:
+  x -1.58, z 1.09 at 0.65 m height; log80 141 s: x 3.78, z 2.65). log80: first EV fusion at 131 s moved the EKF
+  position 0.55 m in y; EV innovations then grew to 1.4 m and were rejected.
+- **Flow is weak at these heights.** Flow fused 55-70 %, rejected 28-31 %, innovations spike to 1-4.7 rad/s.
+  Over 131-138 s of log80 flow velocity std 0.04-0.09 m/s while VIO moved 0.34-0.59 m/s std; the pilot pulled pitch
+  -0.85 at 137 s (drift forward that VIO saw, ~1.1 m over 5 s, and the EKF did not). Flow lag to gyro 15-20 ms
+  (EKF2_OF_DELAY is 100).
+
+**Applied 20:40** (user OK; backup `fc_backup/kakuteh7_px4_1170_20261203_2036.params`):
+`real/params/kakuteh7_px4_single_ekf.params` (EKF2_MULTI_IMU 3 -> 0, SENS_IMU_MODE 1, EKF2_EV_CTRL 9 -> 0), and
+`kakuteh7_px4_airframe_pin.params` now pins EKF2_MULTI_IMU 0. After the reboot: `ekf2 status` 1 instance,
+EKF2_MULTI_IMU reads back 1 (= single EKF), `sensors status` selected accel 6953225 (BMI088) + gyro 2490402 (ICM),
+sensor_combined accel dt 10.0 ms, control_allocator 4 actuators. EKF2_OF_DELAY left at 100. Not flown.
+Next hover: 0.8-1 m over texture, check flow fused share, EKF vel vs flow, no primary switch.
+
+## 2026-12-03 night: sess163 log100 (FC log id 82), motor 1 stopped again, this time with no trigger
+
+Pulled over MAVLink to `data_bench/fclog/log82_20000101_070514.ulg` (log83 = sess163 log101, 35 s on the ground
+after the crash, kill switch toggled, motors never ran). First flight on `single_ekf.params` (1 EKF instance in the
+log, EV_CTRL 0, vxy resets only at 1.9 / 2.4 s before take-off) and Bluejay. Armed 35.7 s, take-off 39.8 s, Position
+mode hover at ~1.1 m, sticks centred, for 4.4 min.
+
+- **Same failure as log67: motor 1 (front-right) stops.** Battery current against a per-motor fit on 40-300 s
+  (`I = 19.6 c1^1.5 + 18.1 c2^1.5 + 16.6 c3^1.5 + 14.1 c4^1.5 - 0.4`, residual sd 2.0 A): at 306.38 s it matches all
+  four motors (21.7 A); by 306.46 s it is 12.9 A, which is exactly the fit without motor 1 (full fit 21.2 A). Motor 1
+  went from its normal ~7.5 A to 0 in ~80 ms. The attitude reacted only after that (roll/pitch rate +6/-1 deg/s at
+  306.47, +20/-17 at 306.50 = front-right corner dropping); the controller drove motor 1 to 1.00 by 306.57 with
+  current 0.4-0.9 A (fit with motor 1 dead: ~0.9 A). Tilted, climbed on 3 motors with the others pulled down,
+  kill switch at 307.2-307.4 s (ch8 1117 -> 2000), on the floor at ~28 deg roll from 308.0 s.
+- **No trigger this time.** Motor commands before were steady and balanced in pairs (0.51-0.53 / 0.49-0.53 /
+  0.37-0.41 / 0.35-0.41), rate setpoints < 0.15 rad/s, attitude setpoint constant, no EKF reset, no stick input.
+  So the log67 "EV velocity reset -> command step -> BLHeli_S desync" trigger is not needed: the motor 1 channel
+  stops on its own, on two ESC firmwares (BLHeli_S 16.7 in log67, Bluejay 0.21.0 here, temp protection off).
+- **No earlier drop-outs:** 0.5 s residual means never below -3.5 A over the flight (a stopped motor 1 = -7.5 A).
+  Both failures came after minutes of hover (log67 3.0 min, log82 4.4 min) with motor 1 the highest-loaded motor
+  (0.50 -> 0.53 over the flight; yaw split CCW-CW +0.15, was +0.11 at sess159, +0.02 at log67).
+- **Verdict:** a hardware fault on motor 1's path: the J-H-30 4-in-1 channel 1 (MOSFET / gate driver), a phase
+  wire or solder joint, its connector, or the motor (winding). Heat-related fits the minutes of run time. The FC
+  output is unlikely (motor 3 shares TIM2 DMA and kept working; actuator command for motor 1 stayed valid).
+  Not flyable until found: props-off, warm the motor/ESC with a 3-4 min run of motor 1 alone at ~0.5 in the motor test
+  while watching it, check phase joints and the motor for a hot spot / rough bearing / burnt smell, swap motor 1
+  with motor 3 (or move it to another ESC channel) to see whether the fault follows the motor or the channel.
+
+## 2026-12-03 night: log82 "climbs back after I release throttle-down" = EKF vz bias from the ICM accel
+
+User report: after a throttle-down and release the drone rises again instead of holding where released.
+log82 (sess163 log100), 4 clean releases (208.4, 247.0, 258.2, 297.9 s): the altitude lock is set at about the
+lowest point (0.2-0.5 s after release), then the drone climbs 0.25-0.35 m (rangefinder 1.07 -> 1.47 m at 208 s) and
+sits 0.2-0.3 m above the lock for > 3 s while EKF vz reads -0.30..-0.47 m/s (descending) and z, baro and rangefinder
+are flat. Over the whole flight, 10 s means of EKF vz are -0.10..-0.41 m/s while dz/dt, d(rng)/dt, d(baro)/dt are
+within +-0.05 m/s. The height loop balances MPC_Z_P 1.5 x 0.3 m against the fake 0.45 m/s descent, so the drone holds
+high. Not stick lag.
+
+Cause: the EKF ran on the ICM-42688 accel (`sensor_selection` accel 2490402 from 1.79 s; ICM accel vib 2.73 vs BMI
+0.76 m/s2; EKF accel z bias -0.20 -> -0.03 m/s2 still drifting at 300 s). The log's initial params show
+SENS_IMU_MODE 0 and EKF2_MULTI_IMU 1: with SENS_IMU_MODE 0 ekf2 starts in multi mode (EKF2.cpp ~2791), clamps
+MULTI_IMU 0 -> 1 and runs one instance on vehicle_imu 0 = ICM. So the 20:40 single_ekf.params (SENS_IMU_MODE 1) was
+not in effect at this boot (same "value not kept" pattern as the lost airframe defaults?). Fix: SENS_IMU_MODE 1 must
+read back 1 after a reboot and `sensor_selection` must show accel 6953225 (BMI088). Check before the next flight.
+
+## 2026-12-03 night: why arming needs the mode-switch dance, and SENS_IMU_MODE flipping
+
+- **Arming:** every boot (log79, log82) the FC goes Position -> Hold at 7.3 s by itself: `vehicle_command` 176
+  (DO_SET_MODE 1/4/3 = AUTO_LOITER) from sys 1 comp 1. Source: CollisionPrevention.cpp `_publishVehicleCmdDoLoiter()`
+  (CP_DIST > 0, Position mode, no obstacle data for TIMEOUT_HOLD_US 5 s; the Jetson's obstacle stream arrives only
+  after uXRCE-DDS connects at ~18-29 s). Hold is not armable indoors (pre_flight_checks_pass 1 -> 0 at 7.33 s, no
+  home / global position). Moving the RC mode switch makes a new mode request -> Position again (log82 33.94 s,
+  checks pass again), and by then obstacle data flows. One switch flick away from Position and back is enough;
+  the mode change does not touch IMU selection (ekf2 picks IMUs once, at its start).
+- In flight log82 also printed "No obstacle data, not moving" at 125.0, 127.2, 159.1 s: during those gaps CP zeroes
+  the horizontal stick; a gap > 5 s in Position mode would switch to Hold in the air.
+- **SENS_IMU_MODE is not stable:** initial params log77 1, log79 0, log80 1 (log79 and log80 are the same boot, sess161),
+  log82 0; all 2026-12-03 backups read 1. Nothing in the PX4 tree writes SENS_IMU_MODE (only ekf2 reads it at start,
+  sensors at start). The 20:40 check "EKF2_MULTI_IMU reads back 1" was itself the sign of SENS_IMU_MODE 0 (ekf2 multi
+  mode clamps 0 -> 1); the BMI accel seen in `sensors status` is the sensors voter, not what ekf2 used. Open: find
+  what changes it (FC needed: `param show SENS_IMU_MODE` right after boot, then after the Jetson connects).
+- **Traced offline (2026-12-03 late, FC not connected).** The 0 is the STM32H7 arch default:
+  `platforms/nuttx/init/stm32h7/rc.board_arch_defaults` has `param set-default SENS_IMU_MODE 0` (+ EKF2_MULTI_IMU 3).
+  The only params that flip between a boot log and a later log of the same power-on (log79 -> log80, log82 -> log83)
+  are SENS_IMU_MODE 0 -> 1, SYS_HAS_MAG 0 -> 1, CBRK_BUZZER 782090 -> 0: exactly the board/arch `set-default` values
+  that are not saved user values; all pinned ones stay. So at boot the FC runs on these defaults, and later in the
+  power-on they fall back to the firmware defaults. `parameter_update` at the log82 disarm (312.39 s) still counts 27
+  custom defaults, so the change happens after the first (kill-switch) disarm, before the next arm (log83 372.8 s;
+  log79 -> log80: 112-122 s). Not logged (logger runs only while armed). Disarm is when vehicle_imu commits accel
+  offsets and PX4 writes the param flash (flashfs32.c on H7): suspected, not proven. Same pattern as the 19:18
+  "0 actuators" loss of the airframe defaults.
+- Why 1 was never saved: `px4_params.py apply` skips a line when the FC already reads the target, and at 20:40 the FC
+  read 1 (defaults already gone that power-on), so SENS_IMU_MODE 1 never became a user value.
+- Not the radio: PX4's crsf_rc defines CRSF PARAMETER_WRITE (0x2D) but never handles it, and MAV_0/1/2_CONFIG are 0.
+  The ELRS RX "model mismatch" (3 fast blinks) means Model Match is on with a different model ID: the RX then sends no
+  channels; log82 had RC the whole time (rc_lost 0).
+- Prepared: `px4_params.py apply --force` (writes every line), SENS_IMU_MODE 1 added to `kakuteh7_px4_airframe_pin.params`.
+  Next with the FC: apply pin --force, `param save`, reboot, check a boot log reads SENS_IMU_MODE 1; then disarm once
+  and check `param show SENS_IMU_MODE SYS_HAS_MAG CBRK_BUZZER` + `param status` (custom default count).
+- **ArduCopter round trip for the Bluejay flash (2026-12-03 17:14-17:36) likely lost the saved SENS_IMU_MODE 1.**
+  PX4 keeps its params in flash sector 15 (0x081E0000, `boards/holybro/kakuteh7/src/init.c`); ArduPilot KakuteH7
+  uses STORAGE_FLASH_PAGE 14 (sectors 14 + 15) for its own storage, so booting ArduCopter overwrites PX4's params.
+  Back on PX4 the flash import fails and rcS restores `/fs/microsd/parameters_backup.bson`, which PX4 writes without
+  values equal to the default active at save time: a saved 1 written while the board defaults had already dropped
+  (1 = firmware default) is left out. The "931/931 unchanged" check compared live values, which cannot see this.
+  Saved user value 1: boot logs up to log67 (12-02 night); boot log79 (12-03 evening) 0. Check when the SD card is out:
+  `param_import_fail.bson` / `param_import_fail.txt` in the card root = proof. The board-default drop itself is older
+  (12-02 19:56 backup already had CA_ROTOR_COUNT 0). After any other firmware on this FC: apply pin files --force.
+
+## 2026-12-03 late: PX4 v1.18.0 (stable 2026-11-24) param fixes that v1.17.0 lacks
+
+Checked over the GitHub API (local PX4 tree is a shallow v1.17.0 clone). None of these are in v1.17.0:
+- `02ecfd477` + `1c3295965` DynamicSparseLayer data races: in v1.17 `_grow()` unlocks around malloc and can memcpy
+  past the new buffer if another thread grows the layer meanwhile, and `store()` reuses decisions made before the
+  grow. A heap overrun there can clobber neighbouring heap blocks, e.g. the runtime_defaults slot array = the
+  "board defaults drop after disarm" (disarm = several modules commit params at once). Most likely candidate, unproven.
+- `1ab4774e3` recursive param mutex initialised in param_init(); `1224aa32f` null-pointer fix in the param module;
+  `da315b781` param_value_is_default float compare (v1.17 has `a - b < FLT_EPSILON` without fabs).
+- `88951f01e` (#27623): after ArduPilot -> PX4 on H7 flash-param boards the store read back stale data (DCACHE, fixed in
+  PX4/NuttX#381) and rcS "persisted" the SD backup with a `cp` that is a no-op on FLASH_BASED_PARAMS boards, so every
+  boot re-imported the SD backup and played the error tune. = our 2026-12-03 17:36 Bluejay round trip.
+- `760e4830d` (#28093): the save ~300 ms after disarm can wrap the 128 KB param sector and erase it inline, stalling
+  the flash bank ~1 s (2.2 s worst case); DShot had no frames for 768 ms on an H743, ESCs reset. Not the in-flight
+  motor-1 stop (no param save while armed in log82: parameter_update only at 0.68 and 312.39 s).
+- `d8cfed756` (#28622): flashfs working size was uint16 (64 KiB of the 128 KiB sector).
+No v1.18 change to `platforms/nuttx/init/stm32h7` (SENS_IMU_MODE 0 stays the H7 default) or collision_prevention
+(Hold after 5 s without obstacle data stays). kakuteh7 board: PWM low at reset (#28746), H7 bootloader ECC scrub (#27715).
+Options: cherry-pick the 8 param commits onto our v1.17.0 tree (small), or move to v1.18.0 and re-apply our patches.
+
+## 2026-12-04: SENS_IMU_MODE pinned by the SD config.txt (one EKF on BMI accel + ICM gyro)
+
+Before (backup `real/params/fc_backup/kakuteh7_px4_1170_20261204_1549.params`): `SENS_IMU_MODE` read 1, but
+`ekf2 status` showed the selector ("available instances: 1") and `sensor_selection` accel 2490402 (ICM-42688P).
+So ekf2 had started in multi mode with `SENS_IMU_MODE 0` (same as log82) and the EKF used the ICM accel.
+
+Why `apply --force` + `param save` could never fix it: `param_export` (parameters.cpp ~1088) skips a value
+equal to the runtime default. The STM32H7 `rc.board_arch_defaults` sets the default to 0 at boot, and later
+the custom defaults fall back to the firmware default, which is 1 (`sensor_params.c`). Once that happens a
+user 1 equals the default and is never written, so the next boot starts at 0 again. ekf2 reads the param
+only once, at `ekf2 start` (EKF2.cpp ~2790).
+
+Fix (no reflash): `/fs/microsd/etc/config.txt` = `param set-default SENS_IMU_MODE 1` (copy in
+`real/firmware/px4_kakuteh7/sd_etc/config.txt`). rcS runs it after the arch and board defaults and before
+`rc.sensors` / `ekf2 start`. After the reboot at 15:5x the boot log shows `Custom: /fs/microsd/etc/config.txt`
+and `ekf2 status` shows no selector, `EKF dt 0.0100 s`. `sensor_selection` shows accel 6953225 (BMI088, I2C1
+0x19) and gyro 2490402 (ICM-42688P). If the SD card is swapped or wiped, copy the file back.
+
+Still open: the board defaults `SYS_HAS_MAG 0` and `CBRK_BUZZER 782090` were already missing at boot (they read
+the firmware defaults 1 / 0 and are not user values). That gives "Preflight Fail: Found 0 compass", which blocks
+arming. User OK'd the pin: applied both as user values with `px4_params.py apply --force` + `param save` at
+~16:05 (they now show as saved, `+`), now also in `kakuteh7_px4_airframe_pin.params`. After a reboot:
+`SYS_HAS_MAG 0`, `CBRK_BUZZER 782090`, `SENS_IMU_MODE 1`, accel 6953225 / gyro 2490402, no compass fail.
+The FC's USB MAVLink once went silent (0 bytes in 4 s, no laptop USB reset) until the cable was replugged.

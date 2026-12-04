@@ -1,0 +1,14 @@
+# Drone FC IMU for Kalibr: Kakute H7 v1.5, PX4 v1.17 (custom), the filtered gyro + accel
+# (vehicle_angular_velocity + vehicle_acceleration) over uXRCE-DDS on TEL1, as /fmu_imu in ROS FLU axes
+# from scripts/px4_imu_to_ros.py --source filtered (vio_bench.sh --px4). One message per gyro sample
+# (~245-264 Hz), accel interpolated to it; PX4's gyro notch + low-pass and the accel low-pass run first.
+# Noise from 10 s of the drone still on the floor at the start of rec_20261202_111348 (2026-12-02):
+# per-sample sd gyro 0.51-0.68 mrad/s, accel 0.015-0.024 m/s2 at 264 Hz -> density = sd / sqrt(264),
+# then x2 for the filters' correlation (as imu_fc.yaml for the bench). Random walks: the bench's typical
+# MEMS values (no Allan run yet).
+rostopic: /imu0
+update_rate: 250.0
+accelerometer_noise_density: 3.0e-3   # m/s^2/sqrt(Hz)
+accelerometer_random_walk: 4.0e-4     # m/s^3/sqrt(Hz)
+gyroscope_noise_density: 1.0e-4       # rad/s/sqrt(Hz)
+gyroscope_random_walk: 4.0e-5         # rad/s^2/sqrt(Hz)

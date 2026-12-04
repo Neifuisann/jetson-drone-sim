@@ -48,14 +48,34 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
   `pb04_test/test_pb04_parser.cpp` (7 cases incl. the spec's example frame). Params
   `real/params/kakuteh7_px4_pb04_bamu.params`. Image with the TEL3 patch:
   `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_20261202.px4` (`.bin` 1,600,496 B, 87.22 %).
+- `pb04_bamu_driver.patch` **fix (2026-12-02 bench)**: the first image (`..._rngmax_tel3_pb04_20261202.px4`:
+  do not flash it) opened `/dev/ttyS4` in `init()`, from the shell task that ran `pb04 start`, and
+  used that fd in `Run()` on `wq:ttyS4`. NuttX fds belong to the task that opened them: `pb04 status`
+  showed 0 frames and `<Agreement:0> sent 0` with the work item running at 246.7 Hz. Now only `Run()`
+  opens the port. After the fix: 49.6 Hz frames (20.2 ms), 1 bad of 688, `<Agreement:0>` sent once
+  (switched the module out of MAVLink mode), range 0.196 m on its legs, flow quality 245.
+- `usart1_dma.patch` (2026-12-02, on top of all the above; **flashed 2026-12-02**): RX + TX DMA on
+  USART1 (TEL1 = `/dev/ttyS0`, pads T1/R1), DMA2 streams as on Holybro's `kakuteh7dualimu`. TEL1 carries
+  uXRCE-DDS to the Jetson at 921600 through a USB-TTL adapter (`real/params/kakuteh7_px4_uxrce_tel1.params`,
+  docs/vio-px4.md); without DMA every byte is an interrupt on an FC that runs ~66 % busy while logging.
+  DMA2 streams in use: SPI4 RX/TX, USART2 RX, USART1 RX/TX (5 of 8).
+  Image with all five patches: `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_20261202.px4`
+  (`.bin` 1,601,288 B, 87.26 %).
+- `tree_wip_backup_20261202b.patch`: the `PX4-Autopilot/` WIP saved before the 2026-12-02 DMA build (the
+  same changes as below; the tree's untracked `src/drivers/optical_flow/pb04/` was saved separately and
+  put back); restored byte-identical. The tree's `pb04` driver has the fd fix.
 - `tree_wip_backup_20261202.patch` (`git diff --binary`, the 2026-12-01 WIP + `range_max_invalid`):
   `PX4-Autopilot/` working changes saved before the TEL3 clean build; restored, byte-identical.
   The tree now also has `pb04_bamu_driver.patch` applied (not `usart3_tel3.patch`).
 - `tree_wip_backup_20261201.patch`: the `PX4-Autopilot/` working changes (sim, of_terr, gyro delay,
   MicoAir) saved before the clean build; already restored, kept as a second copy.
 
-**On the FC since 2026-12-01: Kakute patch + `range_max_invalid.patch`.** Next to flash: the same +
-`usart3_tel3.patch` + `pb04_bamu_driver.patch` (image `..._rngmax_tel3_pb04_20261202.px4`).
+**On the FC since 2026-12-02 12:50: Kakute patch + `range_max_invalid.patch` + `usart3_tel3.patch` +
+`pb04_bamu_driver.patch` (with the fd fix) + `usart1_dma.patch`** (image
+`..._rngmax_tel3_pb04_u1dma_20261202.px4`), flashed through the Jetson. Params applied after it (backup
+`real/params/fc_backup/kakuteh7_px4_1170_20261202_1239.params`): `kakuteh7_px4_gps_tel3.params`,
+`kakuteh7_px4_pb04_bamu.params`, `kakuteh7_px4_uxrce_tel1.params`. `/fs/microsd/etc/extras.txt` renamed to
+`extras.txt.pb04_mavlink_mode` (it would switch the PB04 out of BAMU 3 s after boot).
 
 Rebuild and flash (from the repo root, in a shell without ROS sourced). The ARM compiler is not on
 PATH by default: `export PATH=$HOME/opt/gcc-arm-none-eabi-10-2020-q4-major/bin:$PATH`. Delete
@@ -65,10 +85,21 @@ PATH by default: `export PATH=$HOME/opt/gcc-arm-none-eabi-10-2020-q4-major/bin:$
 ```bash
 git -C PX4-Autopilot checkout v1.17.0 && git -C PX4-Autopilot apply ../real/firmware/px4_kakuteh7/kakuteh7_v1.17.0_d6f12ad.patch \
   ../real/firmware/px4_kakuteh7/range_max_invalid.patch ../real/firmware/px4_kakuteh7/usart3_tel3.patch \
-  ../real/firmware/px4_kakuteh7/pb04_bamu_driver.patch
+  ../real/firmware/px4_kakuteh7/pb04_bamu_driver.patch ../real/firmware/px4_kakuteh7/usart1_dma.patch
 make -C PX4-Autopilot holybro_kakuteh7_default
 python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00 \
   PX4-Autopilot/build/holybro_kakuteh7_default/holybro_kakuteh7_default.px4
 ```
+
+Flashing through the Jetson (Kakute's USB-C in the Jetson; `real/jetson/sync.sh` puts pyserial in
+`~/drone_ws/pylib` and `px_uploader.py` in `~/drone_ws/firmware`; 27.8 s, 2026-12-02):
+
+```bash
+rsync -a PX4-Autopilot/build/holybro_kakuteh7_default/holybro_kakuteh7_default.px4 jetson:drone_ws/firmware/
+ssh jetson 'cd ~/drone_ws && PYTHONPATH=pylib python3.6 firmware/px_uploader.py --port "/dev/serial/by-id/usb-*Kakute*" firmware/holybro_kakuteh7_default.px4'
+```
+
+Params and the nsh shell from the laptop through the Jetson: start `python3.6 scripts/fc_tcp_relay.py` there
+(detached), then `real/laptop/px4_params.py --port tcp:192.168.55.1:5760 dump|get|apply|shell|reboot`.
 
 After any QGC IMU calibration, check `CAL_ACC0/GYRO0_PRIO 75` and `CAL_ACC1/GYRO1_PRIO 50`.

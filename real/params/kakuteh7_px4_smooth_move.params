@@ -1,0 +1,34 @@
+# Smooth manual flight, obstacle braking & yaw fixes for Kakute H7 on PX4 v1.17 (log67 + opt_v2 SITL, 2026-12-03).
+# APPLIED to the Kakute 2026-12-03 18:42 (backup fc_backup/kakuteh7_px4_1170_20261203_1842.params); not flown yet.
+# Before applying, back up current params first:
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_smooth_move.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_smooth_move.params
+#
+# Why each change (log67_flight.ulg + 4-scenario t810_loaded_full SITL opt_v2 evidence):
+# - CP_GUIDE_ANG 30.0 -> 0.0: CP_GUIDE_ANG 30 steered stick direction +-30 deg toward the farthest bin even
+#   at 1.5-2.5 m from obstacles, flipping left/right every 166 ms (55% >15 deg deflection, 23.2% >20 deg / 100 ms
+#   direction jumps on steady sticks in log67). 0 disables side-steering and only slows/stops toward walls.
+# - CP_DIST 0.8 -> 0.7, CP_DELAY 0.4 -> 0.25: ObstacleFilter (fast attack + 0.6 s braking-tilt hold); 0.7 m stops
+#   smoothly from a full 1.0 m/s rush (pillar_slalom 0.88-0.91 m clearance) without over-braking indoors.
+#   CP_DELAY: the SITL set 0.20 for the ~11-12 Hz obstacle rate it had on the laptop; on the Nano (2026-12-03,
+#   flight mode, drone on the desk) obstacle_px4 gets depth at 6-15 Hz and sends 6.6-9.3 Hz, so the data age is
+#   ~1.5x the sim's: keep 0.25 (the fix_v1 value) until a flight log shows the real age.
+# - EKF2_EV_CTRL 13 -> 9 (HPOS + YAW, drop VEL): when VIO quality flickered back >= 50 during turns,
+#   ev_yaw restarted -> yaw_alignment_changed -> hard reset_vel_to_vision in EKF2, injecting finite-difference
+#   pose velocity spikes and 6.6-13.7 deg roll/pitch kicks (10 velocity resets in log67; pure position resets
+#   caused <1.2 deg swing). PB04 optical flow (90% fused) carries velocity cleanly; turn vxy resets dropped 2 -> 0.
+# - MPC_MAN_Y_MAX 90.0 -> 50.0, MPC_MAN_Y_TAU 0.08 -> 0.20: softens yaw start/stop jerk and keeps SLAM
+#   features alive longer during turns (real yaw authority still needs a real hover/turn check).
+# - MPC_JERK_MAX 8.0 -> 3.5, MPC_XY_VEL_P_ACC 2.4 -> 1.8: eliminates stick-edge and braking-onset tilt spikes
+#   even when sliding near obstacles (SITL moving |d(tilt)/dt| p90 dropped 36.7-40.7 -> 21.8-22.4 deg/s in log67
+#   and 56-58 -> 13-23 deg/s across table_low / pillar_slalom / vio_outage).
+# Vehicle-Id Component-Id Name Value Type
+1	1	CP_GUIDE_ANG	0.0	9
+1	1	CP_DIST	0.7	9
+1	1	CP_DELAY	0.25	9
+1	1	EKF2_EV_CTRL	9	6
+1	1	MPC_MAN_Y_MAX	50.0	9
+1	1	MPC_MAN_Y_TAU	0.20	9
+1	1	MPC_JERK_MAX	3.5	9
+1	1	MPC_XY_VEL_P_ACC	1.8	9

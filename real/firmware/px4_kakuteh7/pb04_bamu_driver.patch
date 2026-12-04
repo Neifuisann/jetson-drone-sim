@@ -77,7 +77,7 @@ new file mode 100644
 index 0000000..bdff597
 --- /dev/null
 +++ b/src/drivers/optical_flow/pb04/PB04.cpp
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,397 @@
 +/****************************************************************************
 + *
 + *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
@@ -171,11 +171,9 @@ index 0000000..bdff597
 +
 +int PB04::init()
 +{
-+	if (!open_port()) {
-+		// keep running: Run() retries the port every second
-+		PX4_WARN("could not open %s yet", _port);
-+	}
-+
++	// The port is opened in Run(), on the work queue thread: NuttX file descriptors belong to the
++	// task that opened them, and one opened here (the shell running `pb04 start`) is not valid in
++	// wq:ttySx. That was the 2026-12-02 bench bug: 0 frames, every read and write failed.
 +	ScheduleNow();
 +	return PX4_OK;
 +}

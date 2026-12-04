@@ -1,0 +1,11 @@
+# One EKF, no VIO position (2026-12-03 20:40), from sess161 log79/log80 (journal 2026-12_kakute-h7-px4 "sess161").
+# - EKF2_MULTI_IMU 0 + SENS_IMU_MODE 1: back to the sess139 imu_split (one EKF, BMI088 accel + ICM-42688 gyro,
+#   chosen by CAL_*_PRIO). With MULTI_IMU 3 the FC ran an ICM EKF (accel vib 3.4-3.8 m/s2, bias +-0.4) next to the
+#   BMI one and switched primary in flight: position step 0.8 m, vx -1.27 m/s, 3.3 m/s2 lurch -> kill (log80 139 s).
+#   ekf2 forces SENS_IMU_MODE 0 at boot while MULTI_IMU > 1 (log79 showed 0), so set both.
+# - EKF2_EV_CTRL 9 -> 0: in-air VIO jumps ~1 m/s with quality 0-49 (x 3.8 / z 2.7 m at 0.5 m hover); the first EV
+#   fusion moved the EKF position 0.55 m. Back to 9 once vio_px4 holds in a hover log.
+# Needs a reboot (EKF instances start at boot).
+1	1	EKF2_MULTI_IMU	0	6
+1	1	SENS_IMU_MODE	1	6
+1	1	EKF2_EV_CTRL	0	6

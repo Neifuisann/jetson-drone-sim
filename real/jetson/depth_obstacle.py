@@ -68,7 +68,14 @@ def parse_image(raw):
 
 class Obstacles:
     def __init__(self, fx=385.0, fy=385.0, cx=320.0, cy=240.0, w=640, h=480, step=4, inc_deg=2.0,
-                 rmin=0.2, rmax=6.0, above=0.5, floor_margin=0.15, kth=4, min_pts=6, scale=0.001):
+                 rmin=0.2, rmax=6.0, above=0.5, floor_margin=0.15, kth=4, min_pts=6, scale=0.001,
+                 mount_pitch_deg=0.0, cam_dz=0.0):
+        # mount_pitch_deg: the camera's own tilt on the frame, nose-down positive (Kakute drone: 8.6 deg,
+        #   Kalibr 2026-12-02). Without it a tilted camera's floor reads as a wall where the optical axis
+        #   meets it (0.25 m / tan 10 deg = 1.4 m ahead on the ground, 2026-12-02).
+        # cam_dz: camera height above whatever hagl measures (the rangefinder), m.
+        self.mp = math.radians(mount_pitch_deg)
+        self.cam_dz = cam_dz
         u = np.arange(0, w, step, dtype=np.float32)
         v = np.arange(0, h, step, dtype=np.float32)
         self.xn = ((u - cx) / fx)[None, :]  # right per unit depth
@@ -87,6 +94,10 @@ class Obstacles:
         valid = z > 0
         # camera optical (x right, y down, z fwd) -> body FRD (camera forward, level on the frame)
         fwd, right, down = z, self.xn * z, self.yn * z
+        if self.mp:
+            # camera -> body: the camera looks mount_pitch below the body's forward axis
+            cq, sq = math.cos(self.mp), math.sin(self.mp)
+            fwd, down = cq * fwd - sq * down, sq * fwd + cq * down
         # body -> level frame (undo roll, then pitch): R = Ry(pitch) Rx(roll)
         cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
         r1 = cr * right - sr * down
@@ -95,7 +106,7 @@ class Obstacles:
         d_l = -sp * fwd + cp * d1
         rng = np.hypot(f_l, r1)
         az = np.degrees(np.arctan2(r1, f_l))
-        band = valid & (d_l > -self.above) & (d_l < hagl - self.floor_margin) & (rng > self.rmin)
+        band = valid & (d_l > -self.above) & (d_l < hagl + self.cam_dz - self.floor_margin) & (rng > self.rmin)
         b = np.floor((az - self.off) / self.inc + 0.5).astype(np.int32)
         band &= (b >= 0) & (b < self.n)
         b, rng = b[band], rng[band]

@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Score a PX4 SITL ULog for the slow absolute position supervisor benchmark.
+
+Reports all 5 required metrics (plus obstacle_distance liveness):
+  1. Hover position error (p50 / p95, m): start-aligned EKF vs ground truth, and physical hover
+     drift |p_true(t) - p_true(t_hover0)|.
+  2. Largest EKF position step (m): max single-sample |d(ekf_xy)| and excess |d(ekf_xy) - v*dt|.
+  3. Largest motor-command step in 20 ms: max across 4 motors of |c(t+20ms) - c(t)| while airborne.
+  4. EKF reset count: xy / vxy / heading reset counter increments while airborne.
+  5. Drift over flight (m): final and max true drift from initial hover spot (for 3-min hover).
+
+Usage:
+  python3 scripts/supervisor_score.py logs/run1.ulg [logs/run2.ulg ...]
+"""
+import math
+import os
+import sys
+
+import numpy as np
+from pyulog import ULog
+
+
+def get_ds(u, name):
+    for d in u.data_list:
+        if d.name == name:
+            return d.data
+    return None
+
+
+def score_ulog(path):
+    u = ULog(path)
+    st = get_ds(u, "vehicle_status")
+    lp = get_ds(u, "vehicle_local_position")
+    gt = get_ds(u, "vehicle_local_position_groundtruth")
+    am = get_ds(u, "actuator_motors")
+    obs = get_ds(u, "obstacle_distance")
+    vo = get_ds(u, "vehicle_visual_odometry")
+    aid_p = get_ds(u, "estimator_aid_src_ev_pos")
+
+    t_lp = lp["timestamp"] * 1e-6
+    t_st = st["timestamp"] * 1e-6
+    ist = np.clip(np.searchsorted(t_st, t_lp, side="right") - 1, 0, len(t_st) - 1)
+    armed = (st["arming_state"][ist] == 2)
+    hgt = np.where(lp["dist_bottom_valid"] > 0, lp["dist_bottom"], -lp["z"])
+    # Airborne = armed and above 0.8 m (excludes climb/landing transients for hover metrics)
+    air = armed & (hgt > 0.5)
+    hover = armed & (hgt > 1.0)
+    if air.sum() < 20:
+        return {"name": os.path.basename(path), "err": "no airborne data"}
+    t0, t1 = float(t_lp[air][0]), float(t_lp[air][-1])
+    if hover.sum() >= 20:
+        th0, th1 = float(t_lp[hover][0]) + 3.0, float(t_lp[hover][-1]) - 2.0
+    else:
+        th0, th1 = t0, t1
+
+    # 1. Hover position error (EKF vs truth, start-aligned) + true physical hover hold error
+    ekf_p50 = ekf_p95 = ekf_max = ekf_fin = float("nan")
+    hov_p50 = hov_p95 = hov_max = hov_fin = float("nan")
+    if gt is not None and len(gt["timestamp"]) > 20:
+        t_gt = gt["timestamp"] * 1e-6
+        m_h = (t_lp >= th0) & (t_lp <= th1)
+        if m_h.sum() >= 10:
+            th = t_lp[m_h]
+            ex = lp["x"][m_h]
+            ey = lp["y"][m_h]
+            gx = np.interp(th, t_gt, gt["x"])
+            gy = np.interp(th, t_gt, gt["y"])
+            # Start-aligned EKF error vs ground truth (first sample of hover as common origin)
+            err_ekf = np.hypot((ex - ex[0]) - (gx - gx[0]), (ey - ey[0]) - (gy - gy[0]))
+            ekf_p50 = float(np.percentile(err_ekf, 50))
+            ekf_p95 = float(np.percentile(err_ekf, 95))
+            ekf_max = float(err_ekf.max())
+            ekf_fin = float(err_ekf[-1])
+            # True physical hover error relative to initial hover spot
+            err_hov = np.hypot(gx - gx[0], gy - gy[0])
+            hov_p50 = float(np.percentile(err_hov, 50))
+            hov_p95 = float(np.percentile(err_hov, 95))
+            hov_max = float(err_hov.max())
+            hov_fin = float(err_hov[-1])
+
+    # 2. Largest EKF position step while airborne (raw single-sample and excess over v*dt)
+    m_a = (t_lp >= t0) & (t_lp <= t1)
+    ta = t_lp[m_a]
+    ax, ay = lp["x"][m_a], lp["y"][m_a]
+    vx, vy = lp["vx"][m_a], lp["vy"][m_a]
+    dta = np.diff(ta)
+    dxy = np.hypot(np.diff(ax), np.diff(ay))
+    dex = np.hypot(np.diff(ax) - 0.5 * (vx[:-1] + vx[1:]) * dta,
+                   np.diff(ay) - 0.5 * (vy[:-1] + vy[1:]) * dta)
+    ekf_step_raw = float(dxy.max()) if len(dxy) else 0.0
+    ekf_step_exc = float(dex.max()) if len(dex) else 0.0
+
+    # 3. Largest motor-command step in 20 ms while airborne (during cruise/hover, excluding climb/land)
+    mot_step20 = float("nan")
+    mot_hz = float("nan")
+    if am is not None and len(am["timestamp"]) > 10:
+        t_am = am["timestamp"] * 1e-6
+        ma = (t_am >= th0) & (t_am <= th1)
+        if ma.sum() > 10:
+            tm = t_am[ma]
+            dt_med = float(np.median(np.diff(tm)))
+            mot_hz = 1.0 / dt_med if dt_med > 0 else 0.0
+            C = np.column_stack([am["control[%d]" % i][ma] for i in range(4)])
+            # Exact 20 ms sliding window if logged at >= 40 Hz, else 1-sample step
+            if dt_med <= 0.025:
+                j = np.searchsorted(tm, tm + 0.020, side="left")
+                j = np.clip(j, 0, len(tm) - 1)
+                ok = (tm[j] - tm >= 0.015) & (tm[j] - tm <= 0.028)
+                if np.any(ok):
+                    mot_step20 = float(np.nanmax(np.abs(C[j[ok]] - C[ok])))
+            else:
+                mot_step20 = float(np.nanmax(np.abs(np.diff(C, axis=0))))
+
+    # 4. EKF reset counts while airborne (post-climb hover/cruise window th0..th1 and full air)
+    mh = (t_lp >= th0) & (t_lp <= th1)
+    xy_rst = int(np.sum(np.diff(lp["xy_reset_counter"][mh].astype(int)) > 0))
+    vxy_rst = int(np.sum(np.diff(lp["vxy_reset_counter"][mh].astype(int)) > 0))
+    hdg_rst = int(np.sum(np.diff(lp["heading_reset_counter"][mh].astype(int)) > 0))
+    xy_rst_all = int(np.sum(np.diff(lp["xy_reset_counter"][m_a].astype(int)) > 0))
+    vxy_rst_all = int(np.sum(np.diff(lp["vxy_reset_counter"][m_a].astype(int)) > 0))
+    # Also compute max EKF step in hover/cruise window (th0..th1)
+    ax_h, ay_h = lp["x"][mh], lp["y"][mh]
+    vx_h, vy_h = lp["vx"][mh], lp["vy"][mh]
+    dth = np.diff(t_lp[mh])
+    dxy_h = np.hypot(np.diff(ax_h), np.diff(ay_h))
+    dex_h = np.hypot(np.diff(ax_h) - 0.5 * (vx_h[:-1] + vx_h[1:]) * dth,
+                     np.diff(ay_h) - 0.5 * (vy_h[:-1] + vy_h[1:]) * dth)
+    ekf_step_raw = float(dxy_h.max()) if len(dxy_h) else ekf_step_raw
+    ekf_step_exc = float(dex_h.max()) if len(dex_h) else ekf_step_exc
+
+    xy_rst_idx = np.where(np.diff(lp["xy_reset_counter"][mh].astype(int)) > 0)[0] + 1
+    rst_max_d = 0.0
+    if len(xy_rst_idx) > 0 and "delta_xy[0]" in lp:
+        dx_r = lp["delta_xy[0]"][mh][xy_rst_idx]
+        dy_r = lp["delta_xy[1]"][mh][xy_rst_idx]
+        rst_max_d = float(np.max(np.hypot(dx_r, dy_r)))
+
+    # 5. EV & Obstacle stats
+    vo_n = int(np.sum((vo["timestamp"] * 1e-6 >= th0) & (vo["timestamp"] * 1e-6 <= th1))) if vo is not None else 0
+    ev_fused_pct = float("nan")
+    esf = get_ds(u, "estimator_status_flags")
+    if aid_p is not None and len(aid_p["timestamp"]) > 0:
+        taid = aid_p["timestamp"] * 1e-6
+        maid = (taid >= th0) & (taid <= th1)
+        if np.any(maid):
+            ev_fused_pct = 100.0 * float(np.mean(aid_p["fused"][maid] > 0))
+    elif esf is not None and "cs_ev_pos" in esf and len(esf["timestamp"]) > 0:
+        tesf = esf["timestamp"] * 1e-6
+        mesf = (tesf >= th0) & (tesf <= th1)
+        if np.any(mesf):
+            ev_fused_pct = 100.0 * float(np.mean(esf["cs_ev_pos"][mesf] > 0))
+    obs_hz = obs_max_gap = float("nan")
+    if obs is not None and len(obs["timestamp"]) > 2:
+        to = obs["timestamp"] * 1e-6
+        mo = (to >= t0) & (to <= t1)
+        if mo.sum() > 2:
+            tom = to[mo]
+            obs_hz = float(len(tom) / max(tom[-1] - tom[0], 1e-3))
+            obs_max_gap = float(np.diff(tom).max())
+
+    return {
+        "name": os.path.basename(path),
+        "air_s": t1 - t0,
+        "hov_s": max(0.0, th1 - th0),
+        "ekf_p50": ekf_p50, "ekf_p95": ekf_p95, "ekf_max": ekf_max, "ekf_fin": ekf_fin,
+        "hov_p50": hov_p50, "hov_p95": hov_p95, "hov_max": hov_max, "hov_fin": hov_fin,
+        "ekf_step_raw": ekf_step_raw, "ekf_step_exc": ekf_step_exc,
+        "mot_step20": mot_step20, "mot_hz": mot_hz,
+        "xy_rst": xy_rst, "vxy_rst": vxy_rst, "hdg_rst": hdg_rst, "rst_max_d": rst_max_d,
+        "vo_n": vo_n, "ev_fused_pct": ev_fused_pct,
+        "obs_hz": obs_hz, "obs_max_gap": obs_max_gap,
+    }
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: supervisor_score.py <run.ulg> [...]")
+        return 1
+    for path in sys.argv[1:]:
+        r = score_ulog(path)
+        if "err" in r:
+            print("SCORE %s: ERR %s" % (r["name"], r["err"]))
+            continue
+        print(
+            "SCORE %s (air %.0fs): ekf_err p50=%.3f p95=%.3f max=%.3f fin=%.3f m | "
+            "hover_hold p50=%.3f p95=%.3f max=%.3f fin=%.3f m | "
+            "ekf_step=%.3f (exc %.3f) m | mot20ms=%.3f (%.0fHz) | rst xy=%d(max %.3fm) vxy=%d hdg=%d | "
+            "ev=%d (fused %.0f%%) | obs=%.1fHz (gap %.2fs)"
+            % (
+                r["name"], r["air_s"],
+                r["ekf_p50"], r["ekf_p95"], r["ekf_max"], r["ekf_fin"],
+                r["hov_p50"], r["hov_p95"], r["hov_max"], r["hov_fin"],
+                r["ekf_step_raw"], r["ekf_step_exc"], r["mot_step20"], r["mot_hz"],
+                r["xy_rst"], r["rst_max_d"], r["vxy_rst"], r["hdg_rst"],
+                r["vo_n"], r["ev_fused_pct"], r["obs_hz"], r["obs_max_gap"],
+            )
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

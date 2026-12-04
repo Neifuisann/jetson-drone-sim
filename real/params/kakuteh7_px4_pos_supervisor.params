@@ -1,0 +1,39 @@
+# Slow absolute position supervisor EKF2 params for Kakute H7 on PX4 v1.17 (2026-12-03).
+# NOT APPLIED to the FC yet. Apply only AFTER motor 1 hardware fault and SENS_IMU_MODE 1 are resolved,
+# and after syncing real/jetson/pos_supervisor.py to the Jetson (real/jetson/sync.sh) and doing a
+# props-off bench check (vio_bench.sh --px4 --lidar --lidar-map <map> --supervisor).
+#
+# Before applying, back up current params first:
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_pos_supervisor.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_pos_supervisor.params
+#
+# Why each parameter (2026-12-03 SITL 16-run benchmark + log79/log80 offline replay, docs/vio-px4.md):
+# - EKF2_EV_CTRL 9 (HPOS bit 0 + YAW bit 3; NO velocity bit 2, NO height bit 1):
+#     - Velocity stays off (PB04 optical flow owns horizontal velocity; avoids log67 velocity resets
+#       and 0.27 motor-command steps). Height stays off (PB04 rangefinder owns z).
+#     - Yaw bit (+8) proved clean in SITL: 0 heading resets across all 4 supervisor runs, yaw drift
+#       cut from 1.05-2.33 deg (EV_CTRL 1) to 0.34-0.62 deg on the 360-deg fault suite and 3-min hover
+#       EKF error cut from 0.052-0.076 m (EV_CTRL 1) to 0.011-0.013 m p50 (EV_CTRL 9), with identical
+#       20 ms motor step (0.002 hover / 0.011-0.013 fault suite = same as EV off).
+#     - Conservative option for the very first bench/hover check: set EKF2_EV_CTRL 1 (HPOS only)
+#       first, then switch to 9 once lidar map heading is verified on the real hall map.
+# - EKF2_EV_QMIN 50: matches pos_supervisor.py (publishes quality 100 when healthy, nothing when not).
+# - EKF2_EV_DELAY 0: timestamp_sample carries the measurement time; UXRCE_DDS_SYNCT 1 aligns clocks.
+# - EKF2_EV_NOISE_MD 0: use message variances (max'd with EKF2_EVP_NOISE^2 / EKF2_EVA_NOISE).
+# - EKF2_EVP_NOISE 0.15: floor below pos_supervisor.py's 0.20 m hover-hold std so message variance
+#     controls trust (0.20 m hover-hold lidar, 0.35 m moving/tilted lidar, 0.45 m VIO backup).
+# - EKF2_EVA_NOISE 0.05: PX4 v1.17 ev_yaw_control.cpp:48 floors orientation_var(2) against un-squared
+#     EKF2_EVA_NOISE; 0.05 rad^2 (~12.8 deg std floor) keeps yaw corrections gentle while letting
+#     pos_supervisor.py's 0.20-0.25 rad moving/VIO std pass through.
+# - EKF2_EVP_GATE 3.0: tightened from default 5.0; rejects >3-sigma outliers while pos_supervisor.py
+#     caps innovation lead at 0.25 m (test ratio < 0.2), so healthy samples are never rejected.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_EV_CTRL	9	6
+1	1	EKF2_EV_QMIN	50	6
+1	1	EKF2_EV_DELAY	0.0	9
+1	1	EKF2_EV_NOISE_MD	0	6
+1	1	EKF2_EVP_NOISE	0.15	9
+1	1	EKF2_EVA_NOISE	0.05	9
+1	1	EKF2_EVP_GATE	3.0	9

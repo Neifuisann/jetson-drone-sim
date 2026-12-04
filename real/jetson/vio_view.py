@@ -126,7 +126,9 @@ class State:
         self.ir = None  # left IR brightness, ~1 Hz: {"mean": grey 0-255, "sat": % >= 250, "dark": % <= 10}
         self.t_ir = 0.0
         self.t_img = 0.0
-        self.fast = 0          # consecutive poses above the reset speed
+        self.viewers = 0         # active /stream.mjpg clients (lazy trackhist subscription)
+        self.t_viewer = 0.0      # last time an HTTP client wanted a JPEG frame
+        self.fast = 0            # consecutive poses above the reset speed
         self.resets = 0
         self.reset_reason = ""
         self.t_reset = 0.0
@@ -155,10 +157,17 @@ def reset_openvins(st, reason):
 def make_node(st, fps, reset_speed, reset_dist):
     node = rclpy.create_node("vio_view")
 
+    def viewer_active(now=None):
+        t = time.time() if now is None else now
+        return st.viewers > 0 or (t - st.t_viewer < 5.0)
+
     def encode(raw, src):
         # Images arrive still serialized (raw=True): turning a 1.8 MB trackhist into a Python
-        # message costs ~a full Nano core at 15 Hz, so only the frames shown get deserialized.
+        # message costs ~a full Nano core at 15 Hz, so only the frames shown get deserialized,
+        # and nothing is decoded/encoded at all when no browser or console is viewing.
         now = time.time()
+        if not viewer_active(now):
+            return
         if src == "raw" and (st.jpeg_src == "tracks" and now - st.t_img < 2):
             return  # trackhist is flowing: don't overwrite it with the raw image
         if now - st.t_img < 1.0 / fps:
@@ -218,9 +227,22 @@ def make_node(st, fps, reset_speed, reset_dist):
                     st.ir = ir
         encode(m, "raw")
 
-    node.create_subscription(Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
+    # Lazy /ov_msckf/trackhist subscription: when no HTTP client is viewing :8091, drop the subscription
+    # so OpenVINS sees getNumSubscribers()==0 and skips rendering + publishing 15 Hz BGR8 track images.
+    sub_state = {"tracks": None}
+
+    def sync_track_sub():
+        want = viewer_active()
+        if want and sub_state["tracks"] is None:
+            sub_state["tracks"] = node.create_subscription(
+                Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
+        elif not want and sub_state["tracks"] is not None:
+            node.destroy_subscription(sub_state["tracks"])
+            sub_state["tracks"] = None
+
+    node.create_timer(0.5, sync_track_sub)
     node.create_subscription(Image, "/camera/infra1/image_rect_raw", on_cam, 2, raw=True)
-    node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 20, raw=True)
+    node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 2, raw=True)
     return node
 
 
@@ -270,9 +292,13 @@ def make_handler(st):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 seq = -1
+                with st.lock:
+                    st.viewers += 1
+                    st.t_viewer = time.time()
                 try:
                     while True:
                         with st.lock:
+                            st.t_viewer = time.time()
                             jpg, s2 = st.jpeg, st.jpeg_seq
                         if jpg is None or s2 == seq:
                             time.sleep(0.03)
@@ -282,6 +308,10 @@ def make_handler(st):
                         self.wfile.write(jpg + b"\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                finally:
+                    with st.lock:
+                        st.viewers = max(0, st.viewers - 1)
+                        st.t_viewer = time.time()
             else:
                 self.send_error(404)
     return H

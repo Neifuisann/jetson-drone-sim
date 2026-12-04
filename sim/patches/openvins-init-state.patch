@@ -1,0 +1,98 @@
+--- a/ov_msckf/src/ros/ROS2Visualizer.h	2026-12-02 02:02:28.355425880 +0700
++++ b/ov_msckf/src/ros/ROS2Visualizer.h	2026-12-02 02:27:44.894878937 +0700
+@@ -198,6 +198,15 @@
+   // Our groundtruth states
+   std::map<double, Eigen::Matrix<double, 17, 1>> gt_states;
+ 
++  /// External initial states (topic_init_state, nav_msgs/Odometry): while not initialised, the first camera
++  /// frame within 0.1 s of one starts the filter from it (initialize_with_gt) instead of waiting for
++  /// stillness. For restarting OpenVINS in flight from the flight controller's own estimate.
++  void callback_init_state(const nav_msgs::msg::Odometry::SharedPtr msg);
++  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_init_state;
++  std::map<double, Eigen::Matrix<double, 17, 1>> init_states;
++  std::mutex init_states_mtx;
++  bool external_init_done = false; // initialized() turns true only after the first update, a few frames later
++
+   // For path viz
+   std::vector<geometry_msgs::msg::PoseStamped> poses_gt;
+   bool publish_global2imu_tf = true;
+--- a/ov_msckf/src/ros/ROS2Visualizer.cpp	2026-12-02 02:02:28.355470955 +0700
++++ b/ov_msckf/src/ros/ROS2Visualizer.cpp	2026-12-02 02:27:44.895134194 +0700
+@@ -174,6 +174,17 @@
+                                                               std::bind(&ROS2Visualizer::callback_inertial, this, std::placeholders::_1));
+   PRINT_INFO("subscribing to IMU: %s\n", topic_imu.c_str());
+ 
++  // Optional external initial state (in-flight restart from the flight controller's estimate)
++  // (run_subscribe_msckf declares every -p override itself: only read it, declaring again throws)
++  std::string topic_init_state;
++  if (_node->has_parameter("topic_init_state"))
++    _node->get_parameter("topic_init_state", topic_init_state);
++  if (!topic_init_state.empty()) {
++    sub_init_state = _node->create_subscription<nav_msgs::msg::Odometry>(
++        topic_init_state, 10, std::bind(&ROS2Visualizer::callback_init_state, this, std::placeholders::_1));
++    PRINT_INFO("subscribing to external init states: %s\n", topic_init_state.c_str());
++  }
++
+   // Logic for sync stereo subscriber
+   // https://answers.ros.org/question/96346/subscribe-to-two-image_raws-with-one-function/?answer=96491#post-id-96491
+   if (_app->get_params().state_options.num_cameras == 2) {
+@@ -435,6 +446,36 @@
+   PRINT_INFO(REDPURPLE "TIME: %.3f seconds\n\n" RESET, (rT2 - rT1).total_microseconds() * 1e-6);
+ }
+ 
++void ROS2Visualizer::callback_init_state(const nav_msgs::msg::Odometry::SharedPtr msg) {
++  // pose = IMU in the gravity-aligned global frame (z up), orientation Hamilton x y z w of R_ItoG (= the
++  // four numbers of OpenVINS's JPL q_GtoI); twist.linear = velocity IN THE GLOBAL FRAME (not body);
++  // twist.angular = gyro bias, if known (else 0). Accel bias 0.
++  if (_app->initialized())
++    return;
++  Eigen::Matrix<double, 17, 1> s;
++  s(0) = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
++  s(1) = msg->pose.pose.orientation.x;
++  s(2) = msg->pose.pose.orientation.y;
++  s(3) = msg->pose.pose.orientation.z;
++  s(4) = msg->pose.pose.orientation.w;
++  s(5) = msg->pose.pose.position.x;
++  s(6) = msg->pose.pose.position.y;
++  s(7) = msg->pose.pose.position.z;
++  s(8) = msg->twist.twist.linear.x;
++  s(9) = msg->twist.twist.linear.y;
++  s(10) = msg->twist.twist.linear.z;
++  s(11) = msg->twist.twist.angular.x;
++  s(12) = msg->twist.twist.angular.y;
++  s(13) = msg->twist.twist.angular.z;
++  s(14) = 0.0;
++  s(15) = 0.0;
++  s(16) = 0.0;
++  std::lock_guard<std::mutex> lck(init_states_mtx);
++  init_states[s(0)] = s;
++  while (!init_states.empty() && init_states.begin()->first < s(0) - 2.0)
++    init_states.erase(init_states.begin());
++}
++
+ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr msg) {
+ 
+   // convert into correct format
+@@ -475,6 +516,22 @@
+       while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
+         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
+         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
++        if (!_app->initialized() && !external_init_done && sub_init_state != nullptr) {
++          // newest external state at least 10 ms before this frame (IMU samples to propagate with), at most 0.1 s
++          std::lock_guard<std::mutex> lck2(init_states_mtx);
++          double tc = camera_queue.at(0).timestamp + _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
++          auto it = init_states.upper_bound(tc - 0.01);
++          if (it != init_states.begin()) {
++            --it;
++            if (tc - it->first < 0.1) {
++              _app->initialize_with_gt(it->second);
++              PRINT_INFO(GREEN "[INIT]: started from the external state at %.3f (frame %.3f), v = %.2f %.2f %.2f\n" RESET,
++                         it->first, tc, it->second(8), it->second(9), it->second(10));
++              init_states.clear();
++              external_init_done = true;
++            }
++          }
++        }
+         _app->feed_measurement_camera(camera_queue.at(0));
+         visualize();
+         camera_queue.pop_front();
