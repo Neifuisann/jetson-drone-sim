@@ -34,22 +34,51 @@ The same by hand, at the desk with the cable in:
    replugged or reset radio back in monitor mode and restarts dead wfb processes. Replugging the
    radio on 2026-11-21 had killed wfb_rx/tx and left the link dead; with the supervisor, the card
    was back 4 s after it reappeared.
-   **Wi-Fi fallback** (no wfb radio, 2026-12-03): the Jetson's wfb card (`wlan0`, RTL8812EU; the old
-   RTL8821CU dongle is gone) can join the laptop's Wi-Fi as a client instead. Over the cable, once:
-   `ssh -t jetson "sudo systemctl stop wfb-link && sudo nmcli dev set wlan0 managed yes && sleep 4 && sudo nmcli con up Mikudayo ifname wlan0"`
-   (profiles B4-520, B4-520 5G and Mikudayo are saved). Lasts until the Jetson reboots (wfb-link takes the card
-   back). For good: `ssh -t jetson "sudo systemctl disable wfb-link && sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi"`
-   (also reloads the driver with normal Wi-Fi power settings; done 2026-12-03 with the laptop radio broken).
-   Back to the radio: `sudo systemctl enable wfb-link && sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb`. bench_ctl then also answers its own Wi-Fi /24; the laptop tools find the Jetson there through
-   `real/laptop/jetson_link.py` (address cached in `~/.cache/bench-field/jetson_wifi` from bench_ctl's
-   /status, ssh with the cable's host key). No belly video on this link. Measured 2026-12-03 on Mikudayo
-   (5745 MHz): ping 4-35 ms, Jetson 10.118.80.181.
+   **Direct 5 GHz Laptop AP & Wi-Fi link** (no wfb radio, updated 2026-12-05): when the laptop's USB RTL8812EU
+   radio is out of service, run a direct 1-hop 5 GHz AP (`DroneLink5G`, `10.42.0.1/24` shared DHCP,
+   `Power save: off`) on the laptop's built-in MediaTek MT7922 (`wlp1s0`) instead of routing 2 hops through a
+   phone hotspot (`Mikudayo` ch 149 had 100-500 ms DTIM/hairpin jitter with `Power save: on`):
+   - Laptop AP up (default at boot & auto-started by `field_start.sh` / `flight_console.py`):
+     `sudo real/laptop/wifi_ap.sh install-autostart` (one-time: enables `drone-wifi-ap.service`, which sets
+     `iw reg set VN` at boot so 5 GHz works even in an empty outdoor field with zero nearby Wi-Fi beacons, brings
+     up `DroneLink5G` at priority 100, and checks every 10 s to recover from any radio reset). Manual control:
+     `real/laptop/wifi_ap.sh start` (sets `autoconnect=yes`, priority 100) and `real/laptop/wifi_ap.sh stop`
+     (sets `autoconnect=no` + pauses watchdog until `start` or reboot; `uninstall-autostart` removes the service).
+     **Measured 2026-12-05 on MT7922 (`wlp1s0`)**: Desktop Polkit allows `nmcli` without `sudo` and
+     `802-11-wireless.powersave=2` turns `Power save: off` automatically. Without `sudo iw reg set VN`, cfg80211
+     uses world regdomain `00` and lifts `no-IR` on 5 GHz channels with `BEACON_HINT` — ch `149` (5745 MHz)
+     activated in 5 s non-root, while `drone-wifi-ap.service` / `sudo` unlocks ch `165` (5825 MHz) everywhere.
+   - Jetson default connect & endless auto-retry: `real/laptop/wifi_ap.sh jetson-join` (once over the cable; syncs
+     `wifi_mode.sh`/`wifi_cap.sh`/`wifi_watchdog.sh` and runs `sudo bash ~/drone_ws/scripts/wifi_mode.sh join`,
+     which disables `wfb-link` at boot, saves `DroneLink5G` at `autoconnect-priority=100` with infinite retries +
+     `powersave=2` + `iw dev wlan0 set power_save off`, auto-skips `wifi_cap.sh` on `5000M` USB 3, and enables
+     `wifi-watchdog.service` polling every `5 s` while disconnected to clear NM 1.10 `"no-secrets"` blocks and
+     auto-roam from lower-priority Wi-Fi onto `DroneLink5G` whenever VIO is idle).
+   - **Measured live 2026-12-05 on `DroneLink5G` (ch 149, 5745 MHz)**: laptop `10.42.0.1/24` <-> Jetson
+     `10.42.0.134/24`, `156.0 / 117.0 Mbit/s` (VHT-MCS 8/6, 2x2 MIMO), `-29 dBm`, `Power save: off` on both ends,
+     `ping` `0.82 ms` min / `1.74 ms` avg / `4.14 ms` max (`0 %` packet loss; vs 4-35 ms idle / 100-500 ms DTIM
+     spikes on the 2-hop `Mikudayo` phone hotspot).
+   - Back to the wfb radio later: `ssh -t jetson "sudo systemctl enable wfb-link && sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb"`.
+   - **Wi-Fi password is not in git** (since 2026-12-07): `wifi_ap.sh` reads `AP_PSK`, else `DRONELINK_PSK` from
+     `real/wifi.env` (git-ignored, `chmod 600`; copy `real/wifi.env.example` on a fresh clone). `jetson-join` passes
+     it to the Jetson as an ssh argument, so the Jetson needs no file for that path. A manual
+     `sudo bash wifi_mode.sh join` on the Jetson without a password argument reads `~/drone_ws/scripts/wifi.env`
+     (copy it once: `scp real/wifi.env jetson:drone_ws/scripts/`); `sync.sh` does not copy it.
+   - **Unicast Belly + IR video & HTTP/1.1 Keep-Alive over Wi-Fi / cable** (2026-12-05): `bench_ctl.py` runs
+     `HTTP/1.1` with `TCP_NODELAY` on `:8093` and tracks the active polling client (`age < 10.0 s` on `/flight`,
+     `/status`, `/vio`, stopping within 10 s if the console closes). Whenever `/sys/class/net/wfb-tun` is absent,
+     `belly_cam.sh` defaults to `1200 kbit/s` (`3000 kbit/s` on wfb) and `bench_ctl.py`'s `belly_relay()` forwards
+     `127.0.0.1:5602` RTP H.264 unicast to `<client>:5600` (closing `:5602` immediately if `wfb-tun` appears), while
+     `ir_encoder()` sends live IR H.264 (`600 kbit/s` on Wi-Fi, `1000 kbit/s` on cable/wfb) to `<client>:5601`.
+     `jetson_link.py` discovers `10.42.0.x` automatically from NetworkManager's dnsmasq leases / ARP (priority:
+     cable `192.168.55.1` > wfb `10.5.0.2` > 5G AP `10.42.0.x` > cached Wi-Fi IP).
 3. `python3 real/laptop/bench_gui.py`. "Control link" turns green ("radio") once the tunnel
    answers. It falls back to the cable (orange) if the radio is not up.
-4. Leave exposure on **auto** (the default, rs_ir_pub.py's controller) or pick a fixed preset, press
-   **1 Apply** and watch "IR brightness" (from the raw image): mean grey 40-140 and < 1 % saturated is
-   green. Under the hall lamps auto sits at its 12000 us / gain 248 limit with mean ~45-48: fine. The
-   "D430" line shows the exposure and gain in use. Hold the bench still until OpenVINS says "tracking".
+4. Leave exposure on **auto** (the default, rs_ir_pub.py's clean-frame ROI controller + log LUT) and
+   **dots** checked (30 fps alternating projector on USB 3, 14 ms exposure cap), or pick a fixed preset /
+   untick **dots** for passive 15 fps, press **1 Apply** and watch "IR brightness": mean grey 40-140 and
+   < 1 % saturated is green. The "D430" line shows the exposure and gain in use. Hold the bench still
+   until OpenVINS says "tracking".
 5. Pull the cable. **2 Start recording** and hold still: the window says "STARTING RECORDER" until
    the Jetson sees data in the bag (1.5-6 s: on rec_20261121_092048 it took 6.0 s, so only 2.2 s of
    stillness made it into the bag), then counts 5 s. Go stays off until then. Then **3 Go** and walk.
@@ -71,7 +100,7 @@ catches up when the link returns. The recording stops on its own after "max s" (
 | MCS / STBC / LDPC | 1 / 1 / 1 | ~13 Mbit/s on air, long range; both cards have 2 antennas |
 | Video FEC | 8/12 | wfb-ng default for video |
 | Tunnel FEC | 1/2 | every packet twice: small and adds no latency |
-| IR preview | left IR 640x480 grey @ 15 after CLAHE -> H.264 1 Mbit/s through the tunnel (UDP 5601) | 2 Mbit/s on air with the tunnel's FEC 1/2; the first version fetched a JPEG every 1.5 s over HTTP (choppy). CLAHE (since 2026-11-21) as OpenVINS does it (pyrDown to 320x240, clip 10, 8x8 tiles, back up): the raw IR is linear and looked too dark to judge although OpenVINS saw the detail. ir_tap.py 11 % of a core (21 % with CLAHE at full size); `--raw` for the real brightness. ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
+| IR preview | left IR 640x480 grey @ 15 -> H.264 1 Mbit/s through the tunnel (UDP 5601) | 2 Mbit/s on air with the tunnel's FEC 1/2; since 2026-12-04 `rs_ir_pub.py` publishes log tone-mapped IR directly so `vio_bench.sh` passes `--raw` to `ir_tap.py` (skipping CLAHE, saving ~8 % of a Nano core; CLAHE stays active only with `--no-tone-map`). ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
 | Belly camera | 1280x720 MJPEG @ 30 -> H.264 3 Mbit/s, I-frame every 0.5 s | 4.5 Mbit/s on air with FEC, ~35 % of the channel, room for the tunnel |
 | Link id | 7669 | the same on both ends |
 | Keys | laptop `~/.config/wfb/{gs,drone}.key`, Jetson `~/wfb/drone.key` | made 2026-11-21 by `wfb_keygen`; not in git |
@@ -118,11 +147,15 @@ unpacked by hand, no sudo).
   wfb-ng's power options (reloads the driver if needed), then runs the video tx, the tunnel tx/rx and
   `wfb_tun`. Logs go to `/run/wfb/*.log`. Back to Wi-Fi: `sudo bash wifi_mode.sh wifi` (until the next boot), or
   `sudo systemctl disable wfb-link`.
-- `real/jetson/belly_cam.sh` (`belly-cam.service`): camera -> RTP H.264 on UDP 5602. For a desk test
-  over the cable, run it with `BELLY_HOST=192.168.55.100 BELLY_PORT=5600`.
-- `real/jetson/bench_ctl.py` (`bench-ctl.service`, :8093): starts VIO (`vio_bench.sh --view "--reset-dist 0"`,
-  because vio_view's 30 m reset would cut a long walk), records, writes marks, reports status. It answers only
-  10.5.0.x, 192.168.55.x and localhost.
+- `real/jetson/belly_cam.sh` (`belly-cam.service`): camera -> RTP H.264 on UDP `127.0.0.1:5602` (`3000 kbit/s`
+  when `wfb-tun` exists, `1200 kbit/s` on Wi-Fi / cable where `bench_ctl.py` `belly_relay()` forwards it to
+  `<client>:5600`).
+- `real/jetson/bench_ctl.py` (`bench-ctl.service`, `:8093` `HTTP/1.1` keep-alive + `TCP_NODELAY`): starts VIO
+  (`vio_bench.sh --view "--reset-dist 0"`, because vio_view's 30 m reset would cut a long walk), records, writes
+  marks, reports `/status` (including `"lidar_maps"`), relays belly + IR video to the active polling client
+  (`age < 10.0 s`), and answers `10.5.0.x`, `192.168.55.x`, `10.42.0.x`, `127.x` and `wlan0`'s `/24`.
+- `real/laptop/wifi_ap.sh`: 1-hop 5 GHz NetworkManager AP (`DroneLink5G`, ch 165, `10.42.0.1/24`, `power_save off`)
+  on `wlp1s0`, plus `jetson-join` to provision `wlan0`.
 - `real/laptop/wfb_gs.sh`: the laptop end. `real/laptop/wfb_build_jetson.sh` builds wfb-ng on the Jetson
   without internet (fetches the three -dev .debs from ports.ubuntu.com, checks them against the
   Jetson's apt index, applies `real/jetson/wfb_gcc7.patch`, copies the key).

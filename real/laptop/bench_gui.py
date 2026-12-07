@@ -7,11 +7,10 @@ recording driven by buttons instead of a fixed length.
 
 Stages (one button each, left to right; docs/wfb-field.md):
   1 Apply        (re)start VIO on the Jetson with the exposure/gain chosen here; "auto" (the
-                 default, exposure 0) is rs_ir_pub.py's controller: it follows the light from
-                 the hall to outdoors, exposure <= 12 ms. The IR picture is after CLAHE, as
-                 OpenVINS sees it (the raw IR is linear and looks dark); the IR brightness line
-                 is the raw image: mean grey 40-140 and < 1 % saturated. Indoors under lamps
-                 the controller sits at 12 ms / gain 248 with a mean of ~45: fine.
+                 default, exposure 0) + "dots" (default on, USB 3 alternating projector) uses
+                 rs_ir_pub.py's clean-frame ROI controller (<= 14 ms in dots mode, <= 16 ms
+                 passive) + per-frame exposure-compensated log LUT. The IR picture is the
+                 tone-mapped stream OpenVINS sees.
                  Hold the bench still until "initialised".
   2 Start rec    bag of FC IMU + IR pair + the live VIO pose, until stopped (safety cap below).
                  Hold still for the 5 s countdown: the recorder starts writing ~1.5 s after the
@@ -27,27 +26,36 @@ itself after "max s" (default 900 s, ~8 GB) or when the Jetson's disk/memory run
 Control goes over the wfb tunnel (10.5.0.2) or, at the desk, the USB cable (192.168.55.1).
 Video: wfb_rx -> UDP 5600 here (H.264 RTP from belly_cam.sh).
 """
+import collections
+import http.client
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
+import urllib.parse
 
 import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 import jetson_link  # noqa: E402  links that exist here (radio / cable / Wi-Fi fallback), best first
-PORT = 8093
+PORT = int(os.environ.get("JETSON_PORT", "8093"))
+BELLY_PORT = int(os.environ.get("JETSON_BELLY_PORT", "5600"))
+IR_PORT = int(os.environ.get("JETSON_IR_PORT", "5601"))
 WFB_LOG = "/run/wfb-gs"
+
+
 def video_pipe(port):
-    """H.264 RTP on a UDP port -> BGR frames. 5600: belly camera (wfb_rx). 5601: left IR from the
-    Jetson's hardware encoder (bench_ctl.py ir_encoder), through the wfb tunnel."""
-    return ('udpsrc port=%d caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
-            '! rtpjitterbuffer latency=60 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 '
+    """H.264 RTP on a UDP port -> BGR frames (30 ms jitterbuffer, zero-queue appsink).
+    5600: belly camera (wfb_rx or bench_ctl Wi-Fi/cable relay).
+    5601: left IR from the Jetson's hardware encoder (bench_ctl.py ir_encoder)."""
+    return ('udpsrc port=%d buffer-size=262144 '
+            'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
+            '! rtpjitterbuffer latency=30 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 '
             '! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false' % port)
 PRESETS = [("Auto", 0, 160), ("Dim room", 8000, 160), ("Daylight indoor", 3000, 160), ("Outdoor shade", 1000, 64),
            ("Outdoor sun", 300, 32)]
@@ -64,47 +72,110 @@ def say(text):
         pass
 
 
+class _KeepAliveConn(http.client.HTTPConnection):
+    """HTTP/1.1 persistent connection with TCP_NODELAY for low-latency 5 Hz telemetry polling."""
+
+    def connect(self):
+        super().connect()
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+
 class Link:
-    """HTTP to bench_ctl.py over whichever path answers (radio first: that is what is tested)."""
+    """Thread-local HTTP/1.1 Keep-Alive client to bench_ctl.py over whichever path answers."""
 
     def __init__(self):
         self.base = None
         self.name = "none"
         self.rtt = None
         self.lock = threading.Lock()
+        self._tls = threading.local()
 
-    def _get(self, base, path, timeout):
-        t0 = time.time()
-        with urllib.request.urlopen(base + path, timeout=timeout) as r:
-            data = r.read()
-        return data, time.time() - t0
+    def _conn(self, host, port, timeout):
+        addr = (host, port)
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None and getattr(self._tls, "addr", None) != addr:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conn = None
+        if conn is None:
+            conn = _KeepAliveConn(host, port, timeout=timeout)
+            self._tls.conn = conn
+            self._tls.addr = addr
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    conn.close()
+        return conn
+
+    def _request(self, base, method, path, body=None, headers=None, timeout=2.0):
+        u = urllib.parse.urlsplit(base)
+        host, port = u.hostname, u.port or PORT
+        hdrs = {"Connection": "keep-alive"}
+        if headers:
+            hdrs.update(headers)
+        conn = self._conn(host, port, timeout)
+        reused = conn.sock is not None
+        for attempt in range(2 if reused else 1):
+            t0 = time.monotonic()
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(method, path, body=body, headers=hdrs)
+                r = conn.getresponse()
+                data = r.read()
+                dt = time.monotonic() - t0
+                if r.will_close:
+                    conn.close()
+                return r.status, data, dt
+            except (http.client.HTTPException, OSError):
+                conn.close()
+                if attempt == 0 and reused:
+                    continue
+                raise
+        raise OSError("connection failed")
 
     def get(self, path, timeout=2.0, raw=False):
-        # /status always tries the radio first, so the window moves back to it from the cable
+        # /status always tries highest-priority links first so the window moves back to radio/AP when up
         hs = jetson_link.hosts()
         alls = ["http://%s:%d" % (h, PORT) for _, h in hs]
-        bases = alls if path == "/status" else ([self.base] if self.base else []) + alls
+        bases = alls if (path == "/status" and alls) else ([self.base] if self.base else []) + alls
         seen = set()
         for b in bases:
-            if b in seen:
+            if not b or b in seen:
                 continue
             seen.add(b)
             try:
-                data, dt = self._get(b, path, timeout)
+                status, data, dt = self._request(b, "GET", path, timeout=timeout)
             except Exception:  # noqa: BLE001
                 continue
             with self.lock:
                 if b != self.base or path == "/status":
                     self.base = b
-                    self.name = [n for n, h in hs if "//%s:" % h in b][0]
+                    matched = [n for n, h in hs if "//%s:" % h in b]
+                    self.name = matched[0] if matched else (self.name if self.name != "none" else "wifi")
                     if path == "/status":
                         self.rtt = dt
-            o = data if raw else json.loads(data.decode())
+            if status != 200:
+                return None
+            try:
+                o = data if raw else json.loads(data.decode())
+            except ValueError:
+                return None
             if path == "/status" and isinstance(o, dict):
                 jetson_link.remember_wifi(o.get("wifi_ip"))
             return o
-        with self.lock:
-            self.base, self.name, self.rtt = None, "none", None
+        if path != "/ir.jpg":
+            with self.lock:
+                self.base, self.name, self.rtt = None, "none", None
         return None
 
     def post(self, path, obj, timeout=40.0):
@@ -112,11 +183,16 @@ class Link:
             self.get("/status")
         if not self.base:
             return {"ok": False, "msg": "Jetson not reachable (radio, cable or Wi-Fi)"}
-        req = urllib.request.Request(self.base + path, data=json.dumps(obj).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+        body = json.dumps(obj).encode()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode())
+            status, data, _ = self._request(
+                self.base, "POST", path, body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+                timeout=timeout,
+            )
+            if status != 200:
+                return {"ok": False, "msg": "HTTP %d" % status}
+            return json.loads(data.decode())
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "msg": "request failed: %s" % e}
 
@@ -154,37 +230,66 @@ def wfb_local(name):
 class Poller(QtCore.QThread):
     status = QtCore.pyqtSignal(object)
     vio = QtCore.pyqtSignal(object)
-    ir = QtCore.pyqtSignal(object)
 
     def __init__(self, link):
         super().__init__()
         self.link = link
         self.since = -1e18
-        self.want_ir = True
+        self.want_ir = True  # legacy compatibility flag; /ir.jpg now runs on IrPoller
         self.reset_since = False
 
     def run(self):
         n = 0
         while True:
-            t0 = time.time()
-            if n % 2 == 0:  # /status takes ~1.2 s over the radio (docker inspect, log tails)
-                self.status.emit(self.link.get("/status", timeout=4.0))
+            t0 = time.monotonic()
+            if n % 2 == 0:  # /status every 1.0 s; /vio every 0.5 s over persistent HTTP/1.1 Keep-Alive
+                self.status.emit(self.link.get("/status", timeout=3.5))
             if self.reset_since:
                 self.since, self.reset_since = -1e18, False
-            v = self.link.get("/vio?since=%.3f" % self.since)
+            v = self.link.get("/vio?since=%.3f" % self.since, timeout=1.5)
             if v and v.get("ok"):
                 if v.get("path"):
                     self.since = v["path"][-1][0]
                 self.vio.emit(v)
             elif v is not None:
                 self.vio.emit(v)
-            # JPEG fallback only while the IR stream (UDP 5601) is silent: 1 frame per 1.5 s over HTTP
-            if self.want_ir and n % 3 == 0 and self.link.base:
-                img = self.link.get("/ir.jpg", timeout=3, raw=True)
-                if img:
-                    self.ir.emit(img)
             n += 1
-            time.sleep(max(0.05, 0.5 - (time.time() - t0)))
+            dt = time.monotonic() - t0
+            if dt < 0.5:
+                time.sleep(0.5 - dt)
+
+
+class IrPoller(QtCore.QThread):
+    """Dedicated background thread for /ir.jpg fallback so MJPEG grabs never block /status or /vio.
+    Disabled whenever UDP :5601 H.264 frames arrived within the last 2.5 s."""
+    ir = QtCore.pyqtSignal(object)
+
+    def __init__(self, link, ir_video=None):
+        super().__init__()
+        self.link = link
+        self.ir_video = ir_video
+        self.last_udp_mono = 0.0
+
+    def mark_udp(self):
+        self.last_udp_mono = time.monotonic()
+
+    def udp_recent(self, window_s=2.5):
+        v_mono = self.ir_video.last_mono if self.ir_video is not None else 0.0
+        last = max(self.last_udp_mono, v_mono)
+        return last > 0.0 and (time.monotonic() - last) <= window_s
+
+    def run(self):
+        while True:
+            if self.udp_recent(2.5) or not self.link.base:
+                time.sleep(0.25)
+                continue
+            t0 = time.monotonic()
+            img = self.link.get("/ir.jpg", timeout=2.5, raw=True)
+            if img and not self.udp_recent(2.5):
+                self.ir.emit(img)
+            dt = time.monotonic() - t0
+            if dt < 1.0:
+                time.sleep(1.0 - dt)
 
 
 class Video(QtCore.QThread):
@@ -193,20 +298,46 @@ class Video(QtCore.QThread):
     def __init__(self, port):
         super().__init__()
         self.port = port
+        self.last_t = 0.0
+        self.last_mono = 0.0
+        self._lock = threading.Lock()
+        self._ts = collections.deque(maxlen=120)
+
+    def active(self, max_age=2.0):
+        return self.last_mono > 0.0 and (time.monotonic() - self.last_mono) <= max_age
+
+    def fps(self, max_age=2.0):
+        now = time.monotonic()
+        with self._lock:
+            if not self._ts or now - self.last_mono > max_age:
+                return 0.0
+            while self._ts and now - self._ts[0] > 2.0:
+                self._ts.popleft()
+            if len(self._ts) < 2:
+                return 1.0 if (now - self.last_mono) < 1.0 else 0.0
+            if now - self.last_mono < 0.6:
+                return (len(self._ts) - 1) / max(self._ts[-1] - self._ts[0], 0.05)
+            return len(self._ts) / max(now - self._ts[0], 0.1)
 
     def run(self):
         while True:
             cap = cv2.VideoCapture(video_pipe(self.port), cv2.CAP_GSTREAMER)
             if not cap.isOpened():
-                time.sleep(2)
+                time.sleep(1.5)
                 continue
             while True:
                 ok, img = cap.read()
                 if not ok:
                     break
+                m = time.monotonic()
+                w = time.time()
+                with self._lock:
+                    self.last_mono = m
+                    self.last_t = w
+                    self._ts.append(m)
                 self.frame.emit(img)
             cap.release()
-            time.sleep(1)
+            time.sleep(0.5)
 
 
 class PathView(QtWidgets.QWidget):
@@ -218,7 +349,7 @@ class PathView(QtWidgets.QWidget):
         self.pos = None
         self.yaw = 0.0
         self.marks = []  # (x, y, label)
-        self.setMinimumSize(360, 300)
+        self.setMinimumSize(320, 260)
 
     def clear(self):
         self.segs = [[]]
@@ -308,11 +439,11 @@ class Main(QtWidgets.QWidget):
         self.video_fps = 0.0
         self.video_t = time.time()
 
-        self.video = QtWidgets.QLabel("no video yet: sudo real/laptop/wfb_gs.sh start")
+        self.video = QtWidgets.QLabel("belly camera (:5600): waiting for RTP H.264 stream...")
         self.video.setAlignment(QtCore.Qt.AlignCenter)
         self.video.setMinimumSize(480, 270)
         self.video.setStyleSheet("background:#000;color:#aaa")
-        self.irimg = QtWidgets.QLabel("IR")
+        self.irimg = QtWidgets.QLabel("IR (:5601)")
         self.irimg.setAlignment(QtCore.Qt.AlignCenter)
         self.irimg.setFixedSize(320, 240)
         self.irimg.setStyleSheet("background:#000;color:#aaa")
@@ -345,6 +476,10 @@ class Main(QtWidgets.QWidget):
         self.calib.addItems(["kalibr", "factory"])
         self.depth = QtWidgets.QCheckBox("depth")
         self.depth.setChecked(True)
+        self.alt = QtWidgets.QCheckBox("dots")
+        self.alt.setToolTip("D430 at 30 fps with the projector on every other frame: active depth (15 Hz) from the "
+                            "dotted frames, VIO keeps the clean tone-mapped ones (rs_ir_pub.py --alternate, USB 3)")
+        self.alt.setChecked(True)
         self.maxs = QtWidgets.QSpinBox()
         self.maxs.setRange(30, 3600)
         self.maxs.setValue(900)
@@ -356,7 +491,7 @@ class Main(QtWidgets.QWidget):
             pre.addWidget(b)
         sets = QtWidgets.QHBoxLayout()
         for w in (QtWidgets.QLabel("exposure"), self.exp, QtWidgets.QLabel("gain"), self.gain, self.calib,
-                  self.depth, self.maxs):
+                  self.depth, self.alt, self.maxs):
             sets.addWidget(w)
         sets.addStretch(1)
 
@@ -408,7 +543,7 @@ class Main(QtWidgets.QWidget):
         top.addLayout(grid, 1)
         irbox = QtWidgets.QVBoxLayout()
         irbox.addWidget(self.irimg)
-        irbox.addWidget(QtWidgets.QLabel("left IR after CLAHE (as OpenVINS sees it)"))
+        irbox.addWidget(QtWidgets.QLabel("left IR (tone-mapped, as OpenVINS sees it)"))
         irbox.addStretch(1)
         top.addLayout(irbox, 0)
         right.addLayout(top)
@@ -423,18 +558,21 @@ class Main(QtWidgets.QWidget):
         root.addLayout(left, 5)
         root.addLayout(right, 5)
 
+        self.vthread = Video(BELLY_PORT)
+        self.vthread.frame.connect(self.on_frame)
+        self.vthread.start()
+        self.ir_t = 0.0  # last IR UDP stream frame
+        self.ir_http_t = 0.0
+        self.irthread = Video(IR_PORT)
+        self.irthread.frame.connect(self.on_ir_frame)
+        self.irthread.start()
         self.poller = Poller(self.link)
         self.poller.status.connect(self.on_status)
         self.poller.vio.connect(self.on_vio)
-        self.poller.ir.connect(self.on_ir)
         self.poller.start()
-        self.vthread = Video(5600)
-        self.vthread.frame.connect(self.on_frame)
-        self.vthread.start()
-        self.ir_t = 0.0  # last IR stream frame
-        self.irthread = Video(5601)
-        self.irthread.frame.connect(self.on_ir_frame)
-        self.irthread.start()
+        self.irpoller = IrPoller(self.link, self.irthread)
+        self.irpoller.ir.connect(self.on_ir)
+        self.irpoller.start()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(250)
@@ -485,7 +623,7 @@ class Main(QtWidgets.QWidget):
     # ---------- stage actions
     def do_apply(self):
         o = {"exposure": self.exp.value(), "gain": self.gain.value(), "calib": self.calib.currentText(),
-             "depth": self.depth.isChecked()}
+             "depth": self.depth.isChecked(), "alternate": self.alt.isChecked()}
         self.msg("apply %s" % o)
 
         def done(r):
@@ -568,7 +706,7 @@ class Main(QtWidgets.QWidget):
             L["link"].setStyleSheet("color:#e53935")
             self.update_buttons()
             return
-        L["link"].setStyleSheet("color:#43a047" if self.link.name == "radio" else "color:#fb8c00")
+        L["link"].setStyleSheet("color:#43a047" if self.link.name in ("radio", "wifi_ap") else "color:#fb8c00")
         L["link"].setText("%s, %.0f ms" % (self.link.name, (self.link.rtt or 0) * 1000))
         u = st.get("uplink") or {}
         if u.get("packets") is not None:
@@ -644,31 +782,30 @@ class Main(QtWidgets.QWidget):
 
     def on_ir_frame(self, img):
         self.ir_t = time.time()
-        self.poller.want_ir = False
+        self.irpoller.mark_udp()
         h, w = img.shape[:2]
-        q = QtGui.QImage(img.data, w, h, 3 * w, QtGui.QImage.Format_BGR888)
+        q = QtGui.QImage(img.data, w, h, int(img.strides[0]), QtGui.QImage.Format_BGR888).copy()
         self.irimg.setPixmap(QtGui.QPixmap.fromImage(q).scaled(
             self.irimg.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation))
 
     def on_ir(self, data):
-        if time.time() - self.ir_t < 3:
+        if self.irpoller.udp_recent(2.5):
             return
         img = QtGui.QImage.fromData(data)
         if not img.isNull():
+            self.ir_http_t = time.time()
             self.irimg.setPixmap(QtGui.QPixmap.fromImage(img).scaled(
                 self.irimg.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
 
     def on_frame(self, img):
         self.last_frame_t = time.time()
-        self.video_n += 1
         h, w = img.shape[:2]
-        q = QtGui.QImage(img.data, w, h, 3 * w, QtGui.QImage.Format_BGR888)
+        q = QtGui.QImage(img.data, w, h, int(img.strides[0]), QtGui.QImage.Format_BGR888).copy()
         self.video.setPixmap(QtGui.QPixmap.fromImage(q).scaled(
             self.video.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation))
 
     def tick(self):
         now = time.time()
-        self.poller.want_ir = now - self.ir_t > 3  # stream silent: back to the JPEG fallback
         rec = self.rec()
         if self.wait_writing and rec.get("active") and rec.get("writing"):
             self.wait_writing = False
@@ -677,22 +814,35 @@ class Main(QtWidgets.QWidget):
         elif self.wait_writing and not rec.get("active") and rec.get("last"):
             self.wait_writing = False
         self.update_buttons()
-        if now - self.video_t >= 1.0:
-            self.video_fps = self.video_n / (now - self.video_t)
-            self.video_n, self.video_t = 0, now
         vs = wfb_local("video_rx")
         ts = wfb_local("tun_rx")
         L = self.lbl
-
-        def fmt(s):
-            if s is None:
-                return "laptop link off: sudo real/laptop/wfb_gs.sh start"
-            if s["age"] > 3:
-                return "no stats for %.0f s" % s["age"]
-            return "rssi %s dBm, %d pkt/s, lost %d, fec %d" % (s["rssi"], s["packets"], s["lost"], s["fec"])
-        L["video"].setText(fmt(vs) + ("   %.0f fps shown" % self.video_fps if now - self.last_frame_t < 2 else
-                                      "   (no picture)"))
-        L["tun"].setText(fmt(ts))
+        belly_on = self.vthread.active(2.0)
+        belly_fps = self.vthread.fps(2.0)
+        ir_on = self.irthread.active(2.5)
+        ir_fps = self.irthread.fps(2.5)
+        ir_part = "IR %.1f fps (:5601)" % ir_fps if ir_on else (
+            "IR HTTP jpg" if now - self.ir_http_t < 4.0 else "IR off (:5601)")
+        belly_part = "belly %.1f fps (:5600)" % belly_fps if belly_on else "belly no video (:5600)"
+        if vs is not None and vs["age"] <= 3:
+            v_txt = "%s, %s | wfb %s dBm, %d pkt/s, lost %d, fec %d" % (
+                belly_part, ir_part, vs["rssi"], vs["packets"], vs["lost"], vs["fec"])
+        elif belly_on or ir_on or self.link.name != "none":
+            via = self.link.name if self.link.name != "none" else "UDP"
+            v_txt = "%s, %s via %s" % (belly_part, ir_part, via)
+        else:
+            v_txt = "no link / video (:5600/:5601) — start Wi-Fi link or sudo real/laptop/wfb_gs.sh start"
+        L["video"].setText(v_txt)
+        L["video"].setStyleSheet("color:#43a047" if belly_on and ir_on else (
+            "color:#fb8c00" if (belly_on or ir_on or self.link.name != "none") else ""))
+        if ts is not None and ts["age"] <= 3:
+            L["tun"].setText("rssi %s dBm, %d pkt/s, lost %d, fec %d" % (ts["rssi"], ts["packets"], ts["lost"], ts["fec"]))
+        elif self.link.name not in ("none", "radio"):
+            L["tun"].setText("using %s (wfb tunnel off)" % self.link.name)
+        elif ts is not None:
+            L["tun"].setText("no stats for %.0f s" % ts["age"])
+        else:
+            L["tun"].setText("wfb off (sudo real/laptop/wfb_gs.sh start)")
         if self.wait_writing:
             self.hint.setText("STARTING RECORDER - HOLD STILL")
             self.hint.setStyleSheet("color:#fb8c00")

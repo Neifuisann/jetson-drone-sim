@@ -50,6 +50,24 @@ Grouped by where they bite. Each was hit at least once in this project.
 - OpenVINS `track_frequency` must be above the camera rate: it drops frames stamped less than
   1/track_frequency apart, and the D430's 66.59 ms period is under 1/15 s, so 15.0 ran VIO at 7.5 Hz.
   Use 16.0 for 15 fps.
+- **Never enable OpenVINS `histogram_method: "CLAHE"` on top of `rs_ir_pub.py --tone-map`**: double
+  contrast on `gain = 248` frames inflated `FAST(10)` 20.3x (`201 -> 4,084` corners/frame in `log85` /
+  `rec_20261204_131232`), pushing Nano lag to `1.55 s` (`vio_bench.sh` now sets `"NONE"` automatically).
+- **Never write real-time flight state files synchronously to `/data/` (SD card) inside ROS callbacks**:
+  Linux dirty-page writeback (`~37.4 s` period during bag recording) blocked `obstacle_px4.py`'s
+  `write_state` for up to `2.05 s` (`57` gaps `> 1 s` in `log85`). Put live state JSONs in `/dev/shm/`.
+- **Never mix lagged (`vio` `127-316 ms`) and zero-lag (`lidar`/`holdover`) `timestamp_sample` on `/fmu/in/vehicle_visual_odometry`**:
+  switching `vio -> holdover` jumped `timestamp_sample` by `+444..+461 ms` (`> 2 * EV_MAX_INTERVAL = 400 ms` in
+  PX4 `ev_control.cpp:102`), forcing `20` airborne `xy_reset_counter++` resets in `log86`. Always propagate to `now`
+  and stamp uniformly (`pos_supervisor.py` now does at `10 Hz`).
+- **PX4 v1.17 `EKF2_HGT_REF=0` freezes `baro_bias` during thermal drift (`-2.9 m` in `log86`), while `HGT_REF=2` needs `RNG_CTRL=2` (not `1`)**:
+  under `--baro real` SITL (`+74.6 m` drift), `HGT_REF=0` drifted `-23.0 m` and aborted, `HGT_REF=2 + RNG_CTRL=1`
+  triggered `9` z/vz resets on horizontal moves, and `HGT_REF=2 + RNG_CTRL=2 + BARO_CTRL=1` held `-0.03 m` with
+  `0/0` resets (`real/params/kakuteh7_px4_rng_hgt_ref.params`).
+- **Replaying bags recorded by `bench_ctl.py` (`TOPICS` / `FLIGHT_TOPICS` include `/ov_msckf/poseimu`)**:
+  always pass `--topics /fmu_imu /camera/infra1/image_rect_raw /camera/infra2/image_rect_raw` to
+  `ros2 bag play` (`replay_laptop.sh` now does) so the recorded `/ov_msckf/poseimu` does not collide with
+  the live replay node.
 - OpenVINS yaml: **no colon inside a comment on a value line** (`key: false # note: x`). OpenCV's
   reader turned `zupt_only_at_beginning` into a map, OpenVINS printed "unable to parse all
   parameters" and segfaulted at every start: 0 live poses in rec_20261121_093636, _094947 and

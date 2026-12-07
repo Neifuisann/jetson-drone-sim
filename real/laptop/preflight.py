@@ -53,9 +53,11 @@ PROFILE = os.path.join(REPO, "real", "params", "kakuteh7_px4_smooth_move.params"
 SYNCED = [("real/jetson/%s" % f, "scripts/%s" % f) for f in (
     "px4_cdr.py", "vio_px4.py", "pos_supervisor.py", "obstacle_px4.py", "vio_mavlink.py", "depth_obstacle.py",
     "vio_view.py", "rs_ir_pub.py", "ydlidar_s2.py", "lidar_loc.py", "bench_ctl.py", "ir_tap.py",
-    "belly_cam.sh", "wfb_drone.sh")] + [
+    "belly_cam.sh", "wfb_drone.sh", "wifi_mode.sh", "wifi_cap.sh", "wifi_watchdog.sh")] + [
     ("scripts/px4_imu_to_ros.py", "scripts/px4_imu_to_ros.py"), ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
     ("real/jetson/vio_bench.sh", "vio_bench.sh"),
+    ("real/openvins_bench/estimator_config.yaml", "openvins_bench/estimator_config.yaml"),
+    ("real/openvins_bench/imu_kakute_20261204.yaml", "openvins_bench/imu_kakute_20261204.yaml"),
     ("real/openvins_bench/imucam_kalibr_drone_20261202.yaml", "openvins_bench/imucam_kalibr_drone_20261202.yaml")]
 # name: (expected, level if different, why)
 CRITICAL = {
@@ -115,7 +117,7 @@ def http_post(path, obj, timeout=40.0):
                 return json.loads(r.read().decode())
         except (socket.timeout, OSError, ValueError):
             continue
-    return {"ok": False, "msg": "Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1 / Wi-Fi %s)" % (
+    return {"ok": False, "msg": "Jetson not reachable (cable 192.168.55.1 / radio 10.5.0.2 / 5G AP 10.42.0.x / Wi-Fi %s)" % (
         jetson_link.wifi_ip() or "address unknown")}
 
 
@@ -141,6 +143,26 @@ def cable_up():
         return False
 
 
+def _laptop_rtl8812_present():
+    try:
+        for n in os.listdir("/sys/class/net"):
+            drv = os.path.basename(os.path.realpath("/sys/class/net/%s/device/driver" % n))
+            if drv in ("rtl88x2eu", "8812eu", "rtl88xxau"):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _wifi_power_save(ifname="wlp1s0"):
+    try:
+        out = subprocess.run(["iw", "dev", ifname, "get", "power_save"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2).stdout.lower().split()
+        return "on" if "on" in out else ("off" if "off" in out else None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def laptop_checks():
     out = []
     pid = None
@@ -149,28 +171,53 @@ def laptop_checks():
         sup = os.path.exists("/proc/%d" % pid)  # root process: os.kill(pid, 0) would say EPERM
     except (OSError, ValueError):
         sup = False
-    names = [n for n, _ in jetson_link.hosts()]
-    wifi_mode = not sup and "wifi" in names and jetson_link.port_open(jetson_link.wifi_ip(), CTL_PORT, 1.0)
-    out.append(check("link", "Laptop wfb-ng end", OK if sup else (INFO if wifi_mode else FAIL),
-                     "supervisor pid %s" % pid if sup else ("not running: Jetson on Wi-Fi %s instead (no belly video)"
-                                                            % jetson_link.wifi_ip() if wifi_mode else "not running"),
-                     None if sup or wifi_mode else "wfb_gs"))
-    if wifi_mode:
+    hs = dict(jetson_link.hosts())
+    ap_if, ap_gw = jetson_link.ap_local_if()
+    ap_ip = hs.get("wifi_ap")
+    ap_up = bool(ap_ip and jetson_link.port_open(ap_ip, CTL_PORT, 1.0))
+    wifi_ip = hs.get("wifi")
+    wifi_up = bool(not sup and not ap_up and wifi_ip and jetson_link.port_open(wifi_ip, CTL_PORT, 1.0))
+    ps = _wifi_power_save(ap_if or "wlp1s0")
+
+    if not sup:
+        if ap_up:
+            ps_bad = (ps == "on")
+            out.append(check("link", "Laptop wireless link", WARN if ps_bad else OK,
+                             "5 GHz Laptop AP (%s -> Jetson %s, power_save %s, unicast belly+IR video)" % (
+                                 ap_gw or "10.42.0.1", ap_ip, ps or "off"),
+                             "wifi_ap" if ps_bad else None))
+            return out
+        if ap_if:
+            out.append(check("link", "Laptop wireless link", WARN,
+                             "5 GHz Laptop AP up on %s (%s), waiting for Jetson wlan0 (first time: real/laptop/wifi_ap.sh jetson-join)"
+                             % (ap_if, ap_gw), None))
+            return out
+        if wifi_up:
+            out.append(check("link", "Laptop wireless link", WARN,
+                             "2-hop Wi-Fi (%s, laptop power_save %s): 100-500 ms hotspot jitter; start 5 GHz Hotspot"
+                             % (wifi_ip, ps or "?"), "wifi_ap"))
+            return out
+        has_wfb_usb = _laptop_rtl8812_present()
+        out.append(check("link", "Laptop wireless link", FAIL,
+                         "not running (%s)" % ("start wfb-ng or 5 GHz Hotspot" if has_wfb_usb
+                                               else "no RTL8812 USB radio: start 5 GHz Hotspot DroneLink5G"),
+                         "wfb_gs" if has_wfb_usb else "wifi_ap"))
         return out
-    if sup:
-        try:
-            last = open("/run/wfb-gs/supervisor.log").read().splitlines()[-1]
-        except (OSError, IndexError):
-            last = ""
-        if "no RTL8812 card" in last:
-            out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it (the link comes back by itself)"))
+
+    out.append(check("link", "Laptop wfb-ng end", OK, "supervisor pid %s" % pid))
+    try:
+        last = open("/run/wfb-gs/supervisor.log").read().splitlines()[-1]
+    except (OSError, IndexError):
+        last = ""
+    if "no RTL8812 card" in last:
+        out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it or switch to 5 GHz Hotspot", "wifi_ap"))
     try:
         from bench_gui import wfb_local
         v = wfb_local("video_rx")
     except Exception:  # noqa: BLE001 - cv2/Qt missing is not a link fault
         v = None
     if v is None:
-        out.append(check("link", "Belly video over wfb", WARN if sup else INFO, "no receiver stats"))
+        out.append(check("link", "Belly video over wfb", WARN, "no receiver stats"))
     elif v["age"] > 3 or not v["packets"]:
         out.append(check("link", "Belly video over wfb", WARN, "no packets for %.0f s" % v["age"]))
     else:
@@ -183,12 +230,31 @@ def jetson_checks():
     out = []
     st, link = http_get("/status")
     if st is None:
-        out.append(check("jetson", "Jetson control (bench_ctl)", FAIL, "no answer on radio or cable",
-                         "jetson_services" if cable_up() else None))
+        out.append(check("jetson", "Jetson control (bench_ctl)", FAIL,
+                         "no answer on cable, radio, or Wi-Fi",
+                         "jetson_services" if cable_up() else "wifi_ap"))
         return out
-    out.append(check("jetson", "Jetson control (bench_ctl)", WARN if link == "cable" else OK,
-                     "over the %s%s" % (link, {"cable": " (radio / Wi-Fi not up: no field control)",
-                                               "wifi": " (fallback; the 'Jetson link' line says more)"}.get(link, ""))))
+    if link == "cable":
+        # cable is preferred while plugged in at the bench: also check whether wireless field control is ready
+        hs = dict(jetson_link.hosts())
+        wl = next(((n, ip) for n in ("radio", "wifi_ap", "wifi")
+                   for ip in [hs.get(n)] if ip and jetson_link.port_open(ip, CTL_PORT, 1.0)), None)
+        if wl is None:
+            out.append(check("jetson", "Jetson control (bench_ctl)", WARN,
+                             "over the cable (wireless link not up: start 5 GHz Hotspot or wfb radio before unplugging)",
+                             "wifi_ap"))
+        elif wl[0] == "wifi":
+            out.append(check("jetson", "Jetson control (bench_ctl)", WARN,
+                             "over the cable (2-hop Wi-Fi %s up; prefer 5 GHz Hotspot for flight)" % wl[1],
+                             "wifi_ap"))
+        else:
+            out.append(check("jetson", "Jetson control (bench_ctl)", OK,
+                             "over the cable (%s %s also ready for flight)" % (wl[0], wl[1])))
+    elif link == "wifi":
+        out.append(check("jetson", "Jetson control (bench_ctl)", WARN,
+                         "over 2-hop Wi-Fi (prefer 5 GHz Hotspot DroneLink5G for low-latency flight)", "wifi_ap"))
+    else:
+        out.append(check("jetson", "Jetson control (bench_ctl)", OK, "over %s" % link))
     via = jetson_link.ssh_link_name(jetson_link.ssh_args()) or "no ssh link"
     t0 = time.time()
     rc, jt = ssh("date +%s.%N", timeout=8)
@@ -690,6 +756,10 @@ VIO_ALTERNATE = True
 FIXES = {
     "wfb_gs": ("Start the laptop radio end (sudo)", lambda log=None: in_terminal(
         "sudo %s start" % os.path.join(REPO, "real/laptop/wfb_gs.sh"), "wfb-ng laptop end")),
+    "wifi_ap": ("Start 5 GHz laptop hotspot DroneLink5G", lambda log=None: in_terminal(
+        "%s start || sudo %s start" % (os.path.join(REPO, "real/laptop/wifi_ap.sh"),
+                                       os.path.join(REPO, "real/laptop/wifi_ap.sh")),
+        "5 GHz Laptop AP (DroneLink5G)")),
     "jetson_services": ("Start Jetson services (sudo on the Jetson)", lambda log=None: in_terminal(
         "ssh -t jetson 'sudo systemctl start wfb-link belly-cam bench-ctl'", "Jetson services")),
     "jetson_clock": ("Set the Jetson clock + services (field_start.sh)", lambda log=None: in_terminal(

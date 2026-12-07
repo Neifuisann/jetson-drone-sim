@@ -1,19 +1,26 @@
 #!/bin/bash
-# Keep the RTL8812EU (driver rtl88x2eu) on Wi-Fi, headless. Runs as root from wifi-watchdog.service
-# (installed by install_8812eu.sh). Every $PERIOD s:
-#   - wfb mode (card unmanaged by NetworkManager, or loaded with the wfb-ng power options): do nothing
-#   - card on USB but no interface: load the driver; still none after a reload: re-authorize the USB device
-#   - interface disconnected: `nmcli dev connect` it. This is the part NetworkManager will not do by
-#     itself: an association timeout (weak signal, hotspot off) is taken for a wrong password
-#     ("no-secrets") and that profile stays blocked until someone activates it by hand (seen
-#     2026-11-18 with Mikudayo at 9 %). A manual `nmcli dev disconnect` is undone too: stop the
-#     service to keep the card down (sudo systemctl stop wifi-watchdog).
-#   - Wi-Fi mode: keep the rate cap (wifi_cap.sh) on the interface, so the camera keeps its USB share
-#   - disconnected and the scan list empty for $STUCK checks in a row: the chip hangs (USB Realtek
-#     cards do that), reload the driver.
+# Keep the RTL8812EU (driver rtl88x2eu) connected to DroneLink5G (or fallback Wi-Fi), headless.
+# Runs as root from wifi-watchdog.service (installed by install_8812eu.sh / wifi_mode.sh).
+#
+# Adaptive cadence (updated 2026-12-05 for zero-touch flight readiness):
+#   - FAST_PERIOD (5 s) while disconnected or while parked on a lower-priority fallback network so
+#     booting before the laptop or any mid-flight drop recovers in ~5 s.
+#   - PERIOD (20 s) while connected to DroneLink5G.
+#   - wfb mode (card in monitor mode or loaded with wfb-ng power options): do nothing.
+#   - Wi-Fi mode: enforce `iw dev wlan0 set power_save off` and run `wifi_cap.sh ensure` (caps only on
+#     480M USB 2; auto-skipped/removed on 5000M USB 3).
+#   - Disconnected: when DroneLink5G is saved & visible, run `nmcli -w 15 con up DroneLink5G ifname $IF`
+#     FIRST (clears NM 1.10's "no-secrets" block after an association timeout) before falling back to
+#     `nmcli -w 25 dev connect $IF`.
+#   - Connected to a fallback network (e.g. Mikudayo / lab Wi-Fi) while `drone-ros-vio` is NOT running:
+#     if DroneLink5G appears in scan, automatically switch onto DroneLink5G!
+#   - Disconnected with 0 APs in scan for STUCK checks (~2 min): reload 8812eu / re-authorize USB.
 # Logs to the journal: journalctl -u wifi-watchdog
+DIR=$(cd "$(dirname "$0")" && pwd)
+FAST_PERIOD=${FAST_PERIOD:-5}
 PERIOD=${PERIOD:-20}
-STUCK=${STUCK:-6}            # 6 x 20 s = 2 min of empty scans
+STUCK=${STUCK:-24}           # 24 x 5 s = 2 min of empty scans before reloading driver
+PREF_SSID=${PREF_SSID:-DroneLink5G}
 USBID=0bda:a81a
 log() { echo "$*"; }
 
@@ -29,47 +36,92 @@ usb_dev() {   # sysfs dir of the card, e.g. /sys/bus/usb/devices/1-2.1
   done
   return 0
 }
-reload() { log "reloading 8812eu ($1)"; modprobe -r 8812eu; sleep 2; modprobe 8812eu; sleep 8; }
+reload() { log "reloading 8812eu ($1)"; modprobe -r 8812eu; sleep 2; modprobe 8812eu; sleep 6; }
+vio_running() { [ "$(docker inspect -f '{{.State.Running}}' drone-ros-vio 2>/dev/null)" = true ]; }
+have_pref_profile() { nmcli -t -f NAME con show 2>/dev/null | grep -Fxq "$PREF_SSID"; }
 
 empty=0; missing=0; down=0
+next_sleep=3
 while true; do
-  sleep "$PERIOD"
+  sleep "$next_sleep"
+  next_sleep=$FAST_PERIOD
   IF=$(nic)
   if [ -z "$IF" ]; then
     dev=$(usb_dev)
-    [ -z "$dev" ] && { missing=0; continue; }          # card not plugged in
+    [ -z "$dev" ] && { missing=0; next_sleep=$PERIOD; continue; }   # card not plugged in
     missing=$((missing + 1))
-    if ! lsmod | grep -q '^8812eu '; then log "card on USB, driver not loaded"; modprobe 8812eu; sleep 8
+    if ! lsmod | grep -q '^8812eu '; then log "card on USB, driver not loaded"; modprobe 8812eu; sleep 6
     elif [ $missing -eq 2 ]; then reload "card on USB, no interface"
     elif [ $missing -ge 4 ]; then
       log "still no interface: re-authorizing USB $(basename "$dev")"
-      echo 0 > "$dev/authorized"; sleep 2; echo 1 > "$dev/authorized"; sleep 8; missing=0
+      echo 0 > "$dev/authorized"; sleep 2; echo 1 > "$dev/authorized"; sleep 6; missing=0
     fi
     continue
   fi
   missing=0
-  [ "$(cat /sys/module/8812eu/parameters/rtw_tx_pwr_lmt_enable 2>/dev/null)" = 0 ] && continue   # wfb mode
-  # Wi-Fi rate cap (wifi_cap.sh): back on after a driver reload, unless switched off
-  [ -x /usr/local/sbin/wifi_cap.sh ] && /usr/local/sbin/wifi_cap.sh ensure "$IF" | sed 's/^/cap: /'
+  if [ "$(cat /sys/module/8812eu/parameters/rtw_tx_pwr_lmt_enable 2>/dev/null)" = 0 ] ||
+     [ "$(iw dev "$IF" info 2>/dev/null | awk '/type/{print $2}')" = monitor ]; then
+    next_sleep=$PERIOD
+    continue   # wfb mode
+  fi
+  # Keep 802.11 power save OFF in Wi-Fi mode (NM reconnects can re-enable it)
+  if iw dev "$IF" get power_save 2>/dev/null | grep -qi "on$"; then
+    log "$IF power_save was on: disabling"
+    iw dev "$IF" set power_save off 2>/dev/null || true
+  fi
+  # Wi-Fi rate cap (wifi_cap.sh): applies only on 480M USB 2, auto-skipped/removed on 5000M USB 3
+  CAP_BIN="/usr/local/sbin/wifi_cap.sh"; [ -x "$DIR/wifi_cap.sh" ] && CAP_BIN="$DIR/wifi_cap.sh"
+  [ -x "$CAP_BIN" ] && "$CAP_BIN" ensure "$IF" | sed 's/^/cap: /'
   # NetworkManager device state: 10 unmanaged, 20 unavailable, 30 disconnected, 40-90 activating,
   # 100 connected, 110 deactivating, 120 failed
   code=$(nmcli -g GENERAL.STATE dev show "$IF" 2>/dev/null | cut -d' ' -f1)
   case "$code" in
-    100) empty=0; down=0; continue ;;
+    100)
+      empty=0; down=0
+      cur_con=$(nmcli -g GENERAL.CONNECTION dev show "$IF" 2>/dev/null || true)
+      if [ "$cur_con" = "$PREF_SSID" ]; then
+        next_sleep=$PERIOD
+        continue
+      fi
+      # Connected to a lower-priority network (e.g. Mikudayo / lab Wi-Fi): roam onto DroneLink5G if visible & VIO idle
+      if have_pref_profile && ! vio_running; then
+        if nmcli -t -f SSID dev wifi list ifname "$IF" --rescan yes 2>/dev/null | grep -Fxq "$PREF_SSID"; then
+          log "$IF on '$cur_con', $PREF_SSID visible (VIO idle): switching to $PREF_SSID"
+          if nmcli -w 15 con up "$PREF_SSID" ifname "$IF" >/dev/null 2>&1; then
+            iw dev "$IF" set power_save off 2>/dev/null || true
+            log "$IF switched to $PREF_SSID ($(ip -4 -br a show "$IF" | awk '{print $3}'))"
+            next_sleep=$PERIOD
+          fi
+        fi
+      fi
+      next_sleep=$PERIOD
+      continue
+      ;;
     40|50|60|70|80|90|110) continue ;;
-    10) [ "$(iw dev "$IF" info | awk '/type/{print $2}')" = monitor ] && continue   # wfb by hand
-        log "$IF unmanaged outside wfb mode: handing it to NetworkManager"; nmcli dev set "$IF" managed yes; continue ;;
+    10) log "$IF unmanaged outside wfb mode: handing it to NetworkManager"; nmcli dev set "$IF" managed yes; continue ;;
     20) log "$IF unavailable: Wi-Fi radio on"; nmcli radio wifi on ;;
   esac
   down=$((down + 1))
-  aps=$(nmcli -t -f SSID dev wifi list ifname "$IF" --rescan yes 2>/dev/null | wc -l)
+  scan_ssids=$(nmcli -t -f SSID dev wifi list ifname "$IF" --rescan yes 2>/dev/null || true)
+  aps=$(printf '%s\n' "$scan_ssids" | sed '/^$/d' | wc -l)
   if [ "$aps" -eq 0 ]; then
     empty=$((empty + 1))
-    [ $empty -ge $STUCK ] && { reload "no access points seen for $((empty * PERIOD)) s"; empty=0; }
+    [ "$empty" -ge "$STUCK" ] && { reload "no access points seen for $((empty * FAST_PERIOD)) s"; empty=0; }
     continue
   fi
   empty=0
-  # say it once a minute, not every check
-  [ $((down % 3)) -eq 1 ] && log "$IF state $code ($aps APs in view): connecting"
-  nmcli -w 40 dev connect "$IF" >/dev/null 2>&1 && log "$IF connected: $(nmcli -g GENERAL.CONNECTION dev show "$IF")"
+  [ $((down % 6)) -eq 1 ] && log "$IF state $code ($aps APs in view): connecting"
+  connected=0
+  if have_pref_profile && printf '%s\n' "$scan_ssids" | grep -Fxq "$PREF_SSID"; then
+    if nmcli -w 15 con up "$PREF_SSID" ifname "$IF" >/dev/null 2>&1; then
+      connected=1
+    fi
+  fi
+  if [ "$connected" = 0 ] && nmcli -w 25 dev connect "$IF" >/dev/null 2>&1; then
+    connected=1
+  fi
+  if [ "$connected" = 1 ]; then
+    iw dev "$IF" set power_save off 2>/dev/null || true
+    log "$IF connected: $(nmcli -g GENERAL.CONNECTION dev show "$IF") ($(iw dev "$IF" get power_save 2>/dev/null))"
+  fi
 done

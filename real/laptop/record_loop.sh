@@ -1,7 +1,7 @@
 #!/bin/bash
 # Laptop side: record a hand-carried VIO test loop on the bench with spoken cues and a big countdown page,
 # so the person carrying the bench never has to read instructions or watch a clock.
-#   real/laptop/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 0"] [--timeshift S]
+#   real/laptop/record_loop.sh [--seconds 180] [--still 6] [--back 45] [--rs "--exposure 0 --alternate"] [--timeshift S]
 #                              [--vio "--px4 --lidar"] [--wait 30]
 # --wait N: first say "Unplug the cable, put it on the mark" and wait N s, so pulling the cable does not
 # shake the still start (the link then goes over Wi-Fi or the wfb radio).
@@ -21,7 +21,7 @@
 # The still periods at both ends matter: OpenVINS initialises only from stillness, and the end on the mark
 # is the ground truth (start pose == end pose) that replays are scored against.
 set -e
-SECS=180; STILL=6; BACK=45; RS="--exposure 0"; TS=""; VIO=""; WAIT=0
+SECS=180; STILL=6; BACK=45; RS="--exposure 0 --alternate"; TS=""; VIO=""; WAIT=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--seconds) SECS=$2; shift 2 ;; --still) STILL=$2; shift 2 ;; --back) BACK=$2; shift 2 ;;

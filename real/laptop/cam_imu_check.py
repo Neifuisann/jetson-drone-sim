@@ -26,7 +26,9 @@ def read_bag(path):
     r = rosbag2_py.SequentialReader()
     r.open(rosbag2_py.StorageOptions(uri=path, storage_id="sqlite3"),
            rosbag2_py.ConverterOptions("cdr", "cdr"))
-    types = {t.name: get_message(t.type) for t in r.get_all_topics_and_types()}
+    want = {"/fmu_imu", "/camera/infra1/image_rect_raw"}
+    r.set_filter(rosbag2_py.StorageFilter(topics=list(want)))
+    types = {t.name: get_message(t.type) for t in r.get_all_topics_and_types() if t.name in want}
     imu, left = [], []
     while r.has_next():
         topic, data, _ = r.read_next()

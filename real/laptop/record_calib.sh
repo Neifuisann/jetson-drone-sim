@@ -1,7 +1,7 @@
 #!/bin/bash
 # Laptop side: record a Kalibr calibration sequence (AprilGrid target, docs/calibration.md) on the Jetson
 # with spoken cues, then copy it to data_bench/ over the USB cable.
-#   real/laptop/record_calib.sh [--seconds 90] [--still 4] [--vio "--px4"] [--rs "--exposure 0"]
+#   real/laptop/record_calib.sh [--seconds 90] [--still 4] [--vio "--px4"] [--rs "--exposure 0 --alternate"]
 # The target stays fixed (taped flat to a wall or board); the camera AND the IMU move together, so on the
 # drone (2026-12-02: Kakute over uXRCE-DDS, --vio "--px4") the whole drone is moved, props off. Cues:
 # "Hold still" (--still s: Kalibr and OpenVINS want a still start), "Move now" (tilt and turn on all axes up
@@ -11,7 +11,7 @@
 # laptop), else the Wi-Fi IP cached by record_loop.sh. The copy waits for the cable (up to 10 min, asks for
 # it): ~9 MB/s of images, the wfb radio is far too slow.
 set -e
-SECS=90; STILL=4; VIO=""; RS="--exposure 0"
+SECS=90; STILL=4; VIO=""; RS="--exposure 0 --alternate"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--seconds) SECS=$2; shift 2 ;; --still) STILL=$2; shift 2 ;; --vio) VIO=$2; shift 2 ;; --rs) RS=$2; shift 2 ;;

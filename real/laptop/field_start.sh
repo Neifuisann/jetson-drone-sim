@@ -37,7 +37,13 @@ RADIO_CARD=$(for i in /sys/class/net/*; do case "$(basename "$(readlink "$i/devi
 if [ -n "$SUP" ] && ps -p "$SUP" >/dev/null 2>&1; then
   ok "laptop wfb link supervisor running (pid $SUP)"
 elif [ -z "$RADIO_CARD" ]; then
-  bad "no wfb radio plugged into this laptop: using the cable or Wi-Fi (no belly video)"
+  if iw dev wlp1s0 info 2>/dev/null | grep -q "type AP" && ip -4 -o addr show wlp1s0 2>/dev/null | grep -qw "10.42.0.1"; then
+    ok "no wfb radio plugged in: 5 GHz Laptop AP DroneLink5G running (10.42.0.1/24)"
+  elif "$REPO/real/laptop/wifi_ap.sh" start >/dev/null 2>&1 || sudo "$REPO/real/laptop/wifi_ap.sh" start; then
+    ok "no wfb radio plugged in: started 5 GHz Laptop AP DroneLink5G (10.42.0.1/24)"
+  else
+    bad "could not start 5 GHz Laptop AP DroneLink5G: falling back to cable or client Wi-Fi"
+  fi
 else
   echo "  ..  laptop radio: sudo password for this laptop:"
   sudo "$REPO/real/laptop/wfb_gs.sh" start || fail "wfb_gs.sh start failed (USB RTL8812 plugged in?)"
@@ -61,8 +67,12 @@ read -r -a JARGS <<< "$JA"
 case "$JA" in jetson) LINK=cable ;; *10.5.0.2) LINK=radio ;; *) LINK=wifi ;; esac
 ok "Jetson over the $LINK ($JA)"
 SSH=(ssh -o ConnectTimeout=6 -o BatchMode=yes "${JARGS[@]}")
-# on Wi-Fi the Jetson's wfb card is the Wi-Fi client: starting wfb-link would take it (and this link) away
-UNITS="wfb-link belly-cam bench-ctl"; [ "$LINK" = wifi ] && UNITS="belly-cam bench-ctl"
+# on Wi-Fi (or whenever no wfb radio is plugged into this laptop) the Jetson's wfb card is the Wi-Fi client:
+# starting wfb-link over the USB cable would put wlan0 into monitor mode and kill the 5 GHz Wi-Fi link!
+UNITS="wfb-link belly-cam bench-ctl"
+if [ "$LINK" = wifi ] || [ -z "$RADIO_CARD" ]; then
+  UNITS="belly-cam bench-ctl"
+fi
 
 # 3 + 4. one sudo session on the Jetson for the clock and any stopped service
 t0=$(date +%s.%N); jt=$("${SSH[@]}" date +%s.%N); t1=$(date +%s.%N)

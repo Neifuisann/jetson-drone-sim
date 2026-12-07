@@ -33,14 +33,23 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
 ## RealSense D430
 
 - **Now on USB 3** (2026-12-03: `lsusb -t` 5000M, rs_ir_pub "on USB 3.2"). The notes below are from when it was
-  on USB 2. `rs_ir_pub.py --alternate` (console checkbox "dots", `--rs "--exposure 0 --alternate"`): 30 fps, projector
-  on every other frame, clean IR pair 15 Hz to OpenVINS, depth from the dotted frames 15 Hz; exposure by the
-  camera's AE capped at 6 ms (firmware 5.17 refuses writes while alternating; our controller's write bursts
-  starved the clean frames), with its target raised to 2000 (`--alt-ae-setpoint`; it meters on the dotted
-  frames, and at the factory 1536 the clean frames were black in a dim room). Desk A/B, 2 runs each: depth fill
-  86 / 86 % vs passive 54 / 47 %, obstacles to PX4 9.1-9.4 vs 7.5 Hz. Night desk with OpenVINS running
-  (2026-12-03): fill 44-47 % vs passive 27-30 %, 75 clean / 75 dotted per 5 s, 0 drops, OpenVINS 15 Hz,
-  quality 100, lag 84-114 ms. Default in the flight console since then. Not yet checked: a walked loop, outdoor light.
+  on USB 2. `rs_ir_pub.py --alternate` is **default on** (whenever depth is on, across `rs_ir_pub.py`,
+  `vio_bench.sh`, `bench_ctl.py`, `flight_console.py`, `preflight.py`, `bench_gui.py`, `record_loop.sh`, and
+  `record_calib.sh`; pass `--no-alternate` or untick "dots" for passive 15 fps): 30 fps, projector on every other
+  frame, clean tone-mapped IR pair 15 Hz to OpenVINS, depth from the dotted frames 15 Hz.
+  - **2026-12-04 firmware finding & fix**: live probes on fw `5.17.0.10` (`rs_alt_ae_probe.py`) proved that
+    `emitter_on_off=1` **freezes** the camera's hardware AE permanently at its startup value (live setpoint/limit
+    writes do nothing; live `laser_power` writes silently kill `emitter_on_off` and put dots on every frame).
+    Old `--alt-ae camera` at 6 ms starved clean frames in `log82` (`q >= 50` 33.3 %, 0.0 % in turns).
+  - **Defaults since 2026-12-04**: `--alt-ae own` (clean-frame ROI metering `y 25-87.5 %, x 10-90 %`, capped at
+    `--alt-exp-max 14000` us, gain base `16`, wide `0.55-1.8x` deadband) + per-frame photometric Log LUT
+    (`--tone-map`, `0.42 ms/pair` = `0.6 %` of a Nano core; cancels hardware AE steps from `actual_exposure x gain`
+    metadata; `vio_bench.sh` passes `--raw` to `ir_tap.py` to avoid double CLAHE). Each hardware exposure change uses
+    the clean-write sequence `off -> emitter_enabled=0 -> exp/gain -> emitter_enabled=1 -> on` (`~265 ms`; 10/10 stress
+    writes on fw `5.17.0.10`: 0 dot leaks, 0 stuck alternations, 0 frame drops). Live on the Nano in `drone-ros:vio`
+    (2026-12-04): settled in 1 write (`12.4 ms / gain 248`), 15.0 / 15.0 Hz, 80 % depth fill vs 36 % passive, 0 drops,
+    tone-mapped `p05/p50/p95 = 48 / 93 / 134` (86 DN spread), `rs_ir_pub.py` 24.5 % of a core. Not yet checked: a
+    walked loop or flight with the new defaults.
 - Was on **USB 2 on purpose** (USB 3 not trusted under vibration). All four USB-A ports share one
   480 Mbit hub with the Wi-Fi card and the FC. Budget: 640x480 @ 15 fps IR pair + passive depth =
   18.4 MB/s, clean next to ~19 MB/s of Wi-Fi; the bus fails between ~37 and ~43 MB/s total and the
