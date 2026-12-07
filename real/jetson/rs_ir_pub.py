@@ -21,11 +21,12 @@ T_cam_imu taken from --imu-rot (camera-from-IMU rotation, see vio_bench.sh).
 Projector off: its dot pattern moves with the camera, so KLT would track dots instead of the
 scene. Firmware 5.17 refuses exposure/gain writes while emitter_on_off is on, so that goes off first.
 
---alternate (USB 3, 2026-12-03): the camera runs 30 fps with the projector on every other frame
-(emitter_on_off). Clean frames -> the IR pair at 15 Hz (what OpenVINS had before), dotted frames ->
-depth at 15 Hz. Why: passive depth fills only where the scene has texture (60 % of the pixels on the
-desk view, holes on blank walls, single-frame 20-34 cm speckles that made PX4 brake backwards in
-log67); with the dots 76-81 % (probe 2026-12-03, 1.5-6 ms exposure; 0 dropped frames at 30 fps).
+--alternate (default when depth is on, USB 3 since 2026-12-03; --no-alternate for passive 15 fps):
+the camera runs 30 fps with the projector on every other frame (emitter_on_off). Clean frames ->
+the IR pair at 15 Hz (what OpenVINS had before), dotted frames -> depth at 15 Hz. Why: passive
+depth fills only where the scene has texture (60 % of the pixels on the desk view, holes on blank
+walls, single-frame 20-34 cm speckles that made PX4 brake backwards in log67); with the dots
+76-81 % (probe 2026-12-03, 1.5-6 ms; 81.0 % at 14 ms on 2026-12-04; 0 dropped frames at 30 fps).
   - Which frames carry dots: the per-frame emitter metadata, checked against the depth fill of each
     label every frame (dotted frames fill more). With emitter_on_off switched on BEFORE the stream
     started the labels came out inverted (probe 1); it is switched on after the first frames, and if
@@ -36,39 +37,51 @@ log67); with the dots 76-81 % (probe 2026-12-03, 1.5-6 ms exposure; 0 dropped fr
     OpenVINS) the frame counter's parity is used instead and the fill check finds the phase.
   - Alternation goes on 1 s after the first frames: switched on at the first frame, the camera's AE
     stayed at gain 16 whatever its setpoint (2026-12-03).
-  - Exposure (--alt-ae camera, the default): the camera's own auto exposure, capped at --ae-exp-knee
-    (6000 us) and --ae-gain-max (248) with auto_exposure_limit / auto_gain_limit, no writes while
-    streaming. It meters on the DOTTED frames (dim desk 2026-12-03: dotted grey 58-122 vs clean
-    20-32), so with the factory target the clean frames came out at grey 17 (black level). Hence
-    --alt-ae-setpoint 2000 (advanced-mode meanIntensitySetPoint, factory 1536; the camera keeps it
-    until a reset, so it is written on every start, before the limits). Dim desk, 6 ms cap:
-      setpoint 1000: gain 65, clean grey 20, dotted fill 55 %; 1500: gain 127, grey 24, 52 %;
-      2000: gain 217, grey 30, 44-47 %; 2500+: gain 246, grey 32, 42 %. Passive: fill 27-30 %.
-    More gain costs some depth fill (noise) but VIO comes first.
-    Why not this script's controller: a write with emitter_on_off on fails (set_xu I/O error);
-    off -> write -> on works, but "off" means dots on EVERY frame meanwhile; measured 2026-12-03 a
-    write costs ~13 frames (~430 ms), and frames around a write can carry the wrong label, so
-    dotted frames reached the controller (grey readings 29-102 swinging in a still scene) and it
-    hunted: clean IR 10-12.5 Hz, OpenVINS reset twice. --alt-ae own keeps it, limited to one write
-    per --alt-ae-gap (4 s), dropping the frames from a write until 0.15 s after it.
-  - --alt-exp-max (6000 us) caps the own controller too: at 12 ms x gain 248 the dots washed out
-    (fill 36 %).
+  - Exposure (--alt-ae own, the default since 2026-12-04): this script's clean-frame-metered
+    controller, capped at --alt-exp-max (14000 us) with a clean-write sequence verified on D430 fw
+    5.17.0.10 (2026-12-04). Why NOT the camera's AE (--alt-ae camera): live probes on fw 5.17.0.10
+    proved that turning emitter_on_off=1 FREEZES the camera's hardware AE permanently at its
+    startup exposure/gain (live setpoint/limit changes had zero effect, and live laser_power writes
+    silently killed emitter_on_off and put dots on every frame). Why 14 ms instead of 6 ms:
+    at 1-2 m/s flight speed translational blur at OpenVINS's 320x240 is 0.4-1.7 px and 50 deg/s yaw
+    (MPC_MAN_Y_MAX) is 2.3 px (KLT error < 0.07 px up to 3 px blur on rec_20261121_101232). On the
+    real D430 (2026-12-04), raising 6 ms -> 14 ms increased clean IR contrast 2.3x (22 -> 51 DN) AND
+    raised dotted depth fill from 76.1 % -> 81.0 % (0 drops).
+    Why the old own controller failed on 2026-12-03: (a) a lamp oscillation bug (full-frame sat > 2 %
+    fought mean target -> 37 writes/5 s); (b) writing off -> exp -> on (< 60 ms) left emitter_on_off
+    stuck at 1 forever on fw 5.17.0.10; (c) no photometric LUT so every step disturbed KLT.
+    Now: ROI metering (y 25-87.5 %, x 10-90 %, ignoring ceiling lamps/sky) on CLEAN frames only
+    (immune to near-wall laser reflections), wide +/-1.8x deadband (the photometric Log LUT absorbs
+    all light variations inside +/-2x at 15 Hz with zero hardware writes), and the clean-write
+    sequence off -> emitter_enabled=0 -> exp/gain -> emitter_enabled=1 -> on (~265 ms; 10/10 stress
+    writes on fw 5.17.0.10 had 0 dot leaks, 0 stuck alternations, 0 frame drops; frames during the
+    write stay clean for VIO, and ToneMapper cancels the exposure/gain step from frame metadata).
   - The depth stream is required (it is what the mode is for); the IR stamps and the time shift are
     unchanged (clean frames, mid-exposure).
+  - Opt-in --stereo-sgbm (OFF by default): passive SGBM fallback (Half_3WAY_ZM15_g8_sp245 via
+    depth_obstacle.passive_stereo_depth) computed on raw pre-ToneMapper IR when rs.stream.depth
+    is unavailable; default live flight remains D430 hardware ASIC rs.stream.depth (~80-81% fill,
+    0% SGBM CPU; --stereo-sgbm is ~45-65 ms/fr est Nano CPU, unbenchmarked on Nano hardware).
 
-Exposure (--exposure 0, the default since 2026-11-21): this script's own controller, not the
-camera's auto exposure. Why: outdoors (afternoon, rec_20261121_101232) wanted 3000 us x gain 80,
-the lamp-lit hall 8-12 ms x 248 (exposure sweep 2026-11-21) - no one fixed setting covers both.
-  - Brightness B = exposure x gain (the hall sweep: signal above the black level of ~17 grey is
-    linear in it). B is split as: exposure up to --ae-exp-knee (6000 us, 1.8 px of blur at
-    90 deg/s in OpenVINS's 320x240) at --ae-gain-base (80); then gain up to --ae-gain-max (248);
-    then exposure up to --ae-exp-max (12000 us, the longest that kept the hall's detail after
-    CLAHE without 30 ms of blur). In each band one value moves, so one write per step.
-  - Aim: mean grey --ae-target (80) on the left image. The scene's response is measured from the
-    exposure/gain the camera reports for that very frame (metadata), so the 1-2 frames a write
-    takes to show do not make it overshoot. Steps <= 1.25x (KLT on CLAHE images shrugs that off),
-    2x when far off (> 3x, or > 10 % clipped: a doorway). More than --ae-sat-max clipped only
-    ever darkens.
+Photometric tone mapping (--tone-map, default on since 2026-12-04; --no-tone-map for raw linear Y8):
+  The D430 outputs linear 8-bit Y8 with black level ~17 DN; OpenVINS's cv::pyrDown(u8->u8) rounds
+  away sub-DN dark detail before CLAHE(10), and hardware AE steps break KLT brightness constancy.
+  Per clean frame, a 256-entry uint8 log LUT divides (v - 16.5) by the camera's own per-frame
+  (actual_exposure x gain_level) metadata against a slow log-EMA scene radiance anchor (measured in
+  the middle ROI) and applies the same monotonic LUT to both left and right IR before publishing
+  (~2.0 ms/pair laptop without glare, ~4.3 ms/pair with glare soft-clamp). On real bags
+  (rec_20261121_124946 dark, 121922 shiny, 101232 outdoor) KLT survival across a 0.5x AE drop rose
+  from 35-67 % to 86-97 %. Raw sensor stats are still measured and published to /camera/infra1/exposure
+  before the LUT.
+
+Exposure (--exposure 0, passive mode): this script's own controller, not the camera's auto exposure.
+  - Brightness B = exposure x gain (signal above BLACK ~17 is linear in it). B is split as:
+    exposure up to --ae-exp-knee (12000 us) at --ae-gain-base (16 = OV9282 native 1x unity gain,
+    avoiding 5x gain noise in bright light); then gain up to --ae-gain-max (248); then exposure up
+    to --ae-exp-max (16000 us). In each band one value moves, so one write per step.
+  - Aim: ROI median grey --ae-target (80) on the left image (ignoring top 25 % ceiling lamps / sky,
+    which caused 37 writes/5 s limit-cycle oscillation with full-frame sat > 2 % on 2026-12-03).
+    Highlight guard triggers only when ROI saturation > --ae-sat-max (8 %, hysteresis down to 4 %).
   - Each exposure or gain write blocks ~65-75 ms on USB 2 (2026-11-21), so a writer thread does
     them; the next step waits until the frames show the last one (or 0.6 s).
 --exposure N (us) with --gain G: fixed, as before.
@@ -94,10 +107,147 @@ import threading
 import time
 
 import numpy as np
-import pyrealsense2 as rs
+try:
+    import pyrealsense2 as rs
+except ImportError:
+    rs = None
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 BLACK = 17.0  # grey level with no light (hall sweep 2026-11-21, docs/journal)
-MD = rs.frame_metadata_value
+MD = rs.frame_metadata_value if rs is not None else None
+
+
+def parse_roi(spec, w, h):
+    """'x0,y0,x1,y1' fractional ROI -> pixel (x0, y0, x1, y1), or full frame if 'none'/empty."""
+    if not spec or spec.lower() == "none":
+        return 0, 0, w, h
+    vals = [float(v) for v in spec.split(",")]
+    if len(vals) != 4:
+        raise ValueError("ae-roi expects 4 comma-separated fractions x0,y0,x1,y1 or 'none'")
+    x0 = max(0, min(w - 2, int(round(vals[0] * w))))
+    y0 = max(0, min(h - 2, int(round(vals[1] * h))))
+    x1 = max(x0 + 2, min(w, int(round(vals[2] * w))))
+    y1 = max(y0 + 2, min(h, int(round(vals[3] * h))))
+    return x0, y0, x1, y1
+
+
+def roi_stats(img, roi):
+    """Subsampled ROI (median p50, saturated fraction >= 250, full-image mean)."""
+    x0, y0, x1, y1 = roi
+    sub = img[y0:y1:4, x0:x1:4]
+    p50 = float(np.median(sub))
+    sat = float((sub >= 250).mean())
+    mean = float(img[::4, ::4].mean())
+    return p50, sat, mean
+
+
+class ToneMapper:
+    """Exposure-compensated log tone curve (256-entry uint8 LUT) with gain-scaled dark read-noise
+    quadratic toe, optional mild post-LUT CLAHE (default 1.2, replacing OpenVINS's CLAHE(10.0)
+    which amplified gain-248 dark shot noise into 4000+ FAST corners/frame in log85), and
+    specular glare soft-clamp (>= 230 DN)."""
+
+    def __init__(self, black=16.5, c=8.0, headroom=16.0, noise_floor_dn=4.0, alpha=0.04, max_step=0.12,
+                 clahe_clip=1.2, glare_thr=230.0):
+        self.black = float(black)
+        self.c = float(c)
+        self.headroom = float(headroom)
+        self.noise_floor_dn = float(noise_floor_dn)
+        for name, val in (("c", self.c), ("headroom", self.headroom), ("noise_floor_dn", self.noise_floor_dn)):
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError("ToneMapper %s must be finite and > 0 (got %r)" % (name, val))
+        self.alpha = float(alpha)
+        self.max_step = float(max_step)
+        self.clahe_clip = float(clahe_clip)
+        self.glare_thr = float(glare_thr)
+        for name, val in (("black", self.black), ("max_step", self.max_step),
+                          ("clahe_clip", self.clahe_clip), ("glare_thr", self.glare_thr)):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError("ToneMapper %s must be finite and >= 0 (got %r)" % (name, val))
+        if not math.isfinite(self.alpha) or not (0.0 <= self.alpha <= 1.0):
+            raise ValueError("ToneMapper alpha must be finite and in [0, 1] (got %r)" % (self.alpha,))
+        self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip, tileGridSize=(8, 8)) if (
+            cv2 is not None and self.clahe_clip > 0.0) else None
+        self._glare_k = np.ones((7, 7), np.uint8)
+        self.log_ref = None
+        self._v = np.arange(256, dtype=np.float32)
+        self._denom = max(math.log1p(self.c * self.headroom), 1e-6)
+
+    def reset(self):
+        self.log_ref = None
+
+    def lut(self, p50_roi, exp_us, gain, have_md=True):
+        """Build 256-entry uint8 LUT for this frame from raw ROI median + hardware exposure/gain."""
+        exp_val = float(exp_us)
+        gain_val = float(gain)
+        md_ok = bool(have_md and math.isfinite(exp_val) and math.isfinite(gain_val)
+                     and exp_val > 0.0 and gain_val > 0.0)
+        eg = max(exp_val * gain_val, 1.0) if md_ok else 1.0
+        p50_val = float(p50_roi)
+        if not math.isfinite(p50_val):
+            p50_val = (self.black + self.noise_floor_dn) if self.log_ref is None else None
+        if p50_val is not None:
+            sig_med = max(p50_val - self.black, self.noise_floor_dn)
+            log_med = math.log(sig_med / eg)
+            if self.log_ref is None:
+                self.log_ref = log_med
+            else:
+                diff = log_med - self.log_ref
+                # Pure AE steps leave (sig_med / eg) constant (diff ~ 0) -> zero brightness jump for KLT.
+                # Genuine doorway lighting changes (e.g. 100x indoor->sunlight) move log_med -> adapt
+                # smoothly and clamp |diff| <= 2.0 nats (~7.4x) so frame 1 never whites out or blacks out.
+                a = self.alpha if abs(diff) < 0.7 else (0.15 if abs(diff) < 1.5 else 0.25)
+                cap = self.max_step if abs(diff) < 1.5 else 0.30
+                delta = max(-cap, min(cap, a * diff))
+                self.log_ref += delta
+                if log_med - self.log_ref > 2.0:
+                    self.log_ref = log_med - 2.0
+                elif self.log_ref - log_med > 2.0:
+                    self.log_ref = log_med + 2.0
+        rad_ref = math.exp(self.log_ref)
+        scale = max(rad_ref, self.noise_floor_dn / eg)
+        raw = np.maximum(self._v - self.black, 0.0)
+        g_norm = max(0.0, min(1.0, (gain_val - 16.0) / 232.0)) if md_ok else 0.5
+        knee_dn = 1.0 + 3.2 * g_norm
+        raw_toe = np.where(raw < knee_dn, (raw * raw) / max(knee_dn, 1e-6), raw)
+        sig = raw_toe / eg
+        y = np.log1p(self.c * (sig / scale)) / self._denom
+        return np.clip(np.rint(y * 255.0), 0.0, 255.0).astype(np.uint8)
+
+    @staticmethod
+    def apply(img_u8, lut):
+        if cv2 is not None:
+            return cv2.LUT(img_u8, lut)
+        return lut[img_u8]
+
+    def process(self, img_u8, lut):
+        out = self.apply(img_u8, lut)
+        if self._clahe is not None:
+            out = self._clahe.apply(out)
+        if self.glare_thr > 0.0 and int(img_u8.max()) >= self.glare_thr:
+            glare = img_u8 >= self.glare_thr
+            n_glare = int(np.count_nonzero(glare))
+            if 0 < n_glare < int(0.25 * img_u8.size):
+                if cv2 is not None:
+                    # Run dilate(9x9, r=4) + boxFilter(15x15, r=7) only on tight glare bbox + 12 px pad:
+                    # bit-for-bit identical to full-frame filtering, 2.7x faster on indoor lamp frames.
+                    h, w = img_u8.shape[:2]
+                    ys = np.flatnonzero(glare.any(axis=1))
+                    xs = np.flatnonzero(glare.any(axis=0))
+                    y0 = max(0, int(ys[0]) - 12)
+                    y1 = min(h, int(ys[-1]) + 13)
+                    x0 = max(0, int(xs[0]) - 12)
+                    x1 = min(w, int(xs[-1]) + 13)
+                    mask = cv2.dilate(glare[y0:y1, x0:x1].astype(np.uint8), self._glare_k) > 0
+                    o_roi = out[y0:y1, x0:x1]
+                    soft = cv2.boxFilter(np.minimum(o_roi, np.uint8(200)), -1, (15, 15))
+                    np.copyto(o_roi, soft, where=mask)
+                else:
+                    out = np.where(glare, np.minimum(out, np.uint8(200)), out)
+        return out
 
 
 class AutoExposure:
@@ -110,17 +260,20 @@ class AutoExposure:
         self.lock = lock            # shared with Camera._configure
         self.b_min = a.ae_exp_min * a.ae_gain_base
         self.b_max = a.ae_exp_max * a.ae_gain_max
-        self.cmd = self.split(a.ae_exp_knee * a.ae_gain_base)  # start mid-range
+        # Start mid-indoor (~12 ms x 64) so indoor scenes are immediately trackable and reach any
+        # extreme (bright sun or pitch-dark hall) in 1-2 writes.
+        self.cmd = self.split(a.ae_exp_knee * max(a.ae_gain_base, 64.0))
         self.t_cmd = 0.0
         self.writes = 0
         self.write_ms = 0.0
-        self.t_busy = 0.0  # --alternate: frames from a write's start until 0.15 s after it are dropped
+        self.t_busy = 0.0
         self.t_done = 0.0
+        self.oor_streak = 0
         self.ev = threading.Event()
         threading.Thread(target=self._writer, daemon=True).start()
 
     def split(self, b):
-        """Brightness exposure x gain -> (exposure us, gain), one value moving per band."""
+        """Brightness exposure x gain -> (exposure us, gain), exposure rises first at gain_base."""
         a = self.a
         b = min(max(b, self.b_min), self.b_max)
         if b <= a.ae_exp_knee * a.ae_gain_base:
@@ -129,31 +282,52 @@ class AutoExposure:
             return int(a.ae_exp_knee), int(round(b / a.ae_exp_knee))
         return int(round(b / a.ae_gain_max)), int(a.ae_gain_max)
 
-    def update(self, mean, sat, exp_act, gain_act):
-        """One frame's mean grey, clipped fraction and the exposure/gain it was taken with."""
+    def update(self, p50_roi, sat_roi, exp_act, gain_act):
+        """One frame's ROI median grey, ROI clipped fraction and the exposure/gain it was taken with."""
         a = self.a
+        now = time.time()
         e_c, g_c = self.cmd
         shown = abs(exp_act - e_c) <= max(2, 0.01 * e_c) and abs(gain_act - g_c) <= 1
-        if not shown and time.time() - self.t_cmd < 0.6:
+        if not shown and now - self.t_cmd < 0.8:
             return  # the last write is not in the frames yet
-        # --alternate: each write is a ~134 ms burst of dotted frames -> few, larger writes
-        alt = getattr(a, "alternate", False)
-        if alt and time.time() - self.t_cmd < a.alt_ae_gap:
-            return
-        sig = mean - BLACK
+        sig = p50_roi - BLACK
         ratio = 4.0 if sig < 1 else (a.ae_target - BLACK) / sig
-        # alternate: a lamp in view made the clip rule fight the grey target, a write every ~1.7 s
-        if sat > (0.1 if alt else a.ae_sat_max):
-            ratio = min(ratio, 0.7)
-        if (0.75 < ratio < 1.33) if alt else (0.9 < ratio < 1.1):
-            return
-        step = 2.0 if (alt or ratio > 3 or ratio < 1 / 3.0 or sat > 0.1) else 1.25
-        ratio = min(max(ratio, 1 / step), step)
+        alt = getattr(a, "alternate", False)
+        sat_lim = 0.12 if alt else a.ae_sat_max
+        # Hysteresis highlight guard (stops lamp limit-cycle oscillation: 37 writes/5 s on 2026-12-03)
+        if sat_roi > sat_lim:
+            ratio = min(ratio, 0.65 if sat_roi > 0.25 else 0.75)
+        elif sat_roi > 0.5 * sat_lim and ratio > 1.0:
+            ratio = 1.0
+        urgent = (ratio > 3.0 or ratio < 1.0 / 3.0 or sat_roi > 0.15)
+        if alt:
+            # Photometric Log LUT absorbs +/-2.2x seamlessly at 15 Hz -> hardware writes only when
+            # light genuinely moves outside [0.45x .. 2.20x] for 3 consecutive clean frames (0.2 s),
+            # preventing mid-yaw-turn AE hunting while keeping immediate urgent response on doorways.
+            if 0.45 < ratio < 2.20 and not urgent:
+                self.oor_streak = 0
+                return
+            gap = 0.5 if urgent else a.alt_ae_gap
+            if now - self.t_cmd < gap:
+                return
+            if not urgent:
+                self.oor_streak += 1
+                if self.oor_streak < 3:
+                    return
+            step = 4.0 if urgent else 2.5
+        else:
+            if 0.85 < ratio < 1.18:
+                self.oor_streak = 0
+                return
+            step = 2.0 if urgent else 1.25
+        ratio = min(max(ratio, 1.0 / step), step)
         new = self.split(exp_act * gain_act * ratio)
-        if abs(new[0] - e_c) <= max(2, 0.01 * e_c) and new[1] == g_c:
+        if abs(new[0] - e_c) <= max(2, 0.01 * e_c) and abs(new[1] - g_c) <= 1:
+            self.oor_streak = 0
             return  # at a limit
+        self.oor_streak = 0
         self.cmd = new
-        self.t_cmd = time.time()
+        self.t_cmd = now
         self.ev.set()
 
     def _writer(self):
@@ -169,8 +343,13 @@ class AutoExposure:
                         continue
                     t0 = self.t_busy = time.time()
                     alt = getattr(self.a, "alternate", False)
-                    if alt:  # firmware 5.17 refuses exposure/gain writes while emitter_on_off is on
+                    if alt:
+                        # fw 5.17.0.10: writing exp/gain with emitter_on_off=1 fails; off -> exp -> on
+                        # (< 60 ms) left emitter_on_off stuck on forever (2026-12-04). Turning
+                        # emitter_enabled=0 during the write keeps frames clean for VIO and reliably
+                        # resumes 15/15 Hz alternation (10/10 stress writes: 0 leaks, 0 stuck, 0 drops).
                         s.set_option(rs.option.emitter_on_off, 0)
+                        s.set_option(rs.option.emitter_enabled, 0)
                     try:
                         if e != done[0]:
                             s.set_option(rs.option.exposure, float(e))
@@ -178,6 +357,7 @@ class AutoExposure:
                             s.set_option(rs.option.gain, float(g))
                     finally:
                         if alt:
+                            s.set_option(rs.option.emitter_enabled, 1)
                             s.set_option(rs.option.emitter_on_off, 1)
                     self.write_ms = (time.time() - t0) * 1e3
                     self.t_done = time.time()
@@ -255,13 +435,31 @@ class Camera:
         self.pipe = None
         self.ctx = None
         self.lock = threading.Lock()  # camera option writes: _configure vs the exposure writer
-        self.ae = None  # AutoExposure with --exposure 0
+        self.ae = None  # AutoExposure with --exposure 0 (passive or --alt-ae own)
+        self.roi = parse_roi(a.ae_roi, a.width, a.height)
 
-    def depth_sensor(self):
+    def active_device(self):
         try:
-            return self.pipe.get_active_profile().get_device().first_depth_sensor() if self.pipe else None
+            return self.pipe.get_active_profile().get_device() if self.pipe else None
         except RuntimeError:
             return None
+
+    def depth_sensor(self):
+        dev = self.active_device()
+        return dev.first_depth_sensor() if dev is not None else None
+
+    def _apply_roi_locked(self, depth):
+        """Hardware AE ROI (must be called while streaming; skips ceiling lamps and sky)."""
+        if not self.camera_ae() or not self.a.ae_roi or self.a.ae_roi.lower() == "none":
+            return
+        x0, y0, x1, y1 = self.roi
+        try:
+            rs_roi = depth.as_roi_sensor()
+            r = rs.region_of_interest()
+            r.min_x, r.min_y, r.max_x, r.max_y = int(x0), int(y0), int(x1 - 1), int(y1 - 1)
+            rs_roi.set_region_of_interest(r)
+        except (RuntimeError, AttributeError) as e:
+            print("WARNING: could not set hardware AE ROI (%s): %s" % (self.roi, e), flush=True)
 
     def _find(self, wait_s):
         """A context that sees our camera (by serial once known), waiting up to wait_s for it."""
@@ -294,22 +492,21 @@ class Camera:
                 except RuntimeError as e:
                     print("could not set %s: %s" % (opt, e), flush=True)
         if self.camera_ae():
-            # --alternate: the camera's AE, capped (module docstring)
-            # its AE meters on the dotted frames (brighter): raise its target so the clean ones get
-            # gain. The value stays in the camera until a reset, so it is written every time,
-            # and BEFORE the limits: written after them, the AE stayed at gain 16 (2026-12-03).
+            # --alternate --alt-ae camera (legacy): on fw 5.17.0.10, emitter_on_off=1 freezes
+            # hardware AE at its startup value (measured 2026-12-04). Keep setpoint + limits
+            # before enable_auto_exposure for that initial 1 s settle.
             try:
                 adv = rs.rs400_advanced_mode(dev)
                 if adv.is_enabled():
                     c = adv.get_ae_control()
-                    c.meanIntensitySetPoint = int(a.alt_ae_setpoint)
+                    c.meanIntensitySetPoint = int(round(a.alt_ae_setpoint))
                     adv.set_ae_control(c)
                 else:
                     print("WARNING: advanced mode off: AE setpoint left at the camera's", flush=True)
             except (RuntimeError, AttributeError) as e:
                 print("could not set the AE setpoint: %s" % e, flush=True)
             depth.set_option(rs.option.enable_auto_exposure, 1)
-            for opt, val in (("auto_exposure_limit_toggle", 1), ("auto_exposure_limit", a.ae_exp_knee),
+            for opt, val in (("auto_exposure_limit_toggle", 1), ("auto_exposure_limit", a.alt_exp_max),
                              ("auto_gain_limit_toggle", 1), ("auto_gain_limit", a.ae_gain_max)):
                 o = getattr(rs.option, opt, None)
                 if o is not None and depth.supports(o):
@@ -326,7 +523,8 @@ class Camera:
             depth.set_option(rs.option.global_time_enabled, 1)
         if a.alternate:
             depth.set_option(rs.option.laser_power, float(a.laser_power))
-            if self.pipe is not None:  # streaming (a settings fix): alternation back on now
+            if self.pipe is not None:  # streaming (a settings fix): ROI + alternation back on now
+                self._apply_roi_locked(depth)
                 depth.set_option(rs.option.emitter_on_off, 1)
 
     def camera_ae(self):
@@ -335,7 +533,9 @@ class Camera:
     def set_alternate(self):
         """emitter_on_off on, after the first frames (before streaming the labels came out inverted)."""
         with self.lock:
-            self.depth_sensor().set_option(rs.option.emitter_on_off, 1)
+            depth = self.depth_sensor()
+            self._apply_roi_locked(depth)
+            depth.set_option(rs.option.emitter_on_off, 1)
 
     def open(self, reset):
         """Find, optionally hardware-reset, configure and start; True once the first frames arrived."""
@@ -367,7 +567,7 @@ class Camera:
         cfg.enable_device(self.serial)
         cfg.enable_stream(rs.stream.infrared, 1, a.width, a.height, rs.format.y8, a.fps)
         cfg.enable_stream(rs.stream.infrared, 2, a.width, a.height, rs.format.y8, a.fps)
-        if a.depth:
+        if a.depth and not getattr(a, "stereo_sgbm", False):
             cfg.enable_stream(rs.stream.depth, a.width, a.height, rs.format.z16, a.fps)
         self.ctx = ctx  # the context that sees the device after a reset
         self.pipe = rs.pipeline(ctx)
@@ -389,11 +589,14 @@ class Camera:
         s2 = prof.get_stream(rs.stream.infrared, 2).as_video_stream_profile()
         self.intr = s1.get_intrinsics()
         self.baseline = abs(s2.get_extrinsics_to(s1).translation[0])
-        print("RealSense %s fw %s on USB %s: IR pair%s %dx%d @ %d, fx %.1f, baseline %.1f mm, exposure %s us gain %s" % (
+        depth_tag = (" + stereo SGBM" if getattr(a, "stereo_sgbm", False)
+                     else (" + depth, projector on alternate frames" if a.alternate else " + depth")) if a.depth else ""
+        print("RealSense %s fw %s on USB %s: IR pair%s %dx%d @ %d, fx %.1f, baseline %.1f mm, exposure %s us gain %s%s" % (
             dev.get_info(rs.camera_info.name), dev.get_info(rs.camera_info.firmware_version), usb,
-            (" + depth, projector on alternate frames" if a.alternate else " + depth") if a.depth else "", self.intr.width, self.intr.height, a.fps, self.intr.fx,
-            self.baseline * 1000, a.exposure or ("camera AE <= %d" % a.ae_exp_knee if self.camera_ae() else "auto"),
-            a.gain if a.exposure > 0 else "auto"), flush=True)
+            depth_tag, self.intr.width, self.intr.height, a.fps, self.intr.fx,
+            self.baseline * 1000, a.exposure or ("camera AE <= %d" % a.alt_exp_max if self.camera_ae() else "auto"),
+            a.gain if a.exposure > 0 else "auto",
+            ", tone-map log" if a.tone_map else ", raw linear"), flush=True)
         if a.fps > 15 and usb.startswith("2"):
             print("WARNING: %d fps on USB 2 leaves no room for Wi-Fi on the shared hub (rs_usb_check.py)" % a.fps,
                   flush=True)
@@ -408,7 +611,9 @@ class Camera:
         try:
             dev = self.pipe.get_active_profile().get_device()
             depth = dev.first_depth_sensor()
-            self.lock.acquire()  # not mid-write: --alternate's writer turns emitter_on_off off briefly
+            # Non-blocking: never stall the 30 fps capture loop for 200-334 ms behind an AE write.
+            if not self.lock.acquire(blocking=False):
+                return False
             try:
                 bad = self._settings_bad(depth)
             finally:
@@ -426,6 +631,10 @@ class Camera:
             bad = (depth.get_option(rs.option.emitter_enabled) != 1
                    or depth.get_option(rs.option.emitter_on_off) != 1
                    or depth.get_option(rs.option.enable_auto_exposure) != (1 if self.camera_ae() else 0))
+            if self.camera_ae():
+                lim_opt = getattr(rs.option, "auto_exposure_limit", None)
+                if lim_opt is not None and depth.supports(lim_opt):
+                    bad |= abs(depth.get_option(lim_opt) - a.alt_exp_max) > 50
         else:
             bad = (depth.get_option(rs.option.emitter_enabled) != 0
                    or depth.get_option(rs.option.enable_auto_exposure) != 0)
@@ -460,31 +669,48 @@ def main():
     ap.add_argument("--fps", type=int, default=15,
                     help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (docs/jetson.md)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
-                    help="IR pair only (default also publishes depth from the same frames)")
-    ap.add_argument("--alternate", action="store_true",
-                    help="USB 3: 30 fps, projector on every other frame; IR pair from the clean frames, depth "
-                         "from the dotted ones, 15 Hz each (module docstring)")
+                    help="IR pair only (default also publishes depth; implies --no-alternate)")
+    ap.add_argument("--stereo-sgbm", action="store_true",
+                    help="opt-in passive SGBM depth (Half_3WAY_ZM15_g8_sp245) from raw pre-TM IR instead "
+                         "of D430 ASIC depth; OFF by default (~45-65 ms/fr est Nano CPU, unbenchmarked on Nano)")
+    alt_g = ap.add_mutually_exclusive_group()
+    alt_g.add_argument("--alternate", dest="alternate", action="store_true", default=None,
+                       help="USB 3 (default when depth is on): 30 fps, projector on every other frame; "
+                            "IR pair from the clean frames, depth from the dotted ones, 15 Hz each")
+    alt_g.add_argument("--no-alternate", dest="alternate", action="store_false",
+                       help="passive 15 fps with projector off (USB 2 / A/B fallback)")
     ap.add_argument("--laser-power", type=float, default=150, help="mW, with --alternate (D430 0-360, default 150)")
-    ap.add_argument("--alt-ae", choices=["camera", "own"], default="camera",
-                    help="exposure with --alternate --exposure 0: the camera's capped AE (default) or this "
-                         "script's controller, rate-limited (module docstring)")
+    ap.add_argument("--alt-ae", choices=["own", "camera"], default="own",
+                    help="exposure with --alternate --exposure 0: clean-frame controller with clean-write "
+                         "(default; fw 5.17 freezes camera AE once emitter_on_off=1) or legacy camera AE")
     ap.add_argument("--alt-ae-setpoint", type=float, default=2000,
-                    help="camera AE target (advanced mode meanIntensitySetPoint, factory 1536) with --alternate")
-    ap.add_argument("--alt-exp-max", type=float, default=6000,
-                    help="us, --ae-exp-max with --alternate: longer exposures wash out the dots")
-    ap.add_argument("--alt-ae-gap", type=float, default=4.0,
-                    help="s between exposure writes with --alternate --alt-ae own (each write = ~134 ms of "
-                         "dotted frames)")
+                    help="camera AE target (only with --alt-ae camera; advanced mode meanIntensitySetPoint)")
+    ap.add_argument("--alt-exp-max", type=float, default=14000,
+                    help="us, exposure cap with --alternate (14 ms: 2.3 px blur @ 50 deg/s yaw, 81 %% depth fill)")
+    ap.add_argument("--alt-ae-gap", type=float, default=1.5,
+                    help="s between normal exposure writes with --alternate --alt-ae own (0.5 s urgent)")
+    ap.add_argument("--ae-roi", default="0.10,0.25,0.90,0.875",
+                    help="x0,y0,x1,y1 fractional ROI for AE + tone-map metering (skips ceiling lamps/sky; 'none' = full)")
+    ap.add_argument("--no-tone-map", dest="tone_map", action="store_false",
+                    help="publish raw linear Y8 instead of exposure-compensated log LUT")
+    ap.add_argument("--tm-c", type=float, default=8.0,
+                    help="log LUT contrast steepness with --tone-map")
+    ap.add_argument("--tm-headroom", type=float, default=16.0,
+                    help="log LUT highlight headroom factor with --tone-map")
+    ap.add_argument("--tm-clahe", type=float, default=1.2,
+                    help="post-LUT CLAHE clip limit with --tone-map (0 = LUT only; OpenVINS uses histogram_method NONE)")
+    ap.add_argument("--tm-glare-thr", type=float, default=230.0,
+                    help="raw DN threshold (>= 230) for specular glare soft-clamp (0 = off)")
     ap.add_argument("--exposure", type=float, default=0,
                     help="us, fixed; 0 (default) = this script's controller (module docstring)")
     ap.add_argument("--gain", type=float, default=160, help="with a fixed --exposure")
-    ap.add_argument("--ae-target", type=float, default=80, help="mean grey the controller aims for")
+    ap.add_argument("--ae-target", type=float, default=80, help="ROI median grey the controller aims for")
     ap.add_argument("--ae-exp-min", type=float, default=50, help="us")
-    ap.add_argument("--ae-exp-knee", type=float, default=6000, help="us; above it gain rises first")
-    ap.add_argument("--ae-exp-max", type=float, default=12000, help="us; blur cap")
-    ap.add_argument("--ae-gain-base", type=float, default=80)
+    ap.add_argument("--ae-exp-knee", type=float, default=12000, help="us; above it gain rises first")
+    ap.add_argument("--ae-exp-max", type=float, default=16000, help="us; blur cap")
+    ap.add_argument("--ae-gain-base", type=float, default=16, help="OV9282 native 1x unity gain (16)")
     ap.add_argument("--ae-gain-max", type=float, default=248)
-    ap.add_argument("--ae-sat-max", type=float, default=0.02, help="clipped fraction (>= 250) allowed")
+    ap.add_argument("--ae-sat-max", type=float, default=0.08, help="ROI clipped fraction (>= 250) allowed")
     ap.add_argument("--stall", type=float, default=1.0,
                     help="s without a frameset before the camera is reopened (then reset)")
     ap.add_argument("--no-reset", action="store_true", help="skip the hardware reset at start")
@@ -495,18 +721,41 @@ def main():
     ap.add_argument("--timeshift", type=float, default=0.0,
                     help="s, written as timeshift_cam_imu (t_imu = t_cam + shift) with --write-calib")
     a = ap.parse_args()
+    if a.stereo_sgbm:
+        if not a.depth:
+            sys.exit("--stereo-sgbm requires depth (drop --no-depth)")
+        if a.alternate is True:
+            sys.exit("--stereo-sgbm is passive (drop --alternate)")
+        if cv2 is None:
+            sys.exit("--stereo-sgbm requires cv2")
+        a.alternate = False
+    if a.write_calib:
+        a.alternate = False  # only reading factory intrinsics; skip 30 fps + 1 s emitter warmup
+    elif a.alternate is None:
+        a.alternate = a.depth  # default on whenever depth is enabled; off with --no-depth
     if a.alternate:
         if not a.depth:
             sys.exit("--alternate is for depth: drop --no-depth")
         if a.fps == 15:
             a.fps = 30  # 15 clean + 15 dotted
+        a.ae_exp_knee = min(a.ae_exp_knee, a.alt_exp_max)
         a.ae_exp_max = min(a.ae_exp_max, a.alt_exp_max)
 
-    if not len(rs.context().devices):
+    passive_stereo_depth = None
+    if a.stereo_sgbm:
+        import os as _os
+        _d = _os.path.dirname(_os.path.abspath(__file__))
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        from depth_obstacle import passive_stereo_depth
+
+    if rs is None or not len(rs.context().devices):
         sys.exit("no RealSense found (is the depth supervisor holding it? kill $(cat ~/.cache/ps4cam/startup.lock))")
     cam = Camera(a)
     if a.exposure <= 0 and not cam.camera_ae():
         cam.ae = AutoExposure(a, cam.depth_sensor, cam.lock)
+    tone = ToneMapper(c=a.tm_c, headroom=a.tm_headroom, clahe_clip=a.tm_clahe,
+                      glare_thr=a.tm_glare_thr) if a.tone_map else None
     # Reset on start: after the depth supervisor (or a killed run) the D430 can open fine and then
     # never deliver a frame ("Frame didn't arrive"); a hardware reset clears it (2026-11-16).
     if not cam.open(reset=not a.no_reset) and not cam.recover(lambda: False):
@@ -532,7 +781,25 @@ def main():
     pub_d = node.create_publisher(Image, "/camera/depth/image_rect_raw", 5) if a.depth else None
     pub_e = node.create_publisher(Vector3Stamped, "/camera/infra1/exposure", 5)
 
-    def msg(fr, t, frame_id, encoding, bpp):
+    def msg_arr(arr, t, frame_id, encoding, bpp):
+        m = Image()
+        sec = int(t)
+        m.header.stamp.sec = sec
+        m.header.stamp.nanosec = int((t - sec) * 1e9)
+        m.header.frame_id = frame_id
+        m.height, m.width = int(arr.shape[0]), int(arr.shape[1])
+        m.encoding = encoding
+        m.step = int(arr.shape[1]) * bpp
+        buf = array.array("B")
+        buf.frombytes(memoryview(arr).cast("B"))
+        m.data = buf
+        return m
+
+    def msg(fr, t, frame_id, encoding, bpp, lut=None):
+        if lut is not None:
+            raw = np.asanyarray(fr.get_data())
+            mapped = tone.process(raw, lut) if tone is not None else ToneMapper.apply(raw, lut)
+            return msg_arr(mapped, t, frame_id, encoding, bpp)
         m = Image()
         sec = int(t)
         m.header.stamp.sec = sec
@@ -561,10 +828,64 @@ def main():
     no_md = [False]
     exp_sum = gain_sum = mean_sum = 0.0
     # --alternate: depth fill (EMA, %) per raw metadata label, and whether the labels are flipped
-    alt = {"fill": {0: None, 1: None}, "inv": False, "flips": 0, "nd": 0, "nc": 0,
+    alt = {"fill": {0: None, 1: None}, "nfill": {0: 0, 1: 0}, "inv": False, "flips": 0, "nd": 0, "nc": 0,
            "same": 0, "last_m": None, "parity": False, "ns": 0}
+    last_clean_t = 0.0
 
-    def dotted(fr, fd):
+    # Decouple clean-IR tone-mapping + ROS publishing onto a 1-slot worker thread so 30 fps
+    # wait_for_frames() never misses the next 33.3 ms dotted depth frame while ToneMapper runs.
+    ir_cond = threading.Condition()
+    ir_q = {"item": None, "stop": False, "overrun": 0,
+            "n_pub": 0, "n_depth_w": 0, "exp_sum": 0.0, "gain_sum": 0.0, "mean_sum": 0.0, "last_t": 0.0}
+
+    def ir_worker():
+        while True:
+            with ir_cond:
+                while ir_q["item"] is None and not ir_q["stop"]:
+                    ir_cond.wait(0.2)
+                if ir_q["stop"]:
+                    return
+                item, ir_q["item"] = ir_q["item"], None
+            if not rclpy.ok():
+                return
+            img1_c, img2_c, t_c, exp_c, gain_c, mean_c, lut_c, d_arr_c, t_d_c = item
+            try:
+                if lut_c is not None:
+                    m1_arr = tone.process(img1_c, lut_c) if tone is not None else ToneMapper.apply(img1_c, lut_c)
+                    m2_arr = tone.process(img2_c, lut_c) if tone is not None else ToneMapper.apply(img2_c, lut_c)
+                else:
+                    m1_arr, m2_arr = img1_c, img2_c
+                pubs[0].publish(msg_arr(m1_arr, t_c, "camera_infra1_optical_frame", "mono8", 1))
+                pubs[1].publish(msg_arr(m2_arr, t_c, "camera_infra2_optical_frame", "mono8", 1))
+                em = Vector3Stamped()
+                em.header.stamp.sec = int(t_c)
+                em.header.stamp.nanosec = int((t_c - int(t_c)) * 1e9)
+                em.header.frame_id = "camera_infra1_optical_frame"
+                em.vector.x, em.vector.y, em.vector.z = exp_c, gain_c, mean_c
+                pub_e.publish(em)
+                nd_inc = 0
+                if a.stereo_sgbm and pub_d is not None:
+                    du, _ = passive_stereo_depth(img1_c, img2_c, fx=intr.fx, baseline=cam.baseline)
+                    pub_d.publish(msg_arr(du, t_c, "camera_infra1_optical_frame", "16UC1", 2))
+                    nd_inc = 1
+                elif d_arr_c is not None and pub_d is not None:
+                    pub_d.publish(msg_arr(d_arr_c, t_d_c, "camera_infra1_optical_frame", "16UC1", 2))
+                    nd_inc = 1
+                with ir_cond:
+                    ir_q["n_pub"] += 1
+                    ir_q["n_depth_w"] += nd_inc
+                    ir_q["exp_sum"] += exp_c
+                    ir_q["gain_sum"] += gain_c
+                    ir_q["mean_sum"] += mean_c
+                    ir_q["last_t"] = t_c
+            except Exception:
+                if rclpy.ok():
+                    raise
+
+    ir_thread = threading.Thread(target=ir_worker, daemon=True)
+    ir_thread.start()
+
+    def dotted(fr, fd, in_write=False):
         """True if this frameset was taken with the projector on (see --alternate)."""
         m = None
         for k in ("frame_emitter_mode", "frame_laser_power"):
@@ -572,6 +893,10 @@ def main():
             if v is not None and fr.supports_frame_metadata(v):
                 m = 1 if fr.get_frame_metadata(v) > 0 else 0
                 break
+        if in_write:
+            # During clean-write (emitter_enabled=0 -> em1 -> on), do not pollute the fill EMA
+            # or parity detector; em==1 still cleanly catches the 3 dotted frames after em1.
+            return bool(m) != alt["inv"] if m is not None else False
         # The projector toggles every frame, so the metadata must alternate. If it does not
         # (no frame_emitter_mode, and frame_laser_power is the set power on every frame; seen
         # 2026-12-03: every frame "dotted", no IR to OpenVINS), use the frame counter's parity;
@@ -588,9 +913,14 @@ def main():
             fill = float((np.asanyarray(fd.get_data())[::8, ::8] > 0).mean()) * 100
             e = alt["fill"][m]
             alt["fill"][m] = fill if e is None else 0.9 * e + 0.1 * fill
+            alt["nfill"][m] += 1
             f0, f1_ = alt["fill"][0], alt["fill"][1]
-            if f0 is not None and f1_ is not None:
-                inv = f0 > f1_ + 4 if not alt["inv"] else not (f1_ > f0 + 4)
+            # Require >= 15 samples per label (1 s), >= 20 % active fill, and > 8 pp separation so
+            # blank/low-fill indoor views (e.g. 21 vs 17 % in log86) never flip clean/dotted labels.
+            if (f0 is not None and f1_ is not None
+                    and alt["nfill"][0] >= 15 and alt["nfill"][1] >= 15
+                    and max(f0, f1_) >= 20.0):
+                inv = f0 > f1_ + 8.0 if not alt["inv"] else not (f1_ > f0 + 8.0)
                 if inv != alt["inv"]:
                     alt["inv"], alt["flips"] = inv, alt["flips"] + 1
                     print("alternate: frames labelled %s fill more (%.0f vs %.0f %%): labels %s" % (
@@ -599,15 +929,17 @@ def main():
         return bool(m) != alt["inv"]
 
     def exposure_of(fr):
-        """(exposure us, gain) this frame was taken with: the camera's metadata, else what was set."""
+        """(exposure us, gain, have_md) this frame was taken with: camera metadata, else set values."""
         if fr.supports_frame_metadata(MD.actual_exposure) and fr.supports_frame_metadata(MD.gain_level):
-            return float(fr.get_frame_metadata(MD.actual_exposure)), float(fr.get_frame_metadata(MD.gain_level))
+            return float(fr.get_frame_metadata(MD.actual_exposure)), float(fr.get_frame_metadata(MD.gain_level)), True
         if not no_md[0]:
             no_md[0] = True
             print("WARNING: no exposure metadata - stamping from the set exposure", flush=True)
         if a.exposure > 0:
-            return float(a.exposure), float(a.gain)
-        return tuple(float(v) for v in cam.ae.cmd) if cam.ae is not None else (float(a.ae_exp_knee), float(a.ae_gain_base))
+            return float(a.exposure), float(a.gain), False
+        if cam.ae is not None:
+            return float(cam.ae.cmd[0]), float(cam.ae.cmd[1]), False
+        return float(a.alt_exp_max if a.alternate else a.ae_exp_knee), float(a.ae_gain_base), False
     try:
         while rclpy.ok():
             try:
@@ -617,6 +949,8 @@ def main():
                 print("no frames for %.1f s - reopening the camera" % (time.time() - t_frame), flush=True)
                 if not cam.recover(lambda: not rclpy.ok()):
                     break
+                if tone is not None:
+                    tone.reset()
                 reopens += 1
                 last_fn = None
                 t_frame = time.time()
@@ -644,7 +978,8 @@ def main():
                           flush=True)
                     t_check = 0
             last_fn = fn1
-            if now - t_check >= 2:
+            in_write = (cam.ae is not None and (cam.ae.t_busy > cam.ae.t_done or now - cam.ae.t_done < 0.18))
+            if now - t_check >= 2 and not in_write:
                 t_check = now
                 if cam.ensure_settings():
                     fixes += 1
@@ -655,69 +990,81 @@ def main():
             if domain is None:
                 domain = f1.get_frame_timestamp_domain()
                 print("timestamp domain:", domain, flush=True)
-            exp_us, gain = exposure_of(f1)
+            exp_us, gain, have_md = exposure_of(f1)
             half = exp_us * 0.5e-6
             gt = domain == rs.timestamp_domain.global_time
             # global time stamps the end of the exposure: stamp its middle (module docstring)
             t = f1.get_timestamp() * 1e-3 - half if gt else time.time()
             if a.alternate:
                 fd = fs.get_depth_frame()
-                if dotted(f1, fd):
+                if dotted(f1, fd, in_write=in_write):
                     if fd and rclpy.ok():
                         pub_d.publish(msg(fd, fd.get_timestamp() * 1e-3 - half if gt else t,
                                           "camera_infra1_optical_frame", "16UC1", 2))
                         n_depth += 1
                     alt["nd"] += 1
                     continue
-                if cam.ae is not None and (cam.ae.t_busy > cam.ae.t_done or now - cam.ae.t_done < 0.15):
-                    alt["ns"] += 1  # around an exposure write the labels can be wrong: no dots to KLT
+                if in_write and (t - last_clean_t) < 0.050:
+                    # emitter_enabled=0 gives 30 Hz clean frames during the write: pace to <= 15 Hz
+                    alt["ns"] += 1
                     continue
                 alt["nc"] += 1
-            g = np.asanyarray(f1.get_data())[::4, ::4]
-            mean, sat = float(g.mean()), float((g >= 250).mean())
-            if cam.ae is not None:
-                cam.ae.update(mean, sat, exp_us, gain)
-            if not rclpy.ok():
-                break
-            pubs[0].publish(msg(f1, t, "camera_infra1_optical_frame", "mono8", 1))
-            pubs[1].publish(msg(f2, t, "camera_infra2_optical_frame", "mono8", 1))
-            em = Vector3Stamped()
-            em.header.stamp.sec = int(t)
-            em.header.stamp.nanosec = int((t - int(t)) * 1e9)
-            em.header.frame_id = "camera_infra1_optical_frame"
-            em.vector.x, em.vector.y, em.vector.z = exp_us, gain, mean
-            pub_e.publish(em)
-            if pub_d is not None and not a.alternate:
+                last_clean_t = t
+            img1 = np.array(f1.get_data(), copy=True)
+            img2 = np.array(f2.get_data(), copy=True)
+            d_arr, t_d = None, t
+            if pub_d is not None and not a.alternate and not a.stereo_sgbm:
                 fd = fs.get_depth_frame()
                 if fd:  # depth is in the left IR camera's frame (D4xx), 1 mm per unit, same exposure
-                    pub_d.publish(msg(fd, fd.get_timestamp() * 1e-3 - half if gt else t,
-                                      "camera_infra1_optical_frame", "16UC1", 2))
-                    n_depth += 1
-            n_pub += 1
-            exp_sum += exp_us
-            gain_sum += gain
-            mean_sum += mean
+                    d_arr = np.array(fd.get_data(), copy=True)
+                    t_d = fd.get_timestamp() * 1e-3 - half if gt else t
+            p50_roi, sat_roi, mean = roi_stats(img1, cam.roi)
+            if cam.ae is not None and not in_write:
+                cam.ae.update(p50_roi, sat_roi, exp_us, gain)
+            lut = tone.lut(p50_roi, exp_us, gain, have_md=have_md) if tone is not None else None
+            if not rclpy.ok():
+                break
+            with ir_cond:
+                if ir_q["item"] is not None:
+                    ir_q["overrun"] += 1
+                ir_q["item"] = (img1, img2, t, exp_us, gain, mean, lut, d_arr, t_d)
+                ir_cond.notify()
             if now - t_print >= 5:
+                with ir_cond:
+                    n_pub = ir_q["n_pub"]
+                    n_depth_tot = n_depth + ir_q["n_depth_w"]
+                    exp_sum = ir_q["exp_sum"]
+                    gain_sum = ir_q["gain_sum"]
+                    mean_sum = ir_q["mean_sum"]
+                    overrun = ir_q["overrun"]
+                    t_last_ir = ir_q["last_t"] or t
+                    ir_q["n_pub"] = ir_q["n_depth_w"] = 0
+                    ir_q["exp_sum"] = ir_q["gain_sum"] = ir_q["mean_sum"] = 0.0
                 ae = (" auto %d writes" % cam.ae.writes) if cam.ae is not None else ""
                 if a.alternate:
                     f0, f1_ = alt["fill"][0], alt["fill"][1]
-                    ae += ", alternate: %d clean / %d dotted / %d at writes, depth fill %s / %s %% (label 0/1)%s" % (
+                    ae += ", alternate: %d clean / %d dotted / %d paced, depth fill %s / %s %% (label 0/1)%s" % (
                         alt["nc"], alt["nd"], alt["ns"], "%.0f" % f0 if f0 is not None else "-",
                         "%.0f" % f1_ if f1_ is not None else "-", ", labels flipped" if alt["inv"] else "")
                     alt["nc"] = alt["nd"] = alt["ns"] = 0
+                npub = max(n_pub, 1)
                 print("published %.1f Hz (depth %.1f), exp %.0f us gain %.0f grey %.0f%s, stamp lag %.1f ms, "
-                      "dropped %d, split %d, stalls %d, reopens %d, restarts %d, settings fixed %d" % (
-                          n_pub / (now - t_print), n_depth / (now - t_print), exp_sum / n_pub, gain_sum / n_pub,
-                          mean_sum / n_pub, ae, (now - t) * 1e3, drops, split, stalls, reopens, restarts, fixes),
+                      "dropped %d, overrun %d, split %d, stalls %d, reopens %d, restarts %d, settings fixed %d" % (
+                          n_pub / (now - t_print), n_depth_tot / (now - t_print), exp_sum / npub, gain_sum / npub,
+                          mean_sum / npub, ae, (now - t_last_ir) * 1e3, drops, overrun, split, stalls, reopens,
+                          restarts, fixes),
                       flush=True)
-                n_pub, n_depth, t_print = 0, 0, now
-                exp_sum = gain_sum = mean_sum = 0.0
+                n_depth, t_print = 0, now
     except KeyboardInterrupt:
         pass
     except Exception:  # SIGTERM/SIGINT shut the ROS context down mid-publish
         if rclpy.ok():
             raise
     finally:
+        with ir_cond:
+            ir_q["stop"] = True
+            ir_cond.notify_all()
+        ir_thread.join(timeout=1.0)
         cam.close()
         node.destroy_node()
     return 0

@@ -23,9 +23,24 @@
 #                                     (-5 hPa fast, -10.5 hPa slow; same patch)
 #
 # Ctrl-C stops everything. ROS 2 nodes go in another shell after:  source scripts/env.sh
+#
+# Domain / partition isolation defaults (override via env or flags so parallel tracks never collide):
+#   ROS_DOMAIN_ID=11          isolated ROS 2 / PX4 uXRCE-DDS domain (rcS sets UXRCE_DDS_DOM_ID)
+#   ROS_LOCALHOST_ONLY=1      keep DDS traffic on loopback
+#   GZ_PARTITION=px4_sitl_11  isolated Gazebo Harmonic transport partition
+#   UXRCE_PORT=8899           MicroXRCEAgent UDP port (8888 + 11, matched via PX4_UXRCE_DDS_PORT)
+#   PX4_INSTANCE=0            PX4 instance id (0 keeps Gazebo model name *_0 for Pusher)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-11}"
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
+export GZ_PARTITION="${GZ_PARTITION:-px4_sitl_11}"
+export GZ_IP="${GZ_IP:-127.0.0.1}"
+UXRCE_PORT="${UXRCE_PORT:-8899}"
+export PX4_UXRCE_DDS_PORT="${PX4_UXRCE_DDS_PORT:-$UXRCE_PORT}"
+PX4_INSTANCE="${PX4_INSTANCE:-0}"
+export PX4_UXRCE_DDS_NS="${PX4_UXRCE_DDS_NS-}"
 MODEL="gz_x500"
 # PX4 refuses to arm without a ground station (QGroundControl) connected: NAV_DLL_ACT=2.
 # --no-gcs turns that check off for ROS-only runs.
@@ -88,19 +103,48 @@ mkdir -p "$ROOT/logs"
 
 AGENT_PID=""
 PARAM_PID=""
+PX4_PID=""
+PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
+kill_gz_partition() {
+	local pid
+	for pid in $(pgrep -f "[g]z sim" || true); do
+		if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "GZ_PARTITION=$GZ_PARTITION"; then
+			kill "$pid" 2>/dev/null || true
+		fi
+	done
+	for _ in 1 2 3 4 5 6; do
+		local found=0
+		for pid in $(pgrep -f "[g]z sim" || true); do
+			if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "GZ_PARTITION=$GZ_PARTITION"; then
+				found=1; break
+			fi
+		done
+		[[ "$found" == 0 ]] && return 0
+		sleep 0.5
+	done
+	for pid in $(pgrep -f "[g]z sim" || true); do
+		if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "GZ_PARTITION=$GZ_PARTITION"; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
+	done
+}
 cleanup() {
 	[[ -n "$AGENT_PID" ]] && kill "$AGENT_PID" 2>/dev/null || true
 	[[ -n "$PARAM_PID" ]] && kill "$PARAM_PID" 2>/dev/null || true
-	# PX4 can leave its Gazebo server (and occasionally itself) running after Ctrl-C, and a
-	# Gazebo server that is rendering cameras ignores a plain TERM: ask, wait, then force.
-	local gz_pattern="gz sim .*$ROOT/PX4-Autopilot"
-	pkill -f "$gz_pattern" 2>/dev/null || true
-	pkill -9 -f "$ROOT/PX4-Autopilot/build/px4_sitl_default/bin/px4\$" 2>/dev/null || true
-	for _ in 1 2 3 4 5 6; do
-		pgrep -f "$gz_pattern" >/dev/null || return 0
-		sleep 0.5
+	timeout 5 "$PX4_BIN/px4-shutdown" --instance "$PX4_INSTANCE" >/dev/null 2>&1 || true
+	if [[ -n "$PX4_PID" ]] && kill -0 "$PX4_PID" 2>/dev/null; then
+		kill "$PX4_PID" 2>/dev/null || true
+		sleep 1
+		kill -9 "$PX4_PID" 2>/dev/null || true
+	fi
+	# Only kill px4/gz processes belonging to this exact GZ_PARTITION so other tracks are untouched.
+	local pid
+	for pid in $(pgrep -f "$PX4_BIN/[p]x4" || true); do
+		if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "GZ_PARTITION=$GZ_PARTITION"; then
+			kill -9 "$pid" 2>/dev/null || true
+		fi
 	done
-	pkill -9 -f "$gz_pattern" 2>/dev/null || true
+	kill_gz_partition
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -108,17 +152,16 @@ trap 'exit 130' INT TERM HUP
 # Apply the ground-station and vibration settings once PX4 is up. They are set on every start (both ways) because
 # PX4 saves parameter changes between runs. An environment override (PX4_PARAM_...) does not
 # work for this one: the model's own defaults are loaded after it and win.
-PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
 (
 	for _ in $(seq 1 120); do
-		if "$PX4_BIN/px4-param" show -q NAV_DLL_ACT >/dev/null 2>&1; then
+		if timeout 5 "$PX4_BIN/px4-param" --instance "$PX4_INSTANCE" show -q NAV_DLL_ACT >/dev/null 2>&1; then
 			# Re-check for a while: a value set before the model defaults load gets overwritten.
 			for _ in $(seq 1 15); do
 				for kv in "NAV_DLL_ACT $NAV_DLL_ACT" "SIM_VIB_ACC $VIB_ACC" "SIM_VIB_GYR $VIB_GYR" "SIM_VIB_FSCL $VIB_FSCL" "SIM_VIB_H2 $VIB_H2" "SIM_BARO_DRF_F $BARO_F" "SIM_BARO_DRF_S $BARO_S"; do
 					set -- $kv
-					"$PX4_BIN/px4-param" show -q "$1" >/dev/null 2>&1 || continue  # sim patch not applied
-					"$PX4_BIN/px4-param" compare -s "$1" "$2" >/dev/null 2>&1 \
-						|| "$PX4_BIN/px4-param" set "$1" "$2" >/dev/null 2>&1 || true
+					timeout 5 "$PX4_BIN/px4-param" --instance "$PX4_INSTANCE" show -q "$1" >/dev/null 2>&1 || continue  # sim patch not applied
+					timeout 5 "$PX4_BIN/px4-param" --instance "$PX4_INSTANCE" compare -s "$1" "$2" >/dev/null 2>&1 \
+						|| timeout 5 "$PX4_BIN/px4-param" --instance "$PX4_INSTANCE" set "$1" "$2" >/dev/null 2>&1 || true
 				done
 				sleep 2
 			done
@@ -132,14 +175,22 @@ PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
 	echo "[sim] warning: could not set NAV_DLL_ACT (PX4 did not come up in time)" >&2
 ) &
 PARAM_PID=$!
-if pgrep -x MicroXRCEAgent >/dev/null; then
-	echo "[sim] DDS agent already running, reusing it"
+if pgrep -f "[M]icroXRCEAgent udp4 -p ${UXRCE_PORT}( |$)" >/dev/null; then
+	echo "[sim] DDS agent already running on UDP port $UXRCE_PORT, reusing it"
 else
-	LD_LIBRARY_PATH="$ROOT/install/agent/lib:$LD_LIBRARY_PATH" "$AGENT" udp4 -p 8888 > "$ROOT/logs/agent.log" 2>&1 &
+	LD_LIBRARY_PATH="$ROOT/install/agent/lib:$LD_LIBRARY_PATH" "$AGENT" udp4 -p "$UXRCE_PORT" > "$ROOT/logs/agent.log" 2>&1 &
 	AGENT_PID=$!
-	echo "[sim] DDS agent started (log: logs/agent.log)"
+	echo "[sim] DDS agent started on UDP port $UXRCE_PORT (log: logs/agent.log)"
 fi
 
-cd "$ROOT/PX4-Autopilot"
-echo "[sim] starting PX4 SITL with model $MODEL in world ${PX4_GZ_WORLD:-default}"
-make px4_sitl "$MODEL"
+PX4_BUILD="$ROOT/PX4-Autopilot/build/px4_sitl_default"
+if [[ "$PX4_INSTANCE" == 0 ]]; then
+	PX4_WD="$PX4_BUILD/rootfs"
+else
+	PX4_WD="$PX4_BUILD/rootfs/$PX4_INSTANCE"
+fi
+mkdir -p "$PX4_WD/log" "$PX4_WD/eeprom"
+echo "[sim] starting PX4 SITL (instance=$PX4_INSTANCE, model=$MODEL, world=${PX4_GZ_WORLD:-default}, GZ_PARTITION=$GZ_PARTITION, ROS_DOMAIN_ID=$ROS_DOMAIN_ID, UXRCE_PORT=$UXRCE_PORT)"
+PX4_SIM_MODEL="$MODEL" "$PX4_BIN/px4" -i "$PX4_INSTANCE" -s "etc/init.d-posix/rcS" -w "$PX4_WD" -t "$ROOT/PX4-Autopilot/test_data" "$PX4_BUILD/etc" <&0 &
+PX4_PID=$!
+wait "$PX4_PID"

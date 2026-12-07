@@ -175,6 +175,49 @@ class AttitudeParser(object):
         return self._st.unpack_from(raw, 4)
 
 
+class OdometryParser(object):
+    """Fast CDR unpacker for px4_msgs/VehicleOdometry -> (timestamp, timestamp_sample, qw, qx, qy, qz, gx, gy, gz).
+
+    VehicleOdometry carries both attitude quaternion q (body FRD -> NED) and bias-corrected body FRD
+    angular_velocity at ~98 Hz, letting pos_supervisor replace two subscriptions (vehicle_attitude 98 Hz
+    + vehicle_angular_velocity 245 Hz = 343 Hz) with a single 98 Hz subscription.
+    """
+
+    def __init__(self, msg_cls):
+        from rclpy.serialization import serialize_message
+        m = msg_cls()
+        m.timestamp = 0x1122334455667788
+        m.timestamp_sample = 0x0102030405060708
+        m.q = [1.0, 0.25, -0.5, 0.75]
+        m.angular_velocity = [0.125, -0.25, 0.5]
+        raw = serialize_message(m)
+        if raw[:4] != _HDR_LE:
+            raise RuntimeError("px4_cdr: non-CDR_LE encapsulation")
+        self._o_ts = _find_bytes(raw, struct.pack("<Q", m.timestamp), "VODOM.timestamp")
+        self._o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VODOM.timestamp_sample")
+        self._o_q = _find_bytes(raw, struct.pack("<4f", 1.0, 0.25, -0.5, 0.75), "VODOM.q")
+        self._o_av = _find_bytes(raw, struct.pack("<3f", 0.125, -0.25, 0.5), "VODOM.angular_velocity")
+        self.min_len = len(raw)
+        self._ts_contig = (self._o_tss == self._o_ts + 8)
+        self._st_ts = struct.Struct("<QQ")
+        self._st_q1 = struct.Struct("<Q")
+        self._st_4f = struct.Struct("<4f")
+        self._st_3f = struct.Struct("<3f")
+        got = self.unpack(raw)
+        exp = (m.timestamp, m.timestamp_sample, 1.0, 0.25, -0.5, 0.75, 0.125, -0.25, 0.5)
+        assert got == exp, "VODOM verify mismatch: %r != %r" % (got, exp)
+
+    def unpack(self, raw):
+        if self._ts_contig:
+            ts, tss = self._st_ts.unpack_from(raw, self._o_ts)
+        else:
+            ts = self._st_q1.unpack_from(raw, self._o_ts)[0]
+            tss = self._st_q1.unpack_from(raw, self._o_tss)[0]
+        qw, qx, qy, qz = self._st_4f.unpack_from(raw, self._o_q)
+        gx, gy, gz = self._st_3f.unpack_from(raw, self._o_av)
+        return (ts, tss, qw, qx, qy, qz, gx, gy, gz)
+
+
 class LocalPositionParser(object):
     """Fast CDR unpacker for px4_msgs/VehicleLocalPosition.
 

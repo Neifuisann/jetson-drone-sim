@@ -36,7 +36,7 @@
 #             without --supervisor, lidar_loc.py takes the drift out of VIO before vio_px4.py (legacy).
 #             --lidar-mount "x y z" = lidar in the IMU frame, m (default 0 0 0.23).
 # --supervisor (with --px4) run real/jetson/pos_supervisor.py as the sole /fmu/in/vehicle_visual_odometry
-#             publisher (slow 8 Hz rate-limited position+yaw correction, lidar > VIO > none, hover-hold
+#             publisher (slow 10 Hz rate-limited position+yaw correction, lidar > VIO > none, hover-hold
 #             mode; replaces lidar_loc.py + vio_px4.py, keeps obstacle_px4.py running for CP_DIST > 0).
 # --to-fc     the drone (MicoAir743v2 on the Jetson's USB, 2026-11-20; docs/vio-flow-fusion.md): also
 #             feed the FC. fc_mavlink_imu.py becomes the MAVLink router (UDP 14600, on all
@@ -67,19 +67,16 @@
 #             the old stamps: replay those with 0.0148 - E/2. OpenVINS uses it fixed
 #             (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its
 #             filters or the IMU message.
-# --rs "..."  extra rs_ir_pub.py options; default "--exposure 0": rs_ir_pub.py's exposure controller
-#             (2026-11-21). Outdoors (afternoon) wanted 3000 us x gain 80, the lamp-lit hall 8-12 ms x
-#             248: no fixed setting covers walking or flying from one into the other. The controller
-#             keeps exposure <= 12000 us (blur) and raises gain first; with mid-exposure stamps the time
-#             shift no longer moves with it. Fixed, as before: --rs "--exposure 8000 --gain 160"
-#             (2026-11-20 school work area: closed 56 m loop ended 0.6-0.9 m from the start,
-#             docs/bench-vio.md).
-#             The camera runs 640x480 @ 15 fps native, IR pair + depth (/camera/depth/image_rect_raw),
-#             sized for USB 2 next to Wi-Fi (docs/jetson.md); --rs "--no-depth" for IR only.
-#             --rs "--exposure 0 --alternate" (USB 3, the D430 since 2026-12-03): 30 fps with the projector
-#             on every other frame; OpenVINS still gets 15 Hz of clean IR, depth comes from the dotted
-#             frames (active stereo, 15 Hz). Console checkbox "dots", on by default since 2026-12-03
-#             (rs_ir_pub.py docstring: camera AE with a raised target, no exposure writes).
+# --rs "..."  extra rs_ir_pub.py options; default "--exposure 0 --alternate" (updated 2026-12-04):
+#             30 fps on USB 3 with the projector on every other frame; OpenVINS gets 15 Hz of clean
+#             exposure-compensated log tone-mapped IR (--tone-map, default on), depth comes from the
+#             dotted frames (active stereo, 15 Hz). Exposure uses rs_ir_pub.py's clean-frame ROI
+#             controller (--alt-ae own, capped at 14 ms, gain base 16, clean-write sequence because
+#             fw 5.17.0.10 freezes hardware AE when emitter_on_off=1). Mid-exposure stamps keep the
+#             time shift constant across exposure changes.
+#             Opt-outs: passive 15 fps (USB 2 / A/B): --rs "--exposure 0 --no-alternate" (gain 16 ->
+#             exp 12 ms -> gain 248 -> exp 16 ms); IR only: --rs "--no-depth"; raw linear Y8: add
+#             "--no-tone-map"; fixed exposure: --rs "--exposure 8000 --gain 160".
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
 #             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
 # --lidar     also run the YDLIDAR S2 Pro node (ydlidar_s2.py, /scan, ~6 Hz, docs/lidar.md) in this
@@ -106,7 +103,7 @@ ROT=bench  # measured 2026-11-18; the FC arrow points to the camera's right (4 d
 CALIB=kalibr
 TIMESHIFT=
 REC=0
-RS_ARGS="--exposure 0"
+RS_ARGS="--exposure 0 --alternate"
 TOFC=0
 VIEW_ARGS=
 LIDAR=0
@@ -115,6 +112,7 @@ PX4_DEV=
 OBSTACLES=
 LIDAR_MAP=
 LIDAR_MOUNT="0 0 0.23"
+LIDAR_MOUNT_SET=0
 SUPERVISOR=0
 CALIB_SET=0
 ROT_SET=0
@@ -133,11 +131,15 @@ while [ $# -gt 0 ]; do
 	--obstacles) OBSTACLES=1; shift ;;
 	--no-obstacles) OBSTACLES=0; shift ;;
 	--lidar-map) LIDAR_MAP=$2; shift 2 ;;
-	--lidar-mount) LIDAR_MOUNT=$2; shift 2 ;;
+	--lidar-mount) LIDAR_MOUNT=$2; LIDAR_MOUNT_SET=1; shift 2 ;;
 	--supervisor) SUPERVISOR=1; shift ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
+if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
+	# T810 layout (docs/drone-layout.md): S2 Pro axis 10 mm behind plate centre, scan plane +74.5 mm vs FC IMU ~+4.5 mm
+	LIDAR_MOUNT="-0.01 0 0.07"
+fi
 if [ "$TOFC" = 1 ] && [ "$PX4" = 1 ]; then echo "--to-fc (ArduPilot) or --px4, not both"; exit 1; fi
 if [ "$PX4" = 1 ]; then
 	if [ -z "$PX4_DEV" ]; then
@@ -198,6 +200,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio \
 	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" -e PYTHONPATH=/opt/rs \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
 	-e CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>" \
+	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
 	-e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" \
@@ -245,27 +248,36 @@ if [ "$LIDAR" = 1 ]; then
 	python3 /scripts/ydlidar_s2.py &
 	SCAN_TOPIC=/scan
 fi
-python3 /scripts/ir_tap.py &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
+# rs_ir_pub.py publishes exposure-compensated log tone-mapped IR by default (2026-12-04), so ir_tap
+# passes it straight to the hardware encoder (--raw, saving ~8 % of a Nano core); keep CLAHE only
+# when --no-tone-map is passed in RS_ARGS.
+IR_TAP_ARGS=--raw
+case " $RS_ARGS " in *" --no-tone-map "*) IR_TAP_ARGS= ;; esac
+python3 /scripts/ir_tap.py $IR_TAP_ARGS &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
 if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
-	rm -f /data/.vio_px4.json /data/.obstacles.json  # state for bench_ctl.py /flight (stale = not running)
+	# Live state JSONs live in /dev/shm (tmpfs RAM, shared with host via --ipc host -v /dev:/dev):
+	# writing /data/.obstacles.json synchronously on the SD card stalled obstacle_px4.py up to 2.05 s
+	# (57 gaps > 1 s, 11x Hold) whenever Linux flushed dirty bag pages in log85 (2026-12-04).
+	mkdir -p /dev/shm/drone_vio
+	rm -f /dev/shm/drone_vio/.vio_px4.json /dev/shm/drone_vio/.obstacles.json /data/.vio_px4.json /data/.obstacles.json
 	if [ "$SUPERVISOR" = 1 ]; then
 		SUP_MAP=
 		if [ -n "$LIDAR_MAP" ]; then
 			SUP_MAP="--lidar-map /data/$LIDAR_MAP --lidar-mount $LIDAR_MOUNT"
 		fi
-		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /data/.vio_px4.json &
+		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
 			python3 /scripts/lidar_loc.py --map "/data/$LIDAR_MAP" --mount $LIDAR_MOUNT --log /data/lidar_loc_$(date +%Y%m%d_%H%M%S).csv &
 			POSE_TOPIC=/lidar_loc/poseimu
 		fi
-		python3 /scripts/vio_px4.py --pose-topic "$POSE_TOPIC" --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /data/.vio_px4.json &
+		python3 /scripts/vio_px4.py --pose-topic "$POSE_TOPIC" --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	fi
 	if [ "$OBSTACLES" = 1 ]; then
 		OBST=; [ "$LIDAR" = 1 ] || OBST=--no-lidar
 		case " $RS_ARGS " in *" --no-depth "*) OBST="$OBST --no-depth" ;; esac
-		case "$OBST" in *--no-lidar*--no-depth*) ;; *) python3 /scripts/obstacle_px4.py $OBST --state-file /data/.obstacles.json & ;; esac
+		case "$OBST" in *--no-lidar*--no-depth*) ;; *) python3 /scripts/obstacle_px4.py $OBST --state-file /dev/shm/drone_vio/.obstacles.json & ;; esac
 	fi
 fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
@@ -285,15 +297,27 @@ if [ "$REC" -gt 0 ]; then
 	echo "RECORDING DONE: $out"
 	exit 0
 fi
-# bench: ZUPT whenever still (estimator_config.yaml). Drone (--to-fc): only at the start, as in the sim:
-# hovering can pass the disparity-only ZUPT test while drifting. Same directory, so the
-# kalibr_*.yaml files next to it are found.
-OVCFG=/config/estimator_config.yaml
+# bench: ZUPT whenever still (estimator_config.yaml). Drone (--to-fc / --px4): only at the start.
+# ToneMapper (--tone-map, default on in rs_ir_pub.py) already applies log-LUT + mild CLAHE(1.2) + glare soft-clamp with a dark
+# noise toe; leaving OpenVINS histogram_method CLAHE(10.0) on top inflated FAST(10) corners 20.6x (195 -> 4084)
+# and starved the Nano CPU in log85 (2026-12-04). Keep CLAHE in OpenVINS only when --no-tone-map is passed.
+# With --px4, also point OpenVINS at imu_kakute_20261204.yaml (245 Hz, BMI088 acc_rw 0.00025, gravity 9.81).
+OVCFG=/config/estimator_config_run.yaml
+cp /config/estimator_config.yaml "$OVCFG"
+case " $RS_ARGS " in
+*" --no-tone-map "*) ;;
+*) sed -i "s/^histogram_method: \"CLAHE\"/histogram_method: \"NONE\"/" "$OVCFG" ;;
+esac
 INIT_ARGS=
-if [ "$PX4" = 1 ]; then INIT_ARGS="-p topic_init_state:=/ov_msckf/init_state"; fi
+if [ "$PX4" = 1 ]; then
+	INIT_ARGS="-p topic_init_state:=/ov_msckf/init_state"
+	if [ -f /config/imu_kakute_20261204.yaml ]; then
+		sed -i "s/^relative_config_imu: .*/relative_config_imu: \"imu_kakute_20261204.yaml\"/" "$OVCFG"
+	fi
+	sed -i "s/^gravity_mag: .*/gravity_mag: 9.81/" "$OVCFG"
+fi
 if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
-	sed "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" /config/estimator_config.yaml > /config/estimator_config_fc.yaml
-	OVCFG=/config/estimator_config_fc.yaml
+	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG"
 fi
 # in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
 # re-initialises once the bench is held still.
@@ -301,7 +325,7 @@ fi
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
 while true; do
-	ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 \
 		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \

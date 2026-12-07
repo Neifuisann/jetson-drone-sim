@@ -29,7 +29,7 @@
     <joint name="optical_flow_joint" type="fixed">
       <parent>base_link</parent>
       <child>flow_link</child> <!-- PX4 name: flow_link / sensor optical_flow -->
-      <pose relative_to="base_link">0 0 -0.1 0 1.5707 0</pose>
+      <pose relative_to="base_link">-0.10 0 -0.1 0 1.5707 0</pose>
     </joint>
 
     <!-- ===== MTF-01P: ToF rangefinder, facing down ===== -->

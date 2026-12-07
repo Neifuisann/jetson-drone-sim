@@ -151,8 +151,9 @@ def main():
         if h < a.min_height:
             return
         c0 = time.time()
-        L, _ = level_scan(ranges, angle_min, angle_inc, v[3], v[4], a.mount, height=h)
-        if len(L) < 30:
+        L, _ = level_scan(ranges, angle_min, angle_inc, v[3], v[4], a.mount,
+                          rmin=(0.15 if a.sim else 0.35), height=h)
+        if len(L) < 20:
             return
         vp = np.array([v[0], v[1], v[5]])
         with lock:

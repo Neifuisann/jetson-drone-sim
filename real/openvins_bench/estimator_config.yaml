@@ -111,11 +111,11 @@ filepath_gt: "/tmp/ov_groundtruth.txt"
 # our front-end feature tracking parameters
 # we have a KLT and descriptor based (KLT is better implemented...)
 use_klt: true # if true we will use KLT, otherwise use a ORB descriptor + robust matching
-num_pts: 150 # number of points (per camera) we will extract and try to track
+num_pts: 200 # number of points (per camera) we will extract and try to track
 fast_threshold: 10 # threshold for fast extraction (warning: lower threshs can be expensive)
-grid_x: 4 # extraction sub-grid count for horizontal direction (uniform tracking)
-grid_y: 3 # extraction sub-grid count for vertical direction (uniform tracking)
-min_px_dist: 15 # distance between features (features near each other provide less information)
+grid_x: 5 # extraction sub-grid count for horizontal direction (uniform tracking)
+grid_y: 4 # extraction sub-grid count for vertical direction (uniform tracking)
+min_px_dist: 10 # distance between features (features near each other provide less information)
 knn_ratio: 0.70 # descriptor knn threshold for the top two descriptor matches
 # track_frequency 16, not 15: OpenVINS drops a frame stamped less than 1/track_frequency after the last
 # one it took, and the D430's frame period is 66.59 ms, just under 1/15 s = 66.67 ms, so 15.0 kept every

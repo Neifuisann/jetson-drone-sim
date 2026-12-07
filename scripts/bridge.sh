@@ -7,8 +7,11 @@
 set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-11}"
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
+export GZ_PARTITION="${GZ_PARTITION:-px4_sitl_11}"
 source "$ROOT/scripts/env.sh"
-export GZ_IP=127.0.0.1 # PX4 starts Gazebo bound to localhost; the bridge must match
+export GZ_IP="${GZ_IP:-127.0.0.1}" # PX4 starts Gazebo bound to localhost; the bridge must match
 
 WORLD="${1:-}"
 if [[ -z "$WORLD" ]]; then

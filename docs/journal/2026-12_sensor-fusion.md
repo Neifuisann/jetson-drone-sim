@@ -685,3 +685,328 @@ hall lidar map + real flight (blocked on motor 1 hardware fault and `SENS_IMU_MO
 6. ~~Kakute DDS link + image~~ done 2026-12-02: uXRCE-DDS on TEL1 via a USB-TTL adapter (FC flashed + params,
    docs/kakute-h7.md), `UXRCE_DDS_PTCFG 1` for the localhost-only nodes, `vio_bench.sh --px4`, `drone-ros:vio`
    rebuilt with the OpenVINS init-state patch (subscribes `/ov_msckf/init_state`). Still: wire the adapter.
+
+## 2026-12-04: D430 blur budget, fw 5.17.0.10 AE freeze under `emitter_on_off`, clean-write & photometric Log LUT
+
+Why: in the 2026-12-03 alternate-emitter flight (`data_bench/fclog/log82_20000101_070514.ulg`, console session
+`data_bench/flight_sessions/20261203_200511/console.jsonl`), VIO quality `q >= 50` dropped from `76.3 %` (passive,
+12 ms) to `33.3 %` (`--alternate`, 6 ms cap; `88` zero-feature frames; `log82` `41.3 %` at `< 5 deg/s`, `12.9 %` at
+`5-25 deg/s`, `0.0 %` at `25-60 deg/s`).
+
+**1. Blur vs noise physics at 1-2 m/s (calibrated D430 `fx = 372.9 px` @ 640x480 -> `186.5 px` @ OpenVINS 320x240, pitch 8.6 deg down):**
+- Real flight kinematics (`log67`, `log82`): `v_horiz` p99 `0.60-1.68 m/s`, `|yaw rate|` p99 `42.9-49.7 deg/s`
+  (`MPC_MAN_Y_MAX 50 deg/s`), vibration `> 10 Hz` over 10 ms `p95 = 0.009-0.029 deg` (`0.03-0.10 px` @ 320x240).
+- At 12-16 ms, translational blur @ 320x240 is `0.67-0.89 px` (fwd 2 m/s, Z=3 m, r=80 px), `1.06-1.41 px` (floor h=1.5 m),
+  `1.49-1.99 px` (sideways 2 m/s, Z=3 m); 50 deg/s yaw is `1.95-2.60 px`.
+- Synthetic shutter blur on sharp outdoor frames (`rec_20261121_101232`, OpenVINS KLT `win=15`, `pyr=5`, `FM_RANSAC 2 px`):
+  up to `3.0 px` blur @ 320x240, KLT survival stays `95.7 %` (vs `95.8 %` sharp) and error is `0.06 px` med / `0.26 px` p90
+  (asymmetric turn-start blur: `98.6 %`, `0.07 / 0.26 px`); `4.0 px`: `0.09-0.12 px` med / `0.39-0.41 px` p90.
+- Dim hall trade-off (`rec_20261120_112708` noise-modelled to the 2026-11-21 hall sweep, 50 deg/s yaw):
+  `6 ms / g248` (`0.98 px` blur) gave `77.2 %` surv / `0.49 px` err vs `12 ms / g248` (`1.96 px` blur) `84.3 %` / `0.33 px`
+  and `16 ms / g186` (`2.61 px` blur) `85.5 %` / `0.30 px`. Capping at 6 ms hurt VIO far more via noise than blur saved.
+
+**2. Live D430 fw `5.17.0.10` probes on the Jetson (`real/jetson/rs_alt_ae_probe.py`, USB 3.2, 640x480 @ 30 fps):**
+- Exposure limit sweep (camera AE + `emitter_on_off=1`, setpoint 2000, laser 150 mW, 0 drops):
+  - `6 ms` (old): `5977 us / g246`, clean ROI `p50 35.0` / spread `22.0 DN`, dotted fill `76.1 %` (clean `31.4 %`).
+  - `10 ms` + ROI: `9947 us / g246`, clean `p50 48.0` / spread `36.1 DN`, dotted fill `79.5 %`.
+  - `14 ms` + ROI: `13912 us / g246`, clean `p50 61.2` / spread `51.0 DN` (`2.3x`), dotted fill **`81.0 %`** (`+4.9 pp`).
+  - `16 ms` + ROI: `15949 us / g246`, clean `p50 68.0` / spread `58.5 DN`, dotted fill `81.3 %`.
+- **Firmware bugs discovered live on fw `5.17.0.10`**:
+  - `emitter_on_off=1` **freezes hardware AE permanently** at its startup `(exposure, gain)`: writing `meanIntensitySetPoint`
+    (`600/1200/2600`), `auto_exposure_limit` (`6000`), or `auto_gain_limit` (`64`) while `emitter_on_off=1` had zero effect;
+    turning `emitter_on_off=0` immediately made `sp=600` drop grey `77 -> 36`.
+  - Writing `laser_power` while `emitter_on_off=1` succeeded in 1 ms with no error, **silently killed alternation**, and put
+    dots on every frame (`clean fill 76.9 % == dot fill 77.1 %`).
+  - Fast `emitter_on_off 0 -> exposure -> 1` (`59 ms`) left `emitter_on_off` stuck at `1` (dots on every frame forever).
+- **Verified clean-write fix**: `emitter_on_off 0 -> emitter_enabled 0 -> exp/gain -> emitter_enabled 1 -> emitter_on_off 1`
+  (`209-283 ms`): frames during the write stay clean (`fill 32-38 %`, 0 dots), 3 frames after `em1` carry `em=1` (routed to
+  depth), then clean 15/15 Hz alternation resumes. **10/10 stress writes** (exp-only, gain-only, `3 ms/g16 <-> 14 ms/g248`):
+  **0 dot leaks, 0 stuck alternations, 0 frame drops**, `14 ms / g100` fill `81.6 %`.
+- Nano CPU for `2x cv2.LUT(640x480)`: **`0.42 ms/pair`** (`0.6 %` of 1 core @ 15 Hz; numpy indexing `4.74 ms`).
+
+**3. Photometric Log LUT (`ToneMapper`) + updated `rs_ir_pub.py` / `vio_bench.sh`:**
+- KLT front-end benchmark across a `0.5x` sudden AE drop (`raw -> pyrDown -> CLAHE10` vs `LUT(640) -> pyrDown -> CLAHE10`):
+  `rec_20261121_124946` dark stretch `35.4 % -> 86.4 %`, `rec_20261202_121922` shiny `66.6 % -> 96.9 %`,
+  `rec_20261121_101232` outdoor HDR `48.5 % -> 96.8 %`.
+- Full OpenVINS laptop replays (`replay_laptop.sh`, 2 runs each, `rec_20261121_120344` 70 m loop, recording's own config):
+  - Steady: raw `1.58 / 0.58 m` (`2.3 / 0.9 %`, yaw `+9.1 / +2.5 deg`) vs LUT **`1.28 / 1.28 m`** (`1.8 %`, yaw `-0.2 / -0.2 deg`).
+  - With injected `0.5x / 1.8x` AE steps every 4 s: raw `1.55 / 1.55 m` (`2.3 %`) vs LUT **`1.15 / 1.15 m`** (`1.6 %`, `-26 %` drift).
+- Live 28 s run of updated `rs_ir_pub.py --exposure 0 --alternate` inside `drone-ros:vio` on the Jetson (2026-12-04):
+  settled in 1 write (`12387 us / gain 248`, raw grey 49), **15.0 Hz** clean IR + **15.0 Hz** dotted depth (`75 / 75`),
+  depth fill **80 %** (vs 36 % passive), 0 drops / 0 splits / 0 stalls, published tone-mapped `p05/p50/p95 = 48 / 93 / 134`
+  (`86 DN` spread), `rs_ir_pub.py` **24.5 %** of 1 Nano core (`vio_bench.sh` now passes `--raw` to `ir_tap.py`, saving ~8 % core).
+- Not verified yet: walked closed loop, indoor-to-outdoor doorway walk, and flight with the new defaults.
+
+## 2026-12-04 night: `log85` (`7.13 min` hover) — D430 / BMI088 / `loaded_soft` clean; 3 Jetson-side fixes
+
+Flight: `data_bench/fclog/log85_20000101_070920.ulg` (`sess164/log101.ulg`, `428.0 s` airborne hover at `0.92 m`
+median HAGL, clean landing, 0 motor dropouts; console `data_bench/flight_sessions/20261204_201002/console.jsonl`,
+Jetson bag `rec_20261204_131232`, `5.0 GB`).
+- **Verified wins:** single EKF on BMI088 accel (`6953225`) + ICM gyro (`2490402`), `vz` bias `-0.012 m/s` (fixed from
+  `log82`'s `-0.10..-0.41 m/s`), `0` airborne `vxy/z/vz/hdg` resets; `3-8 Hz` gyro RMS `0.0161 / 0.0118 rad/s` (down
+  from `0.073` in `log77`); optical flow `99.6 %` fused; `rs_ir_pub.py` default mode `15.0 / 15.0 Hz`, `2` AE writes in
+  `825 s`, `79 %` dotted depth fill, `0` splits/stalls; C++ `px4_imu_to_ros` kept OpenVINS at `19.4 Hz` / `7.8 ms`
+  behind; when `pos_supervisor.py` published (`732` msgs), `ev_pos` was `88.2 %` fused (`0.0 %` rej, p50 `1.4 cm`),
+  `ev_yaw` `89.3 %` fused (`0.0 %` rej, p50 `0.22 deg`). Yaw motor split was `-0.111` (M3/M4 ~0.50 vs M1/M2 ~0.40).
+- **3 issues found & fixed (`real/jetson/pos_supervisor.py`, `real/jetson/bench_ctl.py`, `real/laptop/flight_console.py`):**
+  1. **37.4 s obstacle blackouts during 5.0 GB bag recording:** 11× `[CollisionPrevention] No obstacle data` at exact
+     `37.4 s` intervals (`vm.dirty_background_ratio=10` ~355 MB / `9.5 MB/s` = `37.4 s`); `obstacle_px4 < 3 Hz` was
+     `16.6 %` during rec vs `1.3 %` after rec stopped, EV lag `184 -> 132 ms`. Fix: `FLIGHT_TOPICS` in `bench_ctl.py`
+     now excludes the 2 raw `9.2 MB/s` stereo IR streams by default (`~120 KB/s`, keeping IMU, exposure, VIO, EKF,
+     obstacles, `/scan`; `Recorder.watch` threshold `150 KB`), with opt-in **+IR** checkbox in `flight_console.py`.
+  2. **Hover `feat 8` gating + stale dashboard `q=100`:** stationary hover held ~8 SLAM features (`feat_min=3, feat_good=15`
+     mapped `n=8` to `q=41 < 50` and `q_recover=65` required `n>=11`, locking VIO out `67 %` of flight / `220 s` max gap),
+     while `write_state()` checked `if lo is not None:` and falsely displayed `q=100` when `src=none`. Fix: `feat_good`
+     `15 -> 10` (`n=8 -> q=71 >= 65`, `n<=6 -> q<=42 < 50`), feature freshness `0.5 -> 1.0 s`, `write_state()` gated on
+     `src != "none" and lo is not None`.
+  3. **EV lag > `EKF2_DELAY_MAX` (`200 ms`) on `60.9 %` of msgs (`p50 230.9 ms`):** caused by async `8 Hz` timer beat
+     (`0..125 ms`), queue `depth=2`, non-raw Python status subscriptions, plus bag writeback. Fix: event-driven immediate
+     publish in `on_vio()` (rate-limited to `>= 0.85/rate` ~7.5 Hz on 15 Hz VIO; timer kept for lidar / watchdog), `depth=1`
+     on pose & point clouds, and `raw=True` + `0.4 s` throttle on console status topics.
+- Synced to Jetson (`in sync (18 files)`), `bench-ctl` restarted, unit + `log79`/`log80` replay regression passed.
+  Not verified yet: live flight / still-drone lag test with the restarted container.
+
+## 2026-12-05: Deep bag root-cause audit (`rec_20261204_131232`, `121922`, `111348`) — double-contrast OpenVINS fix, Kakute IMU model, `/dev/shm` I/O, scaled real-hall lidar ICP + rank-2 corridors, and EV holdover
+
+Unpacking the ROS 2 SQLite bags (`data_bench/rec_20261204_131232` from `log85`, `rec_20261202_121922`, and
+`rec_20261202_111348`) exposed five deeper root causes behind `log85`'s `18` OpenVINS divergences, `57` obstacle
+blackouts, `22` airborne EKF `xy` resets, and why `scan_loc.py` failed on real hall flights:
+
+**1. Double-contrast front-end CPU & noise explosion (`vio_bench.sh`, `rs_ir_pub.py`):**
+- In `rec_20261204_131232` (`8,516` clean stereo IR pairs, `8,521` dotted depth frames at `14.88 / 14.89 Hz`, `0` gaps
+  `> 0.3 s`), `vio_bench.sh` passed `--raw` to `ir_tap.py` so the video stream skipped double-CLAHE, **but left
+  `histogram_method: "CLAHE"` (`clipLimit = 10.0`) on in OpenVINS**. On `gain = 248` `ToneMapper` frames downsampled to
+  `320 x 240`, `FAST(10)` exploded **20.3x** from `201` corners/frame (`NONE`) to **`4,084` corners/frame** (`CLAHE 10`),
+  choking the Nano (`bag_rx - stamp` lag `p50 = 192.5 ms`, `p90 = 853.5 ms`, `max = 1,552.1 ms`; `7,895` poses output =
+  `621` dropped frames; `18` steps `> 0.25 m` up to `5.399 m`; `z = [-8.77, +2.14] m`; `vio_sessions` `1 -> 59`).
+- Fix: upgraded `ToneMapper` in `real/jetson/rs_ir_pub.py` with a gain-scaled read-noise quadratic toe
+  (`knee_dn = 1.0 + 3.2 * clamp((gain - 16)/232, 0, 1)`) + mild `CLAHE(2.2, 8x8)` (`--tm-clahe 2.2`), and updated
+  `real/jetson/vio_bench.sh` to set `histogram_method: "NONE"` unless `--no-tone-map` is in `RS_ARGS`. On
+  `rec_20261202_121922`'s shiny hall stretch, `FAST(10)` dropped **4.7x** (`3,189 -> 676`) while 2-step FM-RANSAC KLT
+  survival rose from `88.0 %` (`p10 72.7 %`) to **`92.0 %` (`p10 78.7 %`)**.
+- Also checked `real/loopclose/lc.py` (`SuperPoint + LightGlue` stereo triangulation, `10` pairs/bag): unlike `FAST`,
+  `SuperPoint` benefits from `CLAHE(10)` (`ToneMapper v2 + CLAHE 10` gave **`290` median 3D pts**, `p10 = 204`, vs `269`,
+  `p10 = 174` on raw + `CLAHE 10` on `121922`), while `lc.py` previously hardcoded the level bench Kalibr file
+  (`imucam_kalibr_20261120.yaml`). Added `--kalibr` and `--clahe` (saved in `map.json`).
+
+**2. Kakute H7 IMU noise model (`real/openvins_bench/imu_kakute_20261204.yaml`) + laptop OpenVINS ablations (2 runs each):**
+- `vio_bench.sh --px4` previously kept the bench Omnibus F4 Pro's `kalibr_imu_chain.yaml` (`200 Hz`, `acc_nd = 0.008`,
+  `acc_rw = 0.0012`, `gravity_mag = 9.80`). Measured across `111348`, `121922`, and `131232`: `/fmu_imu` runs at
+  `245.2-247.2 Hz`, still `|mean(acc)| = 9.8058-9.8090 m/s^2` (`gravity_mag: 9.81`), airborne filtered `acc_std =
+  [0.142, 0.209, 0.229] m/s^2` (`acc_nd = 0.015`), and BMI088 bias walk `acc_rw = 0.00025` (`gyr_nd = 0.0011`,
+  `gyr_rw = 0.00003`), plus `grid_x: 5, grid_y: 4, num_pts: 180, min_px_dist: 10` (`KAK_STRICT` tightening
+  `fi_max_baseline` `200 -> 90` and `sigma_px` `1.5 -> 1.2` diverged to `959.7 m` on run `a` and was rejected):
+
+| Recording | Config (2 runs each) | Run a end drift / max spd | Run b end drift / max spd | Notes |
+|---|---|---|---|---|
+| `rec_20261202_121922` (137 m shiny hall) | Old baseline (`Omnibus IMU + CLAHE 10`) | `39.4 m` (`190 m` path, `5.67 m/s`) | `26.3 m` (`190 m` path) | Diverged on open shiny floor |
+| `rec_20261202_121922` | `imu_kakute_20261204` (`raw + CLAHE 10`) | **`6.84 m`** (`xy 5.44`, `2.94 m/s`) | **`6.49 m`** (`xy 5.15`, `2.84 m/s`) | **4.8x lower drift**, 0 divergences |
+| `rec_20261202_121922` | `imu_kakute_20261204 + ToneMapper v2 + NONE` | **`7.42 m`** (`5.4 %`, `138.3 m` path) | **`6.15 m`** (`4.5 %`, `137.1 m` path) | Matches raw + `CLAHE 10` at 4.7x fewer FAST pts |
+| `rec_20261202_111348` (26.6 m drone loop) | `imu_kakute_20261204` | **`0.61 m`** (`2.3 %`, `z -0.01 m`, `-3.9 deg`) | **`0.61 m`** (`2.3 %`, `z -0.01 m`, `-3.9 deg`) | Zero spread (was `0.62-0.77 m`) |
+| `rec_20261204_131232` (572 s flight `log85`) | Live on starved Nano (`Omnibus + CLAHE 10`) | `18` jumps `> 0.25 m` (max `5.399 m`), `z` span `10.91 m`, `621` drops | — | CPU + SD writeback starvation |
+| `rec_20261204_131232` (572 s flight `log85`) | `imu_kakute_20261204 + NONE` (`OPT_a/b`) | **`0` jumps `> 0.25 m`** (max `0.110 m`), `z` span **`0.92 m`**, `n=8,281` | **`0` jumps `> 0.25 m`** (max `0.104 m`), `z` span **`0.87 m`**, `n=8,081` | Initialised `14.4 s` earlier; KLT `p90` `2.82 -> 2.29 ms` |
+
+**3. Synchronous SD I/O decoupled via `/dev/shm` + `AsyncLogWriter` (`vio_bench.sh`, `obstacle_px4.py`, `pos_supervisor.py`, `bench_ctl.py`):**
+- In `rec_20261204_131232`, `/scan` (`n = 3,430`, max gap `0.335 s`) and `/camera/infra1` (max gap `0.271 s`) had **0**
+  stalls `> 1 s`, whereas `/fmu/in/obstacle_distance` had **`57` gaps `> 1 s`** (max `2.05 s`) because `obstacle_px4.py`
+  called `write_state("/data/.obstacles.json")` synchronously inside its ROS callback during ext4 dirty-page writeback,
+  and `bench_ctl.py` read up to `2 MB` of `xrce_agent.log` + spawned `lsusb` / `docker images` / `systemctl` on every
+  `/checks` poll.
+- Live `.obstacles.json` and `.vio_px4.json` now live in `/dev/shm/drone_vio/` (`tmpfs` RAM, fallback `/data/`),
+  `pos_supervisor.py` writes CSVs via non-blocking `AsyncLogWriter`, and `bench_ctl.py` caches static checks for `10 s`
+  and caps `xrce_agent.log` reads to `16 KB`.
+- Also verified D430 airborne depth geometry on `rec_20261204_131232`: floor-plane RANSAC measured **`8.53 deg`** camera
+  tilt (matching Kalibr's `8.6 deg` within `0.07 deg`), and IR inspection confirmed the `167-195 cm` forward obstacle
+  readings in `log85` were two operators & chairs standing `1.85 m` ahead (not floor hits).
+
+**4. Scaled real-hall 2D lidar ICP, rank-2 corridor projection, T810 mount & bystander yaw gate (`scan_loc.py`, `pos_supervisor.py`):**
+- `rec_20261204_131232` has `2,585` airborne scans (`0` self-echoes `< 0.65 m` at `hagl > 0.70 m`), with median **`42`**
+  wall beams/scan (`p10 = 33, p90 = 49`). Unscaled `[m, m, rad]` `icp()` with `lam_min = 40` passed rank-3 on only
+  **`1.2 %` (`26 / 2,200`)** of airborne scans (since `lam_x + lam_y <= 42`) and returned `None` on a 2-wall corridor.
+- Scaling `u = [dx, dy, l_char * dyaw]` (`l_char = 2.0 m`), annealing Cauchy `max(0.10, 0.4 * gate)`, and adaptive `thr`
+  raised airborne rank-3 rate from **`1.2 %` to `99.2 %`** (`scan_loc.py map --poses ekf --mount -0.01 0 0.07 --close-loop`:
+  `340 x 378` cells, `2,951` loop edges, median `0.074 m` vs EKF; `scan_loc.py loc --use-ekf`: `2,585 / 2,585` used,
+  `99 %` rank-3, ICP `0.8 ms` med / `1.6 ms` p90).
+- Added rank-2 corridor normal `u_perp` projection (`lidar_r2`), T810 `--lidar-mount -0.01 0 0.07` default in
+  `vio_bench.sh --px4`, `hover_min_pts = 28` / `lidar_min_pts = 24`, gyro-consistent yaw-slip gate (`3.0 deg` /
+  `4.0 deg/s`), and `--holdover-s 2.5` EKF-propagated continuity (`pos_std = 1.50 m`, `q = 55`):
+  - Real `rec_20261204_131232` (`log85`) replay through `pos_supervisor.py`: VIO sessions **`59 -> 1`** (even on the
+    broken live VIO, `59 -> 3`), `hover_hold` **`0.0 % -> 57.7 %`**, `2,626` lidar + `1,110` VIO + `6` holdover
+    publishes, max innovation `0.250 m`, bystander yaw drag rejected (`max_yaw_lead = 10.6 deg`).
+  - `log79` / `log80` replay regression: `log79` `pub = 685`, `max_innov = 0.081 m`, `max_rel_step = 0.0063 m`
+    (`0.050 m/s`); `log80` `max_innov = 0.079-0.080 m`, `reset_cnt = 0`.
+  - Closed-loop PX4 SITL (`scripts/vio_px4_test.sh --ev supervisor --profile faults --ev-ctrl 9`, 2 runs
+    `sup9_v2_faults_r1/r2`): **PASS / PASS**, EKF err `p50 = 0.101 / 0.040 m`, `p95 = 0.198 / 0.200 m` (fit RMSE
+    `0.086 / 0.089 m`), yaw off `1.1 / 0.4 deg`, max EKF step `0.008 m`, max 20 ms motor step `0.013`, EV fused
+    **`99 % / 99 %`** (`764 / 760` samples), landing error **`0.035 / 0.029 m`**.
+
+Not verified yet: live Nano load and flight with the updated files (Jetson offline at `10.118.80.181`; sync with
+`real/jetson/sync.sh` before next flight).
+
+## 2026-12-05 (M1, Cycles 1-3): ToneMapper glare soft-clamp, OpenVINS `num_pts=200`, `lc.py`/`fuse.py` `0.03 m` closure, and passive stereo SGBM obstacles
+
+Three hypothesis -> code -> benchmark -> `.png` visual-critique cycles on `data_bench/rec_20261202_121922`,
+`data_bench/rec_20261204_131232`, and `data_bench/rec_20261202_111348`, using the new diagnostic plotter
+`real/laptop/vio_diag_plot.py` (`--ir`, `--tracks`, `--traj`, `--lc`, `--depth-bench`):
+
+**1. `ToneMapper` & OpenVINS (`real/jetson/rs_ir_pub.py`, `real/openvins_bench/estimator_config.yaml`, `real/jetson/vio_bench.sh`):**
+- `ToneMapper` defaults promoted to `c=8.0, headroom=16.0, clahe_clip=1.2, glare_thr=230.0` with a `7x7` dilated
+  `15x15` `boxFilter` specular glare soft-clamp (`<= 200 DN`, bypassed if `glare.mean() >= 0.25`), finite/`> 0`
+  guards, and `--tm-*` CLI flags. Cycle 2's aggressive filter changes (`max_clones: 11`, `up_msckf_sigma_px: 2.0`,
+  `fi_max_cond_number: 10000`) caused a `0.2207 m` post-spin jump on `131232` and were reverted; `estimator_config.yaml`
+  keeps `max_clones: 8, max_slam_in_update: 15, max_msckf_in_update: 30, fi_max_cond_number: 20000, up_msckf_sigma_px: 1.5`
+  and raises `num_pts: 180 -> 200` (with `96.0 %` KLT survival on `121922` at `clahe_clip=1.2`).
+- Open-loop OpenVINS results (2 runs each):
+  - `rec_20261204_131232` (572 s flight): `3.52 / 3.48 m` end drift, `max_step = 0.1591 / 0.1609 m`, **`0 / 0` jumps `> 0.20 m`** (target `0` PASS).
+  - `rec_20261202_111348` (26.6 m loop): **`0.24 / 0.08 m`** (`0.9 % / 0.3 %`), `max_step = 0.0897 / 0.0900 m`, **`0 / 0` jumps `> 0.20 m`**.
+  - `rec_20261202_121922` (137 m shiny hall): pure open-loop plateaus at `6.37 / 6.94 m` (`4.6 % / 4.9 %`, `xy 4.55 / 5.48 m`,
+    `z +4.46 / +4.26 m` across the bag's `2.015 s` `/fmu_imu` dropout, `6 / 5` steps `> 0.20 m`).
+
+**2. Loop closure & causal fusion (`real/loopclose/lc.py`, `real/loopclose/fuse.py`):**
+- `lc.py`: added SQLite `iter_frames`, `kalibr_path` persistence in `map.json` + hardened `_resolve_kalibr`, `--tone-map`
+  / `--no-tone-map` inheritance in `cmd_query`, wrapped-yaw + linear `C(t)` interpolation in `cmd_close`
+  (`max_dt = max(0.2, 0.55 * dt_kf)`, carry sigma `0.05 + 0.02 * carry_dist`), empty-map guard, and `#`/blank filtering.
+- `fuse.py`: added `--q-gap 0.4` + `--gap-cap 8.0` (`dt_q = min(dt, gap_cap + 2.0)` rejecting 60 s outliers while allowing
+  `121922` recovery), decoupled `--z-rate 0.3 m/s` (enforced across `--jump` resets and `--rate 0 --jump > 0`), `pend.clear()`
+  on init/update/reset, and restored `--jump 1.0` default (`4.9x` lower peak held-out error than `0.0`).
+- Closed-loop results:
+  - `rec_20261202_121922`: **`0.03 m` (`0.0 %`)** end drift on both `lc.py` and `fuse.py` (`q_prior` & `q_twin`),
+    `179/179` (`100 %`) queries fixed, `0` resets, `max_dz = 0.0799 m`, held-out error `med 0.17 m / p90 0.58 m`
+    (`q_prior + q_twin`: `med 0.15 m / p90 0.56 m`) — **PASS** (`< 5.0 m` target).
+  - `rec_20261204_131232`: `0` jumps `> 0.20 m` across `lc_131232_c3` `closed` / `fused_j1` / `fused_j0`, `max_dz = 0.0482 m`.
+
+**3. Stereo depth & obstacle safety (`real/jetson/depth_obstacle.py`, `real/jetson/obstacle_px4.py`, `real/jetson/rs_ir_pub.py`):**
+- Fixed 3 Cycle 1 false-clear bugs in `obstacle_px4.py` (`ObstacleFilter.update` never latches `801 CLEAR` on `UNKNOWN` or
+  release; `persist_depth` returns `UNKNOWN` on `prev == CLEAR`, `prev is None`, or `clr_after_obs`; `rebin_depth` uses
+  `min_sub = 1 if inc_deg >= INC - 1e-6 else max(2, int(INC // inc_deg))` blocking `+-40 deg` 1-sub-bin `CLEAR` leaks).
+- Aligned `depth_obstacle.Obstacles` defaults (`rmin=0.35 m, floor_margin=0.25 m, kth=10, min_pts=12`, preserving
+  `mount_pitch_deg=0.0, cam_dz=0.0` for `--to-fc`), added `near_guard = 1` counting `< rmin` points in `cnt_guard`,
+  and added shared Python 3.6 `passive_stereo_depth()` (`Half_3WAY_ZM15_g8_sp245`, opt-in `--stereo-sgbm` in `rs_ir_pub.py`,
+  OFF by default so live flight keeps D430 ASIC `rs.stream.depth`).
+- Benchmark across 4 datasets (`131232_air` `1,289` frames, `121922_full`, `121922_shiny`, `111348_full`):
+  raising `floor_margin` `0.15 -> 0.25 m` (with true `cam_pitch=8.6 deg`) eliminated `131232_air` floor-tape dips
+  (`6.22 % -> 0.0 %`) while achieving **`Live P/R/FC = 99.96 / 97.28 / 0.0 %`**, **`Scan FC = 0.0 %`**,
+  **`med |err| = 0.13 m`**, **`spike_pct = 0.0 %`**, **`dip_pct = 0.0 %`** at **`9.68 ms/frame`** on laptop CPU, and
+  `0.0 %` `FC_l`, `FC_o`, `spike_pct`, and `dip_pct` across all 4 datasets.
+- **Not verified:** live Jetson Nano ARM64 / D430 hardware execution after merge (including `--stereo-sgbm` Nano runtime).
+
+## 2026-12-05 (M2, Cycles 1-4): PX4 SITL harder stress suite (`--suite`), supervisor hardening, and `sim/` plateau
+
+Four hypothesis -> code -> SITL benchmark -> `.png` visual-critique cycles (`scripts/vio_px4_test.sh --suite`)
+with isolated ROS/Gazebo/DDS domains (`ROS_DOMAIN_ID=11, ROS_LOCALHOST_ONLY=1, GZ_PARTITION=px4_sitl_11, UXRCE_PORT=8899`)
+and `scripts/supervisor_plot.py` (`*_ekf_traj.png`, `*_lidar_icp.png`).
+
+**1. Hardening (`real/jetson/pos_supervisor.py`, `real/loopclose/scan_loc.py`, `scripts/ev_fault_inject.py`, `scripts/supervisor_flight.py`, `scripts/supervisor_score.py`):**
+- `scripts/sim.sh`: added domain/partition/UXRCE port isolation and `<&0` pipe retention (stopping `1.1-3.0 GB` `pxh>` EOF spin).
+- `scripts/vio_px4_test.sh`: added 5-scenario `--suite` gate (`<= 0.15 m` `ekf_p95`), `MAGT==6` `-2.57 deg` Zurich declination
+  + `MAGT!=6` reset, `setsid` timer cleanup, and `$EVPID` flush before plotting.
+- `scripts/ev_fault_inject.py` & `supervisor_flight.py`: added harder `vio_jumps`, `vio_yaw_ramps`, 3D tilt-compensated
+  world-fixed `corridor_scan`, `pts_drop`, `lidar_drop`, `vio_drop`, yaw-turns, waypoints, and raised-cosine `--wind-ramp 0.8`
+  / `--gust-ramp 0.6` with differential `(dfx, dfy)` `set_wrench()` (`8.10-8.69 deg` sustained wind tilt, `15.47-15.70 deg` gusts).
+- `pos_supervisor.py` & `scan_loc.py` (Python 3.6 compatible, `NO scipy` in runtime path, `NO pymavlink`, 22-col `LOG_HEADER` intact):
+  eliminated supervisor-controllable spikes from Cycles 1-3 (`s2` `[52, 68 s)` `0.266 -> < 0.08 m`; `s5` `t=80.1 s` outlier
+  & `t=97.6 s` `0.251 m` wrong-side pull eliminated).
+
+**2. Four-cycle SITL suite progression (`OMP_NUM_THREADS=2 ROS_DOMAIN_ID=11 ROS_LOCALHOST_ONLY=1 GZ_PARTITION=px4_sitl_11 UXRCE_PORT=8899 DIAG_CYCLE=4 bash scripts/vio_px4_test.sh --suite`):**
+
+| Scenario | Cycle 1 `ekf_p95` (m) | Cycle 2 `ekf_p95` (m) | Cycle 3 `ekf_p95` (m) | Cycle 4 `ekf_p95` (m) | Cycle 4 `p50 / max / fin / fit_p95` (m) | Cycle 4 `d0_bias / yaw_max / step / mot20ms / rst(xy/vxy/hdg)` | Gate |
+|---|---|---|---|---|---|---|---|
+| `s1_long_blackout` | `0.285` | `0.132` **PASS** | `0.114` **PASS** | **`0.083`** | `0.014 / 0.126 / 0.015 / 0.086` | `+0.02° / 0.18° / 0.010 m / 0.019 / 1,0,0` | **PASS** |
+| `s2_yaw_slips` | `0.249` | `0.250` | `0.248` | **`0.204`** | `0.034 / 0.309 / 0.029 / 0.208` | `-0.06° / 0.68° / 0.032 m / 0.010 / 1,0,0` | FAIL (plateau) |
+| `s3_world_corridor` | `0.616` | `0.215` | `0.195` (`0.146` @ `r2=0.45`) | **`0.227`** | `0.040 / 0.280 / 0.010 / 0.179` | `-0.01° / 0.46° / 0.008 m / 0.018 / 1,0,0` | FAIL (plateau) |
+| `s4_wind_gusts` | `0.175` | `0.202` | `0.113` **PASS** | **`0.082`** | `0.025 / 0.143 / 0.016 / 0.079` | `-0.02° / 0.52° / 0.015 m / 0.006 / 0,0,0` | **PASS** |
+| `s5_combined_chaos` | `0.539` | `0.381` | `0.425` | **`0.275`** | `0.051 / 0.361 / 0.024 / 0.244` | `-0.03° / 0.48° / 0.013 m / 0.007 / 1,0,0` | FAIL (plateau) |
+
+- Across Cycles 1-4: **`5/5 flight=PASS`**, **`0` `vxy_rst`**, **`0` `hdg_rst`**, `mot20ms <= 0.019` (`<< 0.05`), `ekf_step_exc <= 0.033 m`,
+  `|d0_bias_deg| <= 0.06 deg`, `ev_fused = 99.8-100.0 %`.
+- **Documented `sim/` plateau (`s2`, `s3`, `s5` `< 0.15 m` ceiling):** remaining exceedances come from two external `sim/` effects
+  (outside M2 edits): (1) `sim/models/x500_full/model.sdf:27,32` has `<include>` (`-0.10 0 -0.1`) vs `<joint>` (`0 0 -0.1`) mismatch,
+  causing `+0.0444 m/s` at `+30 deg/s` and `-0.0647 m/s` at `-30 deg/s` optical-flow velocity bias (`0.186 m` peak in `s2` even
+  with `100 %` rank-3 lidar); (2) `sim/openvins/estimator_config.yaml` drops to `feat <= 4` (or diverges `27.311 m` in `s3`)
+  during hover `360 deg` yaw turns at `30 deg/s`, leaving PX4 to integrate biased optical flow unchecked (`0.280-0.361 m`)
+  during `--lidar-drop` (`s2`) or `rank=2` corridor (`s3` `92.5 %`, `s5` `90.4 %` along unconstrained East axis).
+
+**3. Offline replay & map regressions (post-Cycle 4, `0` warnings):**
+- `data_bench/fclog/log85_20000101_070920.ulg --mode vio`: `pub=934 (lidar=0, vio=698, hover=0), reanchors=28, reset_cnt=0 | max_innov=0.127m, max_rel_step=0.0063m (0.050m/s), max_abs_step=0.097m`.
+- `data_bench/fclog/log79_20000101_000158.ulg data_bench/fclog/log80_20000101_000226.ulg --mode lidar_vio`:
+  `log79` `pub=690, reanchors=5, reset_cnt=0 | max_innov=0.099m`; `log80` `pub=146, reanchors=10, reset_cnt=0 | max_innov=0.073m`.
+- `scan_loc.py loc data_bench/sim_lidar/room2.npz data_bench/sim_lidar/map1_slam.npz --emulate-real --drift-scale 0.03 --drift-yaw 2.0 --drift-rw 0.06`:
+  `613/613` fixes used (`0` rej, `0` resets), `rank 3 in 99 %`, ICP `2 ms` median | fused `median 0.057 m, p90 0.121 m, max 0.176 m, final 0.045 m`.
+- `hall_flight_map_20261204.npz`: pose `2584` `0.0179 m` (zero pert) / `0.0442 m` (pert), `20/20` `rank=3` sparse `45-pt` (`0.0210 m` med).
+- **Not verified:** real flight with updated `pos_supervisor.py` / `scan_loc.py` after merge.
+
+## 2026-12-05 afternoon: Live Jetson Nano `drone-ros:vio` rebuild (`ae81b3877b1a`), 5 GHz `DroneLink5G` AP, and 5 Hz HUD hardware test
+
+With both the Jetson Nano (`192.168.55.1` USB + `10.42.0.134` Wi-Fi) and Kakute H7 (`PX4 1.17.0 d6f12ad`) connected:
+- **Storage & Docker rebuild**: backed up `rec_20261202_{110710,120441,120752}` (`559 MB`) to `data_bench/`, pushed
+  `hall_flight_map_20261204.npz` (`365 KB`) to `~/drone_ws/data/`, cleaned old bags/containers (`13.4 -> 41.8 GB` free,
+  `+28.4 GB`), and rebuilt `drone-ros:vio` (`ae81b3877b1a`) with `openvins-low-latency.patch`,
+  `openvins-init-state.patch`, and C++ `/usr/local/bin/px4_imu_to_ros`.
+- **1-hop 5 GHz Laptop AP (`DroneLink5G`) & 5 Hz HUD (`real/laptop/wifi_ap.sh`, `wifi_mode.sh join`, `bench_ctl.py`, `flight_console.py`)**:
+  - Replaced 2-hop phone hotspot (`Mikudayo`) with laptop `wlp1s0` 5 GHz AP `DroneLink5G` (ch `149` `5745 MHz`,
+    `10.42.0.1/24`, `Power save: off`, `priority 100`) and Jetson `wlan0` (`10.42.0.134/24`, `156.0 / 117.0 Mbit/s`
+    VHT 2x2, `-29 dBm`, `5 s` `wifi-watchdog.service` endless retry): wireless ICMP RTT **`0.82 ms` min / `1.74 ms` avg /
+    `4.14 ms` max (`0 %` loss)**.
+  - Upgraded `bench_ctl.py` to `HTTP/1.1` Keep-Alive + `TCP_NODELAY`, `0.20 s` (`5 Hz`) `/dev/shm` state timers in
+    `pos_supervisor.py` / `vio_px4.py` / `obstacle_px4.py`, live Battery (`V`, `V/cell`, `A`, `%`) + FC/RC pills in
+    `flight_console.py`, and automatic `belly_relay()` (`:5600`) + `ir_encoder()` (`:5601`) to the active client when
+    `wfb-tun` is absent; silenced GNOME 45 s popup on unused RNDIS `enx7e76ff4e7d42` (`nmcli dev set ... managed no`).
+- **Live 24 s full flight-stack run on the Nano over wireless `10.42.0.134` (`vio_bench.sh --px4 --lidar --supervisor` + Belly + IR H.264)**:
+  - Nano 1-min load dropped from **`6.4–7.0`** (`log85`) to **`1.10`** (`27.5 %` of 4 cores).
+  - C++ `px4_imu_to_ros` CPU dropped from **`68.0 %`** (Python) to **`2.6 %`** of 1 core (**26x** cut).
+  - OpenVINS (`run_subscribe_msckf`) CPU **`14.8 %`**, `4.8–12.8 ms/frame`, lag **`1.52–3.60 ms`** (vs `853–1,552 ms` in
+    `log85`), `68` features in ZUPT lock.
+  - Wireless `/flight` Keep-Alive polling: **`4.84 Hz`**, **`3.80 ms` min / `4.92 ms` p50 / `13.05 ms` p95** RTT on 1
+    socket, live `fc` telemetry (`dist_bottom = 0.231 m`, `7.0 Hz` obstacles) + Belly Cam **`2,885.3 kbps` (`283.1 pkt/s`)**
+    on `:5600` + Left IR **`176.3 kbps` (`20.6 pkt/s`)** on `:5601`.
+- **Not verified yet**: in-air hover / closed-loop flight with today's merged build (`props OFF` motor check + flight log next).
+
+
+## 2026-12-05 evening: Afternoon flight `log86` / `rec_20261205_091851` forensic audit & full-stack optimization
+
+Full audit of the 2026-12-05 afternoon flight (`data_bench/fclog/log86_20000101_070604.ulg`, `211 s` airborne `140.70-351.60 s`, `data_bench/rec_20261205_091851`, `data_bench/jetson_20261205_091851/`, `data_bench/flight_sessions/20261205_161652/console.jsonl`; `t_unix = t_fc + 1796462209.102752`):
+
+**1. Verified wins from the Dec 4–5 build in `log86` (clean airborne `142-350 s`):**
+- Attitude rate err RMS **`0.0395 / 0.0388 rad/s`** (3-8 Hz `0.0186 / 0.0145`, matching `log85` `0.036 / 0.033`, >2x cleaner than `log67`/`log82`).
+- Obstacles & Collision Prevention: `obstacle_distance` `7.72 Hz`, **`0` gaps `> 0.5 s`** (max `377.8 ms` vs `57` gaps `> 1 s` in `log85`), `0 / 1,611` airborne bins `< 80 cm` (min `86 cm`), CP reversals `> 90 deg` **`0.0 %`**, `j>20%` **`0.6 %`**, moving tilt jerk p50/p90 **`3.9 / 9.9 deg/s`**.
+- Optical flow (`142-350 s`): **`95.96 %`** fused (`obs_var` med `0.0339`, innov std `0.195 / 0.215 rad/s`); PB04 rangefinder `49.5 Hz`, `0` jumps `> 0.10 m`, `signal_quality = 100`.
+- OpenVINS: `[TIME]` proc p50 `30.5 ms` / p90 `58.7 ms`, `behind_ms` p50 `6.45 ms` / p90 `10.89 ms` / max `29.47 ms`, **`0`** mid-air `VIO RESET`s (`RESET 1-4` were all post-crash `t_fc >= 377.9 s`).
+- `pos_supervisor.py`: `0` airborne `vxy` resets, `1` `hdg` reset (`-0.09 deg` at initial EV lock `144.64 s`).
+
+**2. Root causes found in `log86` & fixes implemented (Python 3.6-safe, zero `scipy` in Jetson runtime):**
+- **20 airborne `xy_reset_counter` resets (up to `0.138 m`) & 12 `cs_ev_pos`/`cs_ev_yaw` dropouts (`real/jetson/pos_supervisor.py`)**:
+  - `vio` stamped `timestamp_sample = vs["stamp"]` (`127 ms` p50 / `193 ms` p90 / `316 ms` max lag, `43` msgs `> EKF2_DELAY_MAX 200 ms`), while `lidar`/`holdover` stamped `now` (`0 ms`), and `tick()` skipped ticks `< 1.25 / rate` (`156 ms`), producing `237-264 ms` wall gaps and `+444..+461 ms` `timestamp_sample` jumps on `vio -> holdover` (`> 2 * EV_MAX_INTERVAL = 400 ms` in `ev_control.cpp:102`).
+  - Fix: propagate `vio` and `lidar_r2` via `_vio_prop_delta()` (EKF delta to `now`, subtracting propagation delta in `_align_vio` handoffs), stamp `t_sample = max(now, last_pub_stamp + 0.05)` uniformly across all sources, default `--rate 10.0 Hz`, remove the `1.25 / rate` skip race, and report true OpenVINS latency separately as `vio_age_ms`.
+- **Nano load `1.10 -> 7.9-9.0` (`real/jetson/px4_cdr.py`, `pos_supervisor.py`, `rs_ir_pub.py`, `vio_bench.sh`)**:
+  - Added self-verifying `OdometryParser` (`px4_cdr.py`, checked on `1,000` real `rec_20261205_091851` msgs: `0.0` err, `0.85 us/msg`, `17.3x` faster than `rclpy`); `pos_supervisor.py` now subscribes to `/fmu/out/vehicle_odometry` (`98 Hz` bias-corrected attitude + gyro, with `1.5 s` auto-fallback to legacy subs), replacing `vehicle_attitude` (`98 Hz`) + `vehicle_angular_velocity` (`245 Hz`) = `343 Hz` Python WaitSet wakeups.
+  - Set `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1` default in `vio_bench.sh` (`OMP_NUM_THREADS=2` for OpenVINS only).
+- **438 `relock_sparse` + 115 `bad_fix` lidar rejections & 594 grid searches (`real/loopclose/scan_loc.py`, `pos_supervisor.py`)**:
+  - `level_scan(..., rmax=7.5)` threw away `36 %` of airborne hall beams (`10.26-10.45 m` walls, `std 0.13-0.17 m`), leaving median `29` beams (`88 % < 36`), while `lidar_relock_min_pts = 36` rejected `96.8 %` of good hall fixes.
+  - Fix: raised `scan_loc.py` default `rmax = 11.5 m`, saved `rmax` in `GridMap.save()`, added `map_rmax()` auto-detection (old `7.5 m` maps stay `7.5 m`), lowered default `lidar_relock_min_pts` to `max(lidar_min_pts, 26)` (keeping `rank=3, inl>=0.65, lxy[0]>=1.5*thr`, 2-scan `0.15 m / 2.5 deg` consistency for both `init` and `relock`), added fast-local-ICP-first (`inl >= 0.90` on init, `>= 0.80` on relock) + wide global acquisition (`2.0 m / 25 deg` when taking off away from `map_init`, fixing a `14 deg` initial yaw misalignment in `log86`) + throttled search (`0.40 s` normal, `1.50 s` wide), and optimized `icp()` Jacobian accumulation (`4.44e-16` pose equivalence, `1.11x` faster on laptop).
+  - Built `data_bench/hall_flight_map_20261205_r11.npz` from `rec_20261204_131232` (`log85`, `--poses ekf --mount -0.01 0 0.07 --close-loop --rmax 11.5`: `2,585` scans, `2,000` loop edges, `552 x 536` cells, `7,689` occ — `2.7x` more wall coverage). Cross-day `scan_loc.py loc` of `log86` on `hall_flight_map_20261205_r11.npz`: **`100 %` rank-3**, ICP `1.3 ms` med; `sim_lidar/room2.npz` regression: `613/613` fixes (`0` rej, `99 %` rank-3, fused med `0.054 m`, max `0.157 m`).
+- **164 false `yramp` VIO lockouts in steady hover (`pos_supervisor.py`)**:
+  - Real `log86` hover `|d(vio_yaw) - d(gyro_yaw)|` never exceeded `0.86 deg` over `1 s` (`0.0 %` real ramps), yet `cum_err > 0.8 deg` locked out VIO on lidar wiggle. Raised `yramp_hit` to `dt >= 0.8 s, yaw_err > 1.2 deg, > max(1.3 deg/s * dt, 0.15*|dgyaw|)`, gentle `yalign` to `1.8 deg` (no lockout while lidar is primary), and separated `"ydrift"` from `"yramp"`.
+- **3,476 dropped camera frames, `334 ms` AE stalls, mid-turn AE hunting, and false label flips (`real/jetson/rs_ir_pub.py`)**:
+  - Non-blocking `Camera.ensure_settings()` (`acquire(blocking=False)` + skipped during `in_write`), BBox-cropped glare soft-clamp (`0` pixel diff, `2.14x` faster on indoor lamp frames), decoupled 1-slot clean-IR worker thread (keeps `wait_for_frames()` `< 2 ms` so dotted depth frames never drop), widened `--alternate` normal AE deadband to `[0.45, 2.20]` + 3-frame debounce (`urgent` unchanged), and tightened `dotted()` label flip (`>= 15` samples/label, `>= 20 %` fill, `> 8 pp` hysteresis).
+- **Vectorized `obstacle_px4.py`** (`rebin_depth` and `ObstacleFilter.update`): bit-for-bit identical over `2,000` randomized fuzz steps (`rebin_depth` `1.26x` faster on laptop).
+
+**3. Full-fidelity before/after replay of `rec_20261205_091851` (`log86`, airborne `141-351 s`):**
+
+| Metric | Real Flight (old + 7.5 m map) | New Code + OLD 7.5 m map (`auto 7.5 m`) | New Code + NEW 11.5 m map (`auto 11.5 m`) |
+|---|---|---|---|
+| Lidar lock share / `hover_hold` ticks | `50.3 %` / `249` | `82.2 %` / `564` | **`97.0 %`** / **`1,550`** |
+| VIO / Holdover / None share | `31.9 / 9.9 / 7.9 %` | `11.3 / 5.5 / 1.0 %` | **`1.8 / 0.3 / 1.0 %`** |
+| PX4 EV `lag > 200 ms` / `dts > 400 ms` / `dt_wall > 200 ms` | `43` / `9` / `35` | **`0` / `0` / `0`** | **`0` / `0` / `0`** |
+| False VIO `yramp` lockouts | `164` | **`0`** | **`0`** |
+| Lidar `ok` / `relock_sparse` / `bad_fix` | `590` / `438` / `115` | `997` / `31` / `180` | **`1,232`** / **`0`** / **`0`** |
+| Lidar grid searches (`total` / `wide`) | `594` / `27` | `94` / `7` (**6.3x** fewer) | **`8` / `6`** (**74x** fewer, `2` post-init) |
+| Reanchors | `~40+` | `48` | **`4`** |
+
+- ULog regression (`replay_pos_supervisor.py` on `log79`, `log80`, `log85`, `log86`): `0` `reset_cnt` on all 4, exact `0.0063 m/tick` (`0.050 m/s`) slew limit (`log79` `max_innov 0.099 m`, `log80` `0.068 m`, `log85` `0.131 m`, `log86` `0.206 m`).
+
+**4. Closed-loop PX4 SITL verification (`scripts/vio_px4_test.sh --suite --no-plot`, `x500_full` with `model.sdf:32` joint aligned to `-0.10 0 -0.1`):**
+- All 5/5 scenarios (`task-334`): **`flight=PASS`**, **`0` `vxy_rst`**, **`0` `hdg_rst`**, **`ev_fused = 99.6-100.0 %`**, **`lag med 0 ms`**, **`icp 2 ms`**, vectorized **`obs = 18.0-18.2 Hz` (`max gap 0.112 s`)**, **`mot20ms = 0.0055-0.0147`**.
+- `s1_long_blackout`: **PASS** (`ekf_p95 0.092 m`, `p50 0.025 m`, `max 0.131 m`, `fin 0.023 m`, `yaw 0.40 deg`).
+- `s4_wind_gusts`: **PASS (2/2)** (`ekf_p95 0.104 / 0.102 m`, `xy/vxy/hdg rst 0/0/0`, `mot20ms 0.0058 / 0.0055`).
+- `s2` / `s3` / `s5` (2 runs each, remaining spread is sim OpenVINS dropping features on 360 deg hover turns): `s2` `ekf_p95 0.170 / 0.296 m` (`p50 0.019 / 0.018 m`, `fin 0.008 / 0.009 m`), `s3` `0.213 / 0.350 m` (`p50 0.036 / 0.034 m`), `s5` **`0.152 / 0.263 m`** (`p50 0.047 / 0.044 m`, down from Cycle 4 `0.275 m`).
+- **Not verified yet**: live Jetson Nano ARM64 CPU/load/frame-drop rates (`rs_ir_pub.py` worker + `OdometryParser` + `OPENBLAS_NUM_THREADS=1`) and real in-air flight after `real/jetson/sync.sh` + copying `hall_flight_map_20261205_r11.npz` to `~/drone_ws/data/`.

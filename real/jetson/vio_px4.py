@@ -59,9 +59,10 @@ Why the defaults:
   --init-topic       publishes /ov_msckf/init_state at 20 Hz only while OpenVINS poses have been silent
                      > 0.3 s (startup or mid-air restart), avoiding 50-100 Hz serialization overhead in
                      normal flight.
-  --state-file F     every 0.5 s a small JSON (VIO quality + reason, aligned VIO position, EKF position /
-                     velocity / attitude, lag, send rate, session) for bench_ctl.py /flight and the laptop's
-                     flight_console.py. vio_bench.sh --px4 passes /data/.vio_px4.json.
+  --state-file F     every 0.2 s (5 Hz) a small JSON (VIO quality + reason, aligned VIO position, EKF
+                     position / velocity / attitude, FC telemetry, lag, send rate, session) for bench_ctl.py
+                     /flight and the laptop's flight_console.py. vio_bench.sh --px4 passes
+                     /dev/shm/drone_vio/.vio_px4.json.
   timestamp_sample   pose stamp moved onto PX4's clock. Real drone (UXRCE_DDS_SYNCT 1): the DDS client
                      already converts between the Jetson's clock and PX4's, offset 0. SITL (SYNCT 0, --sim):
                      PX4 runs on its own time; the offset to ROS /clock is measured from the newest
@@ -77,6 +78,7 @@ Runs next to OpenVINS (drone-ros:vio container, needs px4_msgs) or on the laptop
 Python 3.6-safe.
 """
 import argparse
+import collections
 import json
 import math
 import os
@@ -276,7 +278,7 @@ def main():
     st = {"off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18, "t_print": 0.0, "pub": 0,
           "lag": [], "truth_t": -1.0, "att": None, "last_pose": -1e9, "last_init": -1e9,
           "last_att_w": -1e9, "last_rc_w": -1e9,
-          "s_pub": 0, "s_lag": [], "s_t": time.time()}
+          "s_hist": collections.deque(maxlen=400), "s_t0": time.time()}
     fcs = {}  # FC status topics (see keep() below), newest message of each
 
     def now_s():
@@ -330,11 +332,13 @@ def main():
 
     def on_rc(raw):
         w_now = time.monotonic()
-        if w_now - st["last_rc_w"] < 0.2:
+        if w_now - st["last_rc_w"] < 0.18:
             return
         st["last_rc_w"] = w_now
-        _ts, valid, src, _r, _p, _y, th, a1, a2, a3, a4, a5, a6 = rc_parser.unpack(raw)
-        fcs["rc"] = {"_t": time.time(), "valid": valid, "data_source": src, "throttle": round(float(th), 3),
+        _ts, valid, src, roll, pitch, yaw, th, a1, a2, a3, a4, a5, a6 = rc_parser.unpack(raw)
+        fcs["rc"] = {"_t": time.time(), "valid": valid, "data_source": src,
+                     "roll": round(float(roll), 3), "pitch": round(float(pitch), 3),
+                     "yaw": round(float(yaw), 3), "throttle": round(float(th), 3),
                      "aux1": round(float(a1), 3), "aux2": round(float(a2), 3), "aux3": round(float(a3), 3),
                      "aux4": round(float(a4), 3), "aux5": round(float(a5), 3), "aux6": round(float(a6), 3)}
 
@@ -359,10 +363,10 @@ def main():
             msg.reset_counter = o["reset_counter"]
             msg.quality = o["quality"]
             pub.publish(msg)
+            lag = t_now - o["stamp"]
             st["pub"] += 1
-            st["lag"].append(t_now - o["stamp"])
-            st["s_pub"] += 1
-            st["s_lag"].append(t_now - o["stamp"])
+            st["lag"].append(lag)
+            st["s_hist"].append((time.time(), lag))
         br.odo = []
 
     def on_pose(m):
@@ -475,11 +479,13 @@ def main():
 
     def write_state():
         now = time.time()
-        dt = max(now - st["s_t"], 1e-3)
-        lag = sorted(st["s_lag"])
-        o = {"t": now, "rate_hz": round(st["s_pub"] / dt, 1), "lag_ms": round(lag[len(lag) // 2] * 1e3) if lag else None,
+        while st["s_hist"] and now - st["s_hist"][0][0] > 2.0:
+            st["s_hist"].popleft()
+        win = min(2.0, max(now - st["s_t0"], 0.2))
+        lag = sorted(x[1] for x in st["s_hist"])
+        o = {"t": now, "rate_hz": round(len(st["s_hist"]) / win, 1),
+             "lag_ms": round(lag[len(lag) // 2] * 1e3) if lag else None,
              "session": br.sessions, "waiting_fc": st["off_us"] is None}
-        st["s_pub"], st["s_lag"], st["s_t"] = 0, [], now
         if br.last:
             o.update({"q": br.last["q"], "why": br.last["why"], "vio_pos": [round(v, 3) for v in br.last["pos"]],
                       "vio_yaw": round(br.last["yaw"], 3)})
@@ -493,8 +499,11 @@ def main():
                             round(math.degrees(yaw_from_q(w, x, y, z)), 1)]
         o["fc"] = {k: dict((f, v) for f, v in d.items() if f != "_t") for k, d in fcs.items()}
         for k, d in fcs.items():
-            o["fc"][k]["age"] = round(now - d["_t"], 1)
+            o["fc"][k]["age"] = round(now - d["_t"], 2)
         try:
+            d_sf = os.path.dirname(a.state_file)
+            if d_sf:
+                os.makedirs(d_sf, exist_ok=True)
             tmp = a.state_file + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(o, f)
@@ -505,7 +514,7 @@ def main():
     from rclpy.clock import Clock, ClockType
     node.create_timer(5.0, report, clock=Clock(clock_type=ClockType.STEADY_TIME))
     if a.state_file:
-        node.create_timer(0.5, write_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        node.create_timer(0.2, write_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

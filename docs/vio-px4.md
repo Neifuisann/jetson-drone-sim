@@ -169,25 +169,28 @@ correcting drift slowly:
   `VELOCITY_FRAME_BODY_FRD` so PX4's `ev_control.cpp` does not early-return) and never sends VIO height
   (`EKF2_EV_CTRL` omits VPOS; `position[2]` echoes EKF z with variance 100 m^2 because `EKF2.cpp:2282`
   requires finite z to accept x/y).
-- **Priority `lidar (rank-3) > VIO > none`**: scan-to-map ICP runs in a worker thread using the EKF pose
-  as prior (not VIO), so lidar keeps working even if OpenVINS restarts or diverges. Rank < 3 (featureless
-  corridor / open space) falls back to VIO; if neither is healthy, it publishes nothing and EKF2 rides on
-  optical flow.
-- **Slow by construction**: 8 Hz publish rate (125 ms, safely inside PX4's `EV_MAX_INTERVAL = 200 ms`),
-  large reported std (`0.35 m` moving lidar, `0.45 m` VIO), tight gate (`EKF2_EVP_GATE 3.0`), and a
-  `0.05 m/s` (`5 cm/s`, `6.25 mm/tick`) slew limit on how fast the published position may move away from
-  EKF + previous offset (plus `0.25 m` max lead so EKF2 never hits `no_aid_timeout_max` resets).
-- **Re-anchoring instead of jumps**: `reset_counter` stays `0` forever (incrementing it forces an EKF2
+- **Priority `lidar (rank-3) > lidar_r2 (corridor) > VIO > holdover > none`**: scan-to-map ICP runs in a
+  worker thread using the EKF pose as prior (not VIO), so lidar keeps working even if OpenVINS restarts or
+  diverges. In a parallel-wall corridor (`rank = 2`), `pos_supervisor.py` projects the lidar correction onto
+  the cross-corridor wall normal `u_perp` + yaw while keeping fresh VIO (else EKF) along the corridor axis.
+  During brief (`<= --holdover-s 2.5 s`) dual dropouts, EKF-propagated continuity (`pos_std = 1.50 m`,
+  `yaw_std = 0.50 rad`, `quality = 55 >= EKF2_EV_QMIN`) keeps PX4 `ev_control.cpp:102` (`400 ms` timeout)
+  from stopping EV and firing a hard `startEvPosFusion()` `xy_reset_counter++` reset (`22` airborne resets
+  in `log85`); outages `> 2.5 s` drop cleanly (`quality = 0`) so EKF2 flies on optical flow.
+- **Slow by construction (updated 2026-12-05 post-`log86`)**: **10 Hz** publish rate (`100 ms`, safely inside PX4's `EV_MAX_INTERVAL = 200 ms`), uniform `t_sample = now` via EKF-delta propagation across all sources (`lidar`, `lidar_r2`, `vio`, `holdover`; eliminates `> 400 ms` `timestamp_sample` jumps on `vio -> holdover` that triggered `20` airborne `xy` resets in `log86`; true OpenVINS latency is reported separately as `vio_age_ms`), single `98 Hz` `/fmu/out/vehicle_odometry` CDR subscription (`px4_cdr.OdometryParser`, replacing `98 Hz` attitude + `245 Hz` angular velocity with `1.5 s` auto-fallback), `lidar_relock_min_pts = 26` (`max(lidar_min_pts, 26)`), fast-local-ICP-first + wide global acquisition (`2.0 m / 25 deg`) on takeoff + throttled search (`0.4 s` / `1.5 s`), and separated `yramp` (`dt >= 0.8 s, > 1.2 deg, > 1.3 deg/s`) vs `ydrift` yaw gates (`0` false trips in `log86` vs `164` before). On `rec_20261205_091851` (`log86` replay) with `data_bench/hall_flight_map_20261205_r11.npz` (`rmax = 11.5 m`): lidar lock rose `50.3 -> 97.0 %`, grid searches dropped `594 -> 8`, `relock_sparse` `438 -> 0`, and EV `lag > 200 ms` / `dts > 400 ms` dropped `43 / 9 -> 0 / 0`.
+- **Re-anchoring & bystander yaw gate**: `reset_counter` stays `0` forever (incrementing it forces an EKF2
   hard reset in `ev_control.cpp:52`). Single-frame VIO jumps (`> 0.25 m`), speed `> 2.5 m/s`, 1 s
-  VIO-vs-EKF drift `> max(0.35 m, 45 % of EKF motion)`, quality drops, and lidar <-> VIO switches are
-  re-anchored internally at the current EKF pose with zero step; lidar relocks keep the room-map anchor
-  and slew the accumulated offset back at `<= 5 cm/s`.
+  VIO-vs-EKF drift `> max(0.35 m, 45 % of EKF motion)`, quality drops, and source switches re-anchor
+  internally at the current EKF pose with zero step; lidar fixes also gate single-scan yaw slip against EKF
+  gyro (`--lidar-max-dyaw 3.0`, `--lidar-max-dyaw-rate 4.0 deg/s`) so walking bystanders cannot pull heading.
 - **Hover-hold mode**: when sticks are centred, EKF speed `< 0.10 m/s`, tilt `< 5 deg`, and lidar has a
-  rank-3 fix (`>= 50` matched pts, inliers `>= 0.60`, held `>= 0.5 s`), `pos_std` tightens to `0.20 m`
-  (`yaw_std 0.10 rad`). Moving or tilted immediately returns to `0.35 m` (lidar) / `0.45 m` (VIO).
-- **Params file (not yet applied to the FC)**: `real/params/kakuteh7_px4_pos_supervisor.params`
-  (`EKF2_EV_CTRL 9` [or `1` for conservative pos-only first check], `EKF2_EVP_GATE 3.0`,
-  `EKF2_EVP_NOISE 0.15`, `EKF2_EVA_NOISE 0.05`, `EKF2_EV_NOISE_MD 0`, `EKF2_EV_QMIN 50`, `EKF2_EV_DELAY 0`).
+  rank-3 fix (`>= 28` matched pts for real large halls where median is `42`, inliers `>= 0.60`, held `>= 0.5 s`),
+  `pos_std` tightens to `0.20 m` (`yaw_std 0.10 rad`). Moving or tilted immediately returns to `0.35 m` (lidar) / `0.45 m` (VIO).
+- **Zero SD writeback stalls**: live state JSONs live in `/dev/shm/drone_vio/` (`tmpfs` RAM) and CSV logs
+  write through `AsyncLogWriter` so SD dirty-page writeback never blocks EV or obstacle publishing.
+- **Params file (flown in `log85`, 2026-12-04)**: `real/params/kakuteh7_px4_pos_supervisor.params`
+  (`EKF2_EV_CTRL 9`, `EKF2_EVP_GATE 3.0`, `EKF2_EVP_NOISE 0.15`, `EKF2_EVA_NOISE 0.05`, `EKF2_EV_NOISE_MD 0`,
+  `EKF2_EV_QMIN 50`, `EKF2_EV_DELAY 0`).
 
 ### SITL & offline replay results (2026-12-03, `scripts/vio_px4_test.sh --ev supervisor`, 2 runs each)
 
@@ -200,7 +203,8 @@ Fault suite (`--profile faults`, 110 s airborne: 2 Gazebo pushes, 360 deg yaw, 0
 | EV off (`EV_CTRL 0`) | 0.168-0.202 / 0.271-0.297 | 1.73-4.51 | 0.008 | 0.011-0.013 | 0 / 0 / 0 |
 | Old `vio_px4` (`EV_CTRL 13`) | 0.746-1.000 / 1.020-1.118 | 1.56-3.19 | 0.096-0.150 | 0.045-0.093 | 1 (0.095-0.151 m) / 1 / 0 |
 | `pos_supervisor` (`EV_CTRL 1`) | **0.087-0.094 / 0.178-0.186** | 1.05-2.33 | **0.008** | **0.011** | 2 (max 0.007 m) / 0 / 0 |
-| `pos_supervisor` (`EV_CTRL 9`) | **0.107-0.111 / 0.184-0.234** | **0.34-0.62** | **0.008** | **0.011-0.013** | 2 (max 0.006 m) / 0 / 0 |
+| `pos_supervisor` (`EV_CTRL 9`, 2026-12-03) | **0.107-0.111 / 0.184-0.234** | **0.34-0.62** | **0.008** | **0.011-0.013** | 2 (max 0.006 m) / 0 / 0 |
+| `pos_supervisor` v2 (`EV_CTRL 9`, 2026-12-04, `sup9_v2_faults_r1/r2`) | **0.040-0.101 / 0.198-0.200** | **0.4-1.1** | **0.008** | **0.013** | 2 (max 0.007 m, 99 % EV fused) / 0 / 0 |
 
 3-minute hover drift (`--profile hover3m`, 180 s hover with realistic VIO drift, 2 runs each):
 
@@ -211,15 +215,43 @@ Fault suite (`--profile faults`, 110 s airborne: 2 Gazebo pushes, 360 deg yaw, 0
 | `pos_supervisor` (`EV_CTRL 1`) | 0.052-0.076 / 0.065-0.124 | 0.074-0.131 | 0.13-0.39 | 0.000 | 0.002 | 0 / 0 / 0 |
 | `pos_supervisor` (`EV_CTRL 9`) | **0.011-0.013 / 0.016-0.020** | **0.025-0.027** | **0.10-0.15** | **0.000** | **0.002** | **0 / 0 / 0** |
 
-Offline replay of real `log79_20000101_000158.ulg` and `log80_20000101_000226.ulg`
-(`real/laptop/replay_pos_supervisor.py`): raw VIO stepped up to `3.764 m` (`log79`) / `0.404 m` (`log80`)
-with `0.969 m` / `1.222 m` innovations; `pos_supervisor.py` kept max innovation `<= 0.071 m` (`log79`) /
-`0.109 m` (`log80`), `reset_counter = 0`, and max relative step `0.0063 m` (`0.050 m/s` exact rate limit).
-Full numbers in [journal](journal/2026-12_sensor-fusion.md). Not yet timed on the Jetson Nano or flown.
+Offline replay of real `log79_20000101_000158.ulg`, `log80_20000101_000226.ulg`, and `log85_20000101_070920.ulg` +
+`rec_20261204_131232`: raw VIO stepped up to `3.764 m` (`log79`), `0.404 m` (`log80`), and `5.399 m` (`18` jumps
+`> 0.25 m`, `59` sessions in `log85`); `pos_supervisor.py` + `imu_kakute_20261204.yaml` + scaled `scan_loc.py`
+cut `log85` VIO sessions `59 -> 1`, achieved `57.7 %` `hover_hold`, kept `reset_counter = 0`, and exact `0.0063 m/tick`
+(`0.050 m/s`) slew limit. Post-hardening `replay_pos_supervisor.py` (2026-12-05): `log85 --mode vio` `pub=934 (vio=698),
+reanchors=28, reset_cnt=0, max_innov=0.127 m, max_abs_step=0.097 m`; `log79/80 --mode lidar_vio` `log79 pub=690,
+reanchors=5, max_innov=0.099 m`; `log80 pub=146, reanchors=10, max_innov=0.073 m`.
+
+### Harder 5-scenario SITL stress suite (2026-12-05, `scripts/vio_px4_test.sh --suite`, Cycles 1-4)
+
+5 harder fault scenarios (`<= 0.15 m` `ekf_p95` gate, `8.10-8.69 deg` sustained wind tilt, `15.47-15.70 deg` gusts,
+world-fixed `rank=2` corridor, yaw slips, long blackouts):
+
+| Scenario | Cycle 1 -> Cycle 4 `ekf_p95` (m) | Cycle 4 `p50 / max / fin` (m) | Cycle 4 `d0_bias / yaw_max / mot20ms / rst(xy/vxy/hdg)` | Status |
+|---|---|---|---|---|
+| `s1_long_blackout` | `0.285 -> 0.083` | `0.014 / 0.126 / 0.015` | `+0.02° / 0.18° / 0.019 / 1,0,0` | **PASS** |
+| `s2_yaw_slips` | `0.249 -> 0.204` | `0.034 / 0.309 / 0.029` | `-0.06° / 0.68° / 0.010 / 1,0,0` | FAIL (`sim/` plateau) |
+| `s3_world_corridor` | `0.616 -> 0.227` | `0.040 / 0.280 / 0.010` | `-0.01° / 0.46° / 0.018 / 1,0,0` | FAIL (`sim/` plateau) |
+| `s4_wind_gusts` | `0.175 -> 0.082` | `0.025 / 0.143 / 0.016` | `-0.02° / 0.52° / 0.006 / 0,0,0` | **PASS** |
+| `s5_combined_chaos` | `0.539 -> 0.275` | `0.051 / 0.361 / 0.024` | `-0.03° / 0.48° / 0.007 / 1,0,0` | FAIL (`sim/` plateau) |
+
+- **5/5 `flight=PASS`**, `0 vxy_rst`, `0 hdg_rst`, `ekf_step_exc <= 0.033 m`, `ev_fused = 99.8-100.0 %`.
+- **Why `s2`/`s3`/`s5` plateaued (`sim/` limits, not `pos_supervisor.py`):** `sim/models/x500_full/model.sdf:27,32` has
+  `<include>` (`-0.10 0 -0.1`) vs `<joint>` (`0 0 -0.1`) mismatch giving `+0.0444 m/s` (`+30 deg/s`) / `-0.0647 m/s`
+  (`-30 deg/s`) optical-flow bias, and `sim/openvins/estimator_config.yaml` drops to `feat <= 4` (or diverges `27.311 m`
+  in `s3`) during `360 deg` hover yaw turns; PX4 integrates the biased flow during `--lidar-drop` (`s2`) or `rank=2`
+  corridors (`s3`, `s5`). Not yet verified live on the Jetson Nano hardware after merge.
 
 ## Run it
 
-Sim (supervisor):
+Sim (5-scenario stress suite + diagnostic plots `*_ekf_traj.png` / `*_lidar_icp.png`):
+```bash
+OMP_NUM_THREADS=2 ROS_DOMAIN_ID=11 ROS_LOCALHOST_ONLY=1 GZ_PARTITION=px4_sitl_11 UXRCE_PORT=8899 bash scripts/vio_px4_test.sh --suite
+python3 scripts/supervisor_plot.py --ulog <log.ulg> --out-dir diag_plots/
+```
+
+Sim (single supervisor fault run):
 ```bash
 scripts/vio_px4_test.sh --ev supervisor --profile faults --ev-ctrl 9 --mag-type 6 \
   --evp-gate 3.0 --evp-noise 0.15 --eva-noise 0.05 \

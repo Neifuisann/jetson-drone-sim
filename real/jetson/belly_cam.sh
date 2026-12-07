@@ -1,35 +1,42 @@
 #!/bin/bash
 # Belly camera (150 deg UVC, icSpring 32e6:9221, looking straight down) -> H.264 RTP on UDP
-# 127.0.0.1:5602 -> wfb_drone.sh's video wfb_tx -> laptop UDP 5600 (bench_gui.py, or
-#   gst-launch-1.0 udpsrc port=5600 caps="application/x-rtp,media=video,encoding-name=H264,payload=96" \
-#     ! rtph264depay ! avdec_h264 ! videoconvert ! autovideosink sync=false ).
+# 127.0.0.1:5602 ->
+#   - wfb mode (wfb-tun present): wfb_drone.sh's video wfb_tx -> laptop UDP 5600
+#   - Wi-Fi / cable mode (wfb-tun absent): bench_ctl.py belly_relay() forwards 127.0.0.1:5602
+#     unicast to (active_client_ip, 5600) while the laptop console polls (/flight, /status, /vio).
 # Runs as the user (belly-cam.service from install_wfb.sh, or by hand). Retries when the camera is
 # unplugged. Settings, override in /etc/default/wfb-link or the environment:
 #   BELLY_SIZE=1280x720 BELLY_FPS=30  the camera's MJPEG mode. Measured 2026-11-21 at the desk:
-#                    ~1.1 MB/s on USB (640x480: 0.4 MB/s). The camera shares the Nano's single
-#                    480 Mbit hub with the D430 (18.4 MB/s, IR pair + depth @ 15) and the radio;
-#                    the bus starves the D430 above ~37 MB/s (docs/jetson.md), so this leaves
-#                    >15 MB/s of room. Bright, detailed ground makes bigger JPEGs: 2-3 MB/s at most.
-#   BELLY_KBPS=3000  H.264 rate. wfb at MCS 1 / 20 MHz carries ~13 Mbit/s on air; 3 Mbit/s video
-#                    with FEC 8/12 = 4.5 Mbit/s leaves room for the tunnel (VIO view, control).
-#   BELLY_GOP=15     I-frame every 0.5 s: after a lost packet the picture recovers within 0.5 s.
+#                    ~1.1 MB/s on USB (640x480: 0.4 MB/s). Bright, detailed ground makes bigger
+#                    JPEGs: 2-3 MB/s at most.
+#   BELLY_KBPS       H.264 rate: defaults to 3000 kbit/s when /sys/class/net/wfb-tun exists (wfb at
+#                    MCS 1 / 20 MHz carries ~13 Mbit/s on air; 3 Mbit/s + FEC 8/12 = 4.5 Mbit/s),
+#                    and 1200 kbit/s when wfb-tun is absent (Wi-Fi / cable: 1.2 Mbit/s belly +
+#                    0.6 Mbit/s IR keeps total video airtime <= 1.8 Mbit/s for jitter-free 5 Hz HUD).
+#   BELLY_GOP=15     I-frame every 0.5 s: after a lost packet or fresh client connect, picture recovers <= 0.5 s.
 # Decode and encode are on the Nano's hardware blocks (nvv4l2decoder mjpeg, nvv4l2h264enc):
 # ~11 % of one core, nothing taken from OpenVINS.
 # Camera controls, set at each start (needs ~/bin/v4l2-ctl, unpacked from v4l-utils by hand):
 #   auto exposure (aperture priority): indoor hall 2026-11-21 mean grey 84, nothing clipped;
 #   auto white balance ON: the camera came up with it off at 5600 K (green under the hall lights);
 #   power line 50 Hz (Vietnam mains) against flicker indoors.
-#   BELLY_HOST=192.168.55.100 sends over the USB cable to the laptop instead (desk tests).
+#   BELLY_HOST=192.168.55.100 BELLY_PORT=5600 sends directly over the USB cable (desk override).
 [ -f /etc/default/wfb-link ] && . /etc/default/wfb-link
 V4L2CTL=${V4L2CTL:-$HOME/bin/v4l2-ctl}
 HOST=${BELLY_HOST:-127.0.0.1}
 SIZE=${BELLY_SIZE:-1280x720}
 FPS=${BELLY_FPS:-30}
-KBPS=${BELLY_KBPS:-3000}
 GOP=${BELLY_GOP:-15}
 PORT=${BELLY_PORT:-5602}
 W=${SIZE%x*}; H=${SIZE#*x}
 while true; do
+  if [ -n "$BELLY_KBPS" ]; then
+    KBPS=$BELLY_KBPS
+  elif [ -e /sys/class/net/wfb-tun ]; then
+    KBPS=3000
+  else
+    KBPS=1200
+  fi
   DEV=${BELLY_DEV:-$(ls /dev/v4l/by-id/usb-icSpring_icspring_camera_*-video-index0 2>/dev/null | head -1)}
   if [ -z "$DEV" ] || [ ! -e "$DEV" ]; then echo "belly camera not found, retrying"; sleep 3; continue; fi
   [ -x "$V4L2CTL" ] && "$V4L2CTL" -d "$DEV" -c exposure_auto=3,white_balance_temperature_auto=1,power_line_frequency=1 \
