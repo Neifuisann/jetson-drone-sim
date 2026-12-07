@@ -9,7 +9,7 @@ threshold 0.0005, top 1024, bilinear descriptor sampling, L2 normalisation) is n
 written to run on Python 3.6 with only numpy and OpenCV (both on the Jetson host). It reproduces
 lightglue.SuperPoint.extract at native size (lc.py --sp-resize 0), which the maps are built with.
 
-  PY="env PYTHONPATH=rl/.torch:$HOME/src/lc_deps python3 -W ignore"
+  PY="env PYTHONPATH=$PYTHONPATH:rl/.torch:$HOME/src/lc_deps python3 -W ignore"
   $PY real/loopclose/sp_onnx.py export real/loopclose/superpoint_480x640.onnx [--h 480 --w 640]
   $PY real/loopclose/sp_onnx.py check <onnx> <rec> [--every 15 --n 40]   # vs lightglue, fp32 and fp16
 
@@ -107,6 +107,13 @@ class SPNet:
     def __init__(self, backend="cv2", onnx=None, threads=6):
         self.backend = backend
         if backend == "cv2":
+            if not onnx:
+                cand = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "../../data_bench/opt_lc/superpoint_480x640.onnx")
+                if os.path.exists(cand):
+                    onnx = cand
+            if not onnx or not os.path.exists(onnx):
+                raise FileNotFoundError("SPNet(backend='cv2') requires an existing ONNX file, got %r" % (onnx,))
             self.net = cv2.dnn.readNetFromONNX(onnx)
             cv2.setNumThreads(threads)
         elif backend in ("torch", "torch16"):

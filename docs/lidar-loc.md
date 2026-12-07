@@ -1,9 +1,8 @@
 # Lidar as a loop closer, and lidar + depth as one obstacle map
 
 The YDLIDAR S2 Pro ([lidar.md](lidar.md)) used for two things beyond the viewer. State: built and tested
-in PX4 SITL and offline on sim recordings, 2026-12-02 ([journal](journal/2026-12_sensor-fusion.md)). Not
-run on real lidar data yet: no bench recording has `/scan` in it (`vio_bench.sh --record N --lidar` now
-records it).
+in PX4 SITL, offline on sim recordings (2026-12-02), and on real airborne Kakute H7 scans from
+`rec_20261204_131232` / `log85_20000101_070920.ulg` (2026-12-04, [journal](journal/2026-12_sensor-fusion.md)).
 
 ## 1. Map-relative position fixes (`real/loopclose/scan_loc.py`, live: `real/jetson/lidar_loc.py`)
 
@@ -12,14 +11,21 @@ at 1 Hz with 5-9 s gaps, needs light and a GPU or the wfb link. The lidar can fi
 the dark, on blank walls, in ~1-3 ms of CPU on the laptop and 22 ms median on the Nano (below), and walls also give the heading.
 
 How:
-- **Map**: walk or fly the hall once. `scan_loc.py map` builds a 5 cm occupancy grid from the scans,
-  placed by VIO poses refined scan-to-map as it goes (`--poses slam`). It stores a distance field, the
-  nearest occupied cell, each cell's mean hit point and its local line direction. The Jetson only reads
-  these tables (numpy, Python 3.6).
-- **Fix**: VIO pose at the scan's stamp as the prior, beams levelled with VIO roll/pitch (floor hits
-  dropped), then point-to-line ICP. Only the directions the scan constrains are corrected, so a long
-  corridor gives no along-axis fix and VIO carries that axis. The first fix, and any fix after 5
-  rejections, searches +-0.6 m / +-6 deg first.
+- **Map**: walk or fly the hall once. `scan_loc.py extract` pulls `/scan`, OpenVINS poses, and (on PX4
+  drone bags without ground truth) `/fmu/out/vehicle_local_position(_v1)` + `/fmu/out/vehicle_attitude`
+  converted to FLU. `scan_loc.py map` builds a 5 cm occupancy grid from the scans (`--poses slam|ekf|vio`),
+  with optional 2D pose-graph loop closure (`--close-loop`). It stores a distance field, the nearest
+  occupied cell, each cell's mean hit point and its local line direction. The Jetson only reads these
+  tables (numpy, Python 3.6).
+- **Fix**: VIO or EKF pose at the scan's stamp as the prior, beams levelled with roll/pitch (floor hits
+  dropped, `rmin = 0.35 m` on the real drone), then dimensionally scaled point-to-line ICP on
+  `u = [dx, dy, l_char * dyaw]` (`l_char = 2.0 m`, annealed Cauchy width `max(0.10, 0.4 * gate)`, adaptive
+  eigenvalue threshold `max(5.0, 0.10 * w_sum)`). Why the scaling mattered: in the real large hall
+  (`rec_20261204_131232`, median `42` wall beams/scan vs `~330` in Gazebo), the old unscaled `[m, m, rad]`
+  `H` with fixed `lam_min = 40` could never satisfy `min(lam_x, lam_y) >= 40` (`lam_x + lam_y <= 42`),
+  rejecting **98.8 %** of real airborne scans (`1.2 % -> 99.2 %` rank-3 after scaling) and returning `None`
+  on 2-wall corridors. In a parallel-wall corridor (`rank = 2`), `icp()` also returns the unit wall normal
+  `u_perp` so `pos_supervisor.py` constrains cross-track + yaw while keeping VIO/EKF along the corridor.
 - **Fusion**: the same idea as `fuse.py` for the image fixes. A filter tracks only the slowly drifting
   map <- VIO transform (x, y, yaw), and the output is that transform x the VIO pose. Height is not
   touched.
@@ -50,11 +56,32 @@ drifts ~0.2 %). Error vs truth over the whole loop:
 | loop 1 mapped with real-like drift, + scan-to-map | real-like drift | emulated | 0.140 / 0.219 / 0.329 m | 0.536 / 0.876 m |
 | loop 1 mapped with real-like drift, VIO poses only | real-like drift | emulated | 0.292 / 0.546 / 0.660 m | 0.718 / 1.140 m |
 
-- Every fix had rank 3 here: the room always shows two non-parallel walls or a pillar. A long corridor
-  will give rank 2; not tested yet.
-- **The map is the limit**: fused error tracks the map's own error (map poses vs truth: median 0.071 m
-  clean, 0.146 m mapped with drift). Map building has no loop closure yet. Close the mapping loop (pose
-  graph, or the image relocaliser's loop-closed map) before trusting a hall-sized map.
+- **Real airborne hall flight (`rec_20261204_131232` / `log85`, 2026-12-04, `3,430` total scans, `2,585`
+  airborne at `0.92 m` median HAGL, T810 mount `--mount -0.01 0 0.07` from [drone-layout.md](drone-layout.md)):**
+  - Zero airframe/prop self-echoes `< 0.65 m` (`0 / 2,585` scans at `hagl > 0.70 m`).
+  - `scan_loc.py map --poses ekf --mount -0.01 0 0.07 --close-loop`: `340 x 378` cells (`0.05 m`), `2,844`
+    occupied, `2,951` loop edges, map poses vs EKF median `0.074 m` / max `0.348 m`.
+  - `scan_loc.py loc --use-ekf`: `2,585 / 2,585` fixes accepted (`0` rejected, `0` resets), **rank 3 in
+    `99 %`** (vs `1.2 %` before dimensional scaling), ICP `0.8 ms` median / `1.6 ms` p90 / `3.1 ms` max on
+    the laptop.
+  - Parallel-wall corridor test (`1.8 m` half-width, `-0.220 m` cross-track + `+4.58 deg` yaw): `rank = 2`,
+    `y = -0.2200 m`, `yaw = +4.58 deg`, `u_perp = [0, 1]`; `pos_supervisor.py` preserves EKF/VIO along-track
+    `x = 2.000 m` while applying `y = +0.180 m` NED cross-track correction.
+  - Replay of `rec_20261204_131232` through `pos_supervisor.py`: `hover_hold` active **`57.7 %`** of flight
+    (vs `0.0 %` with `hover_min_pts = 50`), walking bystanders in front of the hovering drone cleanly gated
+    by the gyro-consistent yaw-slip rate check (`--lidar-max-dyaw 3.0 --lidar-max-dyaw-rate 4.0`).
+  - Post-hardening `scan_loc.py` regression (2026-12-05, `0` warnings): `room2.npz` on `map1_slam.npz`
+    (`--emulate-real --drift-scale 0.03 --drift-yaw 2.0 --drift-rw 0.06`) used `613/613` fixes (`0` rej, `0` resets,
+    `99 %` rank-3, ICP `2 ms` median, fused `median 0.057 m, p90 0.121 m, max 0.176 m, final 0.045 m`);
+    `hall_flight_map_20261204.npz` pose `2584` `0.0179 m` (zero pert) / `0.0442 m` (pert), `20/20` `rank=3` sparse `45-pt` (`0.0210 m` med).
+  - **Cross-day hall map (`rmax = 11.5 m`, 2026-12-05 post-`log86`)**: `scan_loc.py` now defaults to `rmax = 11.5 m`
+    (keeping crisp `10.26-10.45 m` hall walls that `7.5 m` clipped — `36 %` of airborne `log86` beams), saves `rmax` in
+    `GridMap.save()`, and auto-matches older `7.5 m` maps via `map_rmax()`. Built `data_bench/hall_flight_map_20261205_r11.npz`
+    from `rec_20261204_131232` (`2,585` scans, `2,000` loop edges, `552 x 536` cells, `7,689` occ); cross-day `scan_loc.py loc`
+    of `rec_20261205_091851` (`log86`) reached **`100 %` rank-3** (`1.3 ms` med ICP), and `pos_supervisor.py` replay jumped from
+    `50.3 %` lidar lock / `594` searches (`hall_flight_map_20261204.npz`, old code) to **`97.0 %`** lidar lock / **`8`** searches
+    (`1,232/1,232` consecutive `ok`, `0` `relock_sparse`). `icp()` Jacobian accumulation optimized (`4.44e-16` pose equivalence,
+    `1.11x` faster); `room2.npz` on `map1_slam.npz` regression: `613/613` fixes, `99 %` rank-3, fused `0.054 m` med / `0.157 m` max.
 - Fixes from every 6th scan (1 Hz, emulated S2 Pro, milder drift: 2 % scale, 1 deg/min) still gave
   0.078 m median and 0.217 m max (VIO alone: 0.105 m median, 0.347 m max).
 
@@ -79,13 +106,21 @@ scripts/vio_px4_test.sh --ev vio --route room --mag-type 6 --ev-ctrl 13 --drift 
   after levelling with the FC attitude are dropped.
 - **Depth**: `depth_obstacle.Obstacles` via `raw=True` CDR parsing (`depth_obstacle.parse_image`),
   throttled to `--depth-rate` (`10 Hz`, ~7.5 Hz at 15 fps). Forward cone, 3D band from 0.5 m above the camera
-  down to 0.15 m above the floor, holes = unknown; defaults `--depth-rmin 0.35` (`--sim 0.2`, clears
-  arms/prop tips at r ~ 0.28 m), `--depth-kth 10`, `--depth-min-pts 12`, and 2-frame persistence
-  `--depth-persist 2` (`persist_depth`) to reject 1-frame passive-stereo speckle drops.
+  down to `--floor-margin 0.25 m` above the floor (`0.25 m` default since 2026-12-05; eliminates `6.22 % -> 0.0 %`
+  floor-tape dips on `131232_air`), holes = unknown; defaults `--depth-rmin 0.35` (`--sim 0.2`, clears
+  arms/prop tips at r ~ 0.28 m), `--depth-kth 10`, `--depth-min-pts 12`, `near_guard` `< rmin` point guard
+  (blocks `601 CLEAR` blind-spot leaks), and 2-frame persistence `--depth-persist 2` (`persist_depth`, returning
+  `UNKNOWN` on `prev == CLEAR` / `None` / `clr_after_obs`) to reject 1-frame passive-stereo speckle drops.
+  `rebin_depth` uses `min_sub = 1 if inc_deg >= INC - 1e-6 else max(2, int(INC // inc_deg))` to prevent 1-sub-bin
+  `+-40 deg` `CLEAR` leaks. Passive stereo SGBM fallback (`depth_obstacle.passive_stereo_depth`,
+  `Half_3WAY_ZM15_g8_sp245`, opt-in `--stereo-sgbm` in `rs_ir_pub.py`, OFF by default): across `131232_air` (`1,289`
+  frames) `Live P/R/FC = 99.96 / 97.28 / 0.0 %`, `Scan FC = 0.0 %`, `med |err| = 0.13 m`, `spike = 0.0 %`,
+  `dip = 0.0 %` at `9.68 ms/fr` on laptop CPU (`0.0 %` FC/spike/dip across all 4 `rec_*` datasets; run
+  `python3 real/laptop/vio_diag_plot.py --depth-bench --out-dir diag_plots/`). Not yet timed on Nano ARM64.
 - **Temporal filter & publish rate (`opt_v2`)**: `--lidar-kth 3` (median beam per bin), dual-source `--rate 12 Hz`
   publish on both scans and depth (halves PX4 `data_age` sawtooth without adding depth CPU), and yaw-stabilized
   `ObstacleFilter` (`--obs-alpha 0.45`, `--obs-hold 0.6 s` through braking-tilt dropouts, `--obs-release 2.5 m/s`;
-  fast attack on approaching obstacles).
+  fast attack on approaching obstacles, never latches `801 CLEAR` on `UNKNOWN` or release).
 - **Merge**: per 5 deg bin, the nearer of the known values, into one `/fmu/in/obstacle_distance`
   (BODY_FRD, 72 bins). PX4 keeps one obstacle map, and two senders on that topic would overwrite each
   other's bins.

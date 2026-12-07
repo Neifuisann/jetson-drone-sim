@@ -8,7 +8,7 @@ BoW found a median of 6 matches across sessions, 15 needed, so only 7-11 % of wa
 relocalised at 1 Hz. Here: DINOv2 global descriptor -> top-k map keyframes -> SuperPoint + LightGlue
 matches -> PnP RANSAC against points triangulated from the D430 IR pair.
 
-  PY="env PYTHONPATH=rl/.torch:$HOME/src/lc_deps python3 -W ignore"   # torch CPU + lightglue/kornia
+  PY="env PYTHONPATH=$PYTHONPATH:rl/.torch:$HOME/src/lc_deps python3 -W ignore"   # torch CPU + lightglue/kornia
   $PY real/loopclose/lc.py map   <rec> <OpenVINS est.txt> <map dir> [--every 5] [--td 0.0148]
   $PY real/loopclose/lc.py query <rec> <map dir> <run dir> [--every 15 --offset 0 --jpeg 90 --exclude 0 --prior <est.txt>]
   $PY real/loopclose/lc.py close <map dir> <self-query run dir> <OpenVINS est.txt> <out dir>
@@ -51,7 +51,7 @@ close: closes the map's own loop. Takes the fixes of a self-query run (--exclude
   loop edges with residual > --gate (5) sigma are dropped and it is solved again;
   writes <out>/est.txt (OpenVINS's est.txt columns, dense, corrected) and a closed copy of the map.
 """
-import argparse, glob, json, os, sqlite3, sys, time
+import argparse, glob, json, os, sqlite3, struct, sys, time
 
 import cv2
 import numpy as np
@@ -96,33 +96,109 @@ def pose_at(est, t):
     return T
 
 
-def read_frames(rec, every, offset, right):
-    """Every `every`-th left frame (starting at `offset`) with its right partner: [(ns, left, right)]."""
+def iter_frames(rec, every, offset, right, tone_map=False, tm_kw=None):
+    """Stream selected `offset::every` frames without buffering the whole bag in RAM.
+    Returns (n_selected, generator of (ns, left, right))."""
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import Image
-    want = {LEFT: {}, RIGHT: {}} if right else {LEFT: {}}
-    for db in sorted(glob.glob(os.path.join(rec, "*.db3"))):
+    dbs = sorted(glob.glob(os.path.join(rec, "*.db3")))
+    left_idx, right_idx = {}, {}
+    exp_stamps, exp_vals = [], []
+    EXP_TOPIC = "/camera/infra1/exposure"
+    for db_i, db in enumerate(dbs):
         con = sqlite3.connect(db)
-        ids = {tid: n for tid, n in con.execute("SELECT id, name FROM topics") if n in want}
-        q = "SELECT topic_id, data FROM messages WHERE topic_id IN (%s) ORDER BY timestamp" % ",".join(map(str, ids))
-        for tid, data in con.execute(q):
-            m = deserialize_message(data, Image)
-            ns = m.header.stamp.sec * 1000000000 + m.header.stamp.nanosec
-            want[ids[tid]][ns] = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
-    stamps = sorted(want[LEFT])
+        topics = {n: tid for tid, n in con.execute("SELECT id, name FROM topics")}
+        want_tids = [topics[LEFT]] if LEFT in topics else []
+        if right and RIGHT in topics:
+            want_tids.append(topics[RIGHT])
+        if want_tids:
+            q = "SELECT id, topic_id, substr(data, 5, 8) FROM messages WHERE topic_id IN (%s) ORDER BY timestamp" % ",".join(map(str, want_tids))
+            tid_l = topics.get(LEFT)
+            tid_r = topics.get(RIGHT)
+            for row_id, tid, hdr in con.execute(q):
+                sec, nsec = struct.unpack_from("<iI", hdr, 0)
+                ns = sec * 1000000000 + nsec
+                if tid == tid_l:
+                    left_idx[ns] = (db_i, row_id)
+                elif tid == tid_r:
+                    right_idx[ns] = (db_i, row_id)
+        if tone_map and EXP_TOPIC in topics:
+            from geometry_msgs.msg import Vector3Stamped
+            for (data,) in con.execute("SELECT data FROM messages WHERE topic_id=? ORDER BY timestamp", (topics[EXP_TOPIC],)):
+                m = deserialize_message(data, Vector3Stamped)
+                exp_stamps.append(m.header.stamp.sec * 1000000000 + m.header.stamp.nanosec)
+                exp_vals.append((float(m.vector.x), float(m.vector.y)))
+        con.close()
+    stamps = sorted(left_idx)
     if right:
-        stamps = [s for s in stamps if s in want[RIGHT]]
+        stamps = [s for s in stamps if s in right_idx]
     sel = stamps[offset::every]
-    return [(s, want[LEFT][s], want[RIGHT][s] if right else None) for s in sel]
+    n_sel = len(sel)
+
+    def _gen():
+        cons = [sqlite3.connect(db) for db in dbs]
+
+        def _dec(db_i, row_id):
+            raw = cons[db_i].execute("SELECT data FROM messages WHERE id=?", (row_id,)).fetchone()[0]
+            m = deserialize_message(raw, Image)
+            return np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.step)[:, :m.width].copy()
+
+        try:
+            if not tone_map:
+                for s in sel:
+                    L = _dec(*left_idx[s])
+                    Rr = _dec(*right_idx[s]) if right else None
+                    yield (s, L, Rr)
+            else:
+                jetson_dir = os.path.join(HERE, "../jetson")
+                if jetson_dir not in sys.path:
+                    sys.path.insert(0, jetson_dir)
+                from rs_ir_pub import ToneMapper, parse_roi, roi_stats
+                tm = ToneMapper(**(tm_kw or {}))
+                roi = None
+                exp_arr = np.array(exp_stamps, np.int64) if exp_stamps else None
+                sel_set = set(sel)
+                for s in stamps:
+                    L = _dec(*left_idx[s])
+                    if roi is None:
+                        roi = parse_roi("0.10,0.25,0.90,0.875", L.shape[1], L.shape[0])
+                    p50, _, _ = roi_stats(L, roi)
+                    if exp_arr is not None and len(exp_arr):
+                        idx = int(np.searchsorted(exp_arr, s))
+                        if idx >= len(exp_arr):
+                            idx = len(exp_arr) - 1
+                        elif idx > 0 and abs(int(exp_arr[idx - 1]) - s) <= abs(int(exp_arr[idx]) - s):
+                            idx -= 1
+                        exp_us, gain = exp_vals[idx]
+                        lut = tm.lut(p50, exp_us, gain, have_md=True)
+                    else:
+                        lut = tm.lut(p50, 1.0, 1.0, have_md=False)
+                    if s in sel_set:
+                        L_tm = tm.process(L, lut)
+                        Rr_tm = tm.process(_dec(*right_idx[s]), lut) if right else None
+                        yield (s, L_tm, Rr_tm)
+        finally:
+            for c in cons:
+                c.close()
+
+    return n_sel, _gen()
+
+
+def read_frames(rec, every, offset, right, tone_map=False, tm_kw=None):
+    """Every `every`-th left frame (starting at `offset`) with its right partner: [(ns, left, right)]."""
+    _, gen = iter_frames(rec, every, offset, right, tone_map=tone_map, tm_kw=tm_kw)
+    return list(gen)
 
 
 CLAHE = cv2.createCLAHE(clipLimit=10.0, tileGridSize=(8, 8))
+_UNSET = object()
 
 
-def prep(img, jpeg=0):
+def prep(img, jpeg=0, clahe=_UNSET):
     if jpeg:
         img = cv2.imdecode(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, jpeg])[1], cv2.IMREAD_GRAYSCALE)
-    return CLAHE.apply(img)
+    c = CLAHE if clahe is _UNSET else clahe
+    return c.apply(img) if c is not None else img
 
 
 # ---------------------------------------------------------------- networks
@@ -208,14 +284,19 @@ def _pool(a, init, initargs):
 W = {}   # per-worker state
 
 
+def _make_clahe(clip):
+    return cv2.createCLAHE(clipLimit=float(clip), tileGridSize=(8, 8)) if clip and float(clip) > 0 else None
+
+
 def _map_init(a):
-    W.update(a=a, cal=kalibr(), est=load_est(a.est), nets=Nets(a.max_kp, a.threads, a.sp_resize))
+    W.update(a=a, cal=kalibr(a.kalibr), est=load_est(a.est), nets=Nets(a.max_kp, a.threads, a.sp_resize),
+             clahe=_make_clahe(a.clahe))
 
 
 def _map_one(job):
     i, ns, L, Rr = job
-    a, cal, est, nets = W["a"], W["cal"], W["est"], W["nets"]
-    L, Rr = prep(L), prep(Rr)
+    a, cal, est, nets, cl = W["a"], W["cal"], W["est"], W["nets"], W["clahe"]
+    L, Rr = prep(L, clahe=cl), prep(Rr, clahe=cl)
     f0, f1 = nets.feats(L), nets.feats(Rr)
     m = nets.match(f0, f1)
     k0, k1 = f0["keypoints"][0].numpy(), f1["keypoints"][0].numpy()
@@ -229,21 +310,23 @@ def _map_one(job):
 
 
 def cmd_map(a):
+    a.kalibr = _resolve_kalibr(a.kalibr)
     os.makedirs(a.map, exist_ok=True)
-    frames = read_frames(a.rec, a.every, 0, True)
+    n_frames, frame_gen = iter_frames(a.rec, a.every, 0, True, tone_map=a.tone_map)
     G, meta = [], []
     t0 = time.time()
-    jobs = [(i, ns, L, Rr) for i, (ns, L, Rr) in enumerate(frames)]
+    jobs = ((i, ns, L, Rr) for i, (ns, L, Rr) in enumerate(frame_gen))
     pool = _pool(a, _map_init, (a,))
     for i, (g, mt) in enumerate(pool.imap(_map_one, jobs)):
         G.append(g); meta.append(mt)
         if i % 50 == 0:
-            print("map %d/%d: %d kp, %d 3D, %.2f s/kf (wall)" % (i, len(frames), mt[2], mt[1], (time.time() - t0) / (i + 1)), flush=True)
+            print("map %d/%d: %d kp, %d 3D, %.2f s/kf (wall)" % (i, n_frames, mt[2], mt[1], (time.time() - t0) / (i + 1)), flush=True)
     pool.close(); pool.join()
     np.save(os.path.join(a.map, "gdesc.npy"), np.array(G, np.float32))
     np.savetxt(os.path.join(a.map, "kfs.txt"), np.array(meta), fmt="%d", header="ns n3d nkp")
     json.dump(dict(rec=os.path.abspath(a.rec), est=os.path.abspath(a.est), every=a.every, td=a.td, max_kp=a.max_kp,
-                   sp_resize=a.sp_resize),
+                   sp_resize=a.sp_resize, kalibr=os.path.basename(a.kalibr),
+                   kalibr_path=os.path.abspath(a.kalibr), clahe=a.clahe, tone_map=a.tone_map),
               open(os.path.join(a.map, "map.json"), "w"), indent=1)
     print("map: %d keyframes, median %d 3D points, %.0f s" % (len(meta), np.median([m[1] for m in meta]), time.time() - t0))
 
@@ -254,6 +337,33 @@ def load_map(d):
 
 
 # ---------------------------------------------------------------- query
+def _resolve_kalibr(arg_kalibr, map_dir=None):
+    if arg_kalibr:
+        if os.path.isfile(arg_kalibr):
+            return arg_kalibr
+        cand = os.path.join(HERE, "../openvins_bench", arg_kalibr)
+        if os.path.isfile(cand):
+            return cand
+        raise FileNotFoundError(arg_kalibr)
+    if map_dir:
+        mj_path = os.path.join(map_dir, "map.json")
+        if not os.path.isfile(mj_path):
+            print("WARNING: map.json not found in %s; falling back to %s" % (map_dir, KALIBR), file=sys.stderr)
+            return KALIBR
+        mj = json.load(open(mj_path))
+        kp = mj.get("kalibr_path")
+        if kp and os.path.isfile(kp):
+            return kp
+        mk = mj.get("kalibr")
+        if mk:
+            for cand in (os.path.join(map_dir, mk), os.path.join(HERE, "../openvins_bench", os.path.basename(mk)), mk):
+                if os.path.isfile(cand):
+                    return cand
+        if kp or mk:
+            print("WARNING: kalibr yaml %r from map.json not found; falling back to %s" % (mk or kp, KALIBR), file=sys.stderr)
+    return KALIBR
+
+
 def _query_init(a):
     kfs, G = load_map(a.map)
     nets = Nets(a.max_kp, a.threads, a.sp_resize)
@@ -262,9 +372,14 @@ def _query_init(a):
             raise SystemExit("--sp-backend needs a native-size map (lc.py map --sp-resize 0)")
         from sp_onnx import SPNet
         be, _, onnx = a.sp_backend.partition(":")
+        if be == "cv2" and not onnx:
+            cand = os.path.join(HERE, "../../data_bench/opt_lc/superpoint_480x640.onnx")
+            if not os.path.exists(cand):
+                raise SystemExit("--sp-backend cv2 requires :<onnx_path> (default %s not found)" % cand)
+            onnx = cand
         nets.spnet = SPNet(be, onnx or None, a.threads)
-    W.update(nets=nets)
-    W.update(a=a, cal=kalibr(), kfs=kfs, G=G, kf_t=np.array([k["ns"] for k in kfs]) * 1e-9,
+    W.update(nets=nets, clahe=_make_clahe(a.clahe))
+    W.update(a=a, cal=kalibr(a.kalibr), kfs=kfs, G=G, kf_t=np.array([k["ns"] for k in kfs]) * 1e-9,
              kf_p=np.array([k["T_w_c"][:3, 3] for k in kfs]), kf_fwd=np.array([fwd_xy(k["T_w_c"][:3, :3]) for k in kfs]))
 
 
@@ -315,7 +430,7 @@ def _query_one(job):
     sel = job[2] if len(job) > 2 else None   # VIO prior: dict(p, fwd, r, k) in the map frame, or None
     a, cal, kfs, G, kf_t, nets = W["a"], W["cal"], W["kfs"], W["G"], W["kf_t"], W["nets"]
     t1 = time.time()
-    img = prep(L, a.jpeg)
+    img = prep(L, a.jpeg, clahe=W["clahe"])
     f = nets.feats(img)
     T = {"sp": time.time() - t1}
     t2 = time.time()
@@ -382,9 +497,20 @@ def _query_one(job):
 
 
 def cmd_query(a):
-    a.sp_resize = json.load(open(os.path.join(a.map, "map.json"))).get("sp_resize", 1024)   # must match the map
+    mj = json.load(open(os.path.join(a.map, "map.json")))
+    a.sp_resize = mj.get("sp_resize", 1024)   # must match the map
+    if a.clahe is None:
+        a.clahe = mj.get("clahe", 10.0)
+    if a.td is None:
+        a.td = mj.get("td", 0.0148)
+    mj_tm = bool(mj.get("tone_map", False))
+    if a.tone_map is None:
+        a.tone_map = mj_tm
+    elif a.tone_map != mj_tm:
+        print("WARNING: query tone_map=%s differs from map.json tone_map=%s" % (a.tone_map, mj_tm), file=sys.stderr)
+    a.kalibr = _resolve_kalibr(a.kalibr, a.map)
     os.makedirs(a.out, exist_ok=True)
-    frames = read_frames(a.rec, a.every, a.offset, False)
+    n_frames, frame_gen = iter_frames(a.rec, a.every, a.offset, False, tone_map=a.tone_map)
     fo, mo = open(os.path.join(a.out, "frames.txt"), "w"), open(os.path.join(a.out, "matches.txt"), "w")
     mo.write("# t  candidates(kf:matches/with3D)  best_kf  inliers  state  seconds\n")
     n_ok, t0 = 0, time.time()
@@ -392,7 +518,7 @@ def cmd_query(a):
         # causal: each prediction uses the fixes before it, so one process, frames in order (as live)
         _query_init(a)
         pr = VioPrior(load_est(a.prior), W["cal"], a.td, a.prior_win, a.prior_nmin, a.prior_r, a.prior_grow, a.prior_k)
-        for ns, L, _ in frames:
+        for ns, L, _ in frame_gen:
             t = ns * 1e-9
             state, fl, ml, fix = _query_one((ns, L, pr.predict(t)))
             if fix is not None:
@@ -405,12 +531,12 @@ def cmd_query(a):
             print("prior queries %d: SuperPoint %.3f, global desc %.3f, matching %.3f, PnP %.3f s (median)" % ((len(tm),) + tuple(np.median(tm, 0))))
     else:
         pool = _pool(a, _query_init, (a,))
-        for state, fl, ml, _ in pool.imap(_query_one, [(ns, L) for ns, L, _ in frames]):
+        for state, fl, ml, _ in pool.imap(_query_one, ((ns, L) for ns, L, _ in frame_gen)):
             n_ok += state == 2
             fo.write(fl); mo.write(ml)
             fo.flush(); mo.flush()
         pool.close(); pool.join()
-    print("query %s: %d/%d fixed, %.2f s per frame per worker, %.2f s per frame wall" % (a.out, n_ok, len(frames), np.mean([float(l.split()[-1]) for l in open(os.path.join(a.out, "matches.txt")) if not l.startswith("#")]), (time.time() - t0) / len(frames)))
+    print("query %s: %d/%d fixed, %.2f s per frame per worker, %.2f s per frame wall" % (a.out, n_ok, n_frames, np.mean([float(l.split()[-1]) for l in open(os.path.join(a.out, "matches.txt")) if l.strip() and not l.lstrip().startswith("#")]), (time.time() - t0) / max(n_frames, 1)))
 
 
 # ---------------------------------------------------------------- close the map's own loop (4-DoF pose graph)
@@ -424,8 +550,13 @@ def rz(y):
 
 
 def cmd_close(a):
-    cal = kalibr()
+    mj = json.load(open(os.path.join(a.map, "map.json")))
+    if a.td is None:
+        a.td = mj.get("td", 0.0148)
+    cal = kalibr(_resolve_kalibr(a.kalibr, a.map))
     kfs, _ = load_map(a.map)
+    if not kfs:
+        raise ValueError("close: empty map (0 keyframes): %s" % a.map)
     est = load_est(a.est)
     Tc = np.array([k["T_w_c"] for k in kfs])
     Ti = Tc @ np.linalg.inv(cal["T_i_c0"])          # IMU poses (gravity-aligned frame)
@@ -435,29 +566,32 @@ def cmd_close(a):
     Rrp = [rz(-yaw0[i]) @ Ti[i][:3, :3] for i in range(n)]   # roll/pitch part, kept fixed
     # loop edges from the self-query fixes: node j's IMU pose as PnP put it against the 3D points of
     # (mostly) keyframe m, i.e. a measurement of j relative to m: rel(T_m, T_fix)
-    fr = [l.split() for l in open(os.path.join(a.run, "frames.txt"))]
-    mt = [l.split() for l in open(os.path.join(a.run, "matches.txt")) if not l.startswith("#")]
+    fr = [l.split() for l in open(os.path.join(a.run, "frames.txt")) if l.strip() and not l.lstrip().startswith("#")]
+    mt = [l.split() for l in open(os.path.join(a.run, "matches.txt")) if l.strip() and not l.lstrip().startswith("#")]
+    dt_kf = float(np.median(np.diff(kt))) if n > 1 else 0.4
+    max_dt = max(0.2, 0.55 * dt_kf)
     loops = []
     for r, mrow in zip(fr, mt):
         t, st = float(r[0]), int(r[1])
         if st != 2:
             continue
         j, m = int(np.argmin(np.abs(kt - t))), int(mrow[-4])
-        if abs(kt[j] - t) > 0.2 or m < 0:
+        if abs(kt[j] - t) > max_dt or m < 0:
             continue
         T = np.eye(4); T[:3, :3] = R.from_quat([float(v) for v in r[5:9]]).as_matrix(); T[:3, 3] = [float(v) for v in r[2:5]]
         # the query frame is not a map frame (self runs are offset): carry the fix to node j with
-        # OpenVINS's own motion between the two image times (< 0.2 s, mm-level)
+        # OpenVINS's own motion between the two image times
         Tq = pose_at(est, t + a.td)
-        loops.append((m, j, T @ np.linalg.inv(cal["T_i_c0"]) @ np.linalg.inv(Tq) @ Ti[j]))
-    print("close: %d nodes, %d loop fixes" % (n, len(loops)))
+        carry_dist = float(np.linalg.norm(Ti[j, :3, 3] - Tq[:3, 3]))
+        loops.append((m, j, T @ np.linalg.inv(cal["T_i_c0"]) @ np.linalg.inv(Tq) @ Ti[j], carry_dist))
+    print("close: %d nodes, %d loop fixes (max_dt=%.2fs)" % (n, len(loops), max_dt))
 
     def rel(Ta, Tb):   # 4-DoF relative of b in a's yaw frame: dp (3), dyaw
         dp = rz(-yaw_of(Ta[:3, :3])) @ (Tb[:3, 3] - Ta[:3, 3])
         return dp, np.arctan2(np.sin(yaw_of(Tb[:3, :3]) - yaw_of(Ta[:3, :3])), np.cos(yaw_of(Tb[:3, :3]) - yaw_of(Ta[:3, :3])))
 
     odo = [rel(Ti[i], Ti[i + 1]) for i in range(n - 1)]
-    lrel = [(m, j) + rel(Ti[m], T) for m, j, T in loops]
+    lrel = [(m, j) + rel(Ti[m], T) for m, j, T, _ in loops]
     x0 = np.c_[Ti[:, :3, 3], yaw0].ravel()
 
     # edges as arrays (a -> b, measured dp, dyaw, sigma_t, sigma_yaw), vectorised residual, sparse Jacobian
@@ -465,7 +599,8 @@ def cmd_close(a):
     eb = np.r_[np.arange(1, n), [l[1] for l in lrel]].astype(int)
     edp = np.array([o[0] for o in odo] + [l[2] for l in lrel]).reshape(-1, 3)
     edy = np.array([o[1] for o in odo] + [l[3] for l in lrel])
-    est_ = np.r_[0.02 * np.linalg.norm(edp[:n - 1], axis=1) + 0.005, np.full(len(lrel), 0.05)]
+    loop_sig = np.array([0.05 + 0.02 * l[3] for l in loops]) if loops else np.zeros(0)
+    est_ = np.r_[0.02 * np.linalg.norm(edp[:n - 1], axis=1) + 0.005, loop_sig]
     esy = np.r_[np.radians(0.1) + 0.01 * np.abs(edy[:n - 1]), np.full(len(lrel), np.radians(1.0))]
 
     def resid(x):
@@ -503,15 +638,24 @@ def cmd_close(a):
         sol = least_squares(resid, sol.x, jac_sparsity=S, max_nfev=100, x_scale="jac")
     X = sol.x.reshape(n, 4)
     Tn = np.array([np.r_[np.c_[rz(X[i, 3]) @ Rrp[i], X[i, :3]], [[0, 0, 0, 1]]] for i in range(n)])
-    # correction per node, applied to the dense OpenVINS estimate (nearest earlier node)
+    # correction per node, smoothly interpolated across [ct[j], ct[j+1]] (exact at keyframes)
     C = np.array([Tn[i] @ np.linalg.inv(Ti[i]) for i in range(n)])
     os.makedirs(a.out, exist_ok=True)
     e = np.loadtxt(a.est, comments="#", ndmin=2)
     ct = kt + a.td
-    j = np.clip(np.searchsorted(ct, e[:, 0], side="right") - 1, 0, n - 1)
-    Rw = R.from_matrix(C[j, :3, :3]) * R.from_quat(e[:, 1:5])
-    e[:, 1:5] = Rw.as_quat()
-    e[:, 5:8] = np.einsum("nij,nj->ni", C[j, :3, :3], e[:, 5:8]) + C[j, :3, 3]
+    if n >= 2:
+        t_cl = np.clip(e[:, 0], ct[0], ct[-1])
+        j = np.clip(np.searchsorted(ct, t_cl, side="right") - 1, 0, n - 2)
+        alpha = (t_cl - ct[j]) / np.maximum(ct[j + 1] - ct[j], 1e-9)
+        yaw_c = np.array([yaw_of(C[i, :3, :3]) for i in range(n)])
+        dy = np.arctan2(np.sin(yaw_c[j + 1] - yaw_c[j]), np.cos(yaw_c[j + 1] - yaw_c[j]))
+        R_int = R.from_euler("z", yaw_c[j] + alpha * dy)
+        t_int = (1.0 - alpha)[:, None] * C[j, :3, 3] + alpha[:, None] * C[j + 1, :3, 3]
+    else:
+        R_int = R.from_matrix(np.repeat(C[0:1, :3, :3], len(e), axis=0))
+        t_int = np.repeat(C[0:1, :3, 3], len(e), axis=0)
+    e[:, 1:5] = (R_int * R.from_quat(e[:, 1:5])).as_quat()
+    e[:, 5:8] = R_int.apply(e[:, 5:8]) + t_int
     np.savetxt(os.path.join(a.out, "est.txt"), e[:, :8], fmt="%.9f", header="loop-closed OpenVINS (real/loopclose/lc.py close)")
     md = os.path.join(a.out, "map")
     os.makedirs(md, exist_ok=True)
@@ -530,6 +674,9 @@ def main():
     s = p.add_subparsers(dest="cmd", required=True)
     m = s.add_parser("map"); m.add_argument("rec"); m.add_argument("est"); m.add_argument("map")
     m.add_argument("--every", type=int, default=5); m.add_argument("--td", type=float, default=0.0148)
+    m.add_argument("--kalibr", default=KALIBR, help="Kalibr imucam yaml (use imucam_kalibr_drone_20261202.yaml on Kakute drone)")
+    m.add_argument("--clahe", type=float, default=10.0, help="CLAHE clip limit (0 = off)")
+    m.add_argument("--tone-map", action="store_true", help="apply rs_ir_pub.ToneMapper v2 using /camera/infra1/exposure")
     m.add_argument("--max-kp", type=int, default=1024)
     m.add_argument("--sp-resize", type=int, default=0, help="SuperPoint input edge (0 = native 640 px)")
     q = s.add_parser("query"); q.add_argument("rec"); q.add_argument("map"); q.add_argument("out")
@@ -540,13 +687,20 @@ def main():
     q.add_argument("--prior", help="query recording's OpenVINS est.txt: pick candidates near the VIO-predicted position")
     q.add_argument("--prior-k", type=int, default=2); q.add_argument("--prior-r", type=float, default=1.5)
     q.add_argument("--prior-grow", type=float, default=0.1); q.add_argument("--prior-win", type=float, default=20.0)
-    q.add_argument("--prior-nmin", type=int, default=3); q.add_argument("--td", type=float, default=0.0148)
+    q.add_argument("--prior-nmin", type=int, default=3); q.add_argument("--td", type=float, default=None)
+    q.add_argument("--kalibr", default=None, help="override map.json Kalibr yaml")
+    q.add_argument("--clahe", type=float, default=None, help="override map.json CLAHE clip limit")
+    q.add_argument("--tone-map", dest="tone_map", action="store_true", default=None,
+                   help="apply rs_ir_pub.ToneMapper v2 using /camera/infra1/exposure (default: inherit map.json)")
+    q.add_argument("--no-tone-map", dest="tone_map", action="store_false",
+                   help="disable ToneMapper v2 even if map.json has tone_map=true")
     q.add_argument("--rank", choices=("dino", "geo"), default="dino", help="with --prior: geo skips DINOv2 while the prior holds")
     q.add_argument("--matcher", choices=("lg", "nn"), default="lg", help="nn = mutual nearest neighbour, no LightGlue")
     q.add_argument("--nn-cos", type=float, default=0.75)
     q.add_argument("--sp-backend", default="lg", help="lg | torch | torch16 (fp16 emulated) | cv2:<onnx>: query SuperPoint via sp_onnx.py")
     c = s.add_parser("close"); c.add_argument("map"); c.add_argument("run"); c.add_argument("est"); c.add_argument("out")
-    c.add_argument("--td", type=float, default=0.0148); c.add_argument("--gate", type=float, default=5.0)
+    c.add_argument("--td", type=float, default=None); c.add_argument("--gate", type=float, default=5.0)
+    c.add_argument("--kalibr", default=None, help="override map.json Kalibr yaml")
     for sp in (m, q):
         sp.add_argument("--workers", type=int, default=3); sp.add_argument("--threads", type=int, default=2)
     a = p.parse_args()

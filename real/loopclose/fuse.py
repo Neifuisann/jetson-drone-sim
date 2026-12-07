@@ -35,27 +35,28 @@ Scores (all causal, computed on the fused camera pose):
               steady height, so a wide band is drift. Caveat: the map's own z is only as flat as its closure
               left it (4-DoF, OpenVINS's climb spread along the loop), so this compares fused vs VIO only.
   step        size of the fused-position step at each applied fix (what a flight controller would see).
-output    the fused pose does not take the filter's transform as is: it moves toward it at most --rate (0.3 m/s)
-            and --yaw-rate (3 deg/s), so the flight controller never sees a step from a noisy fix. A correction
-            bigger than --jump (1.0 m, e.g. back from 107 s off the map) is applied at once and listed as a jump:
-            live, the sender bumps VISION_POSITION_ESTIMATE's reset_counter (vio_mavlink.py already counts
-            sessions with it) so the FC resets its position instead of flying the step. --rate 0 --jump 0 =
-            the raw filter. 2026-12-01 on 4 runs: largest change in one 15 Hz sample 0.55-3.11 m raw -> 0.02 m;
-            held-out error median 0.19 / 0.23 m raw -> 0.31 / 0.32 m (the ramp lags), 0.5 m/s 0.28-0.30 m,
-            0.15 m/s 0.37-0.40 m. Without --jump a 3 m return takes 10 s and the held-out p90 is 1.9-2.2 m.
+output    the fused pose does not take the filter's transform as is: it moves toward it at most --rate (1.5 m/s),
+            --z-rate (0.3 m/s), and --yaw-rate (3 deg/s), so the flight controller never sees a step from a
+            noisy fix. A correction bigger than --jump (1.0 m, e.g. back from 107 s off the map) is applied
+            at once and listed as a jump: live, the sender bumps VISION_POSITION_ESTIMATE's reset_counter
+            (vio_mavlink.py already counts sessions with it) so the FC resets its position instead of flying
+            the step. --rate 0 --z-rate 0 --jump 0 = the raw filter. 2026-12-01 on 4 runs: largest change
+            in one 15 Hz sample 0.55-3.11 m raw -> 0.02 m; held-out error median 0.19 / 0.23 m raw ->
+            0.31 / 0.32 m (the ramp lags), 0.5 m/s 0.28-0.30 m, 0.15 m/s 0.37-0.40 m. Without --jump a 3 m
+            return takes 10 s and the held-out p90 is 1.9-2.2 m.
 --twin DIR  a second fix source (the Jetson's onboard relocaliser, docs/reloc-twin.md): noise x --twin-scale 1.5,
             --twin-latency 0.4 s; --twin-policy stale uses its fixes only once the newest primary fix is
             --twin-after 3 s old (always = every fix). --wfb-down '40-120' drops the primary's fixes in those
             seconds (from the first fix) and scores against them; --twin-only drops all primary fixes.
 --out writes <dir>/est.txt (t, q xyzw Hamilton R_ItoG, p: OpenVINS est.txt columns 0-7) for ov_loop_score.py.
 """
-import argparse, os, sys
+import argparse, bisect, json, os, sys
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lc import kalibr, load_est, pose_at, yaw_of, rz   # noqa: E402
+from lc import KALIBR, _resolve_kalibr, kalibr, load_est, pose_at, yaw_of, rz   # noqa: E402
 
 CHI2_4_999 = 18.47
 
@@ -65,11 +66,13 @@ def wrap(a):
 
 
 def load_fixes(run):
-    f = np.array([r for r in (l.split() for l in open(run + "/frames.txt")) if len(r) == 9], float)
+    f = np.array([r for r in (l.split() for l in open(run + "/frames.txt") if l.strip() and not l.lstrip().startswith("#")) if len(r) == 9], float)
     inl = {}
     for l in open(run + "/matches.txt"):
-        if not l.startswith("#"):
+        if l.strip() and not l.lstrip().startswith("#"):
             p = l.split()
+            if len(p) < 4:
+                continue
             inl[round(float(p[0]), 4)] = int(p[-3])
     f = f[f[:, 1] == 2]
     n = np.array([inl.get(round(t, 4), 30) for t in f[:, 0]])
@@ -80,6 +83,7 @@ class Fuser:
     def __init__(self, a):
         self.a, self.x, self.P, self.t, self.rej = a, None, None, None, 0
         self.hist = []   # (t, x) after every change, for the causal output
+        self.hist_t = []
 
     def meas(self, pv, Rv, pm, Rm, n, scale=1.0):
         a = self.a
@@ -97,10 +101,16 @@ class Fuser:
         self.P = np.diag([0.3 ** 2] * 3 + [np.radians(3) ** 2])
         self.t, self.rej = t, 0
         self.hist.append((t, self.x.copy()))
+        self.hist_t.append(t)
 
     def predict(self, t):
         dt = max(t - self.t, 0.0)
-        self.P = self.P + np.diag([self.a.q_p ** 2 * dt] * 3 + [np.radians(self.a.q_yaw) ** 2 * dt])
+        gap_cap = getattr(self.a, "gap_cap", 8.0)
+        dt_q = min(dt, gap_cap + 2.0) if gap_cap > 0 else dt
+        gap = min(max(dt - 2.0, 0.0), gap_cap) if gap_cap > 0 else max(dt - 2.0, 0.0)
+        qp2 = self.a.q_p ** 2 * dt_q + (self.a.q_gap * gap) ** 2
+        qy2 = np.radians(self.a.q_yaw) ** 2 * dt_q + (np.radians(1.0) * gap) ** 2
+        self.P = self.P + np.diag([qp2, qp2, qp2, qy2])
         self.t = t
 
     def update(self, t, pv, Rv, pm, Rm, n, scale=1.0):
@@ -125,11 +135,12 @@ class Fuser:
         self.P = (np.eye(4) - K @ H) @ self.P
         self.rej = 0
         self.hist.append((t, self.x.copy()))
+        self.hist_t.append(t)
         return True
 
     def x_at(self, t):
         """Transform in force at time t (causal: last change at or before t)."""
-        i = np.searchsorted([h[0] for h in self.hist], t, side="right") - 1
+        i = bisect.bisect_right(self.hist_t, t) - 1
         return self.hist[max(i, 0)][1]
 
 
@@ -189,9 +200,11 @@ def run_one(a, run, est, cal):
             pend.append(item)
             if len(pend) >= a.init:
                 fu.init(t_arr, pend[-a.init:])
+                pend.clear()
             continue
         x_before = fu.x.copy()
         if fu.update(t_arr, *item, scale=scale):
+            pend.clear()
             applied += 1
             n_twin += src[i] == 1
             if src[i] == 0:
@@ -201,7 +214,9 @@ def run_one(a, run, est, cal):
         else:
             pend.append(item)
             if fu.rej >= a.reset:
-                fu.init(t_arr, pend[-3:]); resets += 1
+                fu.init(t_arr, pend[-3:])
+                pend.clear()
+                resets += 1
     if fu.x is None:
         return "%s: fewer than %d fixes, no fusion" % (run, a.init), None
 
@@ -214,15 +229,28 @@ def run_one(a, run, est, cal):
     for k in range(len(te)):
         tgt = fu.x_at(te[k] - a.td)   # est stamps are IMU time; fixes are camera time
         pw = pe[k]
-        d = apply(tgt, np.eye(3), pw)[1] - apply(xc, np.eye(3), pw)[1]
+        p_cur = apply(xc, np.eye(3), pw)[1]
+        p_tgt = apply(tgt, np.eye(3), pw)[1]
+        d = p_tgt - p_cur
         dy = wrap(tgt[3] - xc[3])
-        if a.jump > 0 and np.linalg.norm(d) > a.jump:
-            xc = tgt.copy(); jumps.append((te[k], np.linalg.norm(d)))   # step + reset counter for the FC
+        dt = max(te[k] - te[k - 1], 0.0) if k else 0.0
+        if a.jump > 0 and np.linalg.norm(d[:2]) > a.jump:
+            dz = np.clip(d[2], -a.z_rate * dt, a.z_rate * dt) if a.z_rate > 0 else d[2]
+            p_new = np.r_[p_tgt[:2], p_cur[2] + dz]
+            y_new = tgt[3]
+            xc = np.r_[p_new - rz(y_new) @ pw, y_new]
+            jumps.append((te[k], np.linalg.norm(d[:2])))   # step + reset counter for the FC
         elif a.rate > 0:
-            dt = te[k] - te[k - 1] if k else 0.0
-            f = min(1.0, a.rate * dt / max(np.linalg.norm(d), 1e-9), np.radians(a.yaw_rate) * dt / max(abs(dy), 1e-9))
-            p_new = apply(xc, np.eye(3), pw)[1] + f * d
-            y_new = wrap(xc[3] + f * dy)
+            f_xy = min(1.0, a.rate * dt / max(np.linalg.norm(d[:2]), 1e-9))
+            f_yaw = min(1.0, np.radians(a.yaw_rate) * dt / max(abs(dy), 1e-9)) if a.yaw_rate > 0 else 1.0
+            dz = np.clip(d[2], -a.z_rate * dt, a.z_rate * dt) if a.z_rate > 0 else d[2]
+            p_new = np.r_[p_cur[:2] + f_xy * d[:2], p_cur[2] + dz]
+            y_new = wrap(xc[3] + f_yaw * dy)
+            xc = np.r_[p_new - rz(y_new) @ pw, y_new]
+        elif a.z_rate > 0:
+            dz = np.clip(d[2], -a.z_rate * dt, a.z_rate * dt)
+            p_new = np.r_[p_tgt[:2], p_cur[2] + dz]
+            y_new = tgt[3]
             xc = np.r_[p_new - rz(y_new) @ pw, y_new]
         else:
             xc = tgt.copy()
@@ -283,13 +311,18 @@ def run_one(a, run, est, cal):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("runs", nargs="+"); p.add_argument("--est", required=True); p.add_argument("--out")
-    p.add_argument("--td", type=float, default=0.0148); p.add_argument("--latency", type=float, default=0.7)
+    p.add_argument("--map", help="optional map dir: auto-read kalibr and td from map.json")
+    p.add_argument("--kalibr", default=None, help="Kalibr imucam yaml (default: map.json or %s)" % KALIBR)
+    p.add_argument("--td", type=float, default=None); p.add_argument("--latency", type=float, default=0.7)
     p.add_argument("--sigma-p", type=float, default=0.3); p.add_argument("--sigma-yaw", type=float, default=2.0)
     p.add_argument("--q-p", type=float, default=0.3); p.add_argument("--q-yaw", type=float, default=0.3)
+    p.add_argument("--q-gap", type=float, default=0.4, help="extra m/s process noise after > 2 s fix gap")
+    p.add_argument("--gap-cap", type=float, default=8.0, help="cap gap s used in predict/q-gap variance (0 = uncapped)")
     p.add_argument("--gate", type=float, default=CHI2_4_999); p.add_argument("--reset", type=int, default=5)
     p.add_argument("--init", type=int, default=3); p.add_argument("--ref-inl", type=int, default=80)
     p.add_argument("--holdout", action="store_true"); p.add_argument("--outage", type=float, default=0)
-    p.add_argument("--rate", type=float, default=0.3); p.add_argument("--yaw-rate", type=float, default=3.0)
+    p.add_argument("--rate", type=float, default=1.5); p.add_argument("--z-rate", type=float, default=0.3)
+    p.add_argument("--yaw-rate", type=float, default=3.0)
     p.add_argument("--jump", type=float, default=1.0)
     p.add_argument("--twin", help="run dir of the onboard (Jetson) relocaliser: a second fix source")
     p.add_argument("--twin-scale", type=float, default=1.5, help="twin fix noise x this (fewer, noisier fixes)")
@@ -299,7 +332,14 @@ def main():
     p.add_argument("--twin-only", action="store_true")
     p.add_argument("--wfb-down", default="", help="'40-100,130-160': s from the first fix with no primary fixes")
     a = p.parse_args()
-    cal, est = kalibr(), load_est(a.est)
+    if a.map:
+        mj = json.load(open(os.path.join(a.map, "map.json")))
+        if a.td is None:
+            a.td = mj.get("td", 0.0148)
+    if a.td is None:
+        a.td = 0.0148
+    a.kalibr = _resolve_kalibr(a.kalibr, a.map)
+    cal, est = kalibr(a.kalibr), load_est(a.est)
     for run in a.runs:
         s, out = run_one(a, run, est, cal)
         print(s, flush=True)
