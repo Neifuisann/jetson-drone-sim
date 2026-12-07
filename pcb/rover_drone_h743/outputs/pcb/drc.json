@@ -1,0 +1,1914 @@
+{
+    "$schema": "https://schemas.kicad.org/drc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-07T00:38:52",
+    "ignored_checks": [
+        {
+            "description": "Footprint has no courtyard defined",
+            "key": "missing_courtyard"
+        },
+        {
+            "description": "Track endpoint not centered on via",
+            "key": "track_not_centered_on_via"
+        },
+        {
+            "description": "Tuning profile track geometries",
+            "key": "tuning_profile_track_geometries"
+        },
+        {
+            "description": "Footprint doesn't match symbol's footprint filters",
+            "key": "footprint_filters_mismatch"
+        },
+        {
+            "description": "Footprint component type doesn't match footprint pads",
+            "key": "footprint_type_mismatch"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "schematic_parity": [],
+    "source": "rover_drone_h743.kicad_pcb",
+    "unconnected_items": [
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/JOY_Y_ADC] on In2.Cu, length 2.1267 mm",
+                    "pos": {
+                        "x": 140.971,
+                        "y": 78.311
+                    },
+                    "uuid": "36ddd5d3-cbd2-431a-8ef7-27cdf319b014"
+                },
+                {
+                    "description": "Pad 2 [/JOY_Y_ADC] of R403 on F.Cu",
+                    "pos": {
+                        "x": 145.05,
+                        "y": 78.71
+                    },
+                    "uuid": "26c014c3-11b7-42ce-8579-99a7544c2fb3"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Via [/BMP581_INT] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 128.039999,
+                        "y": 98.975
+                    },
+                    "uuid": "aac243a0-a913-4da5-a6e0-cb0fab1472e4"
+                },
+                {
+                    "description": "Pad 7 [/BMP581_INT] of U3 on F.Cu",
+                    "pos": {
+                        "x": 134.8625,
+                        "y": 99.95
+                    },
+                    "uuid": "550a676f-5341-4c70-9eed-e1d019078777"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/Peripherals_Connectors_Drivers/U8_TX_CON] on B.Cu, length 0.9900 mm",
+                    "pos": {
+                        "x": 129.93,
+                        "y": 103.76
+                    },
+                    "uuid": "7bab5b0e-8156-4cb8-983b-b22a3b98834c"
+                },
+                {
+                    "description": "Pad 2 [/Peripherals_Connectors_Drivers/U8_TX_CON] of R448 on B.Cu",
+                    "pos": {
+                        "x": 133.95,
+                        "y": 100.27
+                    },
+                    "uuid": "c3016db4-8006-4712-9930-ba19e813e234"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 9 [+5V_BEC] of U7 on F.Cu",
+                    "pos": {
+                        "x": 111.0375,
+                        "y": 109.55
+                    },
+                    "uuid": "e763e6e2-252c-4206-9c36-ea1fc5e6fef3"
+                },
+                {
+                    "description": "Track [+5V_BEC] on In2.Cu, length 2.3632 mm",
+                    "pos": {
+                        "x": 109.989,
+                        "y": 116.486
+                    },
+                    "uuid": "0d1dc901-def9-43cc-a500-1985038ee8e6"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 7 [+5V_BEC] of U9 on B.Cu",
+                    "pos": {
+                        "x": 143.07,
+                        "y": 80.625
+                    },
+                    "uuid": "2bca5827-d692-41de-bcd6-810202bdd10e"
+                },
+                {
+                    "description": "Track [+5V_BEC] on In2.Cu, length 0.8726 mm",
+                    "pos": {
+                        "x": 127.633,
+                        "y": 103.187
+                    },
+                    "uuid": "6068cf25-021f-4346-bfdc-c2863d0df564"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/I2C2_SCL_MCU] on F.Cu, length 0.6990 mm",
+                    "pos": {
+                        "x": 145.748,
+                        "y": 109.072
+                    },
+                    "uuid": "5dbdd139-9034-494e-8f8c-6a5f12b05d2b"
+                },
+                {
+                    "description": "Pad 46 [/I2C2_SCL_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 134.0,
+                        "y": 97.175
+                    },
+                    "uuid": "763125e9-bf79-4853-939b-324942c3528c"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/USB_DP_ESD] on F.Cu, length 0.8305 mm",
+                    "pos": {
+                        "x": 134.07,
+                        "y": 76.2725
+                    },
+                    "uuid": "223ac9f6-a75e-42d4-a455-7f226bc2cf3f"
+                },
+                {
+                    "description": "Pad 1 [/USB_DP_ESD] of R201 on F.Cu",
+                    "pos": {
+                        "x": 141.88,
+                        "y": 80.39
+                    },
+                    "uuid": "1f1cee35-3150-4eb9-8970-135a7b31ff61"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 4 [/USB_DM_ESD] of U8 on F.Cu",
+                    "pos": {
+                        "x": 135.97,
+                        "y": 76.2725
+                    },
+                    "uuid": "7cdb2f88-c739-4cf4-93c9-f20233077c8c"
+                },
+                {
+                    "description": "Pad 1 [/USB_DM_ESD] of R202 on F.Cu",
+                    "pos": {
+                        "x": 140.49,
+                        "y": 79.2
+                    },
+                    "uuid": "ae83f590-d89f-45e5-b824-c9d201f9e65a"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/PWM_M3_MCU] on F.Cu, length 2.8000 mm",
+                    "pos": {
+                        "x": 139.612,
+                        "y": 117.822
+                    },
+                    "uuid": "0fecc653-01a6-4bca-9dcc-6806e37e7a42"
+                },
+                {
+                    "description": "Pad 43 [/PWM_M3_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 132.5,
+                        "y": 97.175
+                    },
+                    "uuid": "6f946fe8-b133-4e10-8f4f-b7e010b5eaf0"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/PWM_M2_MCU] on B.Cu, length 0.4441 mm",
+                    "pos": {
+                        "x": 137.11,
+                        "y": 113.1
+                    },
+                    "uuid": "c23ef956-035a-4d93-8e97-611394b20913"
+                },
+                {
+                    "description": "Pad 41 [/PWM_M2_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 131.5,
+                        "y": 97.175
+                    },
+                    "uuid": "9efa173f-469c-4754-b0e6-6a5b98dfd2b7"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 1 [/MCU_Core_SD_USB/VCAP1] of C207 on B.Cu",
+                    "pos": {
+                        "x": 135.725,
+                        "y": 102.0
+                    },
+                    "uuid": "728f50c0-9b9a-4c9b-aa39-7dd44ecfc09c"
+                },
+                {
+                    "description": "Track [/MCU_Core_SD_USB/VCAP1] on B.Cu, length 1.1010 mm",
+                    "pos": {
+                        "x": 138.79,
+                        "y": 97.99
+                    },
+                    "uuid": "4b0d5741-454a-40bb-be6f-658ca1ba56be"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 1 [/WS2812_LED_MCU] of R464 on B.Cu",
+                    "pos": {
+                        "x": 111.28,
+                        "y": 72.08
+                    },
+                    "uuid": "36787fac-c62b-4aa9-9b78-e2d4b7b10808"
+                },
+                {
+                    "description": "Pad 61 [/WS2812_LED_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 90.5
+                    },
+                    "uuid": "db14c08c-7489-4245-885c-175d0a6d9f02"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/USART6_RX_MCU] on F.Cu, length 2.2100 mm",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 89.0
+                    },
+                    "uuid": "c14d1550-3354-49e0-b381-6d9a85770b56"
+                },
+                {
+                    "description": "Pad 1 [/USART6_RX_MCU] of R444 on B.Cu",
+                    "pos": {
+                        "x": 113.85,
+                        "y": 112.8
+                    },
+                    "uuid": "c8c559f9-e9a8-48ec-a400-a59c02829ff5"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 68 [/USART1_TX_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 87.0
+                    },
+                    "uuid": "3fddaeb9-f351-4e8a-aee1-ee0f89d2494e"
+                },
+                {
+                    "description": "Pad 1 [/USART1_TX_MCU] of R445 on B.Cu",
+                    "pos": {
+                        "x": 132.71,
+                        "y": 118.2
+                    },
+                    "uuid": "449b812e-1916-4e7d-8b81-453cd50da4c3"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 69 [/USART1_RX_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 86.5
+                    },
+                    "uuid": "2f952482-7175-460c-b496-412904d410a2"
+                },
+                {
+                    "description": "Pad 1 [/USART1_RX_MCU] of R446 on B.Cu",
+                    "pos": {
+                        "x": 133.88,
+                        "y": 121.65
+                    },
+                    "uuid": "97a3ae71-9537-45f3-8e38-241458062aac"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 70 [/MCU_Core_SD_USB/USB_DM_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 86.0
+                    },
+                    "uuid": "ca9431ba-35a8-4c90-821c-3468ec8403f2"
+                },
+                {
+                    "description": "Pad 2 [/MCU_Core_SD_USB/USB_DM_MCU] of R202 on F.Cu",
+                    "pos": {
+                        "x": 141.51,
+                        "y": 79.2
+                    },
+                    "uuid": "90f885a0-0330-4d24-919e-c4ee03196548"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/FDCAN1_RX] on F.Cu, length 1.2000 mm",
+                    "pos": {
+                        "x": 133.5,
+                        "y": 81.825
+                    },
+                    "uuid": "2145fc2c-7511-4ef9-811b-7944feb7c99e"
+                },
+                {
+                    "description": "Pad 4 [/FDCAN1_RX] of U12 on B.Cu",
+                    "pos": {
+                        "x": 148.095,
+                        "y": 88.725
+                    },
+                    "uuid": "f18343ce-8e2a-4bee-b9a8-e94ebb55c167"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/FDCAN1_TX] on F.Cu, length 1.9200 mm",
+                    "pos": {
+                        "x": 133.0,
+                        "y": 81.825
+                    },
+                    "uuid": "80540de4-7708-4795-abb8-bcbb17816c4f"
+                },
+                {
+                    "description": "Pad 1 [/FDCAN1_TX] of U12 on B.Cu",
+                    "pos": {
+                        "x": 151.905,
+                        "y": 88.725
+                    },
+                    "uuid": "5e7b50df-e0dc-42aa-a7d7-89b402a872fc"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/USART2_CTS_MCU] on F.Cu, length 3.3600 mm",
+                    "pos": {
+                        "x": 132.0,
+                        "y": 81.825
+                    },
+                    "uuid": "063ca842-2a1f-4968-ab83-f53068c833c0"
+                },
+                {
+                    "description": "Pad 1 [/USART2_CTS_MCU] of R427 on B.Cu",
+                    "pos": {
+                        "x": 153.56,
+                        "y": 85.93
+                    },
+                    "uuid": "c667d3db-0540-4750-843c-b688a568095d"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/USART2_TX_MCU] on F.Cu, length 1.9200 mm",
+                    "pos": {
+                        "x": 131.0,
+                        "y": 81.825
+                    },
+                    "uuid": "a776c2f5-e047-4c55-80e3-d209a828a433"
+                },
+                {
+                    "description": "Pad 1 [/USART2_TX_MCU] of R424 on B.Cu",
+                    "pos": {
+                        "x": 149.49,
+                        "y": 108.33
+                    },
+                    "uuid": "6ff4ead4-9b53-4095-8561-713f57b002a4"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/USART2_RX_MCU] on F.Cu, length 2.6400 mm",
+                    "pos": {
+                        "x": 130.5,
+                        "y": 81.825
+                    },
+                    "uuid": "bfbc2127-0c2d-461f-b31d-c6b3c0077102"
+                },
+                {
+                    "description": "Pad 1 [/USART2_RX_MCU] of R425 on B.Cu",
+                    "pos": {
+                        "x": 143.92,
+                        "y": 105.44
+                    },
+                    "uuid": "ea169760-15ac-4875-81d1-3db948e9fb94"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/UART5_RX_MCU] on F.Cu, length 2.6400 mm",
+                    "pos": {
+                        "x": 128.5,
+                        "y": 81.825
+                    },
+                    "uuid": "3cdb06f2-4c57-4f72-9ddf-37cfeb15a132"
+                },
+                {
+                    "description": "Pad 1 [/UART5_RX_MCU] of R451 on B.Cu",
+                    "pos": {
+                        "x": 144.89,
+                        "y": 111.76
+                    },
+                    "uuid": "a04f128b-ef79-4c7b-9ddc-377e331c69c7"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/UART5_TX_MCU] on F.Cu, length 3.3600 mm",
+                    "pos": {
+                        "x": 128.0,
+                        "y": 81.825
+                    },
+                    "uuid": "02945025-1cda-4e69-9df8-67a4bb597985"
+                },
+                {
+                    "description": "Pad 1 [/UART5_TX_MCU] of R450 on B.Cu",
+                    "pos": {
+                        "x": 142.49,
+                        "y": 115.66
+                    },
+                    "uuid": "808bdf39-7948-4630-9643-4df832862650"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 1 [Net-(U7-BOOT)] of C107 on B.Cu",
+                    "pos": {
+                        "x": 103.145,
+                        "y": 102.6
+                    },
+                    "uuid": "e638a8ee-a9da-4cd9-ae01-10693e1fb05c"
+                },
+                {
+                    "description": "Pad 6 [Net-(U7-BOOT)] of U7 on F.Cu",
+                    "pos": {
+                        "x": 111.0375,
+                        "y": 108.05
+                    },
+                    "uuid": "c292df0e-51ca-4b2d-a218-899c0ff06570"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Track [/Power_Protection/MUX_PR1] on B.Cu, length 1.0503 mm",
+                    "pos": {
+                        "x": 142.27,
+                        "y": 80.55
+                    },
+                    "uuid": "3e73e89d-5d0d-4ca5-a1d7-868e39d5d39d"
+                },
+                {
+                    "description": "Track [/Power_Protection/MUX_PR1] on B.Cu, length 0.7648 mm",
+                    "pos": {
+                        "x": 128.7292,
+                        "y": 103.1108
+                    },
+                    "uuid": "daea44bf-9861-46c2-8062-4b92ac08ac0d"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 2 [/MCU_Core_SD_USB/SD_CMD_CON] of R210 on B.Cu",
+                    "pos": {
+                        "x": 120.42,
+                        "y": 80.62
+                    },
+                    "uuid": "24686a16-6c35-480d-b225-6a38c1c70d78"
+                },
+                {
+                    "description": "Pad 2 [/MCU_Core_SD_USB/SD_CMD_CON] of R216 on B.Cu",
+                    "pos": {
+                        "x": 112.34,
+                        "y": 76.07
+                    },
+                    "uuid": "b56df211-fbf6-4e7e-8926-5b18895f1de8"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        },
+        {
+            "description": "Missing connection between items",
+            "items": [
+                {
+                    "description": "Pad 3 [/MCU_Core_SD_USB/SD_CMD_CON] of J3 on B.Cu",
+                    "pos": {
+                        "x": 129.575,
+                        "y": 86.725
+                    },
+                    "uuid": "6df4d328-53f8-4ef4-a2a9-21dcd2ed90c2"
+                },
+                {
+                    "description": "Pad 2 [/MCU_Core_SD_USB/SD_CMD_CON] of R210 on B.Cu",
+                    "pos": {
+                        "x": 120.42,
+                        "y": 80.62
+                    },
+                    "uuid": "24686a16-6c35-480d-b225-6a38c1c70d78"
+                }
+            ],
+            "severity": "error",
+            "type": "unconnected_items"
+        }
+    ],
+    "violations": [
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J19 RGB' on F.Silkscreen",
+                    "pos": {
+                        "x": 113.6,
+                        "y": 71.8
+                    },
+                    "uuid": "a78be593-17d5-4153-a835-ce03481bb5f9"
+                },
+                {
+                    "description": "Segment of J19 on F.Silkscreen",
+                    "pos": {
+                        "x": 109.3,
+                        "y": 71.25
+                    },
+                    "uuid": "f7fd55d6-02ec-4925-ab52-c7301370ba52"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "Segment of J19 on F.Silkscreen",
+                    "pos": {
+                        "x": 117.9,
+                        "y": 71.25
+                    },
+                    "uuid": "04fde597-76ca-4343-81fa-9b7d3045b22f"
+                },
+                {
+                    "description": "PCB text 'J19 RGB' on F.Silkscreen",
+                    "pos": {
+                        "x": 113.6,
+                        "y": 71.8
+                    },
+                    "uuid": "a78be593-17d5-4153-a835-ce03481bb5f9"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "Segment of J16 on F.Silkscreen",
+                    "pos": {
+                        "x": 101.25,
+                        "y": 92.4
+                    },
+                    "uuid": "b62481fa-9d37-4c8e-80ec-38edc3377ca4"
+                },
+                {
+                    "description": "PCB text 'J16 ESTOP' on F.Silkscreen",
+                    "pos": {
+                        "x": 101.8,
+                        "y": 85.6
+                    },
+                    "uuid": "f52b63f6-2b87-4169-8847-b7620209a4c5"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "Segment of J16 on F.Silkscreen",
+                    "pos": {
+                        "x": 101.25,
+                        "y": 78.8
+                    },
+                    "uuid": "e4158733-be67-4c89-afff-ef359b2643db"
+                },
+                {
+                    "description": "PCB text 'J16 ESTOP' on F.Silkscreen",
+                    "pos": {
+                        "x": 101.8,
+                        "y": 85.6
+                    },
+                    "uuid": "f52b63f6-2b87-4169-8847-b7620209a4c5"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J14 JOYSTICK' on F.Silkscreen",
+                    "pos": {
+                        "x": 138.45,
+                        "y": 106.92
+                    },
+                    "uuid": "98c48808-9729-4275-861b-8c365a364ea6"
+                },
+                {
+                    "description": "Circle on F.Silkscreen",
+                    "pos": {
+                        "x": 134.75,
+                        "y": 106.27
+                    },
+                    "uuid": "b088e497-35cb-4290-8ac1-f6e38ee341ce"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J17 LAMP' on F.Silkscreen",
+                    "pos": {
+                        "x": 101.8,
+                        "y": 97.85
+                    },
+                    "uuid": "0121cca5-6ed2-4d13-bab9-3f04ccc47d7d"
+                },
+                {
+                    "description": "Segment of J17 on F.Silkscreen",
+                    "pos": {
+                        "x": 101.25,
+                        "y": 94.85
+                    },
+                    "uuid": "79efbe18-30a9-410f-897b-c4b351dd8369"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J17 LAMP' on F.Silkscreen",
+                    "pos": {
+                        "x": 101.8,
+                        "y": 97.85
+                    },
+                    "uuid": "0121cca5-6ed2-4d13-bab9-3f04ccc47d7d"
+                },
+                {
+                    "description": "Segment of J17 on F.Silkscreen",
+                    "pos": {
+                        "x": 101.25,
+                        "y": 100.95
+                    },
+                    "uuid": "96ed23dc-9eb5-49d7-8c19-9e218a7afd30"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J12 CAN1' on F.Silkscreen",
+                    "pos": {
+                        "x": 116.05,
+                        "y": 95.0
+                    },
+                    "uuid": "b91e15aa-f19c-4ecc-bba2-966759f6fca6"
+                },
+                {
+                    "description": "Segment of J12 on F.Silkscreen",
+                    "pos": {
+                        "x": 115.5,
+                        "y": 100.6
+                    },
+                    "uuid": "df1c92fa-385f-48c3-aa33-592e0c52bd16"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J12 CAN1' on F.Silkscreen",
+                    "pos": {
+                        "x": 116.05,
+                        "y": 95.0
+                    },
+                    "uuid": "b91e15aa-f19c-4ecc-bba2-966759f6fca6"
+                },
+                {
+                    "description": "Segment of J12 on F.Silkscreen",
+                    "pos": {
+                        "x": 115.5,
+                        "y": 89.5
+                    },
+                    "uuid": "e1466cf9-f606-4630-b68b-2e84840cecc5"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "Segment of J9 on F.Silkscreen",
+                    "pos": {
+                        "x": 131.05,
+                        "y": 110.65
+                    },
+                    "uuid": "5a1c197f-1917-4699-bd19-3f15310f9ec3"
+                },
+                {
+                    "description": "PCB text 'J9 UWB/FLOW' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.5,
+                        "y": 116.25
+                    },
+                    "uuid": "b764d325-7841-4907-86dd-924220cdd268"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clearance",
+            "items": [
+                {
+                    "description": "PCB text 'J11 DDSM400' on F.Silkscreen",
+                    "pos": {
+                        "x": 137.5,
+                        "y": 116.25
+                    },
+                    "uuid": "f0981f19-a771-4952-9b5b-db7160e3c40f"
+                },
+                {
+                    "description": "Circle on F.Silkscreen",
+                    "pos": {
+                        "x": 136.85,
+                        "y": 119.95
+                    },
+                    "uuid": "f439060a-5f06-446f-b75f-3956ed78c9cc"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_overlap"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 12 [/MCU_Core_SD_USB/HSE_IN] of U1 on F.Cu",
+                    "pos": {
+                        "x": 122.325,
+                        "y": 89.0
+                    },
+                    "uuid": "fe3f7392-81ca-4114-a187-bd69df81fe50"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 11 [+3V3_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 122.325,
+                        "y": 88.5
+                    },
+                    "uuid": "caf91dbf-97c7-4852-b360-6655d544974a"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 13 [/MCU_Core_SD_USB/HSE_OUT] of U1 on F.Cu",
+                    "pos": {
+                        "x": 122.325,
+                        "y": 89.5
+                    },
+                    "uuid": "1ddd9e50-62df-47f2-9b30-5c318554f3a1"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 65 [/MCU_Core_SD_USB/SDMMC1_D0_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 88.5
+                    },
+                    "uuid": "762f2923-c0d5-41aa-8d19-fa8d6d1bd912"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 64 [/USART6_RX_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 89.0
+                    },
+                    "uuid": "2b42f778-2606-485c-99fc-f8dbe8b35bd9"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "PCB text 'ROVER-DRONE-H743' on F.Silkscreen",
+                    "pos": {
+                        "x": 130.0,
+                        "y": 89.0
+                    },
+                    "uuid": "db810f5c-c3bc-4407-8c74-13ef0dc2986c"
+                },
+                {
+                    "description": "Pad 63 [/USART6_TX_MCU] of U1 on F.Cu",
+                    "pos": {
+                        "x": 137.675,
+                        "y": 89.5
+                    },
+                    "uuid": "55882450-2002-4e48-8505-b507a49503be"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Silkscreen clipped by solder mask",
+            "items": [
+                {
+                    "description": "Footprint text of J1 (+)",
+                    "pos": {
+                        "x": 110.0,
+                        "y": 108.0
+                    },
+                    "uuid": "5b5a9b98-71ed-4960-a6f5-f02f271a3837"
+                },
+                {
+                    "description": "Pad 6 [Net-(U7-BOOT)] of U7 on F.Cu",
+                    "pos": {
+                        "x": 111.0375,
+                        "y": 108.05
+                    },
+                    "uuid": "c292df0e-51ca-4b2d-a218-899c0ff06570"
+                }
+            ],
+            "severity": "warning",
+            "type": "silk_over_copper"
+        },
+        {
+            "description": "Footprint 'USB_C_Receptacle_HRO_TYPE-C-31-M-12' does not match copy in library 'Connector_USB'",
+            "items": [
+                {
+                    "description": "Footprint J2",
+                    "pos": {
+                        "x": 142.55,
+                        "y": 72.65
+                    },
+                    "uuid": "93eecccd-a2eb-4d9c-a8e7-3cb6694a3083"
+                }
+            ],
+            "severity": "warning",
+            "type": "lib_footprint_mismatch"
+        },
+        {
+            "description": "Footprint 'AMASS_XT60PW-M_1x02_P7.20mm_Horizontal' does not match copy in library 'Connector_AMASS'",
+            "items": [
+                {
+                    "description": "Footprint J1",
+                    "pos": {
+                        "x": 107.5,
+                        "y": 117.5
+                    },
+                    "uuid": "a815205c-b042-4e3b-802d-52bedb52bac6"
+                }
+            ],
+            "severity": "warning",
+            "type": "lib_footprint_mismatch"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [GND] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 106.0,
+                        "y": 116.0
+                    },
+                    "uuid": "28d2e0e3-aa7d-433a-9c9e-a33a1645c8fe"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SDMMC1_D1_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 140.255,
+                        "y": 88.0
+                    },
+                    "uuid": "356b103f-8677-4315-90e2-09a9131e0466"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/CAN1_SILENT] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 120.445,
+                        "y": 85.5
+                    },
+                    "uuid": "e1b2f014-d2b2-4760-a368-82d73a98191f"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/Sensors_SPI/MAG_CAP] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 152.875,
+                        "y": 72.75
+                    },
+                    "uuid": "b599cad3-a4e1-4fda-aa3d-5c8da1de39d9"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/SPI3_MOSI] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 129.0,
+                        "y": 93.895
+                    },
+                    "uuid": "67ba780d-f306-439c-adff-1292e976921c"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/SPI3_MOSI] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 149.286,
+                        "y": 70.774
+                    },
+                    "uuid": "86b7a533-25de-4f29-8d0a-215d4cc4ebe9"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/ESTOP_SENSE] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 139.555,
+                        "y": 92.0
+                    },
+                    "uuid": "7acbf7b2-8795-4908-a8ad-a07f45c1b9d2"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/SPI2_MOSI] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.1,
+                        "y": 102.763
+                    },
+                    "uuid": "1ae0e756-4534-4643-8bd8-0f38e1ce988b"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/BMP581_CS] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 140.255,
+                        "y": 95.5
+                    },
+                    "uuid": "1e78926b-36a2-4522-9ff3-7338f603c40d"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/BMP581_INT] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 128.039999,
+                        "y": 98.975
+                    },
+                    "uuid": "aac243a0-a913-4da5-a6e0-cb0fab1472e4"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/VBUS_SENSE] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 139.555,
+                        "y": 87.5
+                    },
+                    "uuid": "6c42f70e-97e0-40d3-b802-7619c16c23be"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/I2C2_SCL_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.0,
+                        "y": 94.595
+                    },
+                    "uuid": "65bbd959-5102-4ed1-9898-1c72511e9962"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/LED_STAT_G] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 124.245,
+                        "y": 84.0
+                    },
+                    "uuid": "d9a56954-6ae2-4c62-88e7-7f040bff753c"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USB_DP_ESD] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.07,
+                        "y": 75.442
+                    },
+                    "uuid": "06575b1a-fe01-4a50-8aec-ef8b4e943a35"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [Net-(J2-D+-PadA6)] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.07,
+                        "y": 79.028
+                    },
+                    "uuid": "679a9ba1-3f3f-438e-b123-82790f964032"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [Net-(J2-D--PadA7)] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 135.97,
+                        "y": 79.028
+                    },
+                    "uuid": "58eb42ac-fd98-4fe7-b536-f79747775575"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USB_DM_ESD] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 135.97,
+                        "y": 75.442
+                    },
+                    "uuid": "7f8109a3-6200-4a00-bf55-3e23cf939708"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/PWM_M3_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 132.5,
+                        "y": 94.595
+                    },
+                    "uuid": "ad11731c-2d13-4d7d-b09d-b833d8117746"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/PWM_M2_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 131.5,
+                        "y": 95.295
+                    },
+                    "uuid": "b32c9288-a807-4a2a-834a-51bbe9b4518e"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/PWR_MUX_ST] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 147.154,
+                        "y": 79.609
+                    },
+                    "uuid": "7d77ceab-836a-4d31-bcb1-e7c633731f94"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/PWR_MUX_ST] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 120.445,
+                        "y": 87.5
+                    },
+                    "uuid": "8bf6eb72-af8d-48ac-afbd-46afed21df89"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Track has unconnected end",
+            "items": [
+                {
+                    "description": "Track [/PWR_MUX_ST] on B.Cu, length 0.0641 mm",
+                    "pos": {
+                        "x": 145.637,
+                        "y": 79.8904
+                    },
+                    "uuid": "2ae4b5f5-acd1-4e17-8f71-6e8105d26a16"
+                }
+            ],
+            "severity": "warning",
+            "type": "track_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/CURR_ADC] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 119.745,
+                        "y": 91.0
+                    },
+                    "uuid": "2af754bf-e0ac-4653-9c8a-0f684b6a219a"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [VDDA_3V3] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 119.745,
+                        "y": 93.0
+                    },
+                    "uuid": "94f3682e-4fec-43c9-ba7d-899fe61c9961"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/IMU_CS] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 125.0,
+                        "y": 93.895
+                    },
+                    "uuid": "7d09456a-32a6-4048-b687-00f5aaae1b6e"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/IMU_INT1] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 127.0,
+                        "y": 93.895
+                    },
+                    "uuid": "57a9fb5b-c5b6-4827-8ccd-794ce0242173"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/5V_SYS_ADC] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 127.5,
+                        "y": 95.295
+                    },
+                    "uuid": "fcd3ba91-fb66-4945-987a-c75175545153"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART3_TX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 140.255,
+                        "y": 93.5
+                    },
+                    "uuid": "e6b3bc16-0f9e-4ce3-8847-c6d11ef2569b"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/LAMP_PWM_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.565,
+                        "y": 91.0
+                    },
+                    "uuid": "ee23bb8d-5a5a-4a7e-91d6-abc649d3fa2f"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/WS2812_LED_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 138.875,
+                        "y": 90.7
+                    },
+                    "uuid": "e05adb5a-43fc-43c3-8ca5-05c65e48e8f0"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART6_TX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 136.005,
+                        "y": 89.5
+                    },
+                    "uuid": "3678cba1-d13c-4fe5-b831-ed0a7076fb27"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART6_RX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 135.465,
+                        "y": 89.0
+                    },
+                    "uuid": "71844ae1-956b-4ea3-b7fa-08a859efcf1f"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SDMMC1_D0_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 139.555,
+                        "y": 88.5
+                    },
+                    "uuid": "570cc8de-be84-40c6-8235-51feea8e41f4"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART1_TX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 139.355,
+                        "y": 86.88
+                    },
+                    "uuid": "868d13ea-0ec7-4224-beb5-3c8404989954"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART1_RX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 139.355,
+                        "y": 86.22
+                    },
+                    "uuid": "8ced9e81-eaee-4894-ad54-2e78ae2e7929"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SWDIO_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.315,
+                        "y": 85.0
+                    },
+                    "uuid": "41de3aca-7b59-47ba-a575-7e2729306b71"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SWCLK_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 136.0,
+                        "y": 83.025
+                    },
+                    "uuid": "6d21046a-aa9e-49b1-9f93-63430c946136"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SDMMC1_D3_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.5,
+                        "y": 83.025
+                    },
+                    "uuid": "4e637cca-0c8f-44e9-808d-47fdf78abbce"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SDMMC1_CK_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 134.0,
+                        "y": 83.745
+                    },
+                    "uuid": "ec604f9c-8b0d-438f-a7e4-2cdeb5d2de29"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/FDCAN1_RX] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 133.5,
+                        "y": 83.025
+                    },
+                    "uuid": "85116420-f7a7-436f-bb69-9ea18317382e"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/FDCAN1_TX] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 133.0,
+                        "y": 83.745
+                    },
+                    "uuid": "f967ae03-a6d9-4442-a0e1-530bcb762add"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/MCU_Core_SD_USB/SDMMC1_CMD_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 132.5,
+                        "y": 84.465
+                    },
+                    "uuid": "8bdf49ee-bede-4dee-8c2a-8a90242ceb4c"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART2_CTS_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 132.0,
+                        "y": 85.185
+                    },
+                    "uuid": "b687e04d-ee87-4ca6-b638-210ebed49465"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART2_TX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 131.0,
+                        "y": 83.745
+                    },
+                    "uuid": "6db384c4-2a54-4617-9a86-dc5fb99bf41b"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/USART2_RX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 130.5,
+                        "y": 84.465
+                    },
+                    "uuid": "16be3e31-e0ce-4bff-83c3-3901bbc41ffd"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/UART5_RX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 128.5,
+                        "y": 84.465
+                    },
+                    "uuid": "0c16e18c-fe81-4ce6-a9d3-90a804383c0b"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/UART5_TX_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 128.0,
+                        "y": 85.185
+                    },
+                    "uuid": "4d2ab184-e478-43ca-b1b6-ad88027bcfc2"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/I2C1_SCL_MCU] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 126.5,
+                        "y": 84.465
+                    },
+                    "uuid": "d2e386d8-ee66-4276-a007-f537404770aa"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/Power_Protection/BEC_SW] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 108.923,
+                        "y": 107.82
+                    },
+                    "uuid": "0b87d412-1e85-4209-988a-e11d2816a8f0"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/Power_Protection/BEC_SW] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 111.978,
+                        "y": 103.466
+                    },
+                    "uuid": "8800a8d3-6d54-4d7d-af2e-101953adb385"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [Net-(U7-SS/TRK)] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 111.037,
+                        "y": 113.3
+                    },
+                    "uuid": "83adaaec-3273-466b-8706-f1c15394cf53"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [Net-(U7-PGOOD)] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 115.703,
+                        "y": 113.134
+                    },
+                    "uuid": "8a21c456-8957-40a4-8a44-22d7be1ea13b"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/Power_Protection/MUX_PR1] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 142.663,
+                        "y": 79.576
+                    },
+                    "uuid": "e62173c6-0014-44a4-b9c3-fa6b99416376"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        },
+        {
+            "description": "Via is not connected or connected on only one layer",
+            "items": [
+                {
+                    "description": "Via [/Power_Protection/MUX_CP2] on F.Cu - B.Cu",
+                    "pos": {
+                        "x": 140.02,
+                        "y": 82.05
+                    },
+                    "uuid": "6fe04184-ca05-40e8-b2d3-e8b8dd62ebee"
+                }
+            ],
+            "severity": "warning",
+            "type": "via_dangling"
+        }
+    ]
+}

@@ -1,0 +1,57 @@
+{
+    "$schema": "https://schemas.kicad.org/erc.v1.json",
+    "coordinate_units": "mm",
+    "date": "2026-12-06T14:31:45",
+    "ignored_checks": [
+        {
+            "description": "Global label only appears once in the schematic",
+            "key": "single_global_label"
+        },
+        {
+            "description": "Four connection points are joined together",
+            "key": "four_way_junction"
+        },
+        {
+            "description": "SPICE model issue",
+            "key": "simulation_model_issue"
+        },
+        {
+            "description": "Assigned footprint doesn't match footprint filters",
+            "key": "footprint_filter"
+        }
+    ],
+    "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+    ],
+    "kicad_version": "10.0.8",
+    "sheets": [
+        {
+            "path": "/",
+            "uuid_path": "/11111111-7430-4a01-8001-000000000001",
+            "violations": []
+        },
+        {
+            "path": "/Power_Protection/",
+            "uuid_path": "/11111111-7430-4a01-8001-000000000001/22222222-7430-4a02-8002-000000000002",
+            "violations": []
+        },
+        {
+            "path": "/MCU_Core_SD_USB/",
+            "uuid_path": "/11111111-7430-4a01-8001-000000000001/33333333-7430-4a03-8003-000000000003",
+            "violations": []
+        },
+        {
+            "path": "/Sensors_SPI/",
+            "uuid_path": "/11111111-7430-4a01-8001-000000000001/44444444-7430-4a04-8004-000000000004",
+            "violations": []
+        },
+        {
+            "path": "/Peripherals_Connectors_Drivers/",
+            "uuid_path": "/11111111-7430-4a01-8001-000000000001/55555555-7430-4a05-8005-000000000005",
+            "violations": []
+        }
+    ],
+    "source": "rover_drone_h743.kicad_sch"
+}

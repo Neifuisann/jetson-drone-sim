@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "6_layers_I-easyedapro")(type "KiCad")(uri "${KIPRJMOD}/6_layers_I-easyedapro.pretty")(options "")(descr "Imported from EasyEDA Pro"))
+)
