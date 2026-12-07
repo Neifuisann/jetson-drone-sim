@@ -61,6 +61,16 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
   DMA2 streams in use: SPI4 RX/TX, USART2 RX, USART1 RX/TX (5 of 8).
   Image with all five patches: `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_20261202.px4`
   (`.bin` 1,601,288 B, 87.26 %).
+- `3motor_ftc_v1.17.0_kakuteh7.patch` & `kakuteh7_v1.17.0_full_3motor_20261207.patch` (2026-12-07,
+  **flashed 2026-12-07**): low-altitude 3-motor emergency spinning landing (`FT_3MOT_EN` + 28 tuning
+  params, sensorless 3-axis roll/pitch/thrust CUSUM motor-failure detector, reduced-attitude FTC with
+  `FT_3MOT_PTILT=14 deg` and gyroscopic feedforward, `CA_R0..3_SLEW` emergency bypass, EKF2 spin hardening,
+  and `250 Hz` tilt-compensated PB04 proactive near-ground cutoff; see `docs/3motor-emergency-landing.md`).
+  Built on top of the full Kakute H7 stack (Kakute base + `range_max_invalid` + `usart3_tel3` +
+  `pb04_bamu_driver` with fd fix + `usart1_dma` + `ekf2_of_terr` + `flow_fc_gyro_delay`).
+  Image: `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4`
+  (`.bin` `1,623,256 B`, `88.46 %` flash, `80,680 B` under the `1,703,936 B` ArduPilot bootloader cap;
+  SHA-256 `c6b326e034c94c9c24de8bc5967d93d22680aabedcb4530ef5eed225c18d8852`).
 - `tree_wip_backup_20261202b.patch`: the `PX4-Autopilot/` WIP saved before the 2026-12-02 DMA build (the
   same changes as below; the tree's untracked `src/drivers/optical_flow/pb04/` was saved separately and
   put back); restored byte-identical. The tree's `pb04` driver has the fd fix.
@@ -70,11 +80,12 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
 - `tree_wip_backup_20261201.patch`: the `PX4-Autopilot/` working changes (sim, of_terr, gyro delay,
   MicoAir) saved before the clean build; already restored, kept as a second copy.
 
-**On the FC since 2026-12-02 12:50: Kakute patch + `range_max_invalid.patch` + `usart3_tel3.patch` +
-`pb04_bamu_driver.patch` (with the fd fix) + `usart1_dma.patch`** (image
-`..._rngmax_tel3_pb04_u1dma_20261202.px4`), flashed through the Jetson. Params applied after it (backup
-`real/params/fc_backup/kakuteh7_px4_1170_20261202_1239.params`): `kakuteh7_px4_gps_tel3.params`,
-`kakuteh7_px4_pb04_bamu.params`, `kakuteh7_px4_uxrce_tel1.params`. `/fs/microsd/etc/extras.txt` renamed to
+**On the FC since 2026-12-07 17:44: full Kakute H7 stack + 3-motor emergency landing (`FT_3MOT_EN=1`)**
+(image `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4`, `Verify 100.0%`, `25.8 s`).
+Pre-flash backup: `real/params/fc_backup/kakuteh7_px4_1170_20261207_1743.params` (`924/924` params).
+Params applied after flash: `real/params/kakuteh7_px4_3motor_land.params` (`FT_3MOT_EN=1`, `EKF2_OF_TERR=0`,
+`CA_R0..3_SLEW=0.08`) and `real/params/kakuteh7_px4_rng_hgt_ref.params` (`EKF2_HGT_REF 0 -> 2`).
+Previously on FC (2026-12-02 12:50): `..._rngmax_tel3_pb04_u1dma_20261202.px4` (`1,601,288 B`). `/fs/microsd/etc/extras.txt` renamed to
 `extras.txt.pb04_mavlink_mode` (it would switch the PB04 out of BAMU 3 s after boot).
 
 Rebuild and flash (from the repo root, in a shell without ROS sourced). The ARM compiler is not on

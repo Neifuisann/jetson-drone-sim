@@ -1,0 +1,4934 @@
+diff --git a/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt b/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+index 4cf4341..ff47e04 100644
+--- a/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
++++ b/ROMFS/px4fmu_common/init.d-posix/airframes/CMakeLists.txt
+@@ -88,6 +88,8 @@ px4_add_romfs_files(
+ 	4019_gz_x500_gimbal
+ 	4020_gz_tiltrotor
+ 	4021_gz_x500_flow
++	4052_gz_kakute_quad
++	4050_gz_x500_full
+ 
+ 	6011_gazebo-classic_typhoon_h480
+ 	6011_gazebo-classic_typhoon_h480.post
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+index a7ee05d..2e52e3a 100644
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -3,33 +3,31 @@ CONFIG_BOARD_ARCHITECTURE="cortex-m7"
+ CONFIG_BOARD_SERIAL_GPS1="/dev/ttyS3"
+ CONFIG_BOARD_SERIAL_TEL1="/dev/ttyS0"
+ CONFIG_BOARD_SERIAL_TEL2="/dev/ttyS1"
++CONFIG_BOARD_SERIAL_TEL3="/dev/ttyS2"
+ CONFIG_BOARD_SERIAL_RC="/dev/ttyS4"
+ CONFIG_DRIVERS_ADC_BOARD_ADC=y
+ CONFIG_COMMON_BAROMETERS=y
+ CONFIG_DRIVERS_BATT_SMBUS=y
+-CONFIG_DRIVERS_CAMERA_CAPTURE=y
+-CONFIG_DRIVERS_CAMERA_TRIGGER=y
+ CONFIG_DRIVERS_CDCACM_AUTOSTART=y
+-CONFIG_COMMON_DIFFERENTIAL_PRESSURE=y
+ CONFIG_COMMON_DISTANCE_SENSOR=y
+ CONFIG_DRIVERS_DSHOT=y
+ CONFIG_DRIVERS_GPS=y
+ CONFIG_DRIVERS_IMU_BOSCH_BMI270=y
+ CONFIG_DRIVERS_IMU_INVENSENSE_ICM42688P=y
+ CONFIG_DRIVERS_IMU_INVENSENSE_MPU6000=y
++CONFIG_DRIVERS_IMU_BOSCH_BMI088_I2C=y
+ CONFIG_COMMON_LIGHT=y
+ CONFIG_COMMON_MAGNETOMETER=y
+ CONFIG_COMMON_OPTICAL_FLOW=y
++CONFIG_DRIVERS_OPTICAL_FLOW_PB04=y
+ CONFIG_DRIVERS_POWER_MONITOR_INA226=y
+ CONFIG_DRIVERS_PWM_OUT=y
+ CONFIG_DRIVERS_RC_INPUT=y
+ CONFIG_DRIVERS_SMART_BATTERY_BATMON=y
+ CONFIG_COMMON_TELEMETRY=y
+ CONFIG_DRIVERS_TONE_ALARM=y
+-CONFIG_MODULES_AIRSPEED_SELECTOR=y
+ CONFIG_MODULES_ATTITUDE_ESTIMATOR_Q=y
+ CONFIG_MODULES_BATTERY_STATUS=y
+-CONFIG_MODULES_CAMERA_FEEDBACK=y
+ CONFIG_MODULES_COMMANDER=y
+ CONFIG_MODULES_CONTROL_ALLOCATOR=y
+ CONFIG_MODULES_DATAMAN=y
+@@ -43,12 +41,6 @@ CONFIG_MODULES_EKF2=y
+ CONFIG_MODULES_ESC_BATTERY=y
+ CONFIG_MODULES_EVENTS=y
+ CONFIG_MODULES_FLIGHT_MODE_MANAGER=y
+-CONFIG_MODULES_FW_ATT_CONTROL=y
+-CONFIG_MODULES_FW_AUTOTUNE_ATTITUDE_CONTROL=y
+-CONFIG_MODULES_FW_MODE_MANAGER=y
+-CONFIG_MODULES_FW_LATERAL_LONGITUDINAL_CONTROL=y
+-CONFIG_MODULES_FW_RATE_CONTROL=y
+-CONFIG_MODULES_GIMBAL=y
+ CONFIG_MODULES_GYRO_CALIBRATION=y
+ CONFIG_MODULES_GYRO_FFT=y
+ CONFIG_MODULES_LAND_DETECTOR=y
+@@ -67,10 +59,8 @@ CONFIG_MODULES_NAVIGATOR=y
+ CONFIG_NUM_MISSION_ITMES_SUPPORTED=1000
+ CONFIG_MODULES_RC_UPDATE=y
+ CONFIG_MODULES_SENSORS=y
+-CONFIG_MODULES_SIMULATION_SIMULATOR_SIH=y
+ CONFIG_MODULES_TEMPERATURE_COMPENSATION=y
+ CONFIG_MODULES_UXRCE_DDS_CLIENT=y
+-CONFIG_MODULES_VTOL_ATT_CONTROL=y
+ CONFIG_SYSTEMCMDS_ACTUATOR_TEST=y
+ CONFIG_SYSTEMCMDS_BSONDUMP=y
+ CONFIG_SYSTEMCMDS_DMESG=y
+diff --git a/boards/holybro/kakuteh7/init/rc.board_sensors b/boards/holybro/kakuteh7/init/rc.board_sensors
+index 2d26d78..e29ef95 100644
+--- a/boards/holybro/kakuteh7/init/rc.board_sensors
++++ b/boards/holybro/kakuteh7/init/rc.board_sensors
+@@ -11,6 +11,14 @@ then
+ 	icm42688p -R 6 -s start
+ fi
+ 
++# External BMI088 on I2C1 (added 2026-11-25): i2cdetect -b 1 shows accel 0x19, gyro 0x69
++# (SDO pins high). The driver already flips the chip's Y and Z to FRD.
++# Remounted 2026-11-28: chip up, Y arrow forward, X arrow to the right -> -R 2 (YAW_90).
++# (2026-11-25 mount was X arrow left, Y arrow back -> -R 6.) CAL_ACC1_ROT can't hold this:
++# accel calibration resets an external sensor's ROT to 0.
++bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++bmi088_i2c -G -X -b 1 -a 0x69 -R 2 start
++
+ if ! bmp280 -X start
+ then
+ 	spa06 -X start
+diff --git a/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h b/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
+index d23e0d4..e39c4dc 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
++++ b/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
+@@ -36,4 +36,7 @@
+ #define DMAMAP_SPI4_RX    DMAMAP_DMA12_SPI4RX_1 /* DMA2 */
+ #define DMAMAP_SPI4_TX    DMAMAP_DMA12_SPI4TX_1 /* DMA2 */
+ 
++#define DMAMAP_USART1_RX   DMAMAP_DMA12_USART1RX_1 /* DMA2, TEL1 = uXRCE-DDS to the Jetson */
++#define DMAMAP_USART1_TX   DMAMAP_DMA12_USART1TX_1 /* DMA2 */
++
+ #define DMAMAP_USART2_RX   DMAMAP_DMA12_USART2RX_1 /* DMA2 */
+diff --git a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+index b2f7478..4d4bf33 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
++++ b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+@@ -5,6 +5,7 @@
+ # You can then do "make savedefconfig" to generate a new defconfig file that includes your
+ # modifications.
+ #
++# CONFIG_DEV_CONSOLE is not set
+ # CONFIG_DISABLE_ENVIRON is not set
+ # CONFIG_DISABLE_PSEUDOFS_OPERATIONS is not set
+ # CONFIG_DISABLE_PTHREAD is not set
+@@ -230,14 +231,15 @@ CONFIG_UART7_RXBUFSIZE=600
+ CONFIG_UART7_TXBUFSIZE=1500
+ CONFIG_USART1_BAUD=57600
+ CONFIG_USART1_RXBUFSIZE=600
++CONFIG_USART1_RXDMA=y
+ CONFIG_USART1_TXBUFSIZE=1500
++CONFIG_USART1_TXDMA=y
+ CONFIG_USART2_BAUD=57600
+ CONFIG_USART2_RXBUFSIZE=600
+ CONFIG_USART2_RXDMA=y
+ CONFIG_USART2_TXBUFSIZE=2500
+ CONFIG_USART3_BAUD=57600
+ CONFIG_USART3_RXBUFSIZE=600
+-CONFIG_USART3_SERIAL_CONSOLE=y
+ CONFIG_USART3_TXBUFSIZE=1500
+ CONFIG_USART6_BAUD=57600
+ CONFIG_USART6_RXBUFSIZE=600
+diff --git a/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin b/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin
+index 7038197..832542c 100755
+Binary files a/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin and b/boards/micoair/h743-v2/extras/micoair_h743-v2_bootloader.bin differ
+diff --git a/boards/micoair/h743-v2/init/rc.board_sensors b/boards/micoair/h743-v2/init/rc.board_sensors
+index 011c223..b7082bb 100644
+--- a/boards/micoair/h743-v2/init/rc.board_sensors
++++ b/boards/micoair/h743-v2/init/rc.board_sensors
+@@ -5,9 +5,9 @@
+ 
+ board_adc start
+ 
+-# # Internal SPI bus BMI088 accel/gyro
+-bmi088 -s -b 2 -A -R 6 start
+-bmi088 -s -b 2 -G -R 6 start
++# # Internal SPI bus BMI088 accel/gyro (1 MHz workaround: PC3/MOSI RC delay fails >= 2 MHz; PLL2P=96 MHz -> /128 = 0.75 MHz)
++bmi088 -s -b 2 -A -R 6 -f 1000 start
++bmi088 -s -b 2 -G -R 6 -f 1000 start
+ 
+ # # Internal SPI bus BMI270 accel/gyro
+ bmi270 -s -b 3 -R 0 start
+diff --git a/src/drivers/drv_sensor.h b/src/drivers/drv_sensor.h
+index 1f74122..b2da074 100644
+--- a/src/drivers/drv_sensor.h
++++ b/src/drivers/drv_sensor.h
+@@ -260,6 +260,9 @@
+ 
+ #define DRV_INS_DEVTYPE_SBG		0xEC
+ 
++#define DRV_FLOW_DEVTYPE_PB04		0xED
++#define DRV_DIST_DEVTYPE_PB04		0xEE
++
+ #define DRV_DEVTYPE_UNUSED		0xff
+ 
+ #endif /* _DRV_SENSOR_H */
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
+index 6d7e4d6..923a0f5 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.cpp
+@@ -47,7 +47,7 @@ BMI088_Accelerometer::BMI088_Accelerometer(const I2CSPIDriverConfig &config) :
+ 		_drdy_missed_perf = perf_alloc(PC_COUNT, MODULE_NAME"_accel: DRDY missed");
+ 	}
+ 
+-	ConfigureSampleRate(1600);
++	ConfigureSampleRate(POLL_RATE);
+ }
+ 
+ BMI088_Accelerometer::~BMI088_Accelerometer()
+@@ -58,6 +58,7 @@ BMI088_Accelerometer::~BMI088_Accelerometer()
+ 	perf_free(_fifo_overflow_perf);
+ 	perf_free(_fifo_reset_perf);
+ 	perf_free(_drdy_missed_perf);
++	perf_free(_read_perf);
+ }
+ 
+ void BMI088_Accelerometer::exit_and_cleanup()
+@@ -78,6 +79,7 @@ void BMI088_Accelerometer::print_status()
+ 	perf_print_counter(_fifo_overflow_perf);
+ 	perf_print_counter(_fifo_reset_perf);
+ 	perf_print_counter(_drdy_missed_perf);
++	perf_print_counter(_read_perf);
+ }
+ 
+ uint8_t BMI088_Accelerometer::RegisterRead(Register reg)
+@@ -191,7 +193,9 @@ void BMI088_Accelerometer::RunImpl()
+ 		break;
+ 
+ 	case STATE::FIFO_READ: {
++			perf_begin(_read_perf);
+ 			SimpleFIFORead(now);
++			perf_end(_read_perf);
+ 		}
+ 		break;
+ 	}
+@@ -476,18 +480,31 @@ bool BMI088_Accelerometer::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	uint8_t data_i[1] = {static_cast<uint8_t>(Register::FIFO_LENGTH_0)};
+ 	data_i[0] = static_cast<uint8_t>(Register::FIFO_LENGTH_0);
+ 
+-	transfer(&data_i[0], 1, &data_o[0], 2);
+-	fifo_fill_level = data_o[0] + (data_o[1] << 8);
++	if (transfer(&data_i[0], 1, &data_o[0], 2) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
++		return false;
++	}
+ 
+-	if (fifo_fill_level & 0x8000) {
++	if (data_o[1] & 0x80) { // 0x8000: FIFO empty
++		perf_count(_fifo_empty_perf);
+ 		return false;
+ 	}
+ 
+-	int n_frames_to_read = 6;
++	fifo_fill_level = data_o[0] + ((data_o[1] & 0x3F) << 8); // 14-bit byte count
+ 
+-	// don't read more than 6 frames at a time
+-	if (fifo_fill_level > n_frames_to_read * 7) {
+-		fifo_fill_level = n_frames_to_read * 7;
++	// FIFO holds 1024 bytes; at (or near) full, frames were dropped: restart the stream.
++	if (fifo_fill_level >= (int)FIFO::SIZE - 7) {
++		perf_count(_fifo_overflow_perf);
++		FIFOReset();
++		return false;
++	}
++
++	// drain the whole FIFO (up to one sensor_accel_fifo message); leaving frames behind makes
++	// every later sample older
++	const int max_bytes = FIFO_MAX_SAMPLES * 7;
++
++	if (fifo_fill_level > max_bytes) {
++		fifo_fill_level = max_bytes;
+ 	}
+ 
+ 	if (fifo_fill_level == 0) {
+@@ -499,12 +516,13 @@ bool BMI088_Accelerometer::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	data[0] = static_cast<uint8_t>(Register::FIFO_DATA);
+ 
+ 	if (transfer(&data[0], 1, &data[0], fifo_fill_level) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
+ 		return false;
+ 	}
+ 
+ 	const uint8_t *p = &data[0];
+ 
+-	while (fifo_fill_level >= 7) {
++	while (fifo_fill_level >= 7 && accel.samples < FIFO_MAX_SAMPLES) {
+ 		uint8_t frame_len = 2;
+ 
+ 		switch (p[0] & 0xFC) {
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
+index 189ffe9..8082a03 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Accelerometer.hpp
+@@ -55,8 +55,11 @@ private:
+ 	void exit_and_cleanup() override;
+ 
+ 	// Sensor Configuration
+-	// static constexpr uint32_t RATE{1600}; // 1600 Hz
+-	static constexpr uint32_t RATE{1600}; // 1600 Hz
++	// Patched 2026-11-25 (Kakute H7, external I2C1): 1600 Hz ODR with a 625 us poll and 6 frames
++	// per read could not keep up on a shared I2C work queue (ran ~115 Hz). Now 400 Hz ODR,
++	// poll every 10 ms, drain the whole FIFO.
++	static constexpr uint32_t RATE{400}; // 400 Hz
++	static constexpr int POLL_RATE{100}; // 100 Hz -> 4 frames per read
+ 	static constexpr float FIFO_SAMPLE_DT{1e6f / RATE};
+ 
+ 	static constexpr int32_t FIFO_MAX_SAMPLES{math::min(FIFO::SIZE / sizeof(FIFO::DATA), sizeof(sensor_accel_fifo_s::x) / sizeof(sensor_accel_fifo_s::x[0]))};
+@@ -122,6 +125,7 @@ private:
+ 	perf_counter_t _fifo_overflow_perf{perf_alloc(PC_COUNT, MODULE_NAME"_accel: FIFO overflow")};
+ 	perf_counter_t _fifo_reset_perf{perf_alloc(PC_COUNT, MODULE_NAME"_accel: FIFO reset")};
+ 	perf_counter_t _drdy_missed_perf{nullptr};
++	perf_counter_t _read_perf{perf_alloc(PC_ELAPSED, MODULE_NAME"_accel: FIFO read")};
+ 
+ 	uint8_t _fifo_samples{static_cast<uint8_t>(_fifo_empty_interval_us / (1000000 / RATE))};
+ 
+@@ -131,7 +135,7 @@ private:
+ 		// Register                        | Set bits, Clear bits
+ 		{ Register::ACC_PWR_CONF,          0, ACC_PWR_CONF_BIT::acc_pwr_save }, //
+ 		{ Register::ACC_PWR_CTRL,          ACC_PWR_CTRL_BIT::acc_enable, 0 },
+-		{ Register::ACC_CONF,              ACC_CONF_BIT::acc_bwp_Normal | ACC_CONF_BIT::acc_odr_1600, Bit1 | Bit0 },
++		{ Register::ACC_CONF,              ACC_CONF_BIT::acc_bwp_Normal | ACC_CONF_BIT::acc_odr_400, Bit6 | Bit4 | Bit2 | Bit0 },
+ 		{ Register::ACC_RANGE,             ACC_RANGE_BIT::acc_range_24g, 0 },
+ 		{ Register::FIFO_WTM_0,            0, 0 },
+ 		{ Register::FIFO_WTM_1,            0, 0 },
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
+index 0592ec2..0b403b0 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.cpp
+@@ -48,7 +48,7 @@ BMI088_Gyroscope::BMI088_Gyroscope(const I2CSPIDriverConfig &config) :
+ 		_drdy_missed_perf = perf_alloc(PC_COUNT, MODULE_NAME"_gyro: DRDY missed");
+ 	}
+ 
+-	ConfigureSampleRate(2000);
++	ConfigureSampleRate(POLL_RATE);
+ }
+ 
+ BMI088_Gyroscope::~BMI088_Gyroscope()
+@@ -59,6 +59,7 @@ BMI088_Gyroscope::~BMI088_Gyroscope()
+ 	perf_free(_fifo_overflow_perf);
+ 	perf_free(_fifo_reset_perf);
+ 	perf_free(_drdy_missed_perf);
++	perf_free(_read_perf);
+ }
+ 
+ void BMI088_Gyroscope::exit_and_cleanup()
+@@ -79,6 +80,7 @@ void BMI088_Gyroscope::print_status()
+ 	perf_print_counter(_fifo_overflow_perf);
+ 	perf_print_counter(_fifo_reset_perf);
+ 	perf_print_counter(_drdy_missed_perf);
++	perf_print_counter(_read_perf);
+ }
+ 
+ int BMI088_Gyroscope::probe()
+@@ -170,7 +172,9 @@ void BMI088_Gyroscope::RunImpl()
+ 		break;
+ 
+ 	case STATE::FIFO_READ: {
++			perf_begin(_read_perf);
+ 			SimpleFIFORead(now);
++			perf_end(_read_perf);
+ 		}
+ 		break;
+ 	}
+@@ -469,15 +473,24 @@ bool BMI088_Gyroscope::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 
+ 	uint8_t data_i[1] = {static_cast<uint8_t>(Register::FIFO_STATUS)};
+ 
+-	transfer(&data_i[0], 1, &n_frames, 1);
++	if (transfer(&data_i[0], 1, &n_frames, 1) != PX4_OK) {
++		perf_count(_bad_transfer_perf);
++		return false;
++	}
+ 
+-	n_frames &= 0x7F;
++	// FIFO_STATUS bit 7: overrun. Old frames are gone and the stream may be misaligned: restart it.
++	if (n_frames & 0x80) {
++		perf_count(_fifo_overflow_perf);
++		FIFOReset();
++		return false;
++	}
+ 
+-	int n_frames_to_read = 6;
++	n_frames &= 0x7F;
+ 
+-	// don't read more than 8 frames at a time
+-	if (n_frames > n_frames_to_read) {
+-		n_frames = n_frames_to_read;
++	// drain the whole FIFO (up to one sensor_gyro_fifo message); leaving frames behind makes
++	// every later sample older
++	if (n_frames > FIFO_MAX_SAMPLES) {
++		n_frames = FIFO_MAX_SAMPLES;
+ 	}
+ 
+ 	if (n_frames == 0) {
+@@ -488,7 +501,7 @@ bool BMI088_Gyroscope::SimpleFIFORead(const hrt_abstime &timestamp_sample)
+ 	data[0] = static_cast<uint8_t>(Register::FIFO_DATA);
+ 
+ 	if (transfer(&data[0], 1, &data[0], 6 * n_frames) != PX4_OK) {
+-		//PX4_WARN("transfer(&data[0], 1, &data[0], fifo_fill_level) != PX4_OK");
++		perf_count(_bad_transfer_perf);
+ 		return false;
+ 	}
+ 
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
+index 33d95b3..b1760a6 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/BMI088_Gyroscope.hpp
+@@ -55,7 +55,12 @@ private:
+ 	void exit_and_cleanup() override;
+ 
+ 	// Sensor Configuration
+-	static constexpr uint32_t RATE{400}; // 2000 Hz
++	// Patched 2026-11-25 (Kakute H7, external I2C1): the stock code left the chip at its 2000 Hz
++	// default ODR while integrating with a 400 Hz dt, and read at most 6 frames per run. On a
++	// shared I2C work queue that ran ~107 Hz, so the FIFO stayed full (data ~50 ms old, gyro bursts
++	// to 1.4 rad/s at rest). Now: ODR really 400 Hz, poll every 10 ms, drain the whole FIFO.
++	static constexpr uint32_t RATE{400}; // 400 Hz
++	static constexpr int POLL_RATE{100}; // 100 Hz -> 4 frames per read
+ 	static constexpr float FIFO_SAMPLE_DT{1e6f / RATE};
+ 
+ 	static constexpr int32_t FIFO_MAX_SAMPLES{math::min(FIFO::SIZE / sizeof(FIFO::DATA), sizeof(sensor_gyro_fifo_s::x) / sizeof(sensor_gyro_fifo_s::x[0]))};
+@@ -106,6 +111,7 @@ private:
+ 	perf_counter_t _fifo_overflow_perf{perf_alloc(PC_COUNT, MODULE_NAME"_gyro: FIFO overflow")};
+ 	perf_counter_t _fifo_reset_perf{perf_alloc(PC_COUNT, MODULE_NAME"_gyro: FIFO reset")};
+ 	perf_counter_t _drdy_missed_perf{nullptr};
++	perf_counter_t _read_perf{perf_alloc(PC_ELAPSED, MODULE_NAME"_gyro: FIFO read")};
+ 
+ 	uint8_t _fifo_samples{static_cast<uint8_t>(_fifo_empty_interval_us / (1000000 / RATE))};
+ 
+@@ -114,7 +120,7 @@ private:
+ 	register_config_t _register_cfg[size_register_cfg] {
+ 		// Register                         | Set bits, Clear bits
+ 		{ Register::GYRO_RANGE,             GYRO_RANGE_BIT::gyro_range_2000_dps, 0 },
+-		{ Register::GYRO_BANDWIDTH,         0, GYRO_BANDWIDTH_BIT::gyro_bw_2000_Hz},
++		{ Register::GYRO_BANDWIDTH,         GYRO_BANDWIDTH_BIT::gyro_odr_400_bw_47_Hz, Bit2},
+ 		{ Register::GYRO_INT_CTRL,          GYRO_INT_CTRL_BIT::fifo_en, 0 },
+ 		{ Register::INT3_INT4_IO_CONF,      0, INT3_INT4_IO_CONF_BIT::Int3_od | INT3_INT4_IO_CONF_BIT::Int3_lvl },
+ 		{ Register::INT3_INT4_IO_MAP,       INT3_INT4_IO_MAP_BIT::Int3_fifo, 0 },
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
+index 02a9ea5..0f9dcb8 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Accelerometer_Registers.hpp
+@@ -105,6 +105,8 @@ enum ACC_CONF_BIT : uint8_t {
+ 	acc_odr_12_5   = Bit2 | Bit0,        // ODR 12.5 Hz
+ 	// [3:0] acc_odr
+ 	acc_odr_100   = Bit3,        	     // ODR 100 Hz
++	// [3:0] acc_odr
++	acc_odr_400   = Bit3 | Bit1,        // ODR 400 Hz
+ };
+ 
+ // ACC_RANGE
+diff --git a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
+index a3b4530..8a11129 100644
+--- a/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
++++ b/src/drivers/imu/bosch/bmi088_i2c/Bosch_BMI088_Gyroscope_Registers.hpp
+@@ -100,6 +100,7 @@ enum GYRO_BANDWIDTH_BIT : uint8_t {
+ 	gyro_bw_100_Hz = Bit2 | Bit1 | Bit0,
+ 	gyro_bw_200_Hz = Bit4,
+ 	gyro_bw_2000_Hz = 0x00,
++	gyro_odr_400_bw_47_Hz = Bit1 | Bit0, // 0x03: ODR 400 Hz, filter 47 Hz
+ };
+ 
+ // GYRO_INT_CTRL
+diff --git a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
+index 4b28f44..1326dc0 100644
+--- a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
++++ b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
+@@ -40,6 +40,8 @@
+ 
+ #include "ControlAllocationSequentialDesaturation.hpp"
+ 
++#include <mathlib/mathlib.h>
++
+ 
+ void
+ ControlAllocationSequentialDesaturation::allocate()
+@@ -49,6 +51,13 @@ ControlAllocationSequentialDesaturation::allocate()
+ 
+ 	_prev_actuator_sp = _actuator_sp;
+ 
++	const bool yaw_disabled = (_mix.col(ControlAxis::YAW).norm_squared() < 1e-6f);
++
++	if (_had_actuator_failure && yaw_disabled) {
++		mixAirmodeRP();
++		return;
++	}
++
+ 	switch (_param_mc_airmode.get()) {
+ 	case 1:
+ 		mixAirmodeRP();
+@@ -138,8 +147,10 @@ ControlAllocationSequentialDesaturation::mixAirmodeRP()
+ 
+ 	desaturateActuators(_actuator_sp, thrust_z);
+ 
+-	// Mix yaw independently
+-	mixYaw();
++	// Mix yaw independently (skipped when yaw authority is zeroed in 3-motor mode)
++	if (_mix.col(ControlAxis::YAW).norm_squared() > 1e-6f) {
++		mixYaw();
++	}
+ }
+ 
+ void
+@@ -167,7 +178,9 @@ ControlAllocationSequentialDesaturation::mixAirmodeRPY()
+ 
+ 	// Unsaturate yaw (in case upper and lower bounds are exceeded)
+ 	// to prioritize roll/pitch over yaw.
+-	desaturateActuators(_actuator_sp, yaw);
++	if (_mix.col(ControlAxis::YAW).norm_squared() > 1e-6f) {
++		desaturateActuators(_actuator_sp, yaw);
++	}
+ }
+ 
+ void
+@@ -200,7 +213,9 @@ ControlAllocationSequentialDesaturation::mixAirmodeDisabled()
+ 	desaturateActuators(_actuator_sp, pitch);
+ 
+ 	// Mix yaw independently
+-	mixYaw();
++	if (_mix.col(ControlAxis::YAW).norm_squared() > 1e-6f) {
++		mixYaw();
++	}
+ }
+ 
+ void
+diff --git a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
+index ccc9ae4..d3720b9 100644
+--- a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
++++ b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
+@@ -474,3 +474,155 @@ TEST_F(ControlAllocationSequentialDesaturationTestQuadX, PreviousMixingTestsAirm
+ 	EXPECT_EQ(allocate(-1.000f, 0.900f, 0.000f, -0.900f), Vector4f(1.000000f, 0.550000f, 0.050000f, 0.500000f)); // 64
+ 	EXPECT_EQ(allocate(-1.000f, 0.900f, 0.000f, -1.000f), Vector4f(1.000000f, 0.550000f, 0.050000f, 0.500000f)); // 65
+ }
++
++TEST(ControlAllocationSequentialDesaturationThreeMotorTest, ThreeMotorYawReleasedAndBrakingFloor)
++{
++	param_control_autosave(false);
++	ControlAllocationSequentialDesaturation alloc;
++	int32_t airmode = 0; // Explicitly disabled to verify 3-motor override
++	param_set(param_find("MC_AIRMODE"), &airmode);
++	alloc.updateParameters();
++
++	ActuatorEffectivenessRotors::Geometry quadx_geometry{};
++	quadx_geometry.num_rotors = 4;
++	quadx_geometry.rotors[0].position = {1.f, 1.f, 0.f};
++	quadx_geometry.rotors[1].position = {-1.f, -1.f, 0.f};
++	quadx_geometry.rotors[2].position = {1.f, -1.f, 0.f};
++	quadx_geometry.rotors[3].position = {-1.f, 1.f, 0.f};
++	quadx_geometry.rotors[0].moment_ratio = 0.05f;
++	quadx_geometry.rotors[1].moment_ratio = 0.05f;
++	quadx_geometry.rotors[2].moment_ratio = -0.05f;
++	quadx_geometry.rotors[3].moment_ratio = -0.05f;
++
++	for (int i = 0; i < 4; ++i) {
++		quadx_geometry.rotors[i].axis = Vector3f(0.f, 0.f, -1.f);
++		quadx_geometry.rotors[i].thrust_coef = 6.5f;
++		quadx_geometry.rotors[i].tilt_index = -1;
++	}
++
++	ActuatorEffectiveness::Configuration cfg{};
++	const int num_act = ActuatorEffectivenessRotors::computeEffectivenessMatrix(
++				    quadx_geometry, cfg.effectiveness_matrices[0], cfg.num_actuators_matrix[0]);
++	ASSERT_EQ(num_act, 4);
++
++	// First initialize normalization scale on the healthy 4-motor matrix (matching ControlAllocator)
++	alloc.setEffectivenessMatrix(cfg.effectiveness_matrices[0], cfg.trim[0], cfg.linearization_point[0], 4, true);
++	alloc.allocate();
++
++	// Simulate M1 failure (col 0 zeroed) and yaw row 2 unconditionally zeroed
++	for (int ax = 0; ax < ControlAllocation::NUM_AXES; ax++) {
++		cfg.effectiveness_matrices[0](ax, 0) = 0.f;
++	}
++
++	cfg.effectiveness_matrices[0].row(ControlAllocation::ControlAxis::YAW) = 0.f;
++
++	alloc.setHadActuatorFailure(true);
++	alloc.setEffectivenessMatrix(cfg.effectiveness_matrices[0], cfg.trim[0], cfg.linearization_point[0], 4, false);
++
++	// 1. Failed motor == 0 and YAW setpoint ignored
++	Vector<float, ControlAllocation::NUM_AXES> sp{};
++	sp(ControlAllocation::ControlAxis::ROLL) = 0.05f;
++	sp(ControlAllocation::ControlAxis::PITCH) = -0.05f;
++	sp(ControlAllocation::ControlAxis::YAW) = 1.0f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.30f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out1 = alloc.getActuatorSetpoint();
++	EXPECT_FLOAT_EQ(out1(0), 0.f);
++	EXPECT_GT(out1(1), 0.f);
++	EXPECT_NEAR(out1(1) + out1(2) + out1(3), 1.20f, 1e-4f);
++
++	sp(ControlAllocation::ControlAxis::YAW) = -1.0f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out1_yaw0 = alloc.getActuatorSetpoint();
++
++	for (int i = 0; i < 4; i++) {
++		EXPECT_FLOAT_EQ(out1(i), out1_yaw0(i));
++	}
++
++	// 2. Continuity across THRUST_Z = -0.45f (zero step discontinuity even when M_opp = 0.85 and avg_adj < 0.50)
++	sp(ControlAllocation::ControlAxis::ROLL) = 5.525f;
++	sp(ControlAllocation::ControlAxis::PITCH) = -5.525f;
++	sp(ControlAllocation::ControlAxis::YAW) = 0.f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.449f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out_above = alloc.getActuatorSetpoint();
++
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.451f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out_below = alloc.getActuatorSetpoint();
++
++	for (int i = 0; i < 4; i++) {
++		EXPECT_LT(fabsf(out_below(i) - out_above(i)), 0.005f);
++	}
++
++	// 3. Exact thrust & torque preservation when unsaturated (even when avg_adj < 0.50f)
++	sp(ControlAllocation::ControlAxis::ROLL) = 5.525f;
++	sp(ControlAllocation::ControlAxis::PITCH) = -5.525f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.46f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out_unsat = alloc.getActuatorSetpoint();
++	EXPECT_FLOAT_EQ(out_unsat(0), 0.f);
++	EXPECT_GT(out_unsat(1), 0.80f);
++	EXPECT_LT(0.5f * (out_unsat(2) + out_unsat(3)), 0.50f);
++	EXPECT_NEAR(out_unsat(1) + out_unsat(2) + out_unsat(3), 4.f * 0.46f, 1e-4f);
++
++	for (int i = 0; i < 4; i++) {
++		EXPECT_GE(out_unsat(i), 0.f);
++		EXPECT_LE(out_unsat(i), 1.f);
++	}
++
++	// 4. Negative opposite-motor torque demand must NOT corrupt M3/M4 when airmode==0
++	sp(ControlAllocation::ControlAxis::ROLL) = -0.20f;
++	sp(ControlAllocation::ControlAxis::PITCH) = 0.20f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.65f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out2 = alloc.getActuatorSetpoint();
++	EXPECT_GE(out2(2), 0.25f);
++	EXPECT_GE(out2(3), 0.25f);
++	EXPECT_GE(0.5f * (out2(2) + out2(3)), 0.60f);
++
++	// 5. Strict bound adherence (zero 1-ULP exceedance) under asymmetric & disjoint bounds
++	ActuatorVector amin{};
++	amin.setZero();
++	ActuatorVector amax{};
++	amax.setAll(1.f);
++	amax(3) = 0.85f;
++	alloc.setActuatorMin(amin);
++	alloc.setActuatorMax(amax);
++	sp(ControlAllocation::ControlAxis::ROLL) = 0.40f;
++	sp(ControlAllocation::ControlAxis::PITCH) = -0.40f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.70f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out4 = alloc.getActuatorSetpoint();
++
++	for (int i = 0; i < 4; i++) {
++		EXPECT_GE(out4(i), amin(i));
++		EXPECT_LE(out4(i), amax(i));
++	}
++
++	amin(2) = 0.65f;
++	amax(2) = 1.00f;
++	amin(3) = 0.00f;
++	amax(3) = 0.45f;
++	alloc.setActuatorMin(amin);
++	alloc.setActuatorMax(amax);
++	sp(ControlAllocation::ControlAxis::ROLL) = 6.50f;
++	sp(ControlAllocation::ControlAxis::PITCH) = 6.50f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.52f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	alloc.clipActuatorSetpoint();
++	const ActuatorVector out6 = alloc.getActuatorSetpoint();
++
++	for (int i = 0; i < 4; i++) {
++		EXPECT_GE(out6(i), amin(i));
++		EXPECT_LE(out6(i), amax(i));
++	}
++}
+diff --git a/src/modules/commander/CMakeLists.txt b/src/modules/commander/CMakeLists.txt
+index 5dc2a11..d056dd2 100644
+--- a/src/modules/commander/CMakeLists.txt
++++ b/src/modules/commander/CMakeLists.txt
+@@ -80,3 +80,4 @@ px4_add_module(
+ 
+ px4_add_unit_gtest(SRC mag_calibration_test.cpp LINKLIBS modules__commander)
+ px4_add_functional_gtest(SRC ModeManagementTest.cpp LINKLIBS modules__commander)
++px4_add_functional_gtest(SRC ThreeMotorCutTest.cpp LINKLIBS modules__commander)
+diff --git a/src/modules/commander/Commander.cpp b/src/modules/commander/Commander.cpp
+index 663223c..54d2759 100644
+--- a/src/modules/commander/Commander.cpp
++++ b/src/modules/commander/Commander.cpp
+@@ -715,6 +715,8 @@ Commander::Commander() :
+ 	param_t param_mav_sys_id = param_find("MAV_SYS_ID");
+ 	_param_mav_type = param_find("MAV_TYPE");
+ 	_param_rc_map_fltmode = param_find("RC_MAP_FLTMODE");
++	_param_ekf2_rng_pos_x = param_find("EKF2_RNG_POS_X");
++	_param_ekf2_rng_pos_y = param_find("EKF2_RNG_POS_Y");
+ 
+ 	int32_t value_int32 = 0;
+ 
+@@ -1770,6 +1772,18 @@ void Commander::updateParameters()
+ 		_mode_switch_mapped = (value_int32 > 0);
+ 	}
+ 
++	float rng_pos_val = 0.f;
++
++	if (_param_ekf2_rng_pos_x != PARAM_INVALID && (param_get(_param_ekf2_rng_pos_x, &rng_pos_val) == PX4_OK)
++	    && PX4_ISFINITE(rng_pos_val)) {
++		_ekf2_rng_pos_x = rng_pos_val;
++	}
++
++	if (_param_ekf2_rng_pos_y != PARAM_INVALID && (param_get(_param_ekf2_rng_pos_y, &rng_pos_val) == PX4_OK)
++	    && PX4_ISFINITE(rng_pos_val)) {
++		_ekf2_rng_pos_y = rng_pos_val;
++	}
++
+ }
+ 
+ void Commander::run()
+@@ -1857,8 +1871,14 @@ void Commander::run()
+ 		if (_failure_detector.update(_vehicle_status, _vehicle_control_mode)) {
+ 			_vehicle_status.failure_detector_status = _failure_detector.getStatus().value;
+ 			_status_changed = true;
++
++			if (_failure_detector.getStatusFlags().motor && (_param_ft_3mot_en.get() > 0)) {
++				_health_and_arming_checks.update();
++			}
+ 		}
+ 
++		handleThreeMotorCutAndTouchdown();
++
+ 		modeManagementUpdate();
+ 
+ 		const hrt_abstime now = hrt_absolute_time();
+@@ -1975,8 +1995,16 @@ void Commander::run()
+ 		perf_end(_loop_perf);
+ 
+ 		// sleep if there are no vehicle_commands or action_requests to process
++		// Run at 250 Hz (4 ms lockstep cadence) when armed with FT_3MOT_EN so pre-fault detection
++		// eliminates 8 ms lockstep quantization lag, and 100 Hz otherwise.
+ 		if (!_vehicle_command_sub.updated() && !_action_request_sub.updated()) {
+-			px4_usleep(COMMANDER_MONITORING_INTERVAL);
++			hrt_abstime loop_interval = COMMANDER_MONITORING_INTERVAL;
++
++			if (isArmed() && (_param_ft_3mot_en.get() > 0)) {
++				loop_interval = 4_ms;
++			}
++
++			px4_usleep(loop_interval);
+ 		}
+ 	}
+ 
+@@ -2336,6 +2364,221 @@ void Commander::handleAutoDisarm()
+ 	}
+ }
+ 
++Commander::ThreeMotorCutAction Commander::evaluateThreeMotorCut(ThreeMotorCutState &state, ThreeMotorCutInput &in)
++{
++	if (!in.three_mot_active) {
++		state.reset();
++		in.out_agl_valid = false;
++		in.out_agl_m = 0.f;
++		return ThreeMotorCutAction::Hold;
++	}
++
++	if (state.fault_start_us == 0) {
++		state.fault_start_us = in.now;
++		state.max_vz = 0.f;
++		state.cut_consec = 0;
++		state.last_ds_ts = 0;
++		state.last_lpos_ts = 0;
++		state.cut_first_below_us = 0;
++	}
++
++	const uint64_t fault_elapsed_ms = (in.now >= state.fault_start_us) ? ((in.now - state.fault_start_us) / 1000ULL) : 0ULL;
++	const bool lpos_fresh = in.lpos_valid && (in.lpos.timestamp != 0) && (in.now >= in.lpos.timestamp)
++				&& ((in.now - in.lpos.timestamp) < 500_ms);
++
++	if (lpos_fresh && in.lpos.v_z_valid && PX4_ISFINITE(in.lpos.vz) && in.lpos.vz > state.max_vz) {
++		state.max_vz = in.lpos.vz;
++	}
++
++	bool agl_valid = false;
++	float agl_m = 0.f;
++	const bool lpos_agl_ok = lpos_fresh && in.lpos.dist_bottom_valid && PX4_ISFINITE(in.lpos.dist_bottom);
++
++	if (lpos_agl_ok) {
++		agl_valid = true;
++		agl_m = in.lpos.dist_bottom;
++	}
++
++	bool used_ds = false;
++	const bool ds_fresh = in.ds_copied && (in.ds.timestamp != 0) && (in.now >= in.ds.timestamp)
++			      && ((in.now - in.ds.timestamp) < 200_ms);
++	const float ds_min_ok = math::max(PX4_ISFINITE(in.ds.min_distance) ? in.ds.min_distance : 0.f, 0.02f);
++	const bool ds_max_ok = !PX4_ISFINITE(in.ds.max_distance) || (in.ds.max_distance <= 0.f)
++			       || (in.ds.current_distance <= in.ds.max_distance);
++	// Note: Gazebo distance_sensor leaves signal_quality = -1 (unpopulated); 0 explicitly indicates invalid quality.
++	const bool ds_qual_ok = (in.ds.signal_quality != 0);
++
++	if (ds_fresh
++	    && in.ds.orientation == distance_sensor_s::ROTATION_DOWNWARD_FACING
++	    && PX4_ISFINITE(in.ds.current_distance)
++	    && in.ds.current_distance >= ds_min_ok
++	    && ds_max_ok
++	    && ds_qual_ok
++	    && in.att_copied) {
++		const float cos_tilt = 1.f - 2.f * (in.att.q[1] * in.att.q[1] + in.att.q[2] * in.att.q[2]);
++
++		if (cos_tilt > 0.7f) {
++			// Lever-arm compensation to CG XY datum: R_NB(2,0)*px + R_NB(2,1)*py
++			const float r20 = 2.f * (in.att.q[1] * in.att.q[3] - in.att.q[0] * in.att.q[2]);
++			const float r21 = 2.f * (in.att.q[2] * in.att.q[3] + in.att.q[0] * in.att.q[1]);
++			const float delta_z_ned = r20 * in.rng_pos_x + r21 * in.rng_pos_y;
++			const float ds_agl = in.ds.current_distance * cos_tilt + delta_z_ned;
++			const bool ds_plausible = !lpos_agl_ok || ((in.lpos.dist_bottom - ds_agl) <= 0.50f);
++
++			if (ds_plausible) {
++				if (!agl_valid || ds_agl < agl_m) {
++					agl_m = ds_agl;
++					used_ds = true;
++				}
++
++				agl_valid = true;
++			}
++		}
++	}
++
++	in.out_agl_valid = agl_valid;
++	in.out_agl_m = agl_m;
++
++	float skid_agl_m = agl_m;
++
++	if (in.att_copied) {
++		const float cos_tilt = math::constrain(1.f - 2.f * (in.att.q[1] * in.att.q[1] + in.att.q[2] * in.att.q[2]), 0.f, 1.f);
++		const float sin_tilt = sqrtf(math::max(0.f, 1.f - cos_tilt * cos_tilt));
++		skid_agl_m -= 0.11f * math::min(sin_tilt, 0.31f);
++	}
++
++	const bool tier_a_height_ok = agl_valid && (skid_agl_m <= in.cut_h);
++	const bool ds_new = used_ds && (in.ds.timestamp > state.last_ds_ts);
++	const bool lpos_new = !used_ds && lpos_agl_ok && (in.lpos.timestamp > state.last_lpos_ts);
++
++	if (tier_a_height_ok) {
++		if (state.cut_first_below_us == 0) {
++			state.cut_first_below_us = in.now;
++		}
++
++		if (ds_new || lpos_new) {
++			if (state.cut_consec < 255) {
++				state.cut_consec++;
++			}
++		}
++
++	} else {
++		state.cut_consec = 0;
++		state.cut_first_below_us = 0;
++	}
++
++	if (ds_fresh && (in.ds.timestamp > state.last_ds_ts)) {
++		state.last_ds_ts = in.ds.timestamp;
++	}
++
++	if (lpos_fresh && (in.lpos.timestamp > state.last_lpos_ts)) {
++		state.last_lpos_ts = in.lpos.timestamp;
++	}
++
++	const bool tier_a_persisted = tier_a_height_ok
++				      && (state.cut_consec >= 2)
++				      && ((in.now - state.cut_first_below_us) >= 10_ms);
++
++	// Tier A: Proactive near-ground motor cut (prevents floor spin & prop-strike)
++	if (in.cut_enabled
++	    && fault_elapsed_ms >= static_cast<uint64_t>(math::max(in.cut_min_ms, int32_t{0}))
++	    && tier_a_persisted
++	    && lpos_fresh && in.lpos.v_z_valid
++	    && in.lpos.vz >= -0.30f && in.lpos.vz <= in.cut_vz) {
++		return ThreeMotorCutAction::ProactiveCut;
++	}
++
++	// Tier B: < 30 ms touchdown impact forced disarm
++	const bool near_ground = agl_valid && (agl_m <= in.cut_h + 0.15f);
++	const float imp_thresh = in.imp_g * CONSTANTS_ONE_G;
++	const bool clipped_near_gnd = near_ground && in.sc_ok && (in.acc_clipping != 0);
++
++	if (fault_elapsed_ms >= 80ULL
++	    && (in.acc_norm >= imp_thresh
++		|| (near_ground && in.acc_norm >= 0.7f * imp_thresh)
++		|| clipped_near_gnd)) {
++		return ThreeMotorCutAction::ImpactDisarm;
++	}
++
++	// Tier C: Velocity-stall & LandDetector ground_contact bypass
++	if (fault_elapsed_ms >= static_cast<uint64_t>(math::max(in.cut_min_ms, int32_t{0}))) {
++		const bool ld_contact = in.land_detected.ground_contact
++					|| in.land_detected.maybe_landed
++					|| in.land_detected.landed;
++		const bool vz_stalled_on_gnd = agl_valid && (agl_m <= in.cut_h + 0.05f)
++					       && lpos_fresh && in.lpos.v_z_valid
++					       && fabsf(in.lpos.vz) < 0.25f && state.max_vz > 0.35f;
++
++		if (ld_contact || vz_stalled_on_gnd) {
++			return ThreeMotorCutAction::StallContactDisarm;
++		}
++	}
++
++	return ThreeMotorCutAction::Hold;
++}
++
++void Commander::handleThreeMotorCutAndTouchdown()
++{
++	const hrt_abstime now = hrt_absolute_time();
++	const bool three_mot_active = isArmed()
++				      && (_param_ft_3mot_en.get() > 0)
++				      && _failure_detector.getStatusFlags().motor;
++
++	if (!three_mot_active) {
++		_three_motor_cut_state.reset();
++		return;
++	}
++
++	ThreeMotorCutInput in{};
++	in.now = now;
++	in.three_mot_active = true;
++	in.cut_enabled = (_param_ft_3mot_cut_en.get() > 0);
++	in.cut_h = _param_ft_3mot_cut_h.get();
++	in.cut_vz = _param_ft_3mot_cut_vz.get();
++	in.cut_min_ms = _param_ft_3mot_cut_ms.get();
++	in.imp_g = _param_ft_3mot_imp_g.get();
++	in.rng_pos_x = _ekf2_rng_pos_x;
++	in.rng_pos_y = _ekf2_rng_pos_y;
++	in.lpos_valid = _vehicle_local_position_sub.copy(&in.lpos);
++	in.ds_copied = _distance_sensor_sub.copy(&in.ds);
++	in.att_copied = _vehicle_attitude_sub.copy(&in.att);
++
++	vehicle_acceleration_s v_acc{};
++	sensor_combined_s sc{};
++	const bool acc_ok = _vehicle_acceleration_sub.copy(&v_acc) && (v_acc.timestamp != 0) && ((now - v_acc.timestamp) < 100_ms);
++	const bool sc_ok = _sensor_combined_sub.copy(&sc) && (sc.timestamp != 0) && ((now - sc.timestamp) < 100_ms);
++	in.acc_norm = acc_ok ? matrix::Vector3f(v_acc.xyz).norm()
++		      : (sc_ok ? matrix::Vector3f(sc.accelerometer_m_s2).norm() : 0.f);
++	in.sc_ok = sc_ok;
++	in.acc_clipping = sc.accelerometer_clipping;
++	in.land_detected = _vehicle_land_detected;
++
++	const ThreeMotorCutAction action = evaluateThreeMotorCut(_three_motor_cut_state, in);
++
++	switch (action) {
++	case ThreeMotorCutAction::ProactiveCut:
++		PX4_INFO("3-motor proactive near-ground cut (agl=%.2f m, vz=%.2f m/s)",
++			 (double)in.out_agl_m, (double)in.lpos.vz);
++		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		break;
++
++	case ThreeMotorCutAction::ImpactDisarm:
++		PX4_INFO("3-motor impact disarm (acc=%.2f g, agl=%.2f m)",
++			 (double)(in.acc_norm / CONSTANTS_ONE_G), (double)in.out_agl_m);
++		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		break;
++
++	case ThreeMotorCutAction::StallContactDisarm:
++		PX4_INFO("3-motor touchdown stall/contact disarm");
++		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		break;
++
++	case ThreeMotorCutAction::Hold:
++	default:
++		break;
++	}
++}
++
+ bool Commander::handleModeIntentionAndFailsafe()
+ {
+ 	const uint8_t prev_nav_state = _vehicle_status.nav_state;
+diff --git a/src/modules/commander/Commander.hpp b/src/modules/commander/Commander.hpp
+index e079d13..14b16c5 100644
+--- a/src/modules/commander/Commander.hpp
++++ b/src/modules/commander/Commander.hpp
+@@ -75,12 +75,16 @@
+ #include <uORB/topics/parameter_update.h>
+ #include <uORB/topics/power_button_state.h>
+ #include <uORB/topics/rtl_time_estimate.h>
++#include <uORB/topics/sensor_combined.h>
+ #include <uORB/topics/sensor_gps.h>
+ #include <uORB/topics/system_power.h>
+ #include <uORB/topics/telemetry_status.h>
++#include <uORB/topics/vehicle_acceleration.h>
++#include <uORB/topics/vehicle_attitude.h>
+ #include <uORB/topics/vehicle_command.h>
+ #include <uORB/topics/vehicle_global_position.h>
+ #include <uORB/topics/vehicle_land_detected.h>
++#include <uORB/topics/vehicle_local_position.h>
+ #include <uORB/topics/vtol_vehicle_status.h>
+ 
+ using math::constrain;
+@@ -99,6 +103,58 @@ using namespace time_literals;
+ class Commander : public ModuleBase<Commander>, public ModuleParams
+ {
+ public:
++	enum class ThreeMotorCutAction {
++		Hold = 0,
++		ProactiveCut,
++		ImpactDisarm,
++		StallContactDisarm
++	};
++
++	struct ThreeMotorCutState {
++		hrt_abstime fault_start_us{0};
++		float max_vz{0.f};
++		uint8_t cut_consec{0};
++		hrt_abstime last_ds_ts{0};
++		hrt_abstime last_lpos_ts{0};
++		hrt_abstime cut_first_below_us{0};
++
++		void reset()
++		{
++			fault_start_us = 0;
++			max_vz = 0.f;
++			cut_consec = 0;
++			last_ds_ts = 0;
++			last_lpos_ts = 0;
++			cut_first_below_us = 0;
++		}
++	};
++
++	struct ThreeMotorCutInput {
++		hrt_abstime now{0};
++		bool three_mot_active{false};
++		bool cut_enabled{true};
++		float cut_h{0.185f};
++		float cut_vz{1.0f};
++		int32_t cut_min_ms{150};
++		float imp_g{3.3f};
++		float rng_pos_x{0.f};
++		float rng_pos_y{0.f};
++		bool lpos_valid{false};
++		vehicle_local_position_s lpos{};
++		bool ds_copied{false};
++		distance_sensor_s ds{};
++		bool att_copied{false};
++		vehicle_attitude_s att{};
++		float acc_norm{0.f};
++		bool sc_ok{false};
++		uint8_t acc_clipping{0};
++		vehicle_land_detected_s land_detected{};
++		float out_agl_m{0.f};
++		bool out_agl_valid{false};
++	};
++
++	static ThreeMotorCutAction evaluateThreeMotorCut(ThreeMotorCutState &state, ThreeMotorCutInput &in);
++
+ 	Commander();
+ 	~Commander();
+ 
+@@ -189,6 +245,8 @@ private:
+ 
+ 	void handleAutoDisarm();
+ 
++	void handleThreeMotorCutAndTouchdown();
++
+ 	bool handleModeIntentionAndFailsafe();
+ 
+ 	void updateParameters();
+@@ -254,6 +312,7 @@ private:
+ 	hrt_abstime _boot_timestamp{0};
+ 	hrt_abstime _last_disarmed_timestamp{0};
+ 	hrt_abstime _overload_start{0};		///< time when CPU overload started
++	ThreeMotorCutState _three_motor_cut_state{};
+ 
+ #if !defined(CONFIG_ARCH_LEDS) && defined(BOARD_HAS_CONTROL_STATUS_LEDS)
+ 	hrt_abstime _led_armed_state_toggle {0};
+@@ -291,12 +350,17 @@ private:
+ 	// Subscriptions
+ 	uORB::Subscription					_action_request_sub{ORB_ID(action_request)};
+ 	uORB::Subscription					_cpuload_sub{ORB_ID(cpuload)};
++	uORB::Subscription					_distance_sensor_sub{ORB_ID(distance_sensor)};
+ 	uORB::Subscription					_iridiumsbd_status_sub{ORB_ID(iridiumsbd_status)};
+ 	uORB::Subscription					_manual_control_setpoint_sub{ORB_ID(manual_control_setpoint)};
++	uORB::Subscription					_sensor_combined_sub{ORB_ID(sensor_combined)};
+ 	uORB::Subscription					_system_power_sub{ORB_ID(system_power)};
++	uORB::Subscription					_vehicle_acceleration_sub{ORB_ID(vehicle_acceleration)};
++	uORB::Subscription					_vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+ 	uORB::Subscription					_vehicle_command_sub{ORB_ID(vehicle_command)};
+ 	uORB::Subscription					_vehicle_command_mode_executor_sub{ORB_ID(vehicle_command_mode_executor)};
+ 	uORB::Subscription					_vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
++	uORB::Subscription					_vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
+ 	uORB::Subscription					_vtol_vehicle_status_sub{ORB_ID(vtol_vehicle_status)};
+ 
+ 	uORB::SubscriptionInterval				_parameter_update_sub{ORB_ID(parameter_update), 1_s};
+@@ -327,6 +391,10 @@ private:
+ 	// optional parameters
+ 	param_t _param_mav_type{PARAM_INVALID};
+ 	param_t _param_rc_map_fltmode{PARAM_INVALID};
++	param_t _param_ekf2_rng_pos_x{PARAM_INVALID};
++	param_t _param_ekf2_rng_pos_y{PARAM_INVALID};
++	float _ekf2_rng_pos_x{0.f};
++	float _ekf2_rng_pos_y{0.f};
+ 
+ 	DEFINE_PARAMETERS(
+ 		(ParamFloat<px4::params::COM_DISARM_LAND>)  _param_com_disarm_land,
+@@ -347,6 +415,12 @@ private:
+ 		(ParamFloat<px4::params::COM_SPOOLUP_TIME>) _param_com_spoolup_time,
+ 		(ParamInt<px4::params::COM_FLIGHT_UUID>)    _param_com_flight_uuid,
+ 		(ParamInt<px4::params::COM_TAKEOFF_ACT>)    _param_com_takeoff_act,
+-		(ParamFloat<px4::params::COM_CPU_MAX>)      _param_com_cpu_max
++		(ParamFloat<px4::params::COM_CPU_MAX>)      _param_com_cpu_max,
++		(ParamInt<px4::params::FT_3MOT_EN>)         _param_ft_3mot_en,
++		(ParamInt<px4::params::FT_3MOT_CUT_EN>)     _param_ft_3mot_cut_en,
++		(ParamFloat<px4::params::FT_3MOT_CUT_H>)    _param_ft_3mot_cut_h,
++		(ParamFloat<px4::params::FT_3MOT_CUT_VZ>)   _param_ft_3mot_cut_vz,
++		(ParamInt<px4::params::FT_3MOT_CUT_MS>)     _param_ft_3mot_cut_ms,
++		(ParamFloat<px4::params::FT_3MOT_IMP_G>)    _param_ft_3mot_imp_g
+ 	)
+ };
+diff --git a/src/modules/commander/commander_params.c b/src/modules/commander/commander_params.c
+index 2c53e36..36e414f 100644
+--- a/src/modules/commander/commander_params.c
++++ b/src/modules/commander/commander_params.c
+@@ -1046,3 +1046,67 @@ PARAM_DEFINE_INT32(COM_FLTT_LOW_ACT, 0);
+  *
+  */
+ PARAM_DEFINE_INT32(COM_MODE_ARM_CHK, 0);
++
++/**
++ * Enable proactive near-ground motor cut during 3-motor emergency landing
++ *
++ * Cuts all motors immediately before ground contact once below FT_3MOT_CUT_H
++ * and FT_3MOT_CUT_VZ to prevent ground spinning, prop strikes, and tip-over.
++ *
++ * @boolean
++ * @group Commander
++ */
++PARAM_DEFINE_INT32(FT_3MOT_CUT_EN, 1);
++
++/**
++ * Proactive near-ground motor cut height above ground (CG-referenced sensor datum)
++ *
++ * Compared against min(dist_bottom, lever-arm & tilt-compensated downward rangefinder).
++ * On T810 (resting rangefinder ~ 0.107 m, tilted skid contact ~ 0.145 m CG-referenced),
++ * 0.200 m cuts motors symmetrically across M1..M4 at ~ 0.080-0.100 m CG AGL
++ * (~ 70-100 ms before touchdown), minimizing free-fall impact and floor spin.
++ *
++ * @unit m
++ * @min 0.0
++ * @max 1.0
++ * @decimal 3
++ * @group Commander
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_CUT_H, 0.170f);
++
++/**
++ * Maximum downward vertical speed for proactive near-ground motor cut
++ *
++ * @unit m/s
++ * @min 0.1
++ * @max 5.0
++ * @decimal 2
++ * @group Commander
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_CUT_VZ, 1.00f);
++
++/**
++ * Minimum elapsed time after motor failure before proactive near-ground cut
++ *
++ * Ensures vertical braking engages first during low-altitude faults (e.g. 1.05 m).
++ *
++ * @unit ms
++ * @min 0
++ * @max 2000
++ * @group Commander
++ */
++PARAM_DEFINE_INT32(FT_3MOT_CUT_MS, 150);
++
++/**
++ * Touchdown impact acceleration threshold for instant 3-motor forced disarm
++ *
++ * Forced-disarms within <= 10 ms when |accel| exceeds this threshold
++ * (or 0.7x near ground).
++ *
++ * @unit g0
++ * @min 1.5
++ * @max 10.0
++ * @decimal 2
++ * @group Commander
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_IMP_G, 3.3f);
+diff --git a/src/modules/commander/failsafe/failsafe.cpp b/src/modules/commander/failsafe/failsafe.cpp
+index 6a61d65..ccbffb6 100644
+--- a/src/modules/commander/failsafe/failsafe.cpp
++++ b/src/modules/commander/failsafe/failsafe.cpp
+@@ -630,7 +630,23 @@ void Failsafe::checkStateAndMode(const hrt_abstime &time_us, const State &state,
+ 	}
+ 
+ 	CHECK_FAILSAFE(status_flags, fd_imbalanced_prop, fromImbalancedPropActParam(_param_com_imb_prop_act.get()));
+-	CHECK_FAILSAFE(status_flags, fd_motor_failure, fromActuatorFailureActParam(_param_com_actuator_failure_act.get()));
++
++	if (_param_ft_3mot_en.get() > 0 && status_flags.fd_motor_failure) {
++		Action motor_action = Action::Descend;
++
++		if (_param_com_actuator_failure_act.get() == static_cast<int32_t>(actuator_failure_failsafe_mode::Terminate)) {
++			motor_action = Action::Terminate;
++		}
++
++		CHECK_FAILSAFE(status_flags, fd_motor_failure,
++			       ActionOptions(motor_action)
++			       .allowUserTakeover(UserTakeoverAllowed::Never)
++			       .clearOn(ClearCondition::OnDisarm)
++			       .cannotBeDeferred());
++
++	} else {
++		CHECK_FAILSAFE(status_flags, fd_motor_failure, fromActuatorFailureActParam(_param_com_actuator_failure_act.get()));
++	}
+ 
+ 
+ 
+diff --git a/src/modules/commander/failsafe/failsafe.h b/src/modules/commander/failsafe/failsafe.h
+index 9a9384f..835a104 100644
+--- a/src/modules/commander/failsafe/failsafe.h
++++ b/src/modules/commander/failsafe/failsafe.h
+@@ -213,7 +213,8 @@ private:
+ 					(ParamInt<px4::params::COM_QC_ACT>) _param_com_qc_act,
+ 					(ParamInt<px4::params::COM_WIND_MAX_ACT>) _param_com_wind_max_act,
+ 					(ParamInt<px4::params::COM_FLTT_LOW_ACT>) _param_com_fltt_low_act,
+-					(ParamInt<px4::params::COM_POS_LOW_ACT>) _param_com_pos_low_act
++					(ParamInt<px4::params::COM_POS_LOW_ACT>) _param_com_pos_low_act,
++					(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en
+ 				       );
+ 
+ };
+diff --git a/src/modules/commander/failure_detector/FailureDetector.cpp b/src/modules/commander/failure_detector/FailureDetector.cpp
+index 2cf3608..f3640b7 100644
+--- a/src/modules/commander/failure_detector/FailureDetector.cpp
++++ b/src/modules/commander/failure_detector/FailureDetector.cpp
+@@ -40,32 +40,114 @@
+ 
+ #include "FailureDetector.hpp"
+ 
++#include <geo/geo.h>
++#include <stdio.h>
++
+ using namespace time_literals;
+ 
+ FailureDetector::FailureDetector(ModuleParams *parent) :
+ 	ModuleParams(parent)
+ {
++	_param_ca_rotor_count_handle = param_find("CA_ROTOR_COUNT");
++
++	for (int i = 0; i < 4; i++) {
++		char name[20];
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PX", i);
++		_ca_rotor_handles[i].px = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PY", i);
++		_ca_rotor_handles[i].py = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PZ", i);
++		_ca_rotor_handles[i].pz = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_AX", i);
++		_ca_rotor_handles[i].ax = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_AY", i);
++		_ca_rotor_handles[i].ay = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_AZ", i);
++		_ca_rotor_handles[i].az = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_CT", i);
++		_ca_rotor_handles[i].ct = param_find(name);
++	}
++
++	updateParams();
+ }
+ 
+-bool FailureDetector::update(const vehicle_status_s &vehicle_status, const vehicle_control_mode_s &vehicle_control_mode)
++void FailureDetector::updateParams()
+ {
+-	_failure_injector.update();
++	ModuleParams::updateParams();
+ 
+-	failure_detector_status_u status_prev = _status;
++	// Fallback quad-X geometry weights
++	const float default_sr[4] = {-1.f, 1.f, 1.f, -1.f};
++	const float default_sp[4] = {1.f, -1.f, 1.f, -1.f};
++	const float default_sz[4] = {1.f, 1.f, 1.f, 1.f};
+ 
+-	if (vehicle_control_mode.flag_control_attitude_enabled) {
+-		updateAttitudeStatus(vehicle_status);
++	for (int i = 0; i < 4; i++) {
++		_sl_sr[i] = default_sr[i];
++		_sl_sp[i] = default_sp[i];
++		_sl_sz[i] = default_sz[i];
++	}
+ 
+-		if (_param_fd_ext_ats_en.get()) {
+-			updateExternalAtsStatus();
++	int32_t rotor_count = 0;
++
++	if (_param_ca_rotor_count_handle != PARAM_INVALID && param_get(_param_ca_rotor_count_handle, &rotor_count) == PX4_OK
++	    && rotor_count == 4) {
++		float mx[4] {};
++		float my[4] {};
++		float fz[4] {};
++		float max_mx = 0.f;
++		float max_my = 0.f;
++		float max_fz = 0.f;
++
++		for (int i = 0; i < 4; i++) {
++			float px = 0.f, py = 0.f, pz = 0.f;
++			float ax = 0.f, ay = 0.f, az = -1.f;
++			float ct = 6.5f;
++
++			if (_ca_rotor_handles[i].px != PARAM_INVALID) { param_get(_ca_rotor_handles[i].px, &px); }
++			if (_ca_rotor_handles[i].py != PARAM_INVALID) { param_get(_ca_rotor_handles[i].py, &py); }
++			if (_ca_rotor_handles[i].pz != PARAM_INVALID) { param_get(_ca_rotor_handles[i].pz, &pz); }
++			if (_ca_rotor_handles[i].ax != PARAM_INVALID) { param_get(_ca_rotor_handles[i].ax, &ax); }
++			if (_ca_rotor_handles[i].ay != PARAM_INVALID) { param_get(_ca_rotor_handles[i].ay, &ay); }
++			if (_ca_rotor_handles[i].az != PARAM_INVALID) { param_get(_ca_rotor_handles[i].az, &az); }
++			if (_ca_rotor_handles[i].ct != PARAM_INVALID) { param_get(_ca_rotor_handles[i].ct, &ct); }
++
++			matrix::Vector3f p(px, py, pz);
++			matrix::Vector3f a(ax, ay, az);
++			const float a_norm = a.norm();
++
++			if (a_norm > 1e-4f) {
++				a /= a_norm;
++
++			} else {
++				a = matrix::Vector3f(0.f, 0.f, -1.f);
++			}
++
++			const matrix::Vector3f m = p.cross(a) * ct;
++			mx[i] = m(0);
++			my[i] = m(1);
++			fz[i] = -ct * a(2);
++
++			max_mx = math::max(max_mx, fabsf(mx[i]));
++			max_my = math::max(max_my, fabsf(my[i]));
++			max_fz = math::max(max_fz, fabsf(fz[i]));
+ 		}
+ 
+-	} else {
+-		_status.flags.roll = false;
+-		_status.flags.pitch = false;
+-		_status.flags.alt = false;
+-		_status.flags.ext = false;
++		if (max_mx > 1e-4f && max_my > 1e-4f && max_fz > 1e-4f) {
++			for (int i = 0; i < 4; i++) {
++				_sl_sr[i] = mx[i] / max_mx;
++				_sl_sp[i] = my[i] / max_my;
++				_sl_sz[i] = fz[i] / max_fz;
++			}
++		}
+ 	}
++}
++
++bool FailureDetector::update(const vehicle_status_s &vehicle_status, const vehicle_control_mode_s &vehicle_control_mode)
++{
++	_failure_injector.update();
++
++	failure_detector_status_u status_prev = _status;
++	const uint16_t motor_failures_prev = getMotorFailures();
++	const uint16_t motor_stop_prev = getMotorStopMask();
+ 
+ 	// esc_status subscriber is shared between subroutines
+ 	esc_status_s esc_status;
+@@ -82,11 +164,41 @@ bool FailureDetector::update(const vehicle_status_s &vehicle_status, const vehic
+ 		}
+ 	}
+ 
++	if (_param_ft_3mot_en.get() > 0 && _param_ft_3mot_fd_en.get() > 0) {
++		updateSensorlessMotorStatus(vehicle_status);
++
++	} else {
++		_sensorless_motor_failure_mask = 0;
++	}
++
++	if (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED) {
++		_status.flags.motor = (getMotorFailures() != 0);
++
++	} else {
++		_status.flags.motor = false;
++	}
++
++	if (vehicle_control_mode.flag_control_attitude_enabled) {
++		updateAttitudeStatus(vehicle_status);
++
++		if (_param_fd_ext_ats_en.get()) {
++			updateExternalAtsStatus();
++		}
++
++	} else {
++		_status.flags.roll = false;
++		_status.flags.pitch = false;
++		_status.flags.alt = false;
++		_status.flags.ext = false;
++	}
++
+ 	if (_param_fd_imb_prop_thr.get() > 0) {
+ 		updateImbalancedPropStatus();
+ 	}
+ 
+-	return _status.value != status_prev.value;
++	return (_status.value != status_prev.value)
++	       || (getMotorFailures() != motor_failures_prev)
++	       || (getMotorStopMask() != motor_stop_prev);
+ }
+ 
+ void FailureDetector::updateAttitudeStatus(const vehicle_status_s &vehicle_status)
+@@ -115,8 +227,25 @@ void FailureDetector::updateAttitudeStatus(const vehicle_status_s &vehicle_statu
+ 			}
+ 		}
+ 
+-		const float max_roll_deg = _param_fd_fail_r.get();
+-		const float max_pitch_deg = _param_fd_fail_p.get();
++		float max_roll_deg = _param_fd_fail_r.get();
++		float max_pitch_deg = _param_fd_fail_p.get();
++
++		if (_param_ft_3mot_en.get() > 0 && (_status.flags.motor || getMotorFailures() != 0 || getMotorStopMask() != 0)) {
++			const int32_t att_lim = _param_ft_3mot_att_lim.get();
++
++			if (att_lim <= 0) {
++				hrt_abstime time_now = hrt_absolute_time();
++				_roll_failure_hysteresis.set_state_and_update(false, time_now);
++				_pitch_failure_hysteresis.set_state_and_update(false, time_now);
++				_status.flags.roll = false;
++				_status.flags.pitch = false;
++				return;
++			}
++
++			max_roll_deg = math::max(max_roll_deg, static_cast<float>(att_lim));
++			max_pitch_deg = math::max(max_pitch_deg, static_cast<float>(att_lim));
++		}
++
+ 		const float max_roll(fabsf(math::radians(max_roll_deg)));
+ 		const float max_pitch(fabsf(math::radians(max_pitch_deg)));
+ 
+@@ -163,11 +292,18 @@ void FailureDetector::updateEscsStatus(const vehicle_status_s &vehicle_status, c
+ 	if (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED) {
+ 		const int limited_esc_count = math::min(esc_status.esc_count, esc_status_s::CONNECTED_ESC_MAX);
+ 		const int all_escs_armed_mask = (1 << limited_esc_count) - 1;
+-		const bool is_all_escs_armed = (all_escs_armed_mask == esc_status.esc_armed_flags);
++		const uint16_t known_failed_mask = (_param_ft_3mot_en.get() > 0 && (_status.flags.motor || getMotorFailures() != 0))
++						   ? getMotorFailures() : 0;
++		const int effective_armed_flags = esc_status.esc_armed_flags | static_cast<int>(known_failed_mask & all_escs_armed_mask);
++		const bool is_all_escs_armed = (all_escs_armed_mask == effective_armed_flags);
+ 
+ 		bool is_esc_failure = !is_all_escs_armed;
+ 
+ 		for (int i = 0; i < limited_esc_count; i++) {
++			if (known_failed_mask & (1u << i)) {
++				continue;
++			}
++
+ 			is_esc_failure = is_esc_failure || (esc_status.esc[i].failures > 0);
+ 		}
+ 
+@@ -329,9 +465,44 @@ void FailureDetector::updateMotorStatus(const vehicle_status_s &vehicle_status,
+ 
+ 				} // else: this flag is never cleared, as the motor is stopped, so throttle < threshold
+ 			}
++
++			// Optional eRPM fast-path (active only when ESC telemetry populates actuator_function and mechanical RPM > 500)
++			const int32_t abs_rpm = abs(cur_esc_report.esc_rpm);
++
++			if (abs_rpm > 500) {
++				_motor_failure_esc_has_rpm[i_esc] = true;
++			}
++
++			if (_motor_failure_esc_has_rpm[i_esc] && _param_fd_mot_rpm.get() > FLT_EPSILON) {
++				float esc_throttle = 0.f;
++
++				if (PX4_ISFINITE(actuator_motors.control[i_esc])) {
++					esc_throttle = fabsf(actuator_motors.control[i_esc]);
++				}
++
++				const bool thr_ok = esc_throttle > _param_fd_motor_throttle_thres.get();
++				const bool rpm_low = static_cast<float>(abs_rpm) < _param_fd_mot_rpm.get();
++
++				if (thr_ok && rpm_low && !esc_timed_out) {
++					if (_motor_failure_underrpm_start_time[i_esc] == 0) {
++						_motor_failure_underrpm_start_time[i_esc] = now;
++					}
++
++				} else {
++					_motor_failure_underrpm_start_time[i_esc] = 0;
++				}
++
++				const hrt_abstime rpm_tout = math::min(static_cast<hrt_abstime>(_param_fd_motor_time_thres.get()),
++								       static_cast<hrt_abstime>(40)) * 1_ms;
++
++				if (_motor_failure_underrpm_start_time[i_esc] != 0
++				    && now >= (_motor_failure_underrpm_start_time[i_esc] + rpm_tout)) {
++					_motor_failure_esc_under_rpm_mask |= (1u << i_esc);
++				}
++			}
+ 		}
+ 
+-		bool critical_esc_failure = (_motor_failure_esc_timed_out_mask != 0 || _motor_failure_esc_under_current_mask != 0);
++		const bool critical_esc_failure = (getMotorFailures() != 0);
+ 
+ 		if (critical_esc_failure && !(_status.flags.motor)) {
+ 			// Add motor failure flag to bitfield
+@@ -346,9 +517,210 @@ void FailureDetector::updateMotorStatus(const vehicle_status_s &vehicle_status,
+ 		// reset ESC bitfield
+ 		for (int i_esc = 0; i_esc < actuator_motors_s::NUM_CONTROLS; i_esc++) {
+ 			_motor_failure_undercurrent_start_time[i_esc] = 0;
++			_motor_failure_underrpm_start_time[i_esc] = 0;
++			_motor_failure_esc_has_rpm[i_esc] = false;
+ 		}
+ 
++		_motor_failure_esc_timed_out_mask = 0;
+ 		_motor_failure_esc_under_current_mask = 0;
++		_motor_failure_esc_under_rpm_mask = 0;
+ 		_status.flags.motor = false;
+ 	}
+ }
++
++void FailureDetector::updateSensorlessMotorStatus(const vehicle_status_s &vehicle_status)
++{
++	if (vehicle_status.arming_state != vehicle_status_s::ARMING_STATE_ARMED) {
++		_sensorless_motor_failure_mask = 0;
++		_sensorless_last_update_us = 0;
++		_sl_alpha_x_f = 0.f;
++		_sl_alpha_y_f = 0.f;
++		_sl_a_up_f = CONSTANTS_ONE_G;
++		_sl_fdot_f = 0.f;
++
++		for (int i = 0; i < 4; i++) {
++			_sl_f[i] = 0.f;
++			_sl_f_prev[i] = 0.f;
++			_sl_cusum[i] = 0.f;
++		}
++
++		return;
++	}
++
++	const hrt_abstime now = hrt_absolute_time();
++
++	if (_sensorless_last_update_us == 0) {
++		_sensorless_last_update_us = now;
++		return;
++	}
++
++	const float dt_raw = (now - _sensorless_last_update_us) * 1e-6f;
++
++	if (dt_raw < 0.002f) {
++		return;
++	}
++
++	const float dt = math::constrain(dt_raw, 0.002f, 0.05f);
++	_sensorless_last_update_us = now;
++
++	actuator_motors_s actuator_motors{};
++	vehicle_angular_velocity_s v_ang{};
++	vehicle_acceleration_s v_acc{};
++	sensor_combined_s sc{};
++	vehicle_land_detected_s land_det{};
++	actuator_armed_s armed{};
++
++	_actuator_motors_sub.copy(&actuator_motors);
++	const bool v_ang_ok = _vehicle_angular_velocity_sub.copy(&v_ang) && (v_ang.timestamp != 0) && ((now - v_ang.timestamp) < 100_ms);
++	const bool v_acc_ok = _vehicle_acceleration_sub.copy(&v_acc) && (v_acc.timestamp != 0) && ((now - v_acc.timestamp) < 100_ms);
++	const bool sc_ok = _sensor_combined_sub.copy(&sc) && (sc.timestamp != 0) && ((now - sc.timestamp) < 100_ms);
++	_vehicle_land_detected_sub.copy(&land_det);
++	_actuator_armed_sub.copy(&armed);
++
++	float u[4] {};
++	float mean_u = 0.f;
++	const float tau_up = math::max(_param_ft_3mot_tau_up.get(), 1e-3f);
++	const float tau_dn = math::max(_param_ft_3mot_tau_dn.get(), 1e-3f);
++
++	for (int i = 0; i < 4; i++) {
++		u[i] = PX4_ISFINITE(actuator_motors.control[i]) ? math::constrain(actuator_motors.control[i], 0.f, 1.f) : 0.f;
++		mean_u += u[i];
++		_sl_f_prev[i] = _sl_f[i];
++		const float tau_i = (u[i] >= _sl_f[i]) ? tau_up : tau_dn;
++		_sl_f[i] += (dt / (tau_i + dt)) * (u[i] - _sl_f[i]);
++	}
++
++	mean_u *= 0.25f;
++
++	if (!v_ang_ok || (!v_acc_ok && !sc_ok)) {
++		for (int i = 0; i < 4; i++) {
++			_sl_cusum[i] = 0.f;
++		}
++
++		return;
++	}
++
++	const float a_up_meas = (v_acc_ok && PX4_ISFINITE(v_acc.xyz[2])) ? -v_acc.xyz[2] : -sc.accelerometer_m_s2[2];
++	const float alpha_x_meas = v_ang.xyz_derivative[0];
++	const float alpha_y_meas = v_ang.xyz_derivative[1];
++
++	if (!PX4_ISFINITE(alpha_x_meas) || !PX4_ISFINITE(alpha_y_meas) || !PX4_ISFINITE(a_up_meas)
++	    || !PX4_ISFINITE(v_ang.xyz[0]) || !PX4_ISFINITE(v_ang.xyz[1]) || !PX4_ISFINITE(v_ang.xyz[2])) {
++		for (int i = 0; i < 4; i++) {
++			_sl_cusum[i] = 0.f;
++		}
++
++		return;
++	}
++
++	const float tau_y = math::max(_param_ft_3mot_tau_y.get(), 0.f);
++	const float alpha_y = dt / (tau_y + dt);
++	_sl_alpha_x_f += alpha_y * (alpha_x_meas - _sl_alpha_x_f);
++	_sl_alpha_y_f += alpha_y * (alpha_y_meas - _sl_alpha_y_f);
++	_sl_a_up_f += alpha_y * (a_up_meas - _sl_a_up_f);
++
++	const bool ok = armed.armed
++			&& !armed.kill
++			&& !armed.lockdown
++			&& !armed.termination
++			&& !land_det.landed
++			&& (mean_u > _param_ft_3mot_act_min.get())
++			&& (!sc_ok || (sc.accelerometer_clipping == 0 && sc.gyro_clipping == 0));
++
++	if (!ok) {
++		_sl_fdot_f = 0.f;
++
++		for (int i = 0; i < 4; i++) {
++			_sl_cusum[i] = 0.f;
++		}
++
++		return;
++	}
++
++	if (_sensorless_motor_failure_mask != 0) {
++		return;
++	}
++
++	float sr_f = 0.f, sp_f = 0.f, sz_f = 0.f;
++	float sr_df = 0.f, sp_df = 0.f, sz_df = 0.f;
++
++	for (int i = 0; i < 4; i++) {
++		const float df = _sl_f[i] - _sl_f_prev[i];
++		sr_f += _sl_sr[i] * _sl_f[i];
++		sp_f += _sl_sp[i] * _sl_f[i];
++		sz_f += _sl_sz[i] * _sl_f[i];
++		sr_df += _sl_sr[i] * df;
++		sp_df += _sl_sp[i] * df;
++		sz_df += _sl_sz[i] * df;
++	}
++
++	const float f_dot_r = fabsf(sr_df) / dt;
++	const float f_dot_p = fabsf(sp_df) / dt;
++	const float f_dot_z = fabsf(sz_df) / dt;
++
++	const float kr = math::max(_param_ft_3mot_kr.get(), 1.f);
++	const float kt = math::max(_param_ft_3mot_kt.get(), 0.5f);
++	const float ix = math::max(_param_ft_3mot_ix.get(), 1e-4f);
++	const float iy = math::max(_param_ft_3mot_iy.get(), 1e-4f);
++	const float iz = math::max(_param_ft_3mot_iz.get(), 1e-4f);
++
++	const float wx = v_ang.xyz[0];
++	const float wy = v_ang.xyz[1];
++	const float wz = v_ang.xyz[2];
++
++	const float alpha_hat_x = kr * sr_f - ((iz - iy) / ix) * wy * wz;
++	const float alpha_hat_y = kr * sp_f - ((ix - iz) / iy) * wx * wz;
++	const float a_hat_up = kt * sz_f;
++
++	const float ex = (alpha_hat_x - _sl_alpha_x_f) / kr;
++	const float ey = (alpha_hat_y - _sl_alpha_y_f) / kr;
++	const float ez = (a_hat_up - _sl_a_up_f) / kt;
++
++	const float fdot_raw = 0.5f * f_dot_r + 0.5f * f_dot_p + 0.25f * f_dot_z;
++	_sl_fdot_f = (fdot_raw >= _sl_fdot_f) ? fdot_raw : (_sl_fdot_f + (dt / (0.028f + dt)) * (fdot_raw - _sl_fdot_f));
++	const float thr_dyn = math::min(_param_ft_3mot_thr0.get()
++					+ _param_ft_3mot_ctau.get() * _sl_fdot_f
++					+ 0.0070f * _sl_fdot_f * _sl_fdot_f,
++					0.85f);
++	const float gate = _param_ft_3mot_gate.get();
++	const float cusum_thr = _param_ft_3mot_cusum.get();
++	const float step_cap = 0.55f * cusum_thr;
++
++	int best_k = -1;
++	float max_cusum = 0.f;
++
++	for (int k = 0; k < 4; k++) {
++		const float r_k = _sl_sr[k] * ex;
++		const float p_k = _sl_sp[k] * ey;
++		const float z_k = ez;
++		const float min_rp = math::min(r_k, p_k);
++		const float max_rp = math::max(r_k, p_k);
++		const float proj_k = 0.35f * r_k + 0.35f * p_k + 0.30f * min_rp;
++
++		const bool motor_ok = (_sl_f[k] > 0.30f) && (u[k] >= (_sl_f[k] - 0.05f));
++		const bool abrupt_sym = motor_ok && (min_rp > 0.215f) && (z_k > 0.055f)
++					&& (min_rp >= 0.92f * max_rp) && (_sl_fdot_f < 4.55f);
++		const bool std_hit = motor_ok && (min_rp > gate) && (z_k > 0.095f) && (proj_k > thr_dyn);
++
++		if (abrupt_sym) {
++			const float step = math::max((proj_k - _param_ft_3mot_thr0.get()) * dt, 0.f);
++			_sl_cusum[k] += math::min(step, step_cap);
++
++		} else if (std_hit) {
++			_sl_cusum[k] += math::min((proj_k - thr_dyn) * dt, step_cap);
++
++		} else {
++			_sl_cusum[k] = math::max(0.f, _sl_cusum[k] - 3.0f * dt);
++		}
++
++		if (_sl_cusum[k] > max_cusum) {
++			max_cusum = _sl_cusum[k];
++			best_k = k;
++		}
++	}
++
++	if (best_k >= 0 && max_cusum >= cusum_thr) {
++		_sensorless_motor_failure_mask = static_cast<uint16_t>(1u << best_k);
++		_status.flags.motor = true;
++	}
++}
+diff --git a/src/modules/commander/failure_detector/FailureDetector.hpp b/src/modules/commander/failure_detector/FailureDetector.hpp
+index d84581c..53f4ddb 100644
+--- a/src/modules/commander/failure_detector/FailureDetector.hpp
++++ b/src/modules/commander/failure_detector/FailureDetector.hpp
+@@ -53,12 +53,17 @@
+ // subscriptions
+ #include <uORB/Subscription.hpp>
+ #include <uORB/Publication.hpp>
++#include <uORB/topics/actuator_armed.h>
+ #include <uORB/topics/actuator_motors.h>
++#include <uORB/topics/sensor_combined.h>
+ #include <uORB/topics/sensor_selection.h>
++#include <uORB/topics/vehicle_acceleration.h>
++#include <uORB/topics/vehicle_angular_velocity.h>
+ #include <uORB/topics/vehicle_attitude_setpoint.h>
+ #include <uORB/topics/vehicle_attitude.h>
+ #include <uORB/topics/vehicle_control_mode.h>
+ #include <uORB/topics/vehicle_imu_status.h>
++#include <uORB/topics/vehicle_land_detected.h>
+ #include <uORB/topics/vehicle_status.h>
+ #include <uORB/topics/pwm_input.h>
+ 
+@@ -88,14 +93,22 @@ public:
+ 	const failure_detector_status_u &getStatus() const { return _status; }
+ 	const decltype(failure_detector_status_u::flags) &getStatusFlags() const { return _status.flags; }
+ 	float getImbalancedPropMetric() const { return _imbalanced_prop_lpf.getState(); }
+-	uint16_t getMotorFailures() const { return _motor_failure_esc_timed_out_mask | _motor_failure_esc_under_current_mask; }
++	uint16_t getMotorFailures() const
++	{
++		return _motor_failure_esc_timed_out_mask
++		       | _motor_failure_esc_under_current_mask
++		       | _motor_failure_esc_under_rpm_mask
++		       | _sensorless_motor_failure_mask;
++	}
+ 	uint16_t getMotorStopMask() { return _failure_injector.getMotorStopMask(); }
+ 
+ private:
++	void updateParams() override;
+ 	void updateAttitudeStatus(const vehicle_status_s &vehicle_status);
+ 	void updateExternalAtsStatus();
+ 	void updateEscsStatus(const vehicle_status_s &vehicle_status, const esc_status_s &esc_status);
+ 	void updateMotorStatus(const vehicle_status_s &vehicle_status, const esc_status_s &esc_status);
++	void updateSensorlessMotorStatus(const vehicle_status_s &vehicle_status);
+ 	void updateImbalancedPropStatus();
+ 
+ 	failure_detector_status_u _status{};
+@@ -114,14 +127,43 @@ private:
+ 	uint8_t _motor_failure_esc_valid_current_mask{};  // ESC 1-8, true if ESC telemetry was valid at some point
+ 	uint8_t _motor_failure_esc_timed_out_mask{};      // ESC telemetry no longer available -> failure
+ 	uint8_t _motor_failure_esc_under_current_mask{};  // ESC drawing too little current -> failure
++	uint8_t _motor_failure_esc_under_rpm_mask{};      // ESC RPM too low -> failure
+ 	bool _motor_failure_esc_has_current[actuator_motors_s::NUM_CONTROLS] {false}; // true if some ESC had non-zero current (some don't support it)
++	bool _motor_failure_esc_has_rpm[actuator_motors_s::NUM_CONTROLS] {false};
+ 	hrt_abstime _motor_failure_undercurrent_start_time[actuator_motors_s::NUM_CONTROLS] {};
+-
++	hrt_abstime _motor_failure_underrpm_start_time[actuator_motors_s::NUM_CONTROLS] {};
++
++	// Sensorless 3-axis model-residual single-motor failure detector
++	uint16_t _sensorless_motor_failure_mask{0};
++	hrt_abstime _sensorless_last_update_us{0};
++	float _sl_f[4] {};
++	float _sl_f_prev[4] {};
++	float _sl_alpha_x_f{0.f};
++	float _sl_alpha_y_f{0.f};
++	float _sl_a_up_f{9.80665f};
++	float _sl_fdot_f{0.f};
++	float _sl_cusum[4] {};
++	float _sl_sr[4] {-1.f, 1.f, 1.f, -1.f};
++	float _sl_sp[4] {1.f, -1.f, 1.f, -1.f};
++	float _sl_sz[4] {1.f, 1.f, 1.f, 1.f};
++
++	struct RotorParamHandles {
++		param_t px{PARAM_INVALID}, py{PARAM_INVALID}, pz{PARAM_INVALID};
++		param_t ax{PARAM_INVALID}, ay{PARAM_INVALID}, az{PARAM_INVALID};
++		param_t ct{PARAM_INVALID};
++	} _ca_rotor_handles[4];
++	param_t _param_ca_rotor_count_handle{PARAM_INVALID};
++
++	uORB::Subscription _actuator_armed_sub{ORB_ID(actuator_armed)};
+ 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+ 	uORB::Subscription _esc_status_sub{ORB_ID(esc_status)}; // TODO: multi-instance
+ 	uORB::Subscription _pwm_input_sub{ORB_ID(pwm_input)};
++	uORB::Subscription _sensor_combined_sub{ORB_ID(sensor_combined)};
+ 	uORB::Subscription _sensor_selection_sub{ORB_ID(sensor_selection)};
++	uORB::Subscription _vehicle_acceleration_sub{ORB_ID(vehicle_acceleration)};
++	uORB::Subscription _vehicle_angular_velocity_sub{ORB_ID(vehicle_angular_velocity)};
+ 	uORB::Subscription _vehicle_imu_status_sub{ORB_ID(vehicle_imu_status)};
++	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+ 	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
+ 
+ 	FailureInjector _failure_injector;
+@@ -140,6 +182,25 @@ private:
+ 		(ParamBool<px4::params::FD_ACT_EN>) _param_fd_actuator_en,
+ 		(ParamFloat<px4::params::FD_ACT_MOT_THR>) _param_fd_motor_throttle_thres,
+ 		(ParamFloat<px4::params::FD_ACT_MOT_C2T>) _param_fd_motor_current2throttle_thres,
+-		(ParamInt<px4::params::FD_ACT_MOT_TOUT>) _param_fd_motor_time_thres
++		(ParamInt<px4::params::FD_ACT_MOT_TOUT>) _param_fd_motor_time_thres,
++		(ParamFloat<px4::params::FD_ACT_MOT_RPM>) _param_fd_mot_rpm,
++
++		// 3-motor FTC & sensorless detector
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en,
++		(ParamInt<px4::params::FT_3MOT_FD_EN>) _param_ft_3mot_fd_en,
++		(ParamFloat<px4::params::FT_3MOT_KR>) _param_ft_3mot_kr,
++		(ParamFloat<px4::params::FT_3MOT_KT>) _param_ft_3mot_kt,
++		(ParamFloat<px4::params::FT_3MOT_TAU_UP>) _param_ft_3mot_tau_up,
++		(ParamFloat<px4::params::FT_3MOT_TAU_DN>) _param_ft_3mot_tau_dn,
++		(ParamFloat<px4::params::FT_3MOT_TAU_Y>) _param_ft_3mot_tau_y,
++		(ParamFloat<px4::params::FT_3MOT_IX>) _param_ft_3mot_ix,
++		(ParamFloat<px4::params::FT_3MOT_IY>) _param_ft_3mot_iy,
++		(ParamFloat<px4::params::FT_3MOT_IZ>) _param_ft_3mot_iz,
++		(ParamFloat<px4::params::FT_3MOT_GATE>) _param_ft_3mot_gate,
++		(ParamFloat<px4::params::FT_3MOT_THR0>) _param_ft_3mot_thr0,
++		(ParamFloat<px4::params::FT_3MOT_CTAU>) _param_ft_3mot_ctau,
++		(ParamFloat<px4::params::FT_3MOT_CUSUM>) _param_ft_3mot_cusum,
++		(ParamFloat<px4::params::FT_3MOT_ACT_MIN>) _param_ft_3mot_act_min,
++		(ParamInt<px4::params::FT_3MOT_ATT_LIM>) _param_ft_3mot_att_lim
+ 	)
+ };
+diff --git a/src/modules/commander/failure_detector/failure_detector_params.c b/src/modules/commander/failure_detector/failure_detector_params.c
+index e472c30..c58afe0 100644
+--- a/src/modules/commander/failure_detector/failure_detector_params.c
++++ b/src/modules/commander/failure_detector/failure_detector_params.c
+@@ -212,3 +212,199 @@ PARAM_DEFINE_FLOAT(FD_ACT_MOT_C2T, 2.0f);
+  * @increment 100
+  */
+ PARAM_DEFINE_INT32(FD_ACT_MOT_TOUT, 100);
++
++/**
++ * Motor Failure Minimum RPM Threshold (eRPM fast-path)
++ *
++ * When ESC telemetry reports mechanical RPM > 500 while armed and motor throttle
++ * exceeds FD_ACT_MOT_THR, falling below this RPM latches motor failure.
++ *
++ * @group Failure Detector
++ * @unit rpm
++ * @min 0.0
++ * @max 10000.0
++ * @decimal 0
++ */
++PARAM_DEFINE_FLOAT(FD_ACT_MOT_RPM, 1000.0f);
++
++/**
++ * Enable 3-motor emergency spinning landing (detection + FTC)
++ *
++ * Enables sensorless IMU/model-residual single-motor failure detection,
++ * yaw-released reduced-attitude control, emergency braking descent, and
++ * proactive near-ground motor cut / instant touchdown disarm.
++ *
++ * @boolean
++ * @group Failure Detector
++ */
++PARAM_DEFINE_INT32(FT_3MOT_EN, 0);
++
++/**
++ * Enable sensorless single-motor failure detector
++ *
++ * Runs a 100 Hz 3-axis normalized model-residual CUSUM detector inside
++ * FailureDetector without requiring ESC telemetry.
++ *
++ * @boolean
++ * @group Failure Detector
++ */
++PARAM_DEFINE_INT32(FT_3MOT_FD_EN, 1);
++
++/**
++ * Sensorless detector roll/pitch angular acceleration gain
++ *
++ * Roll/pitch angular acceleration per unit normalized mixer differential.
++ * Used strictly inside FailureDetector for residual scaling.
++ *
++ * @unit rad/s^2
++ * @min 5.0
++ * @max 200.0
++ * @decimal 2
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_KR, 45.0f);
++
++/**
++ * Sensorless detector specific thrust per unit motor command
++ *
++ * Upward specific force per unit motor command (g / (4 * hover_throttle)).
++ *
++ * @unit m/s^2
++ * @min 1.0
++ * @max 25.0
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_KT, 5.45f);
++
++/**
++ * Sensorless detector rotor spin-up time constant
++ *
++ * @unit s
++ * @min 0.01
++ * @max 0.25
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_TAU_UP, 0.065f);
++
++/**
++ * Sensorless detector rotor spin-down time constant
++ *
++ * @unit s
++ * @min 0.01
++ * @max 0.25
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_TAU_DN, 0.035f);
++
++/**
++ * Sensorless detector measurement LPF time constant
++ *
++ * @unit s
++ * @min 0.0
++ * @max 0.10
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_TAU_Y, 0.002f);
++
++/**
++ * Vehicle body roll inertia Ix for 3-motor FTC & detector
++ *
++ * @unit kg m^2
++ * @min 0.001
++ * @max 1.0
++ * @decimal 5
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_IX, 0.0370f);
++
++/**
++ * Vehicle body pitch inertia Iy for 3-motor FTC & detector
++ *
++ * @unit kg m^2
++ * @min 0.001
++ * @max 1.0
++ * @decimal 5
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_IY, 0.0328f);
++
++/**
++ * Vehicle body yaw inertia Iz for 3-motor FTC & detector
++ *
++ * @unit kg m^2
++ * @min 0.001
++ * @max 1.0
++ * @decimal 5
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_IZ, 0.0551f);
++
++/**
++ * Sensorless detector minimum per-axis deficit gate
++ *
++ * @min 0.05
++ * @max 0.50
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_GATE, 0.145f);
++
++/**
++ * Sensorless detector base normalized residual threshold
++ *
++ * @min 0.05
++ * @max 0.50
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_THR0, 0.112f);
++
++/**
++ * Sensorless detector dynamic command-rate margin coefficient
++ *
++ * @unit s
++ * @min 0.0
++ * @max 0.20
++ * @decimal 3
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_CTAU, 0.015f);
++
++/**
++ * Sensorless detector CUSUM integration threshold
++ *
++ * @unit s
++ * @min 0.0001
++ * @max 0.05
++ * @decimal 5
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_CUSUM, 0.00024f);
++
++/**
++ * Sensorless detector minimum mean motor command for airborne check
++ *
++ * @min 0.05
++ * @max 0.50
++ * @decimal 2
++ * @group Failure Detector
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_ACT_MIN, 0.20f);
++
++/**
++ * Attitude failsafe roll/pitch limit during active 3-motor FTC
++ *
++ * Relaxes FD_FAIL_R and FD_FAIL_P during 3-motor spinning recovery so
++ * transient tilt oscillations do not trigger mid-air termination.
++ * Setting to 0 disables attitude failure detection during 3-motor FTC.
++ *
++ * @unit deg
++ * @min 0
++ * @max 180
++ * @group Failure Detector
++ */
++PARAM_DEFINE_INT32(FT_3MOT_ATT_LIM, 85);
+diff --git a/src/modules/control_allocator/ControlAllocator.cpp b/src/modules/control_allocator/ControlAllocator.cpp
+index f70eb1d..297b130 100644
+--- a/src/modules/control_allocator/ControlAllocator.cpp
++++ b/src/modules/control_allocator/ControlAllocator.cpp
+@@ -365,6 +365,12 @@ ControlAllocator::Run()
+ 		}
+ 	}
+ 
++	if (_actuator_armed_sub.update(&_actuator_armed)) {
++		_has_actuator_armed = true;
++	}
++
++	const bool motors_active = motorsActive();
++
+ 	{
+ 		vehicle_control_mode_s vehicle_control_mode;
+ 
+@@ -440,6 +446,22 @@ ControlAllocator::Run()
+ 
+ 			_control_allocation[i]->clipActuatorSetpoint();
+ 		}
++
++		if (!motors_active || _handled_motor_failure_bitmask != 0) {
++			int actuator_idx = 0;
++			int actuator_idx_matrix[ActuatorEffectiveness::MAX_NUM_MATRICES] {};
++
++			for (int motors_idx = 0; motors_idx < _num_actuators[0] && motors_idx < actuator_motors_s::NUM_CONTROLS; motors_idx++) {
++				const int selected_matrix = _control_allocation_selection_indexes[actuator_idx];
++
++				if (!motors_active || (_handled_motor_failure_bitmask & (1u << motors_idx))) {
++					_control_allocation[selected_matrix]->_actuator_sp(actuator_idx_matrix[selected_matrix]) = 0.f;
++				}
++
++				++actuator_idx_matrix[selected_matrix];
++				++actuator_idx;
++			}
++		}
+ 	}
+ 
+ 	// Publish actuator setpoint and allocator status
+@@ -512,7 +534,9 @@ ControlAllocator::update_effectiveness_matrix_if_needed(EffectivenessUpdateReaso
+ 						minimum[selected_matrix](actuator_idx_matrix[selected_matrix]) = 0.f;
+ 					}
+ 
+-					slew_rate[selected_matrix](actuator_idx_matrix[selected_matrix]) = _params.slew_rate_motors[actuator_type_idx];
++					const bool bypass_motor_slew = (_handled_motor_failure_bitmask != 0 && _param_ft_3mot_en.get() > 0);
++					slew_rate[selected_matrix](actuator_idx_matrix[selected_matrix]) =
++						bypass_motor_slew ? 0.f : _params.slew_rate_motors[actuator_type_idx];
+ 
+ 				} else if ((ActuatorType)actuator_type == ActuatorType::SERVOS) {
+ 					if (actuator_type_idx >= MAX_NUM_SERVOS) {
+@@ -550,6 +574,8 @@ ControlAllocator::update_effectiveness_matrix_if_needed(EffectivenessUpdateReaso
+ 					for (int i = 0; i < NUM_AXES; i++) {
+ 						matrix(i, actuator_idx_matrix[selected_matrix]) = 0.0f;
+ 					}
++
++					slew_rate[selected_matrix](actuator_idx_matrix[selected_matrix]) = 0.f;
+ 				}
+ 
+ 				++actuator_idx_matrix[selected_matrix];
+@@ -582,6 +608,10 @@ ControlAllocator::update_effectiveness_matrix_if_needed(EffectivenessUpdateReaso
+ 				}
+ 			}
+ 
++			if (_handled_motor_failure_bitmask != 0 && _param_ft_3mot_en.get() > 0) {
++				matrix.row(ControlAllocation::ControlAxis::YAW) = 0.f;
++			}
++
+ 			// Assign control effectiveness matrix
+ 			int total_num_actuators = config.num_actuators_matrix[i];
+ 			_control_allocation[i]->setEffectivenessMatrix(config.effectiveness_matrices[i], config.trim[i],
+@@ -669,6 +699,7 @@ ControlAllocator::publish_actuator_controls()
+ 	uint32_t stopped_motors = _actuator_effectiveness->getStoppedMotors()
+ 				  | _handled_motor_failure_bitmask
+ 				  | _motor_stop_mask;
++	const bool motors_active = motorsActive();
+ 
+ 	// motors
+ 	int motors_idx;
+@@ -680,6 +711,9 @@ ControlAllocator::publish_actuator_controls()
+ 
+ 		if (stopped_motors & (1u << motors_idx)) {
+ 			actuator_motors.control[motors_idx] = NAN;
++
++		} else if (!motors_active) {
++			actuator_motors.control[motors_idx] = 0.f;
+ 		}
+ 
+ 		++actuator_idx_matrix[selected_matrix];
+@@ -717,7 +751,11 @@ ControlAllocator::check_for_motor_failures()
+ {
+ 	failure_detector_status_s failure_detector_status;
+ 
+-	if ((FailureMode)_param_ca_failure_mode.get() > FailureMode::IGNORE
++	const FailureMode failure_mode = ((FailureMode)_param_ca_failure_mode.get() > FailureMode::IGNORE)
++					 ? (FailureMode)_param_ca_failure_mode.get()
++					 : ((_param_ft_3mot_en.get() > 0) ? FailureMode::REMOVE_FIRST_FAILING_MOTOR : FailureMode::IGNORE);
++
++	if (failure_mode > FailureMode::IGNORE
+ 	    && _failure_detector_status_sub.update(&failure_detector_status)) {
+ 
+ 		if (_motor_stop_mask != failure_detector_status.motor_stop_mask) {
+@@ -728,7 +766,7 @@ ControlAllocator::check_for_motor_failures()
+ 		if (failure_detector_status.fd_motor) {
+ 			if (_handled_motor_failure_bitmask != failure_detector_status.motor_failure_mask) {
+ 				// motor failure bitmask changed
+-				switch ((FailureMode)_param_ca_failure_mode.get()) {
++				switch (failure_mode) {
+ 				case FailureMode::REMOVE_FIRST_FAILING_MOTOR: {
+ 						// Count number of failed motors
+ 						const int num_motors_failed = math::countSetBits(failure_detector_status.motor_failure_mask);
+diff --git a/src/modules/control_allocator/ControlAllocator.hpp b/src/modules/control_allocator/ControlAllocator.hpp
+index 376171e..9e5db50 100644
+--- a/src/modules/control_allocator/ControlAllocator.hpp
++++ b/src/modules/control_allocator/ControlAllocator.hpp
+@@ -69,6 +69,7 @@
+ #include <uORB/PublicationMulti.hpp>
+ #include <uORB/Subscription.hpp>
+ #include <uORB/SubscriptionCallback.hpp>
++#include <uORB/topics/actuator_armed.h>
+ #include <uORB/topics/actuator_motors.h>
+ #include <uORB/topics/actuator_servos.h>
+ #include <uORB/topics/actuator_servos_trim.h>
+@@ -139,6 +140,13 @@ private:
+ 
+ 	void publish_actuator_controls();
+ 
++	bool motorsActive() const
++	{
++		return _armed && (!_has_actuator_armed
++				  || (_actuator_armed.armed && !_actuator_armed.kill
++				      && !_actuator_armed.lockdown && !_actuator_armed.termination));
++	}
++
+ 	AllocationMethod _allocation_method_id{AllocationMethod::NONE};
+ 	ControlAllocation *_control_allocation[ActuatorEffectiveness::MAX_NUM_MATRICES] {}; 	///< class for control allocation calculations
+ 	int _num_control_allocation{0};
+@@ -190,6 +198,7 @@ private:
+ 
+ 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+ 
++	uORB::Subscription _actuator_armed_sub{ORB_ID(actuator_armed)};
+ 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
+ 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
+ 	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
+@@ -206,6 +215,8 @@ private:
+ 	perf_counter_t	_loop_perf;			/**< loop duration performance counter */
+ 
+ 	bool _armed{false};
++	actuator_armed_s _actuator_armed{};
++	bool _has_actuator_armed{false};
+ 	hrt_abstime _last_run{0};
+ 	hrt_abstime _timestamp_sample{0};
+ 	hrt_abstime _last_status_pub{0};
+@@ -218,7 +229,8 @@ private:
+ 		(ParamInt<px4::params::CA_AIRFRAME>) _param_ca_airframe,
+ 		(ParamInt<px4::params::CA_METHOD>) _param_ca_method,
+ 		(ParamInt<px4::params::CA_FAILURE_MODE>) _param_ca_failure_mode,
+-		(ParamInt<px4::params::CA_R_REV>) _param_r_rev
++		(ParamInt<px4::params::CA_R_REV>) _param_r_rev,
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en
+ 	)
+ 
+ };
+diff --git a/src/modules/ekf2/EKF/aid_sources/external_vision/ev_control.cpp b/src/modules/ekf2/EKF/aid_sources/external_vision/ev_control.cpp
+index 8f93f01..e3d9440 100644
+--- a/src/modules/ekf2/EKF/aid_sources/external_vision/ev_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/external_vision/ev_control.cpp
+@@ -49,6 +49,14 @@ void Ekf::controlExternalVisionFusion(const imuSample &imu_sample)
+ 
+ 	if (_ext_vision_buffer && _ext_vision_buffer->pop_first_older_than(imu_sample.time_us, &ev_sample)) {
+ 
++		if (isSpinHardened(imu_sample)) {
++			stopEvPosFusion();
++			stopEvVelFusion();
++			stopEvYawFusion();
++			stopEvHgtFusion();
++			return;
++		}
++
+ 		bool ev_reset = (ev_sample.reset_counter != _ev_sample_prev.reset_counter);
+ 
+ 		// determine if we should use the horizontal position observations
+diff --git a/src/modules/ekf2/EKF/aid_sources/fake_pos_control.cpp b/src/modules/ekf2/EKF/aid_sources/fake_pos_control.cpp
+index bfda568..2612fd8 100644
+--- a/src/modules/ekf2/EKF/aid_sources/fake_pos_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/fake_pos_control.cpp
+@@ -79,6 +79,7 @@ void Ekf::controlFakePosFusion()
+ 		const bool enable_fake_pos = !enable_valid_fake_pos
+ 					     && (getTiltVariance() > sq(math::radians(3.f)))
+ 					     && !_control_status.flags.gravity_vector
++					     && !_in_motor_failure && !_in_motor_failure_rt
+ 					     && _horizontal_deadreckon_time_exceeded;
+ 
+ 		_control_status.flags.fake_pos = runFakePosStateMachine(enable_fake_pos, _control_status.flags.fake_pos, aid_src);
+diff --git a/src/modules/ekf2/EKF/aid_sources/gravity/gravity_fusion.cpp b/src/modules/ekf2/EKF/aid_sources/gravity/gravity_fusion.cpp
+index 3a5e544..33c262e 100644
+--- a/src/modules/ekf2/EKF/aid_sources/gravity/gravity_fusion.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/gravity/gravity_fusion.cpp
+@@ -62,6 +62,7 @@ void Ekf::controlGravityFusion(const imuSample &imu)
+ 	_control_status.flags.gravity_vector = (_params.ekf2_imu_ctrl & static_cast<int32_t>(ImuCtrl::GravityVector))
+ 					       && (accel_lpf_norm_good || _control_status.flags.vehicle_at_rest)
+ 					       && !isHorizontalAidingActive()
++					       && !isSpinHardened(imu)
+ 					       && _control_status.flags.tilt_align; // Let fake position do the initial alignment (more robust before takeoff)
+ 
+ 	// calculate kalman gains and innovation variances
+diff --git a/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp b/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp
+index d03229f..faa8f6b 100644
+--- a/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/magnetometer/mag_control.cpp
+@@ -59,6 +59,11 @@ void Ekf::controlMagFusion(const imuSample &imu_sample)
+ 		return;
+ 	}
+ 
++	if (isSpinHardened(imu_sample)) {
++		stopMagFusion();
++		return;
++	}
++
+ 	magSample mag_sample;
+ 
+ 	if (_mag_buffer && _mag_buffer->pop_first_older_than(imu_sample.time_us, &mag_sample)) {
+diff --git a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
+index 2cdc9fe..5aef515 100644
+--- a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_control.cpp
+@@ -52,6 +52,12 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 	// New optical flow data is available and is ready to be fused when the midpoint of the sample falls behind the fusion time horizon
+ 	if (_flow_buffer->pop_first_older_than(imu_delayed.time_us, &_flow_sample_delayed)) {
+ 
++		if (isSpinHardened(imu_delayed)) {
++			// Inhibit optical-flow fusion, _flow_gyro_bias updates, and flow/terrain resets during 3-motor spin
++			stopFlowFusion();
++			return;
++		}
++
+ 		// flow gyro has opposite sign convention
+ 		_ref_body_rate = -(imu_delayed.delta_ang / imu_delayed.delta_ang_dt - getGyroBias());
+ 
+@@ -100,7 +106,18 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 		const Vector2f flow_compensated = flow_sample.flow_rate - flow_gyro_corrected.xy();
+ 
+ 		// calculate the optical flow observation variance
+-		const float R_LOS = calcOptFlowMeasVar(flow_sample);
++		float R_LOS = calcOptFlowMeasVar(flow_sample);
++
++		if (_control_status.flags.opt_flow
++		    && !_control_status.flags.gnss_vel
++		    && !_control_status.flags.gnss_pos
++		    && !_control_status.flags.ev_vel
++		    && !_control_status.flags.ev_pos
++		    && !_control_status.flags.mag_hdg
++		    && !_control_status.flags.mag_3D
++		    && (_ang_rate_magnitude_filt > 0.5f)) {
++			R_LOS = math::max(R_LOS, sq(0.35f));
++		}
+ 
+ 		const float epsilon = 1e-3f;
+ 		Vector2f innov_var;
+@@ -159,7 +176,12 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 				&& isTimedOut(_aid_src_optical_flow.time_last_fuse, (uint64_t)2e6); // Prevent rapid switching
+ 
+ 		// If the height is relative to the ground, terrain height cannot be observed.
+-		_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && !(_height_sensor_ref == HeightSensor::RANGE);
++		// EKF2_OF_TERR 0: while the rangefinder corrects terrain, flow must not (a flow sensor whose
++		// image lags its gyro leaks rotation into the flow, which would move the terrain estimate).
++		const bool flow_terrain_allowed = (_height_sensor_ref != HeightSensor::RANGE)
++						  && ((_params.ekf2_of_terr != 0) || !_control_status.flags.rng_terrain);
++
++		_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && flow_terrain_allowed;
+ 
+ 		if (_control_status.flags.opt_flow) {
+ 			if (continuing_conditions_passing) {
+@@ -189,7 +211,7 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 		} else {
+ 			if (starting_conditions_passing) {
+ 				// If the height is relative to the ground, terrain height cannot be observed.
+-				_control_status.flags.opt_flow_terrain = (_height_sensor_ref != HeightSensor::RANGE);
++				_control_status.flags.opt_flow_terrain = flow_terrain_allowed;
+ 
+ 				if (isHorizontalAidingActive()) {
+ 					if (fuseOptFlow(H, _control_status.flags.opt_flow_terrain)) {
+@@ -215,7 +237,7 @@ void Ekf::controlOpticalFlowFusion(const imuSample &imu_delayed)
+ 					}
+ 				}
+ 
+-				_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && !(_height_sensor_ref == HeightSensor::RANGE);
++				_control_status.flags.opt_flow_terrain = _control_status.flags.opt_flow && flow_terrain_allowed;
+ 			}
+ 		}
+ 
+diff --git a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
+index 8e193cc..1d640bb 100644
+--- a/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/optical_flow/optical_flow_fusion.cpp
+@@ -53,10 +53,27 @@ bool Ekf::fuseOptFlow(VectorState &H, const bool update_terrain)
+ 		return false;
+ 	}
+ 
++	// EKF2_OF_TERR 0 with the rangefinder fusing terrain: use flow as a velocity measurement only,
++	// at the height above ground the rangefinder gives. Flow depends on HAGL = terrain - z, so only
++	// zeroing the terrain gain (stock behaviour for update_terrain = false) would let flow move z
++	// instead; drop both terms from the Jacobian and recompute the innovation variance.
++	const bool flow_velocity_only = !update_terrain && (_params.ekf2_of_terr == 0) && _control_status.flags.rng_terrain;
++
+ 	// fuse observation axes sequentially
+ 	for (uint8_t index = 0; index <= 1; index++) {
+ 		if (index == 0) {
+ 			// everything was already computed before
++			if (flow_velocity_only) {
++				H(State::terrain.idx) = 0.f;
++				H(State::pos.idx + 2) = 0.f;
++				_aid_src_optical_flow.innovation_variance[0] = H.dot(P * H) + _aid_src_optical_flow.observation_variance[0];
++				_aid_src_optical_flow.test_ratio[0] = sq(_aid_src_optical_flow.innovation[0]) / (sq(
++						_params.ekf2_of_gate) * _aid_src_optical_flow.innovation_variance[0]);
++
++				if (_aid_src_optical_flow.test_ratio[0] > 1.f) {
++					continue;
++				}
++			}
+ 
+ 		} else if (index == 1) {
+ 			// recalculate innovation variance because state covariances have changed due to previous fusion (linearise using the same initial state for all axes)
+@@ -64,6 +81,12 @@ bool Ekf::fuseOptFlow(VectorState &H, const bool update_terrain)
+ 			const float epsilon = 1e-3f;
+ 			sym::ComputeFlowYInnovVarAndH(state_vector, P, R_LOS, epsilon, &_aid_src_optical_flow.innovation_variance[1], &H);
+ 
++			if (flow_velocity_only) {
++				H(State::terrain.idx) = 0.f;
++				H(State::pos.idx + 2) = 0.f;
++				_aid_src_optical_flow.innovation_variance[1] = H.dot(P * H) + R_LOS;
++			}
++
+ 			// recalculate the innovation using the updated state
+ 			const Vector3f flow_gyro_corrected = _flow_sample_delayed.gyro_rate - _flow_gyro_bias;
+ 			_aid_src_optical_flow.innovation[1] = predictFlow(flow_gyro_corrected)(1) - static_cast<float>
+@@ -93,6 +116,25 @@ bool Ekf::fuseOptFlow(VectorState &H, const bool update_terrain)
+ 			Kfusion(State::terrain.idx) = 0.f;
+ 		}
+ 
++		const bool opt_flow_only_yaw = _control_status.flags.opt_flow
++					       && !_control_status.flags.gnss_vel
++					       && !_control_status.flags.gnss_pos
++					       && !_control_status.flags.ev_vel
++					       && !_control_status.flags.ev_pos
++					       && !_control_status.flags.mag_hdg
++					       && !_control_status.flags.mag_3D
++					       && (_ang_rate_magnitude_filt > 0.5f);
++
++		if (opt_flow_only_yaw) {
++			for (unsigned i = 0; i < State::quat_nominal.dof; i++) {
++				Kfusion(State::quat_nominal.idx + i) = 0.f;
++			}
++
++			for (unsigned i = 0; i < State::gyro_bias.dof; i++) {
++				Kfusion(State::gyro_bias.idx + i) = 0.f;
++			}
++		}
++
+ 		measurementUpdate(Kfusion, H, _aid_src_optical_flow.observation_variance[index],
+ 				  _aid_src_optical_flow.innovation[index]);
+ 	}
+diff --git a/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp b/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp
+index 3e092e8..cf7b2eb 100644
+--- a/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp
++++ b/src/modules/ekf2/EKF/aid_sources/range_finder/range_height_control.cpp
+@@ -72,7 +72,10 @@ void Ekf::controlRangeHaglFusion(const imuSample &imu_sample)
+ 				const float dist_dependant_var = sq(_params.ekf2_rng_sfe * _range_sensor.getDistBottom());
+ 				const float var = sq(_params.ekf2_rng_noise) + dist_dependant_var;
+ 
+-				_rng_consistency_check.setGate(_params.ekf2_rng_k_gate);
++				const float rng_k_gate = isSpinHardened(imu_sample)
++							 ? math::max(_params.ekf2_rng_k_gate, 4.0f)
++							 : _params.ekf2_rng_k_gate;
++				_rng_consistency_check.setGate(rng_k_gate);
+ 				_rng_consistency_check.update(_range_sensor.getDistBottom(), math::max(var, 0.001f), _state.vel(2),
+ 							      P(State::vel.idx + 2, State::vel.idx + 2), horizontal_motion, imu_sample.time_us);
+ 			}
+@@ -90,7 +93,8 @@ void Ekf::controlRangeHaglFusion(const imuSample &imu_sample)
+ 			}
+ 		}
+ 
+-		_control_status.flags.rng_kin_consistent = _rng_consistency_check.isKinematicallyConsistent();
++		_control_status.flags.rng_kin_consistent = _rng_consistency_check.isKinematicallyConsistent()
++				|| (isSpinHardened(imu_sample) && _range_sensor.isDataHealthy());
+ 
+ 	} else {
+ 		return;
+diff --git a/src/modules/ekf2/EKF/common.h b/src/modules/ekf2/EKF/common.h
+index c8d6175..964805c 100644
+--- a/src/modules/ekf2/EKF/common.h
++++ b/src/modules/ekf2/EKF/common.h
+@@ -267,6 +267,7 @@ struct systemFlagUpdate {
+ 	bool is_fixed_wing{false};
+ 	bool gnd_effect{false};
+ 	bool constant_pos{false};
++	bool in_motor_failure{false};
+ };
+ 
+ struct parameters {
+@@ -454,6 +455,7 @@ struct parameters {
+ #if defined(CONFIG_EKF2_OPTICAL_FLOW)
+ 	int32_t ekf2_of_ctrl {0};
+ 	int32_t ekf2_of_gyr_src {static_cast<int32_t>(FlowGyroSource::Auto)};
++	int32_t ekf2_of_terr{1};                ///< 1: flow may correct terrain (stock), 0: not while range fusion corrects terrain
+ 	float ekf2_of_delay{5.0f};              ///< optical flow measurement delay relative to the IMU (mSec) - this is to the middle of the optical flow integration interval
+ 
+ 	// optical flow fusion
+diff --git a/src/modules/ekf2/EKF/control.cpp b/src/modules/ekf2/EKF/control.cpp
+index 0998f86..5b78710 100644
+--- a/src/modules/ekf2/EKF/control.cpp
++++ b/src/modules/ekf2/EKF/control.cpp
+@@ -64,6 +64,7 @@ void Ekf::controlFusionModes(const imuSample &imu_delayed)
+ 			}
+ 
+ 			set_constant_pos(system_flags_delayed.constant_pos);
++			_in_motor_failure = system_flags_delayed.in_motor_failure;
+ 		}
+ 	}
+ 
+diff --git a/src/modules/ekf2/EKF/ekf_helper.cpp b/src/modules/ekf2/EKF/ekf_helper.cpp
+index 01772f3..45d6e8f 100644
+--- a/src/modules/ekf2/EKF/ekf_helper.cpp
++++ b/src/modules/ekf2/EKF/ekf_helper.cpp
+@@ -877,7 +877,11 @@ void Ekf::updateHorizontalDeadReckoningstatus()
+ 	}
+ 
+ 	if (inertial_dead_reckoning) {
+-		if (isTimedOut(_time_last_horizontal_aiding, (uint64_t)_params.ekf2_noaid_tout)) {
++		const uint64_t noaid_tout = (_in_motor_failure || _in_motor_failure_rt)
++					    ? math::max(static_cast<uint64_t>(_params.ekf2_noaid_tout), uint64_t{10'000'000})
++					    : static_cast<uint64_t>(_params.ekf2_noaid_tout);
++
++		if (isTimedOut(_time_last_horizontal_aiding, noaid_tout)) {
+ 			// deadreckon time exceeded
+ 			if (!_horizontal_deadreckon_time_exceeded) {
+ 				ECL_WARN("horizontal dead reckon time exceeded");
+@@ -996,16 +1000,26 @@ void Ekf::updateIMUBiasInhibit(const imuSample &imu_delayed)
+ 
+ 
+ 	// gyro bias inhibit
+-	const bool do_inhibit_all_gyro_axes = !(_params.ekf2_imu_ctrl & static_cast<int32_t>(ImuCtrl::GyroBias));
++	const bool do_inhibit_all_gyro_axes = !(_params.ekf2_imu_ctrl & static_cast<int32_t>(ImuCtrl::GyroBias))
++					      || isSpinHardened(imu_delayed);
+ 
+ 	for (unsigned index = 0; index < State::gyro_bias.dof; index++) {
+ 		bool is_bias_observable = true; // TODO: gyro bias conditions
+ 		_gyro_bias_inhibit[index] = do_inhibit_all_gyro_axes || !is_bias_observable;
+ 	}
+ 
++	const bool opt_flow_only_yaw = _control_status.flags.opt_flow
++				       && !_control_status.flags.gnss_vel
++				       && !_control_status.flags.gnss_pos
++				       && !_control_status.flags.ev_vel
++				       && !_control_status.flags.ev_pos
++				       && (_ang_rate_magnitude_filt > 0.5f);
++
+ 	// accel bias inhibit
+ 	const bool do_inhibit_all_accel_axes = !(_params.ekf2_imu_ctrl & static_cast<int32_t>(ImuCtrl::AccelBias))
+ 					       || is_manoeuvre_level_high
++					       || opt_flow_only_yaw
++					       || isSpinHardened(imu_delayed)
+ 					       || _fault_status.flags.bad_acc_vertical;
+ 
+ 	for (unsigned index = 0; index < State::accel_bias.dof; index++) {
+@@ -1235,6 +1249,12 @@ void Ekf::updateAidSourceStatus(estimator_aid_source1d_s &status, const uint64_t
+ 
+ void Ekf::clearInhibitedStateKalmanGains(VectorState &K) const
+ {
++	if (_in_motor_failure || _in_motor_failure_rt) {
++		for (unsigned i = 0; i < State::quat_nominal.dof; i++) {
++			K(State::quat_nominal.idx + i) = 0.f;
++		}
++	}
++
+ 	for (unsigned i = 0; i < State::gyro_bias.dof; i++) {
+ 		if (_gyro_bias_inhibit[i]) {
+ 			K(State::gyro_bias.idx + i) = 0.f;
+diff --git a/src/modules/ekf2/EKF/estimator_interface.cpp b/src/modules/ekf2/EKF/estimator_interface.cpp
+index 5c30c72..51366f0 100644
+--- a/src/modules/ekf2/EKF/estimator_interface.cpp
++++ b/src/modules/ekf2/EKF/estimator_interface.cpp
+@@ -101,8 +101,18 @@ void EstimatorInterface::setIMUData(const imuSample &imu_sample)
+ 		const float imu_min_dt = 0.5f * filter_update_period_s;
+ 		const float imu_max_dt = 2.0f * filter_update_period_s;
+ 
+-		imu_downsampled.delta_ang_dt = math::constrain(imu_downsampled.delta_ang_dt, imu_min_dt, imu_max_dt);
+-		imu_downsampled.delta_vel_dt = math::constrain(imu_downsampled.delta_vel_dt, imu_min_dt, imu_max_dt);
++		const float raw_ang_dt = imu_downsampled.delta_ang_dt;
++		const float raw_vel_dt = imu_downsampled.delta_vel_dt;
++		imu_downsampled.delta_ang_dt = math::constrain(raw_ang_dt, imu_min_dt, imu_max_dt);
++		imu_downsampled.delta_vel_dt = math::constrain(raw_vel_dt, imu_min_dt, imu_max_dt);
++
++		if (raw_ang_dt > imu_max_dt && raw_ang_dt > 1e-6f) {
++			imu_downsampled.delta_ang *= (imu_downsampled.delta_ang_dt / raw_ang_dt);
++		}
++
++		if (raw_vel_dt > imu_max_dt && raw_vel_dt > 1e-6f) {
++			imu_downsampled.delta_vel *= (imu_downsampled.delta_vel_dt / raw_vel_dt);
++		}
+ 
+ 		_imu_buffer.push(imu_downsampled);
+ 
+diff --git a/src/modules/ekf2/EKF/estimator_interface.h b/src/modules/ekf2/EKF/estimator_interface.h
+index 64d3e4f..67e6013 100644
+--- a/src/modules/ekf2/EKF/estimator_interface.h
++++ b/src/modules/ekf2/EKF/estimator_interface.h
+@@ -147,6 +147,7 @@ public:
+ #endif // CONFIG_EKF2_AUXVEL
+ 
+ 	void setSystemFlagData(const systemFlagUpdate &system_flags);
++	void setMotorFailureSpin(bool active) { _in_motor_failure_rt = active; }
+ 
+ 	// return a address to the parameters struct
+ 	// in order to give access to the application
+@@ -437,6 +438,15 @@ protected:
+ 	bool _vertical_position_deadreckon_time_exceeded{true};
+ 	bool _vertical_velocity_deadreckon_time_exceeded{true};
+ 
++	bool _in_motor_failure{false};
++	bool _in_motor_failure_rt{false};
++
++	bool isSpinHardened(const imuSample &imu_sample) const
++	{
++		const float wz = (imu_sample.delta_ang_dt > 1e-5f) ? fabsf(imu_sample.delta_ang(2) / imu_sample.delta_ang_dt) : 0.f;
++		return _in_motor_failure || _in_motor_failure_rt || (wz > 6.0f);
++	}
++
+ 	uint64_t _time_last_on_ground_us{0};	///< last time we were on the ground (uSec)
+ 	uint64_t _time_last_in_air{0};		///< last time we were in air (uSec)
+ 
+diff --git a/src/modules/ekf2/EKF/output_predictor/output_predictor.cpp b/src/modules/ekf2/EKF/output_predictor/output_predictor.cpp
+index 2c65279..2331c66 100644
+--- a/src/modules/ekf2/EKF/output_predictor/output_predictor.cpp
++++ b/src/modules/ekf2/EKF/output_predictor/output_predictor.cpp
+@@ -307,7 +307,9 @@ void OutputPredictor::correctOutputStates(const uint64_t time_delayed_us,
+ 
+ 	// calculate a corrrection to the delta angle
+ 	// that will cause the INS to track the EKF quaternions
+-	_delta_angle_corr = delta_ang_error * att_gain;
++	// Rotate delayed body-frame attitude error into current body frame so fast yaw spin (> pi/2 over buffer delay) does not invert feedback phase
++	const Quatf q_delayed_to_now((_output_new.quat_nominal.inversed() * output_delayed.quat_nominal).normalized());
++	_delta_angle_corr = q_delayed_to_now.rotateVector(delta_ang_error) * att_gain;
+ 	_output_tracking_error(0) = delta_ang_error.norm();
+ 
+ 	/*
+diff --git a/src/modules/ekf2/EKF2.cpp b/src/modules/ekf2/EKF2.cpp
+index f93f590..182a730 100644
+--- a/src/modules/ekf2/EKF2.cpp
++++ b/src/modules/ekf2/EKF2.cpp
+@@ -185,6 +185,7 @@ EKF2::EKF2(bool multi_mode, const px4::wq_config_t &config, bool replay_mode):
+ #if defined(CONFIG_EKF2_OPTICAL_FLOW)
+ 	_param_ekf2_of_ctrl(_params->ekf2_of_ctrl),
+ 	_param_ekf2_of_gyr_src(_params->ekf2_of_gyr_src),
++	_param_ekf2_of_terr(_params->ekf2_of_terr),
+ 	_param_ekf2_of_delay(_params->ekf2_of_delay),
+ 	_param_ekf2_of_n_min(_params->ekf2_of_n_min),
+ 	_param_ekf2_of_n_max(_params->ekf2_of_n_max),
+@@ -2619,6 +2620,12 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
+ 			// let the EKF know if the vehicle motion is that of a fixed wing (forward flight only relative to wind)
+ 			flags.is_fixed_wing = (vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+ 
++			const bool motor_failure_active = (_param_ft_3mot_en.get() > 0)
++							  && (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED)
++							  && ((vehicle_status.failure_detector_status & vehicle_status_s::FAILURE_MOTOR) != 0);
++			flags.in_motor_failure = motor_failure_active;
++			_ekf.setMotorFailureSpin(motor_failure_active);
++
+ #if defined(CONFIG_EKF2_SIDESLIP)
+ 
+ 			if (vehicle_status.is_vtol_tailsitter && _params->ekf2_fuse_beta) {
+diff --git a/src/modules/ekf2/EKF2.hpp b/src/modules/ekf2/EKF2.hpp
+index c95e3c3..1e1204c 100644
+--- a/src/modules/ekf2/EKF2.hpp
++++ b/src/modules/ekf2/EKF2.hpp
+@@ -661,6 +661,8 @@ private:
+ 		_param_ekf2_of_ctrl, ///< optical flow fusion selection
+ 		(ParamExtInt<px4::params::EKF2_OF_GYR_SRC>)
+ 		_param_ekf2_of_gyr_src,
++		(ParamExtInt<px4::params::EKF2_OF_TERR>)
++		_param_ekf2_of_terr, ///< 1: flow may correct terrain (stock), 0: not while the rangefinder does
+ 		(ParamExtFloat<px4::params::EKF2_OF_DELAY>)
+ 		_param_ekf2_of_delay, ///< optical flow measurement delay relative to the IMU (mSec) - this is to the middle of the optical flow integration interval
+ 		(ParamExtFloat<px4::params::EKF2_OF_N_MIN>)
+@@ -721,7 +723,9 @@ private:
+ 
+ 		// output predictor filter time constants
+ 		(ParamFloat<px4::params::EKF2_TAU_VEL>) _param_ekf2_tau_vel,
+-		(ParamFloat<px4::params::EKF2_TAU_POS>) _param_ekf2_tau_pos
++		(ParamFloat<px4::params::EKF2_TAU_POS>) _param_ekf2_tau_pos,
++
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en
+ 	)
+ };
+ #endif // !EKF2_HPP
+diff --git a/src/modules/ekf2/params_optical_flow.yaml b/src/modules/ekf2/params_optical_flow.yaml
+index 961b6a0..d1e7a85 100644
+--- a/src/modules/ekf2/params_optical_flow.yaml
++++ b/src/modules/ekf2/params_optical_flow.yaml
+@@ -77,6 +77,21 @@ parameters:
+         0: Auto
+         1: Internal
+       default: 0
++    EKF2_OF_TERR:
++      description:
++        short: Optical flow terrain correction
++        long: 'Stock PX4 lets optical flow fusion also correct the terrain (height above
++          ground) estimate whenever the height reference is not the rangefinder. With a flow
++          sensor whose image lags its gyro, rotation leaks into the flow and pulls the terrain
++          estimate away from the rangefinder. 0: while the rangefinder is fusing terrain
++          (rng_terrain), flow is fused as a velocity measurement only, at the rangefinder''s
++          height above ground (it corrects neither terrain nor height); when range fusion stops,
++          flow corrects terrain again. 1: stock behaviour.'
++      type: enum
++      values:
++        0: Only without rangefinder terrain fusion
++        1: Always (stock)
++      default: 1
+     EKF2_OF_POS_X:
+       description:
+         short: X position of optical flow focal point in body frame
+diff --git a/src/modules/ekf2/test/test_EKF_imuSampling.cpp b/src/modules/ekf2/test/test_EKF_imuSampling.cpp
+index 5ba380d..2d1dac6 100644
+--- a/src/modules/ekf2/test/test_EKF_imuSampling.cpp
++++ b/src/modules/ekf2/test/test_EKF_imuSampling.cpp
+@@ -217,3 +217,52 @@ TEST_F(EkfImuSamplingTest, gyroDownSampling)
+ 	EXPECT_TRUE(matrix::isEqual(ang_vel * 0.008f, output_sample.delta_ang, 1e-10f));
+ 	EXPECT_TRUE(matrix::isEqual(accel * 0.008f, output_sample.delta_vel, 1e-10f));
+ }
++
++TEST_F(EkfImuSamplingTest, largeDtClampScalesDeltaVelAndDeltaAng)
++{
++	// Stationary IMU gap (dt = 0.28 s) must clamp dt to imu_max_dt (0.02 s) while scaling
++	// delta_vel and delta_ang proportionally so average specific force and angular rate are preserved.
++	const Vector3f expected_accel{0.0f, 0.0f, -9.80665f};
++	const Vector3f expected_ang_vel{0.0f, 0.0f, 0.0f};
++	const float gap_dt = 0.28f;
++	const uint64_t gap_dt_us = 280000;
++
++	imuSample gap_sample{};
++	gap_sample.time_us = _t_us;
++	gap_sample.delta_ang_dt = gap_dt;
++	gap_sample.delta_ang = expected_ang_vel * gap_dt;
++	gap_sample.delta_vel_dt = gap_dt;
++	gap_sample.delta_vel = expected_accel * gap_dt;
++	_ekf.setIMUData(gap_sample);
++	const uint64_t gap_time_us = gap_sample.time_us;
++	_t_us += gap_dt_us;
++
++	// Feed normal 10 ms samples until the gap sample becomes the oldest buffered sample (delayed horizon)
++	imuSample normal_sample{};
++	normal_sample.delta_ang_dt = 0.010f;
++	normal_sample.delta_ang = expected_ang_vel * normal_sample.delta_ang_dt;
++	normal_sample.delta_vel_dt = 0.010f;
++	normal_sample.delta_vel = expected_accel * normal_sample.delta_vel_dt;
++
++	bool saw_gap_sample = false;
++
++	for (int i = 0; i < 30; ++i) {
++		normal_sample.time_us = _t_us;
++		_ekf.setIMUData(normal_sample);
++		_ekf.update();
++		_t_us += 10000;
++
++		const imuSample buffered = _ekf.get_imu_sample_delayed();
++
++		if (buffered.time_us == gap_time_us) {
++			saw_gap_sample = true;
++			EXPECT_NEAR(buffered.delta_ang_dt, 0.020f, 1e-5f);
++			EXPECT_NEAR(buffered.delta_vel_dt, 0.020f, 1e-5f);
++			EXPECT_TRUE(matrix::isEqual(expected_ang_vel, buffered.delta_ang / buffered.delta_ang_dt, 1e-5f));
++			EXPECT_TRUE(matrix::isEqual(expected_accel, buffered.delta_vel / buffered.delta_vel_dt, 1e-5f));
++		}
++	}
++
++	EXPECT_TRUE(saw_gap_sample);
++	EXPECT_NEAR(_ekf.getVelocity()(2), 0.0f, 1e-3f);
++}
+diff --git a/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.cpp b/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.cpp
+index 4d16f7d..c4d153f 100644
+--- a/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.cpp
++++ b/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.cpp
+@@ -40,6 +40,8 @@ bool FlightTaskDescend::activate(const trajectory_setpoint_s &last_setpoint)
+ {
+ 	bool ret = FlightTask::activate(last_setpoint);
+ 	_gear.landing_gear = landing_gear_s::GEAR_DOWN;
++	_ft_3mot_hold_pos_valid = false;
++	_ft_3mot_hold_pos_xy.setNaN();
+ 	return ret;
+ }
+ 
+@@ -47,6 +49,78 @@ bool FlightTaskDescend::update()
+ {
+ 	bool ret = FlightTask::update();
+ 
++	failure_detector_status_s fd_status{};
++	_failure_detector_status_sub.copy(&fd_status);
++	const bool ft_3mot_active = (_param_ft_3mot_en.get() > 0)
++				    && fd_status.fd_motor
++				    && (math::countSetBits(fd_status.motor_failure_mask) == 1);
++
++	if (ft_3mot_active) {
++		const float v_mid = math::max(_param_ft_3mot_desc_vz.get(), 0.2f);
++		const float v_fast = math::max(v_mid, 1.05f);
++		const float v_flare = math::min(v_mid, 0.55f);
++		const float agl_est = PX4_ISFINITE(_dist_to_ground) ? _dist_to_ground
++				      : (PX4_ISFINITE(_position(2)) ? math::max(0.f, -_position(2)) : NAN);
++		float target_vz = v_mid;
++
++		if (PX4_ISFINITE(agl_est) && agl_est < 0.75f) {
++			const float flare_alpha = math::constrain((agl_est - 0.28f) / 0.47f, 0.f, 1.f);
++			target_vz = v_flare + flare_alpha * (v_mid - v_flare);
++
++		} else {
++			const float desc_alpha = PX4_ISFINITE(agl_est)
++						 ? math::constrain((agl_est - 1.90f) / 0.70f, 0.f, 1.f)
++						 : 0.f;
++			target_vz = v_mid + desc_alpha * (v_fast - v_mid);
++		}
++
++		const auto &lpos = _sub_vehicle_local_position.get();
++
++		if (!_ft_3mot_hold_pos_valid && lpos.xy_valid && matrix::Vector2f(_position.xy()).isAllFinite()) {
++			_ft_3mot_hold_pos_xy = matrix::Vector2f(_position.xy());
++			_ft_3mot_hold_pos_valid = true;
++		}
++
++		if (PX4_ISFINITE(_velocity(2))) {
++			_velocity_setpoint(2) = target_vz;
++			_acceleration_setpoint(2) = NAN;
++
++		} else {
++			_velocity_setpoint(2) = NAN;
++			_acceleration_setpoint(2) = 0.f;
++		}
++
++		const bool v_xy_ok = lpos.v_xy_valid
++				     && matrix::Vector2f(_velocity.xy()).isAllFinite()
++				     && matrix::Vector2f(_velocity.xy()).norm() < 4.5f;
++
++		if (v_xy_ok && _ft_3mot_hold_pos_valid && lpos.xy_valid
++		    && matrix::Vector2f(_position.xy()).isAllFinite()
++		    && (!PX4_ISFINITE(agl_est) || agl_est >= 0.65f)
++		    && ((matrix::Vector2f(_position.xy()) - _ft_3mot_hold_pos_xy).norm() < 15.0f)) {
++			_position_setpoint.xy() = _ft_3mot_hold_pos_xy;
++			_velocity_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++			_acceleration_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++
++		} else if (v_xy_ok) {
++			_position_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++			_velocity_setpoint.xy() = matrix::Vector2f(0.f, 0.f);
++			_acceleration_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++
++		} else {
++			_position_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++			_velocity_setpoint.xy() = matrix::Vector2f(NAN, NAN);
++			_acceleration_setpoint.xy() = matrix::Vector2f(0.f, 0.f);
++		}
++
++		_yawspeed_setpoint = NAN;
++		_yaw_setpoint = _yaw;
++		return ret;
++	}
++
++	_ft_3mot_hold_pos_valid = false;
++	_ft_3mot_hold_pos_xy.setNaN();
++
+ 	if (PX4_ISFINITE(_velocity(2))) {
+ 		// land with landspeed
+ 		_velocity_setpoint(2) = _param_mpc_land_speed.get();
+diff --git a/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.hpp b/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.hpp
+index 46ae754..5cbdb36 100644
+--- a/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.hpp
++++ b/src/modules/flight_mode_manager/tasks/Descend/FlightTaskDescend.hpp
+@@ -39,6 +39,7 @@
+ 
+ #include <lib/sticks/Sticks.hpp>
+ #include <lib/stick_yaw/StickYaw.hpp>
++#include <uORB/topics/failure_detector_status.h>
+ #include "FlightTask.hpp"
+ #include "StickTiltXY.hpp"
+ 
+@@ -52,13 +53,25 @@ public:
+ 	bool activate(const trajectory_setpoint_s &last_setpoint) override;
+ 
+ private:
++	void _ekfResetHandlerPositionXY(const matrix::Vector2f &delta_xy) override
++	{
++		if (_ft_3mot_hold_pos_valid && delta_xy.isAllFinite()) {
++			_ft_3mot_hold_pos_xy += delta_xy;
++		}
++	}
++
+ 	Sticks _sticks{this};
+ 	StickTiltXY _stick_tilt_xy{this};
+ 	StickYaw _stick_yaw{this};
++	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
++	bool _ft_3mot_hold_pos_valid{false};
++	matrix::Vector2f _ft_3mot_hold_pos_xy{NAN, NAN};
+ 
+ 	DEFINE_PARAMETERS_CUSTOM_PARENT(FlightTask,
+ 					(ParamInt<px4::params::MPC_LAND_RC_HELP>) _param_mpc_land_rc_help,
+ 					(ParamFloat<px4::params::MPC_LAND_SPEED>) _param_mpc_land_speed, ///< velocity for controlled descend
+-					(ParamFloat<px4::params::MPC_THR_HOVER>) _param_mpc_thr_hover ///< thrust at hover equilibrium
++					(ParamFloat<px4::params::MPC_THR_HOVER>) _param_mpc_thr_hover, ///< thrust at hover equilibrium
++					(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en,
++					(ParamFloat<px4::params::FT_3MOT_DESC_VZ>) _param_ft_3mot_desc_vz
+ 				       )
+ };
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
+index 778cea5..1c890e2 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.cpp
+@@ -84,6 +84,15 @@ void FlightTaskManualAltitude::_updateConstraintsFromEstimator()
+ 	if (!PX4_ISFINITE(_max_distance_to_ground) && PX4_ISFINITE(_sub_vehicle_local_position.get().hagl_max_z)) {
+ 		_max_distance_to_ground = _sub_vehicle_local_position.get().hagl_max_z;
+ 	}
++
++	// Enforce GF_MAX_VER_DIST as a hard AGL ceiling (works without GPS using rangefinder dist_bottom)
++	const float gf_max_ver = _param_gf_max_ver_dist.get();
++
++	if (gf_max_ver > FLT_EPSILON) {
++		_max_distance_to_ground = PX4_ISFINITE(_max_distance_to_ground)
++					  ? math::min(_max_distance_to_ground, gf_max_ver)
++					  : gf_max_ver;
++	}
+ }
+ 
+ void FlightTaskManualAltitude::_scaleSticks()
+@@ -224,21 +233,47 @@ void FlightTaskManualAltitude::_terrainFollowing(bool apply_brake, bool stopped)
+ 
+ void FlightTaskManualAltitude::_respectMaxAltitude()
+ {
+-	if (PX4_ISFINITE(_dist_to_bottom)) {
++	if (PX4_ISFINITE(_dist_to_bottom) && PX4_ISFINITE(_max_distance_to_ground)) {
++		static constexpr float kHardCeilingBuffer = 0.25f; // m above soft ceiling before active push-down
++		const float soft_margin = _max_distance_to_ground - _dist_to_bottom;
++		const float hard_ceiling = _max_distance_to_ground + kHardCeilingBuffer;
++		const float hard_margin = hard_ceiling - _dist_to_bottom;
++
++		if (hard_margin <= 0.f) {
++			// Above hard ceiling (e.g. 1.75 m): block climb and actively push back down
++			_constraints.speed_up = 0.f;
++			const float push_down = math::constrain(2.0f * (-hard_margin), 0.f, _param_mpc_z_vel_max_dn.get());
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), push_down);
++
++			if (PX4_ISFINITE(_position_setpoint(2))) {
++				const float z_hard = _position(2) - hard_margin; // NED down-positive
++				_position_setpoint(2) = math::max(_position_setpoint(2), z_hard);
++			}
+ 
+-		float vel_constrained = _param_mpc_z_p.get() * (_max_distance_to_ground - _dist_to_bottom);
++			if (PX4_ISFINITE(_dist_to_ground_lock)) {
++				_dist_to_ground_lock = math::min(_dist_to_ground_lock, _max_distance_to_ground);
++			}
+ 
+-		if (PX4_ISFINITE(_max_distance_to_ground)) {
+-			_constraints.speed_up = math::constrain(vel_constrained, -_param_mpc_z_vel_max_dn.get(), _param_mpc_z_vel_max_up.get());
++		} else if (soft_margin <= 0.f) {
++			// Between soft (1.50 m) and hard (1.75 m) ceiling: block climb smoothly, no downward punch
++			_constraints.speed_up = 0.f;
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), 0.f);
++
++			if (PX4_ISFINITE(_dist_to_ground_lock)) {
++				_dist_to_ground_lock = math::min(_dist_to_ground_lock, _max_distance_to_ground);
++			}
+ 
+ 		} else {
+-			_constraints.speed_up = _param_mpc_z_vel_max_up.get();
++			// Below soft ceiling: taper climb speed smoothly to 0 at soft ceiling
++			const float vel_up_max = math::constrain(_param_mpc_z_p.get() * soft_margin, 0.f, _param_mpc_z_vel_max_up.get());
++			_constraints.speed_up = vel_up_max;
++			_velocity_setpoint(2) = math::max(_velocity_setpoint(2), -vel_up_max);
+ 		}
+ 
+-		if (_dist_to_bottom > _max_distance_to_ground && !(_sticks.getThrottleZeroCenteredExpo() < FLT_EPSILON)) {
+-			_velocity_setpoint(2) = math::constrain(-vel_constrained, 0.f, _param_mpc_z_vel_max_dn.get());
+-		}
++		_constraints.speed_down = _param_mpc_z_vel_max_dn.get();
+ 
++	} else if (PX4_ISFINITE(_dist_to_bottom)) {
++		_constraints.speed_up = _param_mpc_z_vel_max_up.get();
+ 		_constraints.speed_down = _param_mpc_z_vel_max_dn.get();
+ 	}
+ }
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
+index 92648da..7984180 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitude/FlightTaskManualAltitude.hpp
+@@ -79,6 +79,7 @@ protected:
+ 
+ 	bool _sticks_data_required = true; ///< let inherited task-class define if it depends on stick data
+ 	bool _terrain_hold{false}; /**< true when vehicle is controlling height above a static ground position */
++	float _dist_to_ground_lock = NAN; /**< locked distance to ground during terrain following (MPC_ALT_MODE=1) */
+ 
+ 	float _velocity_constraint_up{INFINITY};
+ 	float _velocity_constraint_down{INFINITY};
+@@ -93,7 +94,9 @@ protected:
+ 					(ParamFloat<px4::params::MPC_LAND_SPEED>)
+ 					_param_mpc_land_speed, /**< desired downwards speed when approaching the ground */
+ 					(ParamFloat<px4::params::MPC_TKO_SPEED>)
+-					_param_mpc_tko_speed /**< desired upwards speed when still close to the ground */
++					_param_mpc_tko_speed, /**< desired upwards speed when still close to the ground */
++					(ParamFloat<px4::params::GF_MAX_VER_DIST>)
++					_param_gf_max_ver_dist /**< hard max height above ground (rangefinder) without GPS */
+ 				       )
+ private:
+ 	/**
+@@ -129,12 +132,4 @@ private:
+ 
+ 	float _min_distance_to_ground{(float)(-INFINITY)}; /**< min distance to ground constraint */
+ 	float _max_distance_to_ground{(float)INFINITY};  /**< max distance to ground constraint */
+-
+-	/**
+-	 * Distance to ground during terrain following.
+-	 * If user does not demand velocity change in D-direction and the vehcile
+-	 * is in terrain-following mode, then height to ground will be locked to
+-	 * _dist_to_ground_lock.
+-	 */
+-	float _dist_to_ground_lock = NAN;
+ };
+diff --git a/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp b/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
+index 351daa8..b945a7b 100644
+--- a/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
++++ b/src/modules/flight_mode_manager/tasks/ManualAltitudeSmoothVel/FlightTaskManualAltitudeSmoothVel.cpp
+@@ -73,16 +73,15 @@ void FlightTaskManualAltitudeSmoothVel::_ekfResetHandlerVelocityZ(float delta_vz
+ 
+ void FlightTaskManualAltitudeSmoothVel::_updateSetpoints()
+ {
+-	// Set max accel/vel/jerk
+-	// Has to be done before _updateTrajectories()
+-	_updateTrajConstraints();
+-
+ 	_smoothing.setVelSpFeedback(_velocity_setpoint_feedback(2));
+ 	_smoothing.setCurrentPositionEstimate(_position(2));
+ 
+-	// Get yaw setpoint, un-smoothed position setpoints
++	// Get yaw setpoint, un-smoothed position setpoints, and updated speed_up ceiling constraint
+ 	FlightTaskManualAltitude::_updateSetpoints();
+ 
++	// Set max accel/vel/jerk using this tick's _constraints.speed_up from _respectMaxAltitude()
++	_updateTrajConstraints();
++
+ 	_smoothing.update(_deltatime, _velocity_setpoint(2));
+ 
+ 	// Fill the jerk, acceleration, velocity and position setpoint vectors
+@@ -107,14 +106,20 @@ void FlightTaskManualAltitudeSmoothVel::_setOutputState()
+ 	_acceleration_setpoint(2) = _smoothing.getCurrentAcceleration();
+ 	_velocity_setpoint(2) = _smoothing.getCurrentVelocity();
+ 
+-	if (!_terrain_hold) {
++	const bool use_terrain = _terrain_hold || ((_param_mpc_alt_mode.get() == 1) && PX4_ISFINITE(_dist_to_ground_lock));
++
++	if (!use_terrain) {
+ 		if (_terrain_hold_previous) {
+ 			// Reset position setpoint to current position when switching from terrain hold to non-terrain hold
+ 			_smoothing.setCurrentPosition(_position(2));
+ 		}
+ 
+ 		_position_setpoint(2) = _smoothing.getCurrentPosition();
++
++	} else {
++		// Keep _smoothing synced so leaving terrain-following lock is bumpless
++		_smoothing.setCurrentPosition(_position(2));
+ 	}
+ 
+-	_terrain_hold_previous = _terrain_hold;
++	_terrain_hold_previous = use_terrain;
+ }
+diff --git a/src/modules/mavlink/mavlink_receiver.cpp b/src/modules/mavlink/mavlink_receiver.cpp
+index 49ce052..7f877a2 100644
+--- a/src/modules/mavlink/mavlink_receiver.cpp
++++ b/src/modules/mavlink/mavlink_receiver.cpp
+@@ -989,6 +989,13 @@ MavlinkReceiver::handle_message_distance_sensor(mavlink_message_t *msg)
+ 	// signal quality is normalised between 0 and 100.
+ 	ds.signal_quality = dist_sensor.signal_quality == 0 ? -1 : 100 * (dist_sensor.signal_quality - 1) / 99;
+ 
++	// Some modules report "no return" as exactly their max_distance (PB04: 5.00 m, 2026-12-01) instead
++	// of an out-of-range value. EKF2 accepts rng <= max as valid, so mark it bad quality: EKF2 then
++	// ignores the rangefinder until EKF2_RNG_QLTY_T after the last such reading.
++	if ((dist_sensor.max_distance > 0) && (dist_sensor.current_distance >= dist_sensor.max_distance)) {
++		ds.signal_quality = 0;
++	}
++
+ 	_distance_sensor_pub.publish(ds);
+ }
+ 
+diff --git a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
+index 02f3894..00f33af 100644
+--- a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
++++ b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
+@@ -112,3 +112,28 @@ matrix::Vector3f AttitudeControl::update(const Quatf &q) const
+ 
+ 	return rate_setpoint;
+ }
++
++matrix::Vector3f AttitudeControl::updateReducedPrimaryAxis(const Quatf &q, const Vector3f &n_B,
++		const Vector3f &omega_meas, float att_p_override) const
++{
++	const Vector3f n_unit = (n_B.norm() > 1e-4f) ? n_B.normalized() : Vector3f(0.f, 0.f, 1.f);
++	const Vector3f d_B = q.inversed().rotateVector(_attitude_setpoint_q.dcm_z()).normalized();
++
++	Vector3f eq_red = 2.f * Quatf(n_unit, d_B).canonical().imag();
++
++	// Remove any numerical component along n_unit so tilt error stays purely perpendicular
++	eq_red -= eq_red.dot(n_unit) * n_unit;
++
++	Vector3f tilt_rate_sp = eq_red * math::max(att_p_override, 0.1f);
++	const float max_tilt_rate = math::min(_rate_limit(0), _rate_limit(1));
++
++	if (max_tilt_rate > 1e-3f) {
++		const float tilt_rate_norm = tilt_rate_sp.norm();
++
++		if (tilt_rate_norm > max_tilt_rate) {
++			tilt_rate_sp *= (max_tilt_rate / tilt_rate_norm);
++		}
++	}
++
++	return tilt_rate_sp + omega_meas.dot(n_unit) * n_unit;
++}
+diff --git a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.hpp b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.hpp
+index e435e91..247bbfb 100644
+--- a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.hpp
++++ b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.hpp
+@@ -100,6 +100,18 @@ public:
+ 	 */
+ 	matrix::Vector3f update(const matrix::Quatf &q) const;
+ 
++	/**
++	 * Reduced-attitude control aligning a body-fixed primary axis n_B with desired thrust direction
++	 * while releasing yaw rotation around n_B (Mueller & D'Andrea relaxed hover).
++	 * @param q current attitude quaternion
++	 * @param n_B unit body-down primary axis (tilted toward failed motor)
++	 * @param omega_meas current body angular velocity [rad/s]
++	 * @param att_p_override proportional gain for tilt error [1/s]
++	 * @return [rad/s] body frame 3D angular rate setpoint
++	 */
++	matrix::Vector3f updateReducedPrimaryAxis(const matrix::Quatf &q, const matrix::Vector3f &n_B,
++			const matrix::Vector3f &omega_meas, float att_p_override) const;
++
+ private:
+ 	matrix::Vector3f _proportional_gain;
+ 	matrix::Vector3f _rate_limit;
+diff --git a/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp b/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
+index 2803686..170c5f2 100644
+--- a/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
++++ b/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
+@@ -138,3 +138,39 @@ TEST(AttitudeControlTest, YawWeightScaling)
+ 	// THEN: no actuation (also no NAN)
+ 	EXPECT_EQ(rate_setpoint, Vector3f());
+ }
++
++TEST(AttitudeControlTest, ReducedPrimaryAxisTiltedSpin)
++{
++	AttitudeControl attitude_control;
++	attitude_control.setProportionalGain(Vector3f(7.f, 7.f, 2.8f), 0.4f);
++	attitude_control.setRateLimit(Vector3f(3.84f, 3.84f, 3.5f));
++
++	const float th = math::radians(18.0f);
++	const Vector3f n_B(sinf(th) * 0.70710678f, sinf(th) * 0.70710678f, cosf(th));
++	// Level hover desired attitude with non-zero yawspeed (must be suppressed)
++	attitude_control.setAttitudeSetpoint(Quatf(), 1.5f);
++
++	// Steady spinning body aligned with n_B = world down (q rotates n_B -> +Z)
++	const Quatf q_align(n_B, Vector3f(0.f, 0.f, 1.f));
++	const Vector3f omega_spin = n_B * (-18.0f);
++	const Vector3f rate_sp = attitude_control.updateReducedPrimaryAxis(q_align, n_B, omega_spin, 4.0f);
++
++	// At exact primary-axis equilibrium, tilt error is zero and spin rate along n_B is preserved unclipped
++	EXPECT_NEAR(rate_sp(0), omega_spin(0), 1e-3f);
++	EXPECT_NEAR(rate_sp(1), omega_spin(1), 1e-3f);
++	EXPECT_NEAR(rate_sp(2), omega_spin(2), 1e-3f);
++
++	// Pure yaw rotation of vehicle must produce zero tilt-correction error
++	const Quatf q_yaw = Quatf(0.f, 0.f, 0.f, 1.f) * q_align; // 180 deg yaw
++	const Vector3f rate_sp_yaw = attitude_control.updateReducedPrimaryAxis(q_yaw, n_B, omega_spin, 2.8f);
++	EXPECT_NEAR((rate_sp_yaw - omega_spin).norm(), 0.f, 1e-3f);
++
++	// Small perpendicular tilt perturbation at att_p = 2.8f tracks |eq_red| * 2.8f and preserves omega_meas.dot(n_B)
++	const float pert_deg = 10.f;
++	const Quatf q_pert = Quatf(AxisAnglef(Vector3f(1.f, 0.f, 0.f), math::radians(pert_deg))) * q_align;
++	const Vector3f rate_sp_pert = attitude_control.updateReducedPrimaryAxis(q_pert, n_B, omega_spin, 2.8f);
++	EXPECT_NEAR(rate_sp_pert.dot(n_B), omega_spin.dot(n_B), 1e-3f);
++	const Vector3f tilt_rate_perp = rate_sp_pert - rate_sp_pert.dot(n_B) * n_B;
++	const float expected_eq_norm = 2.f * sinf(0.5f * math::radians(pert_deg));
++	EXPECT_NEAR(tilt_rate_perp.norm(), 2.8f * expected_eq_norm, 2e-2f);
++}
+diff --git a/src/modules/mc_att_control/mc_att_control.hpp b/src/modules/mc_att_control/mc_att_control.hpp
+index d9bddda..910f7fd 100644
+--- a/src/modules/mc_att_control/mc_att_control.hpp
++++ b/src/modules/mc_att_control/mc_att_control.hpp
+@@ -47,7 +47,9 @@
+ #include <uORB/topics/manual_control_setpoint.h>
+ #include <uORB/topics/parameter_update.h>
+ #include <uORB/topics/autotune_attitude_control_status.h>
++#include <uORB/topics/failure_detector_status.h>
+ #include <uORB/topics/hover_thrust_estimate.h>
++#include <uORB/topics/vehicle_angular_velocity.h>
+ #include <uORB/topics/vehicle_attitude.h>
+ #include <uORB/topics/vehicle_attitude_setpoint.h>
+ #include <uORB/topics/vehicle_control_mode.h>
+@@ -102,6 +104,8 @@ private:
+ 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+ 
+ 	uORB::Subscription _hover_thrust_estimate_sub{ORB_ID(hover_thrust_estimate)};
++	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
++	uORB::Subscription _vehicle_angular_velocity_sub{ORB_ID(vehicle_angular_velocity)};
+ 	uORB::Subscription _vehicle_attitude_setpoint_sub{ORB_ID(vehicle_attitude_setpoint)};
+ 	uORB::Subscription _autotune_attitude_control_status_sub{ORB_ID(autotune_attitude_control_status)};
+ 	uORB::Subscription _manual_control_setpoint_sub{ORB_ID(manual_control_setpoint)};
+@@ -146,6 +150,11 @@ private:
+ 	bool _vtol_in_transition_mode{false};
+ 
+ 	uint8_t _quat_reset_counter{0};
++	bool _ft_3mot_active_prev{false};
++	float _rotor_ux[4] {0.70710678f, -0.70710678f, 0.70710678f, -0.70710678f};
++	float _rotor_uy[4] {0.70710678f, -0.70710678f, -0.70710678f, 0.70710678f};
++	param_t _ca_rotor_px_handle[4] {PARAM_INVALID, PARAM_INVALID, PARAM_INVALID, PARAM_INVALID};
++	param_t _ca_rotor_py_handle[4] {PARAM_INVALID, PARAM_INVALID, PARAM_INVALID, PARAM_INVALID};
+ 
+ 	DEFINE_PARAMETERS(
+ 		(ParamInt<px4::params::MC_AIRMODE>)         _param_mc_airmode,
+@@ -168,6 +177,10 @@ private:
+ 		(ParamFloat<px4::params::MPC_THR_HOVER>) _param_mpc_thr_hover,
+ 		(ParamInt<px4::params::MPC_THR_CURVE>) _param_mpc_thr_curve,
+ 
+-		(ParamFloat<px4::params::COM_SPOOLUP_TIME>) _param_com_spoolup_time
++		(ParamFloat<px4::params::COM_SPOOLUP_TIME>) _param_com_spoolup_time,
++
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en,
++		(ParamFloat<px4::params::FT_3MOT_PTILT>) _param_ft_3mot_ptilt,
++		(ParamFloat<px4::params::FT_3MOT_ATT_P>) _param_ft_3mot_att_p
+ 	)
+ };
+diff --git a/src/modules/mc_att_control/mc_att_control_main.cpp b/src/modules/mc_att_control/mc_att_control_main.cpp
+index 0b8f9c8..454ee9f 100644
+--- a/src/modules/mc_att_control/mc_att_control_main.cpp
++++ b/src/modules/mc_att_control/mc_att_control_main.cpp
+@@ -48,6 +48,7 @@
+ #include <drivers/drv_hrt.h>
+ #include <mathlib/math/Limits.hpp>
+ #include <mathlib/math/Functions.hpp>
++#include <stdio.h>
+ 
+ #include "AttitudeControl/AttitudeControlMath.hpp"
+ 
+@@ -60,6 +61,14 @@ MulticopterAttitudeControl::MulticopterAttitudeControl(bool vtol) :
+ 	_loop_perf(perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")),
+ 	_vtol(vtol)
+ {
++	for (int i = 0; i < 4; i++) {
++		char name[20];
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PX", i);
++		_ca_rotor_px_handle[i] = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PY", i);
++		_ca_rotor_py_handle[i] = param_find(name);
++	}
++
+ 	parameters_updated();
+ 	// Rate of change 5% per second -> 1.6 seconds to ramp to default 8% MPC_MANTHR_MIN
+ 	_manual_throttle_minimum.setSlewRate(0.05f);
+@@ -103,6 +112,21 @@ MulticopterAttitudeControl::parameters_updated()
+ 	}
+ 
+ 	_man_tilt_max = math::radians(_param_mpc_man_tilt_max.get());
++
++	for (int i = 0; i < 4; i++) {
++		float px = 0.f, py = 0.f;
++
++		if (_ca_rotor_px_handle[i] != PARAM_INVALID && _ca_rotor_py_handle[i] != PARAM_INVALID) {
++			param_get(_ca_rotor_px_handle[i], &px);
++			param_get(_ca_rotor_py_handle[i], &py);
++			const float norm_xy = sqrtf(px * px + py * py);
++
++			if (norm_xy > 1e-4f) {
++				_rotor_ux[i] = px / norm_xy;
++				_rotor_uy[i] = py / norm_xy;
++			}
++		}
++	}
+ }
+ 
+ float
+@@ -339,18 +363,55 @@ MulticopterAttitudeControl::Run()
+ 				_quat_reset_counter = v_att.quat_reset_counter;
+ 			}
+ 
+-			Vector3f rates_sp = _attitude_control.update(q);
++			failure_detector_status_s fd_status{};
++			_failure_detector_status_sub.copy(&fd_status);
++			const int num_failed = math::countSetBits(fd_status.motor_failure_mask);
++			const bool ft_3mot_active = (_param_ft_3mot_en.get() > 0)
++						    && fd_status.fd_motor
++						    && (num_failed == 1);
++
++			Vector3f rates_sp;
++			Vector3f thrust_sp_out = _thrust_setpoint_body;
++
++			if (ft_3mot_active) {
++				int fail_idx = 0;
+ 
+-			const hrt_abstime now = hrt_absolute_time();
+-			autotune_attitude_control_status_s pid_autotune;
++				for (int i = 0; i < 4; i++) {
++					if (fd_status.motor_failure_mask & (1u << i)) {
++						fail_idx = i;
++						break;
++					}
++				}
++
++				vehicle_angular_velocity_s v_ang{};
++				_vehicle_angular_velocity_sub.copy(&v_ang);
++				const float abs_wz = fabsf(v_ang.xyz[2]);
++				const float ptilt_scale = math::constrain(0.25f + 0.75f * ((abs_wz - 3.0f) / 6.5f), 0.25f, 1.0f);
++				const float theta = ptilt_scale * math::radians(math::constrain(_param_ft_3mot_ptilt.get(), 0.f, 35.f));
++				const float sin_t = sinf(theta);
++				const float cos_t = cosf(theta);
++				const Vector3f n_B(_rotor_ux[fail_idx] * sin_t, _rotor_uy[fail_idx] * sin_t, cos_t);
++
++				rates_sp = _attitude_control.updateReducedPrimaryAxis(q, n_B, Vector3f(v_ang.xyz), _param_ft_3mot_att_p.get());
++				const float body_tilt_deg = math::degrees(acosf(math::constrain(q.dcm_z()(2), -1.f, 1.f)));
++				const float spinup_thr = (abs_wz < 6.0f && body_tilt_deg > 18.0f) ? -0.52f
++							 : ((abs_wz < 5.0f) ? -0.45f : 0.f);
++				thrust_sp_out(2) = math::constrain(math::min(_thrust_setpoint_body(2) / math::max(cos_t, 0.7f), spinup_thr), -1.f, 0.f);
+ 
+-			if (_autotune_attitude_control_status_sub.copy(&pid_autotune)) {
+-				if ((pid_autotune.state == autotune_attitude_control_status_s::STATE_ROLL
+-				     || pid_autotune.state == autotune_attitude_control_status_s::STATE_PITCH
+-				     || pid_autotune.state == autotune_attitude_control_status_s::STATE_YAW
+-				     || pid_autotune.state == autotune_attitude_control_status_s::STATE_TEST)
+-				    && ((now - pid_autotune.timestamp) < 1_s)) {
+-					rates_sp += Vector3f(pid_autotune.rate_sp);
++			} else {
++				rates_sp = _attitude_control.update(q);
++
++				const hrt_abstime now = hrt_absolute_time();
++				autotune_attitude_control_status_s pid_autotune;
++
++				if (_autotune_attitude_control_status_sub.copy(&pid_autotune)) {
++					if ((pid_autotune.state == autotune_attitude_control_status_s::STATE_ROLL
++					     || pid_autotune.state == autotune_attitude_control_status_s::STATE_PITCH
++					     || pid_autotune.state == autotune_attitude_control_status_s::STATE_YAW
++					     || pid_autotune.state == autotune_attitude_control_status_s::STATE_TEST)
++					    && ((now - pid_autotune.timestamp) < 1_s)) {
++						rates_sp += Vector3f(pid_autotune.rate_sp);
++					}
+ 				}
+ 			}
+ 
+@@ -359,12 +420,15 @@ MulticopterAttitudeControl::Run()
+ 			rates_setpoint.roll = rates_sp(0);
+ 			rates_setpoint.pitch = rates_sp(1);
+ 			rates_setpoint.yaw = rates_sp(2);
+-			_thrust_setpoint_body.copyTo(rates_setpoint.thrust_body);
++			rates_setpoint.reset_integral = ft_3mot_active && !_ft_3mot_active_prev;
++			thrust_sp_out.copyTo(rates_setpoint.thrust_body);
+ 			rates_setpoint.timestamp = hrt_absolute_time();
+ 
+ 			_vehicle_rates_setpoint_pub.publish(rates_setpoint);
++			_ft_3mot_active_prev = ft_3mot_active;
+ 
+ 		} else {
++			_ft_3mot_active_prev = false;
+ 			_man_roll_input_filter.reset(0.f);
+ 			_man_pitch_input_filter.reset(0.f);
+ 			_yaw_setpoint_stabilized = NAN;
+diff --git a/src/modules/mc_att_control/mc_att_control_params.c b/src/modules/mc_att_control/mc_att_control_params.c
+index a503900..3ee9362 100644
+--- a/src/modules/mc_att_control/mc_att_control_params.c
++++ b/src/modules/mc_att_control/mc_att_control_params.c
+@@ -158,3 +158,32 @@ PARAM_DEFINE_FLOAT(MC_YAWRATE_MAX, 200.0f);
+  * @group Multicopter Position Control
+  */
+ PARAM_DEFINE_FLOAT(MC_MAN_TILT_TAU, 0.0f);
++
++/**
++ * 3-motor FTC primary axis tilt angle toward failed motor
++ *
++ * Tilts the Mueller & D'Andrea reduced-attitude primary axis n_B toward the
++ * failed motor (so body -Z tilts toward the opposite healthy motor), enabling
++ * gyroscopic torque balance at 3x lower yaw spin rate and >2x vertical braking.
++ *
++ * @unit deg
++ * @min 0.0
++ * @max 35.0
++ * @decimal 1
++ * @group Multicopter Attitude Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_PTILT, 14.0f);
++
++/**
++ * 3-motor FTC reduced-attitude proportional gain
++ *
++ * Overrides MC_ROLL_P / MC_PITCH_P during 3-motor spinning landing to prevent
++ * phase-lag coning instability at 15-25 rad/s.
++ *
++ * @unit 1/s
++ * @min 1.0
++ * @max 10.0
++ * @decimal 2
++ * @group Multicopter Attitude Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_ATT_P, 2.8f);
+diff --git a/src/modules/mc_pos_control/MulticopterPositionControl.cpp b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+index 0501dad..961781f 100644
+--- a/src/modules/mc_pos_control/MulticopterPositionControl.cpp
++++ b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+@@ -414,11 +414,18 @@ void MulticopterPositionControl::Run()
+ 
+ 		_vehicle_land_detected_sub.update(&_vehicle_land_detected);
+ 
+-		if (_param_mpc_use_hte.get()) {
++		failure_detector_status_s fd_status{};
++		_failure_detector_status_sub.copy(&fd_status);
++		const bool ft_3mot_active = (_param_ft_3mot_en.get() > 0)
++					    && fd_status.fd_motor
++					    && (math::countSetBits(fd_status.motor_failure_mask) == 1);
++
++		if (_param_mpc_use_hte.get() && !ft_3mot_active) {
+ 			hover_thrust_estimate_s hte;
+ 
+ 			if (_hover_thrust_estimate_sub.update(&hte)) {
+ 				if (hte.valid) {
++					_hover_thrust_last_valid = math::constrain(hte.hover_thrust, 0.05f, 0.9f);
+ 					_control.updateHoverThrust(hte.hover_thrust);
+ 				}
+ 			}
+@@ -437,6 +444,7 @@ void MulticopterPositionControl::Run()
+ 
+ 		_trajectory_setpoint_sub.update(&_setpoint);
+ 
++		const bool ft_3mot_xy_reset = (vehicle_local_position.xy_reset_counter != _xy_reset_counter);
+ 		adjustSetpointForEKFResets(vehicle_local_position, _setpoint);
+ 
+ 		if (_vehicle_control_mode.flag_multicopter_position_control_enabled) {
+@@ -522,12 +530,69 @@ void MulticopterPositionControl::Run()
+ 			// limit tilt during takeoff ramupup
+ 			const float tilt_limit_deg = (_takeoff.getTakeoffState() < TakeoffState::flight)
+ 						     ? _param_mpc_tiltmax_lnd.get() : _param_mpc_tiltmax_air.get();
+-			_control.setTiltLimit(_tilt_limit_slew_rate.update(math::radians(tilt_limit_deg), dt));
++			float tilt_limit_rad = _tilt_limit_slew_rate.update(math::radians(tilt_limit_deg), dt);
++
++			float target_desc_vz = math::max(_param_ft_3mot_desc_vz.get(), 0.2f);
++			bool agl_3mot_valid = false;
++			float agl_3mot_m = 0.f;
++
++			if (ft_3mot_active) {
++				if (vehicle_local_position.dist_bottom_valid && PX4_ISFINITE(vehicle_local_position.dist_bottom)) {
++					agl_3mot_valid = true;
++					agl_3mot_m = vehicle_local_position.dist_bottom;
++
++				} else if (vehicle_local_position.z_valid && PX4_ISFINITE(states.position(2))) {
++					agl_3mot_valid = true;
++					agl_3mot_m = math::max(0.f, -states.position(2));
++				}
++
++				vehicle_attitude_s v_att{};
++				float tilt_deg = 0.f;
++
++				if (_vehicle_attitude_sub.copy(&v_att) && (v_att.timestamp != 0)) {
++					const matrix::Quatf q_att(v_att.q);
++
++					if (q_att.norm_squared() > 0.5f) {
++						const float cos_tilt = math::constrain(q_att.dcm_z()(2), -1.f, 1.f);
++						tilt_deg = math::degrees(acosf(cos_tilt));
++					}
++				}
++
++				const float tilt_scale = math::constrain((33.0f - tilt_deg) / 5.0f, 0.f, 1.f);
++				float agl_tilt_scale = 1.f;
++
++				if (agl_3mot_valid && agl_3mot_m < 0.55f) {
++					const float t_agl = math::constrain((agl_3mot_m - 0.30f) / 0.25f, 0.f, 1.f);
++					agl_tilt_scale = 0.90f + 0.10f * t_agl;
++				}
++
++				tilt_limit_rad = tilt_scale * agl_tilt_scale * math::radians(_param_ft_3mot_tilt_mx.get());
++			}
++
++			_control.setTiltLimit(tilt_limit_rad);
++
++			if (ft_3mot_active) {
++				const float v_mid = target_desc_vz;
++				const float v_fast = math::max(v_mid, 1.05f);
++				const float v_flare = math::min(v_mid, 0.55f);
++
++				if (agl_3mot_valid && agl_3mot_m < 0.75f) {
++					const float flare_alpha = math::constrain((agl_3mot_m - 0.28f) / 0.47f, 0.f, 1.f);
++					target_desc_vz = v_flare + flare_alpha * (v_mid - v_flare);
++
++				} else {
++					const float desc_alpha = agl_3mot_valid
++								 ? math::constrain((agl_3mot_m - 1.90f) / 0.70f, 0.f, 1.f)
++								 : 0.f;
++					target_desc_vz = v_mid + desc_alpha * (v_fast - v_mid);
++				}
++			}
+ 
+ 			const float speed_up = _takeoff.updateRamp(dt,
+ 					       PX4_ISFINITE(_vehicle_constraints.speed_up) ? _vehicle_constraints.speed_up : _param_mpc_z_vel_max_up.get());
+-			const float speed_down = PX4_ISFINITE(_vehicle_constraints.speed_down) ? _vehicle_constraints.speed_down :
+-						 _param_mpc_z_vel_max_dn.get();
++			const float speed_down = ft_3mot_active
++						 ? target_desc_vz
++						 : (PX4_ISFINITE(_vehicle_constraints.speed_down) ? _vehicle_constraints.speed_down : _param_mpc_z_vel_max_dn.get());
+ 
+ 			// Allow ramping from zero thrust on takeoff
+ 			const float minimum_thrust = flying ? _param_mpc_thr_min.get() : 0.f;
+@@ -539,11 +604,159 @@ void MulticopterPositionControl::Run()
+ 				max_speed_xy = math::min(max_speed_xy, vehicle_local_position.vxy_max);
+ 			}
+ 
++			if (ft_3mot_active) {
++				const float cap_xy = (!agl_3mot_valid || agl_3mot_m >= 0.65f) ? 2.5f : 1.8f;
++				max_speed_xy = math::max(max_speed_xy, cap_xy);
++			}
++
+ 			_control.setVelocityLimits(
+ 				max_speed_xy,
+ 				math::min(speed_up, _param_mpc_z_vel_max_up.get()), // takeoff ramp starts with negative velocity limit
+ 				math::max(speed_down, 0.f));
+ 
++			Vector2f vel_lpf_xy(NAN, NAN);
++
++			if (ft_3mot_active) {
++				if (!_ft_3mot_active_prev) {
++					const float hth_base = PX4_ISFINITE(_hover_thrust_last_valid)
++							       ? _hover_thrust_last_valid : _param_mpc_thr_hover.get();
++					_control.setHoverThrust(math::constrain(hth_base * 1.05f, 0.42f, 0.60f));
++					_control.resetIntegralXY();
++					_ft_3mot_vel_xy_lpf.setCutoffFreq(1.7f);
++
++					if (Vector2f(states.velocity.xy()).isAllFinite()) {
++						_ft_3mot_vel_xy_lpf.reset(states.velocity.xy());
++
++					} else {
++						_ft_3mot_vel_xy_lpf.reset({});
++					}
++
++					if (vehicle_local_position.xy_valid && Vector2f(states.position.xy()).isAllFinite()) {
++						_ft_3mot_hold_pos_xy = states.position.xy();
++						_ft_3mot_hold_pos_valid = true;
++
++					} else {
++						_ft_3mot_hold_pos_xy.setNaN();
++						_ft_3mot_hold_pos_valid = false;
++					}
++
++				} else {
++					if (ft_3mot_xy_reset && _ft_3mot_hold_pos_valid
++					    && PX4_ISFINITE(vehicle_local_position.delta_xy[0])
++					    && PX4_ISFINITE(vehicle_local_position.delta_xy[1])) {
++						_ft_3mot_hold_pos_xy += Vector2f(vehicle_local_position.delta_xy);
++					}
++
++					if (!_ft_3mot_hold_pos_valid && vehicle_local_position.xy_valid && Vector2f(states.position.xy()).isAllFinite()) {
++						_ft_3mot_hold_pos_xy = states.position.xy();
++						_ft_3mot_hold_pos_valid = true;
++					}
++				}
++
++				vel_lpf_xy = Vector2f(states.velocity.xy());
++
++				if (vel_lpf_xy.isAllFinite()) {
++					vel_lpf_xy = _ft_3mot_vel_xy_lpf.update(vel_lpf_xy, dt);
++				}
++
++				const float xy_p = math::max(_param_mpc_xy_p.get(), 0.65f);
++				const float vel_p_xy = math::max(_param_mpc_xy_vel_p_acc.get(), 1.25f);
++				const float vel_i_xy = math::max(_param_mpc_xy_vel_i_acc.get(), 0.55f);
++				_control.setVelocityGains(
++					Vector3f(vel_p_xy, vel_p_xy, math::max(_param_mpc_z_vel_p_acc.get(), 6.0f)),
++					Vector3f(vel_i_xy, vel_i_xy, _param_mpc_z_vel_i_acc.get()),
++					Vector3f(0.f, 0.f, _param_mpc_z_vel_d_acc.get()));
++
++				const bool high_vz_err = PX4_ISFINITE(states.velocity(2))
++							 && (states.velocity(2) > target_desc_vz + 0.15f);
++				const bool low_alt = agl_3mot_valid && (agl_3mot_m < 1.00f);
++				_control.setHorizontalThrustMargin((high_vz_err || low_alt) ? 0.05f : 0.15f);
++
++				const bool v_xy_ok = vehicle_local_position.v_xy_valid
++						     && (Vector2f(vehicle_local_position.vx, vehicle_local_position.vy).norm() < 4.5f)
++						     && PX4_ISFINITE(states.velocity(0)) && PX4_ISFINITE(states.velocity(1))
++						     && PX4_ISFINITE(states.acceleration(0)) && PX4_ISFINITE(states.acceleration(1));
++
++				const bool pos_hold_ok = v_xy_ok && _ft_3mot_hold_pos_valid
++							 && vehicle_local_position.xy_valid
++							 && Vector2f(states.position.xy()).isAllFinite()
++							 && (!agl_3mot_valid || agl_3mot_m >= 0.65f)
++							 && ((Vector2f(states.position.xy()) - _ft_3mot_hold_pos_xy).norm() < 15.0f);
++
++				float hold_scale = 1.f;
++
++				if (pos_hold_ok) {
++					const Vector2f pos_err = _ft_3mot_hold_pos_xy - Vector2f(states.position.xy());
++					const float pos_err_norm = pos_err.norm();
++					const float v_inward = (pos_err_norm > 0.10f && vel_lpf_xy.isAllFinite())
++							       ? (pos_err.dot(vel_lpf_xy) / pos_err_norm) : 0.f;
++					const float return_blend = math::constrain(v_inward / 0.20f, 0.f, 1.f);
++					const float agl_scale = (agl_3mot_valid && agl_3mot_m < 1.50f)
++								? math::constrain((agl_3mot_m - 1.05f) / 0.45f, 0.f, 1.f) : 1.f;
++					hold_scale = 1.f - return_blend * (1.f - agl_scale);
++
++					if (agl_3mot_valid && agl_3mot_m < 1.50f && return_blend > 0.25f && vel_lpf_xy.isAllFinite()) {
++						_control.dampIntegralXYAlongDir(vel_lpf_xy, return_blend);
++					}
++
++				} else if (v_xy_ok && vel_lpf_xy.isAllFinite()) {
++					_control.dampIntegralXYAlongDir(vel_lpf_xy, 1.f);
++				}
++
++				_control.setPositionGains(Vector3f(xy_p * hold_scale, xy_p * hold_scale, _param_mpc_z_p.get()));
++
++				_setpoint.position[2] = NAN;
++
++				if (pos_hold_ok) {
++					_setpoint.position[0] = _ft_3mot_hold_pos_xy(0);
++					_setpoint.position[1] = _ft_3mot_hold_pos_xy(1);
++					_setpoint.velocity[0] = NAN;
++					_setpoint.velocity[1] = NAN;
++					_setpoint.acceleration[0] = NAN;
++					_setpoint.acceleration[1] = NAN;
++
++				} else if (v_xy_ok) {
++					_setpoint.position[0] = NAN;
++					_setpoint.position[1] = NAN;
++					_setpoint.velocity[0] = 0.f;
++					_setpoint.velocity[1] = 0.f;
++					_setpoint.acceleration[0] = NAN;
++					_setpoint.acceleration[1] = NAN;
++
++				} else {
++					_setpoint.position[0] = NAN;
++					_setpoint.position[1] = NAN;
++					_setpoint.velocity[0] = NAN;
++					_setpoint.velocity[1] = NAN;
++					_setpoint.acceleration[0] = 0.f;
++					_setpoint.acceleration[1] = 0.f;
++					_control.resetIntegralXY();
++				}
++
++				if (PX4_ISFINITE(states.velocity(2)) && PX4_ISFINITE(states.acceleration(2))) {
++					_setpoint.velocity[2] = target_desc_vz;
++					_setpoint.acceleration[2] = NAN;
++
++				} else {
++					_setpoint.velocity[2] = NAN;
++					_setpoint.acceleration[2] = 0.f;
++				}
++
++			} else if (_ft_3mot_active_prev) {
++				_ft_3mot_hold_pos_valid = false;
++				_ft_3mot_hold_pos_xy.setNaN();
++				_control.setPositionGains(Vector3f(_param_mpc_xy_p.get(), _param_mpc_xy_p.get(), _param_mpc_z_p.get()));
++				_control.setVelocityGains(
++					Vector3f(_param_mpc_xy_vel_p_acc.get(), _param_mpc_xy_vel_p_acc.get(), _param_mpc_z_vel_p_acc.get()),
++					Vector3f(_param_mpc_xy_vel_i_acc.get(), _param_mpc_xy_vel_i_acc.get(), _param_mpc_z_vel_i_acc.get()),
++					Vector3f(_param_mpc_xy_vel_d_acc.get(), _param_mpc_xy_vel_d_acc.get(), _param_mpc_z_vel_d_acc.get()));
++				_control.setHorizontalThrustMargin(_param_mpc_thr_xy_marg.get());
++				_control.setHoverThrust(PX4_ISFINITE(_hover_thrust_last_valid)
++							? _hover_thrust_last_valid : _param_mpc_thr_hover.get());
++			}
++
++			_ft_3mot_active_prev = ft_3mot_active;
++
+ 			_control.setInputSetpoint(_setpoint);
+ 
+ 			// update states
+@@ -566,6 +779,10 @@ void MulticopterPositionControl::Run()
+ 				_control.resetIntegralXY();
+ 			}
+ 
++			if (ft_3mot_active && vel_lpf_xy.isAllFinite()) {
++				states.velocity.xy() = vel_lpf_xy;
++			}
++
+ 			_control.setState(states);
+ 
+ 			const hrt_abstime now = hrt_absolute_time();
+@@ -616,6 +833,9 @@ void MulticopterPositionControl::Run()
+ 			_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed, _vehicle_land_detected.landed, false, 10.f, true,
+ 						    vehicle_local_position.timestamp_sample);
+ 			_control.resetIntegral();
++			_ft_3mot_active_prev = false;
++			_ft_3mot_hold_pos_valid = false;
++			_ft_3mot_hold_pos_xy.setNaN();
+ 		}
+ 
+ 		// Publish takeoff status
+diff --git a/src/modules/mc_pos_control/MulticopterPositionControl.hpp b/src/modules/mc_pos_control/MulticopterPositionControl.hpp
+index 5ae1122..4cebed8 100644
+--- a/src/modules/mc_pos_control/MulticopterPositionControl.hpp
++++ b/src/modules/mc_pos_control/MulticopterPositionControl.hpp
+@@ -58,9 +58,11 @@
+ #include <uORB/Publication.hpp>
+ #include <uORB/Subscription.hpp>
+ #include <uORB/SubscriptionCallback.hpp>
++#include <uORB/topics/failure_detector_status.h>
+ #include <uORB/topics/hover_thrust_estimate.h>
+ #include <uORB/topics/parameter_update.h>
+ #include <uORB/topics/trajectory_setpoint.h>
++#include <uORB/topics/vehicle_attitude.h>
+ #include <uORB/topics/vehicle_attitude_setpoint.h>
+ #include <uORB/topics/vehicle_constraints.h>
+ #include <uORB/topics/vehicle_control_mode.h>
+@@ -103,8 +105,10 @@ private:
+ 
+ 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
+ 
++	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
+ 	uORB::Subscription _hover_thrust_estimate_sub{ORB_ID(hover_thrust_estimate)};
+ 	uORB::Subscription _trajectory_setpoint_sub{ORB_ID(trajectory_setpoint)};
++	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+ 	uORB::Subscription _vehicle_constraints_sub{ORB_ID(vehicle_constraints)};
+ 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
+ 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+@@ -189,7 +193,11 @@ private:
+ 
+ 		(ParamFloat<px4::params::MPC_XY_ERR_MAX>) _param_mpc_xy_err_max,
+ 		(ParamFloat<px4::params::MPC_YAWRAUTO_MAX>) _param_mpc_yawrauto_max,
+-		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc
++		(ParamFloat<px4::params::MPC_YAWRAUTO_ACC>) _param_mpc_yawrauto_acc,
++
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en,
++		(ParamFloat<px4::params::FT_3MOT_DESC_VZ>) _param_ft_3mot_desc_vz,
++		(ParamFloat<px4::params::FT_3MOT_TILT_MX>) _param_ft_3mot_tilt_mx
+ 	);
+ 
+ 	math::WelfordMean<float> _sample_interval_s{};
+@@ -209,6 +217,11 @@ private:
+ 	hrt_abstime _last_warn{0}; /**< timer when the last warn message was sent out */
+ 
+ 	bool _hover_thrust_initialized{false};
++	bool _ft_3mot_active_prev{false};
++	bool _ft_3mot_hold_pos_valid{false};
++	matrix::Vector2f _ft_3mot_hold_pos_xy{NAN, NAN};
++	AlphaFilter<matrix::Vector2f> _ft_3mot_vel_xy_lpf{};
++	float _hover_thrust_last_valid{NAN};
+ 
+ 	/** Timeout in us for trajectory data to get considered invalid */
+ 	static constexpr uint64_t TRAJECTORY_STREAM_TIMEOUT_US = 500_ms;
+diff --git a/src/modules/mc_pos_control/PositionControl/PositionControl.hpp b/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
+index fb467f7..c3c92ca 100644
+--- a/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
++++ b/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
+@@ -164,6 +164,21 @@ public:
+ 	void resetIntegral() { _vel_int.setZero(); }
+ 	void resetIntegralXY() { _vel_int.xy() = matrix::Vector2f(); }
+ 
++	void dampIntegralXYAlongDir(const matrix::Vector2f &dir_xy, float scale = 1.f)
++	{
++		const float dir_norm_sq = dir_xy.norm_squared();
++		const float s = math::constrain(scale, 0.f, 1.f);
++
++		if (dir_norm_sq > 1e-4f && s > 0.f) {
++			const matrix::Vector2f u = dir_xy / sqrtf(dir_norm_sq);
++			const float proj = matrix::Vector2f(_vel_int.xy()).dot(u);
++
++			if (proj > 0.f) {
++				_vel_int.xy() -= u * (s * proj);
++			}
++		}
++	}
++
+ 	/**
+ 	 * If set, the tilt setpoint is computed by assuming no vertical acceleration
+ 	 */
+diff --git a/src/modules/mc_pos_control/multicopter_takeoff_land_params.c b/src/modules/mc_pos_control/multicopter_takeoff_land_params.c
+index 77444cc..7908386 100644
+--- a/src/modules/mc_pos_control/multicopter_takeoff_land_params.c
++++ b/src/modules/mc_pos_control/multicopter_takeoff_land_params.c
+@@ -121,3 +121,32 @@ PARAM_DEFINE_FLOAT(MPC_LAND_SPEED, 0.7f);
+  * @group Multicopter Position Control
+  */
+ PARAM_DEFINE_FLOAT(MPC_LAND_CRWL, 0.3f);
++
++/**
++ * 3-motor emergency landing near-ground target downward speed
++ *
++ * Above 1.90-2.50 m AGL, descent tapers smoothly up to 0.90 m/s to minimize
++ * gust drift and dead-reckoning duration; below 1.90 m AGL it settles at
++ * FT_3MOT_DESC_VZ so <=1.8 m failures spin up promptly prior to near-ground motor cut.
++ *
++ * @unit m/s
++ * @min 0.2
++ * @max 2.0
++ * @decimal 2
++ * @group Multicopter Position Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_DESC_VZ, 0.80f);
++
++/**
++ * 3-motor emergency landing maximum outer-loop thrust tilt angle
++ *
++ * Caps horizontal tilt command during 3-motor descent to keep >= 97%
++ * collective thrust available for vertical braking while resisting gusts and damping XY drift.
++ *
++ * @unit deg
++ * @min 3.0
++ * @max 25.0
++ * @decimal 1
++ * @group Multicopter Position Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_TILT_MX, 10.0f);
+diff --git a/src/modules/mc_rate_control/MulticopterRateControl.cpp b/src/modules/mc_rate_control/MulticopterRateControl.cpp
+index a7a8ed4..ed3daa7 100644
+--- a/src/modules/mc_rate_control/MulticopterRateControl.cpp
++++ b/src/modules/mc_rate_control/MulticopterRateControl.cpp
+@@ -38,6 +38,7 @@
+ #include <mathlib/math/Limits.hpp>
+ #include <mathlib/math/Functions.hpp>
+ #include <px4_platform_common/events.h>
++#include <stdio.h>
+ 
+ using namespace matrix;
+ using namespace time_literals;
+@@ -52,6 +53,14 @@ MulticopterRateControl::MulticopterRateControl(bool vtol) :
+ {
+ 	_vehicle_status.vehicle_type = vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
+ 
++	for (int i = 0; i < 4; i++) {
++		char name[20];
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PX", i);
++		_ca_rotor_px_handle[i] = param_find(name);
++		snprintf(name, sizeof(name), "CA_ROTOR%d_PY", i);
++		_ca_rotor_py_handle[i] = param_find(name);
++	}
++
+ 	parameters_updated();
+ 	_controller_status_pub.advertise();
+ }
+@@ -97,6 +106,21 @@ MulticopterRateControl::parameters_updated()
+ 				  radians(_param_mc_acro_y_max.get()));
+ 
+ 	_output_lpf_yaw.setCutoffFreq(_param_mc_yaw_tq_cutoff.get());
++
++	for (int i = 0; i < 4; i++) {
++		float px = 0.f, py = 0.f;
++
++		if (_ca_rotor_px_handle[i] != PARAM_INVALID && _ca_rotor_py_handle[i] != PARAM_INVALID) {
++			param_get(_ca_rotor_px_handle[i], &px);
++			param_get(_ca_rotor_py_handle[i], &py);
++			const float norm_xy = sqrtf(px * px + py * py);
++
++			if (norm_xy > 1e-4f) {
++				_rotor_ux[i] = px / norm_xy;
++				_rotor_uy[i] = py / norm_xy;
++			}
++		}
++	}
+ }
+ 
+ void
+@@ -177,22 +201,50 @@ MulticopterRateControl::Run()
+ 			}
+ 
+ 		} else if (_vehicle_rates_setpoint_sub.update(&vehicle_rates_setpoint)) {
+-			if (_vehicle_rates_setpoint_sub.copy(&vehicle_rates_setpoint)) {
+-				_rates_setpoint(0) = PX4_ISFINITE(vehicle_rates_setpoint.roll)  ? vehicle_rates_setpoint.roll  : rates(0);
+-				_rates_setpoint(1) = PX4_ISFINITE(vehicle_rates_setpoint.pitch) ? vehicle_rates_setpoint.pitch : rates(1);
+-				_rates_setpoint(2) = PX4_ISFINITE(vehicle_rates_setpoint.yaw)   ? vehicle_rates_setpoint.yaw   : rates(2);
+-				_thrust_setpoint = Vector3f(vehicle_rates_setpoint.thrust_body);
++			_rates_sp_rx_us = now;
++
++			if (vehicle_rates_setpoint.reset_integral) {
++				_rate_control.resetIntegral();
+ 			}
++
++			_rates_setpoint(0) = PX4_ISFINITE(vehicle_rates_setpoint.roll)  ? vehicle_rates_setpoint.roll  : rates(0);
++			_rates_setpoint(1) = PX4_ISFINITE(vehicle_rates_setpoint.pitch) ? vehicle_rates_setpoint.pitch : rates(1);
++			_rates_setpoint(2) = PX4_ISFINITE(vehicle_rates_setpoint.yaw)   ? vehicle_rates_setpoint.yaw   : rates(2);
++			_thrust_setpoint = Vector3f(vehicle_rates_setpoint.thrust_body);
+ 		}
+ 
+ 		// run the rate controller
+ 		if (_vehicle_control_mode.flag_control_rates_enabled) {
+ 
+-			// reset integral if disarmed
+-			if (!_vehicle_control_mode.flag_armed || _vehicle_status.vehicle_type != vehicle_status_s::VEHICLE_TYPE_ROTARY_WING) {
++			failure_detector_status_s fd_status{};
++			_failure_detector_status_sub.copy(&fd_status);
++			const int num_failed = math::countSetBits(fd_status.motor_failure_mask);
++			const bool ft_3mot_active = (_param_ft_3mot_en.get() > 0)
++						    && fd_status.fd_motor
++						    && (num_failed == 1);
++
++			// reset integral if disarmed or entering 3-motor spinning FTC
++			if (!_vehicle_control_mode.flag_armed
++			    || _vehicle_status.vehicle_type != vehicle_status_s::VEHICLE_TYPE_ROTARY_WING
++			    || (ft_3mot_active && !_ft_3mot_active_prev)) {
+ 				_rate_control.resetIntegral();
+ 			}
+ 
++			if (ft_3mot_active) {
++				const Vector3f rate_k(_param_mc_rollrate_k.get(), _param_mc_pitchrate_k.get(), _param_mc_yawrate_k.get());
++				const float rate_p_3m = _param_ft_3mot_rate_p.get();
++				const float rate_d_3m = _param_ft_3mot_rate_d.get();
++				_rate_control.setPidGains(
++					Vector3f(rate_p_3m, rate_p_3m, rate_k(2) * _param_mc_yawrate_p.get()),
++					rate_k.emult(Vector3f(_param_mc_rollrate_i.get(), _param_mc_pitchrate_i.get(), _param_mc_yawrate_i.get())),
++					Vector3f(rate_d_3m, rate_d_3m, rate_k(2) * _param_mc_yawrate_d.get()));
++
++			} else if (_ft_3mot_active_prev) {
++				parameters_updated();
++			}
++
++			_ft_3mot_active_prev = ft_3mot_active;
++
+ 			// update saturation status from control allocation feedback
+ 			control_allocator_status_s control_allocator_status;
+ 
+@@ -215,12 +267,56 @@ MulticopterRateControl::Run()
+ 				_rate_control.setSaturationStatus(saturation_positive, saturation_negative);
+ 			}
+ 
++			Vector3f rates_sp_eff = _rates_setpoint;
++			bool disable_integral = _maybe_landed || _landed;
++
++			if (ft_3mot_active) {
++				int fail_idx = 0;
++
++				for (int i = 0; i < 4; i++) {
++					if (fd_status.motor_failure_mask & (1u << i)) {
++						fail_idx = i;
++						break;
++					}
++				}
++
++				const float ptilt_scale = math::constrain(0.25f + 0.75f * ((fabsf(rates(2)) - 3.0f) / 6.5f), 0.25f, 1.0f);
++				const float theta = ptilt_scale * math::radians(math::constrain(_param_ft_3mot_ptilt.get(), 0.f, 35.f));
++				const Vector3f n_B(_rotor_ux[fail_idx] * sinf(theta), _rotor_uy[fail_idx] * sinf(theta), cosf(theta));
++
++				// Compensate 100 Hz attitude ZOH + spinning-frame rate/motor lag around primary spin axis n_B
++				const float dt_since_sp = (_rates_sp_rx_us > 0 && now >= _rates_sp_rx_us)
++							  ? math::constrain((now - _rates_sp_rx_us) * 1e-6f, 0.f, 0.015f)
++							  : 0.f;
++				const float wz_n = rates.dot(n_B);
++				const float tau_lead = 0.045f * math::constrain((fabsf(wz_n) - 3.0f) / 7.0f, 0.f, 1.f);
++				const Vector3f w_perp = _rates_setpoint - _rates_setpoint.dot(n_B) * n_B;
++				const float d_angle = wz_n * (dt_since_sp + tau_lead);
++				const Vector3f w_perp_rot = w_perp * cosf(-d_angle) + n_B.cross(w_perp) * sinf(-d_angle);
++				rates_sp_eff = w_perp_rot + wz_n * n_B;
++
++				if (_param_ft_3mot_rate_i.get() <= 0) {
++					disable_integral = true;
++				}
++			}
++
+ 			// run rate controller
+ 			Vector3f torque_setpoint =
+-				_rate_control.update(rates, _rates_setpoint, angular_accel, dt, _maybe_landed || _landed);
+-
+-			// apply low-pass filtering on yaw axis to reduce high frequency torque caused by rotor acceleration
+-			torque_setpoint(2) = _output_lpf_yaw.update(torque_setpoint(2), dt);
++				_rate_control.update(rates, rates_sp_eff, angular_accel, dt, disable_integral);
++
++			if (ft_3mot_active) {
++				const Vector3f I_w(_param_ft_3mot_ix.get() * rates(0),
++						   _param_ft_3mot_iy.get() * rates(1),
++						   _param_ft_3mot_iz.get() * rates(2));
++				const Vector3f tau_gyro = rates.cross(I_w) / math::max(_param_ft_3mot_tau_scl.get(), 1e-3f);
++				torque_setpoint(0) += tau_gyro(0);
++				torque_setpoint(1) += tau_gyro(1);
++				torque_setpoint(2) = 0.f;
++
++			} else {
++				// apply low-pass filtering on yaw axis to reduce high frequency torque caused by rotor acceleration
++				torque_setpoint(2) = _output_lpf_yaw.update(torque_setpoint(2), dt);
++			}
+ 
+ 			// publish rate controller status
+ 			rate_ctrl_status_s rate_ctrl_status{};
+diff --git a/src/modules/mc_rate_control/MulticopterRateControl.hpp b/src/modules/mc_rate_control/MulticopterRateControl.hpp
+index 76e4883..1cd0dab 100644
+--- a/src/modules/mc_rate_control/MulticopterRateControl.hpp
++++ b/src/modules/mc_rate_control/MulticopterRateControl.hpp
+@@ -50,6 +50,7 @@
+ #include <uORB/topics/actuator_controls_status.h>
+ #include <uORB/topics/battery_status.h>
+ #include <uORB/topics/control_allocator_status.h>
++#include <uORB/topics/failure_detector_status.h>
+ #include <uORB/topics/manual_control_setpoint.h>
+ #include <uORB/topics/parameter_update.h>
+ #include <uORB/topics/rate_ctrl_status.h>
+@@ -94,6 +95,7 @@ private:
+ 
+ 	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
+ 	uORB::Subscription _control_allocator_status_sub{ORB_ID(control_allocator_status)};
++	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
+ 	uORB::Subscription _manual_control_setpoint_sub{ORB_ID(manual_control_setpoint)};
+ 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
+ 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+@@ -132,6 +134,13 @@ private:
+ 
+ 	AlphaFilter<float> _output_lpf_yaw;
+ 
++	hrt_abstime _rates_sp_rx_us{0};
++	bool _ft_3mot_active_prev{false};
++	float _rotor_ux[4] {0.70710678f, -0.70710678f, 0.70710678f, -0.70710678f};
++	float _rotor_uy[4] {0.70710678f, -0.70710678f, -0.70710678f, 0.70710678f};
++	param_t _ca_rotor_px_handle[4] {PARAM_INVALID, PARAM_INVALID, PARAM_INVALID, PARAM_INVALID};
++	param_t _ca_rotor_py_handle[4] {PARAM_INVALID, PARAM_INVALID, PARAM_INVALID, PARAM_INVALID};
++
+ 	DEFINE_PARAMETERS(
+ 		(ParamFloat<px4::params::MC_ROLLRATE_P>) _param_mc_rollrate_p,
+ 		(ParamFloat<px4::params::MC_ROLLRATE_I>) _param_mc_rollrate_i,
+@@ -163,6 +172,16 @@ private:
+ 		(ParamFloat<px4::params::MC_ACRO_SUPEXPO>) _param_mc_acro_supexpo,		/**< superexpo stick curve shape (roll & pitch) */
+ 		(ParamFloat<px4::params::MC_ACRO_SUPEXPOY>) _param_mc_acro_supexpoy,		/**< superexpo stick curve shape (yaw) */
+ 
+-		(ParamBool<px4::params::MC_BAT_SCALE_EN>) _param_mc_bat_scale_en
++		(ParamBool<px4::params::MC_BAT_SCALE_EN>) _param_mc_bat_scale_en,
++
++		(ParamInt<px4::params::FT_3MOT_EN>) _param_ft_3mot_en,
++		(ParamFloat<px4::params::FT_3MOT_IX>) _param_ft_3mot_ix,
++		(ParamFloat<px4::params::FT_3MOT_IY>) _param_ft_3mot_iy,
++		(ParamFloat<px4::params::FT_3MOT_IZ>) _param_ft_3mot_iz,
++		(ParamFloat<px4::params::FT_3MOT_PTILT>) _param_ft_3mot_ptilt,
++		(ParamFloat<px4::params::FT_3MOT_TAU_SCL>) _param_ft_3mot_tau_scl,
++		(ParamInt<px4::params::FT_3MOT_RATE_I>) _param_ft_3mot_rate_i,
++		(ParamFloat<px4::params::FT_3MOT_RATE_P>) _param_ft_3mot_rate_p,
++		(ParamFloat<px4::params::FT_3MOT_RATE_D>) _param_ft_3mot_rate_d
+ 	)
+ };
+diff --git a/src/modules/mc_rate_control/mc_rate_control_params.c b/src/modules/mc_rate_control/mc_rate_control_params.c
+index e9937d0..455d736 100644
+--- a/src/modules/mc_rate_control/mc_rate_control_params.c
++++ b/src/modules/mc_rate_control/mc_rate_control_params.c
+@@ -305,3 +305,54 @@ PARAM_DEFINE_INT32(MC_BAT_SCALE_EN, 0);
+  * @group Multicopter Rate Control
+  */
+ PARAM_DEFINE_FLOAT(MC_YAW_TQ_CUTOFF, 2.f);
++
++/**
++ * 3-motor FTC normalized torque scale for gyroscopic feedforward
++ *
++ * Physical roll/pitch torque per normalized torque setpoint unit (N*m).
++ * Used to normalize omega x (I * omega) feedforward in 3-motor spin mode.
++ *
++ * @unit Nm
++ * @min 1.0
++ * @max 50.0
++ * @decimal 2
++ * @group Multicopter Rate Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_TAU_SCL, 9.48f);
++
++/**
++ * Enable body-frame rate integral during 3-motor spinning FTC
++ *
++ * 0 (default, recommended): disable body-frame rate integrator while spinning
++ * so rotating error vectors do not cause 90 deg phase-lag coning.
++ *
++ * @boolean
++ * @group Multicopter Rate Control
++ */
++PARAM_DEFINE_INT32(FT_3MOT_RATE_I, 0);
++
++/**
++ * 3-motor FTC roll/pitch rate proportional gain
++ *
++ * Overrides MC_ROLLRATE_P / MC_PITCHRATE_P (directly, without MC_*RATE_K)
++ * during active 3-motor spinning FTC to stabilize the ~3.6 Hz coning mode.
++ *
++ * @min 0.01
++ * @max 0.60
++ * @decimal 3
++ * @group Multicopter Rate Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_RATE_P, 0.22f);
++
++/**
++ * 3-motor FTC roll/pitch rate derivative gain
++ *
++ * Overrides MC_ROLLRATE_D / MC_PITCHRATE_D (directly, without MC_*RATE_K)
++ * during active 3-motor spinning FTC to add phase lead against motor lag.
++ *
++ * @min 0.0
++ * @max 0.05
++ * @decimal 5
++ * @group Multicopter Rate Control
++ */
++PARAM_DEFINE_FLOAT(FT_3MOT_RATE_D, 0.0045f);
+diff --git a/src/modules/sensors/sensor_params_flow.c b/src/modules/sensors/sensor_params_flow.c
+index 1082582..04d36f7 100644
+--- a/src/modules/sensors/sensor_params_flow.c
++++ b/src/modules/sensors/sensor_params_flow.c
+@@ -121,3 +121,25 @@ PARAM_DEFINE_FLOAT(SENS_FLOW_RATE, 70.0f);
+  * @group Sensors
+  */
+ PARAM_DEFINE_FLOAT(SENS_FLOW_SCALE, 1.f);
++
++/**
++ * Optical flow rotation compensation: delay of the FC gyro window
++ *
++ * -1: stock. Use the gyro integral the flow sensor sends (delta_angle); if it sends none, integrate
++ * the FC's selected gyro (sensor_gyro) over the flow's integration window ending at the message's
++ * timestamp_sample, i.e. centred half a window before it.
++ *
++ * >= 0: always integrate the FC gyro, over a window as long as the flow sample's integration time
++ * centred this many milliseconds before timestamp_sample, and ignore any sensor gyro. Use it when
++ * the image lags the message's arrival: the MTF-01P sends no gyro, and its image is ~30 ms older
++ * than arrival while the stock window is centred 10 ms before it, so ~20 ms of rotation is left
++ * out of step. Set it to the lag of pixel_flow behind the FC gyro (real/laptop/px4_flow_timing.py).
++ *
++ * @unit ms
++ * @min -1
++ * @max 100
++ * @decimal 1
++ * @increment 1
++ * @group Sensors
++ */
++PARAM_DEFINE_FLOAT(SENS_FLOW_GDLY, -1.f);
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+index f7d573d..3b0da57 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+@@ -103,7 +103,9 @@ void VehicleOpticalFlow::Run()
+ 
+ 	UpdateDistanceSensor();
+ 
+-	if (!_delta_angle_available) {
++	const bool fc_gyro_delayed = (_param_sens_flow_gdly.get() >= 0.f);
++
++	if (!_delta_angle_available || fc_gyro_delayed) {
+ 		UpdateSensorGyro();
+ 	}
+ 
+@@ -125,8 +127,30 @@ void VehicleOpticalFlow::Run()
+ 		const hrt_abstime timestamp_newest = sensor_optical_flow.timestamp;
+ 
+ 		// delta angle
+-		//  - from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
+-		if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
++		//  - SENS_FLOW_GDLY >= 0: FC gyro over the flow window moved back by that delay (the image lags arrival)
++		//  - else from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
++		Vector3f fc_delta_angle;
++		const float span_s = sensor_optical_flow.integration_timespan_us * 1e-6f;
++		const hrt_abstime delay_us = (hrt_abstime)(_param_sens_flow_gdly.get() * 1000.f);
++		const hrt_abstime half_us = sensor_optical_flow.integration_timespan_us / 2;
++
++		if (fc_gyro_delayed) {
++			// Never fall through to the synchronized path below: it erases the buffered samples it
++			// uses, so the next delayed window would find them gone and stay on the stock timing.
++			if ((sensor_optical_flow.timestamp_sample > delay_us + half_us + 1)
++			    && IntegrateFcGyro(sensor_optical_flow.timestamp_sample - delay_us - half_us,
++					       math::min(sensor_optical_flow.timestamp_sample - delay_us + half_us, sensor_optical_flow.timestamp_sample),
++					       span_s, fc_delta_angle)) {
++				_delta_angle += fc_delta_angle;
++
++			} else {
++				// window not covered (start-up, gyro gap): no gyro for this sample, EKF2 uses its own
++				_delta_angle.setAll(NAN);
++			}
++
++			_delta_angle_available = false;
++
++		} else if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
+ 			// passthrough integrated gyro if available
+ 			Vector3f delta_angle(sensor_optical_flow.delta_angle);
+ 
+@@ -467,6 +491,41 @@ void VehicleOpticalFlow::UpdateSensorGyro()
+ 	}
+ }
+ 
++bool VehicleOpticalFlow::IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, Vector3f &delta_angle)
++{
++	// Integrate the buffered FC gyro over [t0, t1]. Each sample holds its rate over (time - dt, time];
++	// partly covered samples count by their overlap. Nothing is removed from the buffer: flow windows
++	// may overlap (the Gazebo flow sensor sends 40 ms windows every 20 ms). The result is scaled to
++	// the flow's integration time, so a missing sample still gives the mean rate times the flow's dt.
++	delta_angle.zero();
++	float covered_s = 0.f;
++
++	for (uint8_t i = 0; i < _gyro_buffer.get_length(); i++) {
++		const gyroSample &g = _gyro_buffer[i];
++
++		if ((g.time_us == 0) || !(g.dt > 0.f) || (g.dt > 0.1f)) {
++			continue;
++		}
++
++		const hrt_abstime s0 = g.time_us - math::min((hrt_abstime)(g.dt * 1e6f), g.time_us);
++		const hrt_abstime a = math::max(s0, t0);
++		const hrt_abstime b = math::min(g.time_us, t1);
++
++		if (b > a) {
++			const float w = (b - a) * 1e-6f;
++			delta_angle += g.data * w;
++			covered_s += w;
++		}
++	}
++
++	if ((covered_s < span_s * 0.5f) || !delta_angle.isAllFinite()) {
++		return false;
++	}
++
++	delta_angle *= span_s / covered_s;
++	return true;
++}
++
+ void VehicleOpticalFlow::ClearAccumulatedData()
+ {
+ 	// clear accumulated data
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+index dd3022c..3af5f46 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+@@ -80,6 +80,7 @@ protected:
+ private:
+ 	void ClearAccumulatedData();
+ 	void UpdateSensorGyro();
++	bool IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, matrix::Vector3f &delta_angle);
+ 
+ 	void Run() override;
+ 
+@@ -135,7 +136,8 @@ private:
+ 		float data{};
+ 	};
+ 
+-	RingBuffer<gyroSample, 32> _gyro_buffer{};
++	// 128: SENS_FLOW_GDLY needs window + delay (~50 ms) of FC gyro; 32 samples are only 40 ms at 800 Hz
++	RingBuffer<gyroSample, 128> _gyro_buffer{};
+ 	RingBuffer<rangeSample, 5> _range_buffer{};
+ 
+ 	DEFINE_PARAMETERS(
+@@ -144,7 +146,8 @@ private:
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXHGT>) _param_sens_flow_maxhgt,
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXR>) _param_sens_flow_maxr,
+ 		(ParamFloat<px4::params::SENS_FLOW_RATE>) _param_sens_flow_rate,
+-		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale
++		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale,
++		(ParamFloat<px4::params::SENS_FLOW_GDLY>) _param_sens_flow_gdly
+ 	)
+ };
+ }; // namespace sensors
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.cpp b/src/modules/simulation/gz_bridge/GZBridge.cpp
+index 3ef65e1..e322e9e 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.cpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.cpp
+@@ -33,6 +33,8 @@
+ 
+ #include "GZBridge.hpp"
+ 
++#include <random>
++
+ #include <uORB/Subscription.hpp>
+ 
+ #include <lib/atmosphere/atmosphere.h>
+@@ -372,12 +374,130 @@ void GZBridge::opticalFlowCallback(const px4::msgs::OpticalFlow &msg)
+ 	report.max_ground_distance = 30.f;
+ 	report.error_count = 0;
+ 
+-	// No delta angle
+-	// No distance
+-	// This means that delta angle will come from vehicle gyro
+-	// Distance will come from vehicle distance sensor
++	// No distance: it comes from the vehicle distance sensor.
++	if (!flowModelActive()) {
++		// No delta angle: it comes from the vehicle gyro, perfectly in time.
++		_optical_flow_pub.publish(report);
++		return;
++	}
++
++	// MTF-01P model: scale the flow, hold the image back by SIM_OF_IDLY and send it with a gyro
++	// integral that is only SIM_OF_GDLY old (the gyro is filled in when it is published).
++	const float scale = _sim_of_scale.get();
++	report.pixel_flow[0] *= scale;
++	report.pixel_flow[1] *= scale;
++
++	// Real-sensor noise and resolution (SIM_OF_NOISE in rad/s over the window, SIM_OF_QUANT rad per count).
++	const float of_dt = report.integration_timespan_us * 1e-6f;
++	const float of_noise = _sim_of_noise.get();
++	const float of_quant = _sim_of_quant.get();
++
++	for (int k = 0; k < 2; k++) {
++		if (of_noise > 0.f && of_dt > 0.f) {
++			static std::mt19937 of_rng{12345u};
++			std::normal_distribution<float> nd(0.f, of_noise * of_dt);
++			report.pixel_flow[k] += nd(of_rng);
++		}
++
++		if (of_quant > 0.f) {
++			report.pixel_flow[k] = roundf(report.pixel_flow[k] / of_quant) * of_quant;
++		}
++	}
++	const hrt_abstime now = hrt_absolute_time();
++
++	pthread_mutex_lock(&_of_mutex);
++
++	if (_of_q_count < OF_QUEUE) {
++		OfPending &p = _of_queue[(_of_q_head + _of_q_count) % OF_QUEUE];
++		p.due = now + (hrt_abstime)(math::max(_sim_of_idly.get(), 0.f) * 1000.f);
++		p.report = report;
++		_of_q_count++;
++	}
++
++	pthread_mutex_unlock(&_of_mutex);
++	flowModelPublishDue(now);
++}
++
++bool GZBridge::flowModelActive()
++{
++	return (_sim_of_gyro.get() != 0) || (_sim_of_idly.get() > 0.f) || (fabsf(_sim_of_scale.get() - 1.f) > 1e-4f)
++	       || (_sim_of_quant.get() > 0.f) || (_sim_of_noise.get() > 0.f);
++}
++
++void GZBridge::flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd)
++{
++	pthread_mutex_lock(&_of_mutex);
++	OfGyroSample &s = _of_gyro_buf[_of_gyro_head];
++	s.t = t;
++	s.g[0] = (float)gyro_frd.X();
++	s.g[1] = (float)gyro_frd.Y();
++	s.g[2] = (float)gyro_frd.Z();
++	_of_gyro_head = (_of_gyro_head + 1) % OF_GYRO_BUF;
++	_of_gyro_count = math::min(_of_gyro_count + 1, OF_GYRO_BUF);
++	pthread_mutex_unlock(&_of_mutex);
++}
++
++void GZBridge::flowModelPublishDue(hrt_abstime now)
++{
++	const hrt_abstime gdly = (hrt_abstime)(math::max(_sim_of_gdly.get(), 0.f) * 1000.f);
++
++	for (;;) {
++		sensor_optical_flow_s r;
++		pthread_mutex_lock(&_of_mutex);
++
++		if (_of_q_count == 0 || _of_queue[_of_q_head].due > now) {
++			pthread_mutex_unlock(&_of_mutex);
++			return;
++		}
++
++		r = _of_queue[_of_q_head].report;
++		_of_q_head = (_of_q_head + 1) % OF_QUEUE;
++		_of_q_count--;
++
++		// Like the real MAVLink receiver: stamped on arrival.
++		r.timestamp = now;
++		r.timestamp_sample = now;
++
++		if (_sim_of_gyro.get() != 0 && now > gdly + r.integration_timespan_us) {
++			// Integrate the clean (no vibration) body gyro over the window that ends SIM_OF_GDLY ago.
++			const hrt_abstime t1 = now - gdly;
++			const hrt_abstime t0 = t1 - r.integration_timespan_us;
++			float acc[3] {};
++			hrt_abstime covered = 0;
++			hrt_abstime t_next = t1;  // walk back from the newest sample
++
++			for (int n = 0; n < _of_gyro_count; n++) {
++				const OfGyroSample &s = _of_gyro_buf[(_of_gyro_head - 1 - n + OF_GYRO_BUF) % OF_GYRO_BUF];
++
++				if (s.t > t1) { continue; }
++
++				// sample s holds from s.t until t_next
++				const hrt_abstime a = math::max(s.t, t0);
++				const hrt_abstime b = t_next;
++
++				if (b > a) {
++					const float dt = (b - a) * 1e-6f;
++
++					for (int k = 0; k < 3; k++) { acc[k] += s.g[k] * dt; }
++
++					covered += b - a;
++				}
++
++				t_next = s.t;
++
++				if (s.t <= t0) { break; }
++			}
++
++			if (covered > r.integration_timespan_us / 2) {
++				for (int k = 0; k < 3; k++) { r.delta_angle[k] = acc[k]; }
++
++				r.delta_angle_available = true;
++			}
++		}
+ 
+-	_optical_flow_pub.publish(report);
++		pthread_mutex_unlock(&_of_mutex);
++		_optical_flow_pub.publish(r);
++	}
+ }
+ 
+ void GZBridge::magnetometerCallback(const gz::msgs::Magnetometer &msg)
+@@ -422,6 +542,32 @@ void GZBridge::airPressureCallback(const gz::msgs::FluidPressure &msg)
+ 	report.device_id = id.devid;
+ 	report.pressure = msg.pressure();
+ 	report.temperature = this->_temperature;
++
++	// Pressure drift while the motors run, as on the real drone (log sess014, Nov 2026): the
++	// reading falls by about 5 hPa within seconds of take-off and by another ~10 hPa over the
++	// next minute or two, then recovers once the motors stop. Two first-order lags, each heading
++	// for its SIM_BARO_DRF_* value scaled by mean motor command / 0.5 (about hover).
++	if (fabsf(_sim_baro_drf_f.get()) > 0.f || fabsf(_sim_baro_drf_s.get()) > 0.f) {
++		actuator_motors_s motors;
++
++		if (_baro_motors_sub.update(&motors)) {
++			float sum = 0.f;
++
++			for (int i = 0; i < 4; i++) {
++				sum += PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++
++			_baro_u = sum / 4.f;
++		}
++
++		const float dt = (_baro_last > 0) ? math::constrain((timestamp - _baro_last) * 1e-6f, 0.f, 0.5f) : 0.f;
++		_baro_last = timestamp;
++		const float load = _baro_u / 0.5f;
++		_baro_drift_fast += (load * 100.f * _sim_baro_drf_f.get() - _baro_drift_fast) * math::min(dt / 3.f, 1.f);
++		_baro_drift_slow += (load * 100.f * _sim_baro_drf_s.get() - _baro_drift_slow) * math::min(dt / 40.f, 1.f);
++		report.pressure += _baro_drift_fast + _baro_drift_slow;
++	}
++
+ 	_sensor_baro_pub.publish(report);
+ }
+ 
+@@ -458,6 +604,57 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 					     msg.linear_acceleration().y(),
+ 					     msg.linear_acceleration().z()));
+ 
++	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
++					    msg.angular_velocity().x(),
++					    msg.angular_velocity().y(),
++					    msg.angular_velocity().z()));
++
++	// The flow sensor has its own gyro, not on the vibrating FC: keep the clean rate for it.
++	if (flowModelActive()) {
++		flowModelPushGyro(timestamp, gyro_b);
++		flowModelPublishDue(timestamp);
++	}
++
++	// Propeller-imbalance vibration: one tone per motor at its rotation rate, amplitude growing
++	// with speed squared like an imbalance force. SIM_VIB_* are per-motor amplitudes at 700 rad/s.
++	if (_sim_vib_acc.get() > 0.f || _sim_vib_gyr.get() > 0.f) {
++		actuator_motors_s motors;
++
++		if (_actuator_motors_sub.update(&motors)) {
++			for (int i = 0; i < 4; i++) {
++				_vib_u[i] = PX4_ISFINITE(motors.control[i]) ? math::max(motors.control[i], 0.f) : 0.f;
++			}
++		}
++
++		const float dt = (_vib_last > 0) ? math::constrain((timestamp - _vib_last) * 1e-6f, 0.f, 0.02f) : 0.f;
++		_vib_last = timestamp;
++		const float w_min = _sim_gz_ec_min.get();
++		const float w_max = _sim_gz_ec_max.get();
++		// SIM_VIB_FSCL moves the tones to the real motors' frequency (the sim's motor speed is set
++		// for thrust, not to match the real rpm); SIM_VIB_H2 adds a tone at twice rotation (blade
++		// pass of a 2-blade prop), relative to the first.
++		const float fscale = _sim_vib_fscl.get();
++		const float h2 = _sim_vib_h2.get();
++		float v[3] {};
++
++		for (int i = 0; i < 4; i++) {
++			const float w = (_vib_u[i] > 0.f) ? w_min + _vib_u[i] * (w_max - w_min) : 0.f; // rad/s
++			_vib_phase[i] = fmodf(_vib_phase[i] + fscale * w * dt, 2.f * M_PI_F);
++			const float scale = (w / 700.f) * (w / 700.f);
++
++			for (int k = 0; k < 3; k++) {
++				v[k] += scale * (sinf(_vib_phase[i] + 1.1f * k) + h2 * sinf(2.f * _vib_phase[i] + 0.7f * k));
++			}
++		}
++
++		const float a = _sim_vib_acc.get();
++		const float g = _sim_vib_gyr.get();
++		// axis weights (SIM_VIB_AXW/AYW/AZW, SIM_VIB_GZW); defaults are the PX4 drone's logs (accel
++		// strongest in z, gyro weakest in yaw), the Kakute airframe sets its own
++		accel_b += gz::math::Vector3d(_sim_vib_axw.get() * a * v[0], _sim_vib_ayw.get() * a * v[1], _sim_vib_azw.get() * a * v[2]);
++		gyro_b += gz::math::Vector3d(g * v[1], g * v[2], _sim_vib_gzw.get() * g * v[0]);
++	}
++
+ 	device::Device::DeviceId id{};
+ 	id.devid_s.bus_type = device::Device::DeviceBusType::DeviceBusType_SIMULATION;
+ 	id.devid_s.devtype = DRV_IMU_DEVTYPE_SIM;
+@@ -478,11 +675,6 @@ void GZBridge::imuCallback(const gz::msgs::IMU &msg)
+ 	accel.samples = 1;
+ 	_sensor_accel_pub.publish(accel);
+ 
+-	gz::math::Vector3d gyro_b = q_FLU_to_FRD.RotateVector(gz::math::Vector3d(
+-					    msg.angular_velocity().x(),
+-					    msg.angular_velocity().y(),
+-					    msg.angular_velocity().z()));
+-
+ 	// publish gyro
+ 	sensor_gyro_s gyro{};
+ 	gyro.timestamp_sample = timestamp;
+diff --git a/src/modules/simulation/gz_bridge/GZBridge.hpp b/src/modules/simulation/gz_bridge/GZBridge.hpp
+index 9f90f4d..6cc0cf0 100644
+--- a/src/modules/simulation/gz_bridge/GZBridge.hpp
++++ b/src/modules/simulation/gz_bridge/GZBridge.hpp
+@@ -39,6 +39,7 @@
+ #include "GZGimbal.hpp"
+ 
+ #include <px4_platform_common/atomic.h>
++#include <pthread.h>
+ #include <px4_platform_common/defines.h>
+ #include <px4_platform_common/module.h>
+ #include <px4_platform_common/module_params.h>
+@@ -51,6 +52,7 @@
+ #include <uORB/Subscription.hpp>
+ #include <uORB/SubscriptionInterval.hpp>
+ #include <uORB/topics/parameter_update.h>
++#include <uORB/topics/actuator_motors.h>
+ #include <uORB/topics/differential_pressure.h>
+ #include <uORB/topics/distance_sensor.h>
+ #include <uORB/topics/sensor_accel.h>
+@@ -139,7 +141,7 @@ private:
+ 	void addGpsNoise(double &latitude, double &longitude, double &altitude,
+ 			 float &vel_north, float &vel_east, float &vel_down);
+ 
+-	uORB::SubscriptionInterval                    _parameter_update_sub{ORB_ID(parameter_update), 1_s};
++	uORB::Subscription                            _parameter_update_sub{ORB_ID(parameter_update)};
+ 
+ 	uORB::Publication<distance_sensor_s>          _distance_sensor_pub{ORB_ID(distance_sensor)};
+ 	uORB::Publication<differential_pressure_s>    _differential_pressure_pub{ORB_ID(differential_pressure)};
+@@ -171,6 +173,36 @@ private:
+ 	matrix::Vector3f _euler_prev{};
+ 	hrt_abstime _timestamp_prev{};
+ 
++	// Propeller-imbalance vibration added to the IMU (SIM_VIB_ACC / SIM_VIB_GYR)
++	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
++	float _vib_u[4] {};
++	float _vib_phase[4] {0.f, 1.3f, 2.9f, 4.4f};
++	hrt_abstime _vib_last{};
++
++	// MTF-01P flow timing model (SIM_OF_*): the real sensor's image lags the FC gyro by ~36 ms, the
++	// gyro it sends with each flow message by ~6 ms, and it reads ~1.11x too much flow.
++	struct OfGyroSample { hrt_abstime t; float g[3]; };
++	static constexpr int OF_GYRO_BUF = 1024;  // >= 1 s at the 1 kHz world
++	OfGyroSample _of_gyro_buf[OF_GYRO_BUF] {};
++	int _of_gyro_head{0};
++	int _of_gyro_count{0};
++	struct OfPending { hrt_abstime due; sensor_optical_flow_s report; };
++	static constexpr int OF_QUEUE = 16;
++	OfPending _of_queue[OF_QUEUE] {};
++	int _of_q_head{0};
++	int _of_q_count{0};
++	pthread_mutex_t _of_mutex = PTHREAD_MUTEX_INITIALIZER;
++	bool flowModelActive();
++	void flowModelPushGyro(hrt_abstime t, const gz::math::Vector3d &gyro_frd);
++	void flowModelPublishDue(hrt_abstime now);
++
++	// Barometer pressure drift while the motors run (SIM_BARO_DRF_F / SIM_BARO_DRF_S)
++	uORB::Subscription _baro_motors_sub{ORB_ID(actuator_motors)};
++	float _baro_u{0.f};           // mean motor command
++	float _baro_drift_fast{0.f};  // Pa
++	float _baro_drift_slow{0.f};  // Pa
++	hrt_abstime _baro_last{};
++
+ 	const std::string _world_name;
+ 	const std::string _model_name;
+ 
+@@ -200,6 +232,24 @@ private:
+ 		(ParamInt<px4::params::SIM_GZ_EN_ASPD>) _sim_gz_en_aspd,
+ 		(ParamInt<px4::params::SIM_GZ_EN_BARO>) _sim_gz_en_baro,
+ 		(ParamInt<px4::params::SIM_GZ_EN_ODOM>) _sim_gz_en_odom,
+-		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps
++		(ParamInt<px4::params::SIM_GZ_EN_GPS>) _sim_gz_en_gps,
++		(ParamFloat<px4::params::SIM_VIB_ACC>) _sim_vib_acc,
++		(ParamFloat<px4::params::SIM_VIB_GYR>) _sim_vib_gyr,
++		(ParamFloat<px4::params::SIM_VIB_FSCL>) _sim_vib_fscl,
++		(ParamFloat<px4::params::SIM_VIB_H2>) _sim_vib_h2,
++		(ParamInt<px4::params::SIM_GZ_EC_MIN1>) _sim_gz_ec_min,
++		(ParamInt<px4::params::SIM_GZ_EC_MAX1>) _sim_gz_ec_max,
++		(ParamFloat<px4::params::SIM_BARO_DRF_F>) _sim_baro_drf_f,
++		(ParamFloat<px4::params::SIM_BARO_DRF_S>) _sim_baro_drf_s,
++		(ParamInt<px4::params::SIM_OF_GYRO>) _sim_of_gyro,
++		(ParamFloat<px4::params::SIM_OF_IDLY>) _sim_of_idly,
++		(ParamFloat<px4::params::SIM_OF_GDLY>) _sim_of_gdly,
++		(ParamFloat<px4::params::SIM_OF_SCALE>) _sim_of_scale,
++		(ParamFloat<px4::params::SIM_OF_QUANT>) _sim_of_quant,
++		(ParamFloat<px4::params::SIM_OF_NOISE>) _sim_of_noise,
++		(ParamFloat<px4::params::SIM_VIB_AXW>) _sim_vib_axw,
++		(ParamFloat<px4::params::SIM_VIB_AYW>) _sim_vib_ayw,
++		(ParamFloat<px4::params::SIM_VIB_AZW>) _sim_vib_azw,
++		(ParamFloat<px4::params::SIM_VIB_GZW>) _sim_vib_gzw
+ 	)
+ };
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+index f556817..7bb2d77 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+@@ -77,11 +77,46 @@ bool GZMixingInterfaceESC::updateOutputs(uint16_t outputs[MAX_ACTUATORS], unsign
+ 	}
+ 
+ 	if (active_output_count > 0) {
++		const hrt_abstime now = hrt_absolute_time();
++		const float dt = (_last_fail_update_us > 0) ? math::constrain((now - _last_fail_update_us) * 1e-6f, 0.f, 0.05f) : 0.f;
++		_last_fail_update_us = now;
++		const int fail_mot = _sim_gz_fail_mot.get();
++		const float fail_scale = sqrtf(math::constrain(_sim_gz_fail_lvl.get(), 0.f, 1.f));
++		const float fail_tau = math::max(_sim_gz_fail_tau.get(), 0.f);
++
+ 		gz::msgs::Actuators rotor_velocity_message;
+ 		rotor_velocity_message.mutable_velocity()->Resize(active_output_count, 0);
+ 
+ 		for (unsigned i = 0; i < active_output_count; i++) {
+-			rotor_velocity_message.set_velocity(i, outputs[i]);
++			_last_cmd_outputs[i] = outputs[i];
++			const int motor_num = static_cast<int>(_mixing_output.outputFunction(i))
++					      - static_cast<int>(OutputFunction::Motor1) + 1;
++			double vel = static_cast<double>(outputs[i]);
++
++			if (fail_mot > 0 && motor_num == fail_mot) {
++				const float target = static_cast<float>(outputs[i]) * fail_scale;
++
++				if (!_fail_active[i]) {
++					_fail_omega[i] = static_cast<float>(outputs[i]);
++					_fail_active[i] = true;
++				}
++
++				if (fail_tau > 1e-4f && _fail_omega[i] > target) {
++					const float alpha = dt / (fail_tau + dt);
++					_fail_omega[i] += alpha * (target - _fail_omega[i]);
++
++				} else {
++					_fail_omega[i] = target;
++				}
++
++				vel = static_cast<double>(_fail_omega[i]);
++
++			} else {
++				_fail_active[i] = false;
++				_fail_omega[i] = static_cast<float>(outputs[i]);
++			}
++
++			rotor_velocity_message.set_velocity(i, vel);
+ 		}
+ 
+ 		if (_actuators_pub.Valid()) {
+@@ -110,13 +145,31 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
+ 
+ 	esc_status_s esc_status{};
+ 	esc_status.esc_count = actuators.velocity_size();
++	const int fail_mot = _sim_gz_fail_mot.get();
++	const bool leak_tel = (_sim_gz_fail_tel.get() != 0);
++
++	for (int i = 0; i < actuators.velocity_size() && i < esc_status_s::CONNECTED_ESC_MAX; i++) {
++		const int motor_num = static_cast<int>(_mixing_output.outputFunction(i))
++				      - static_cast<int>(OutputFunction::Motor1) + 1;
++		double reported_vel = actuators.velocity(i);
++
++		if (!leak_tel && fail_mot > 0 && motor_num == fail_mot) {
++			reported_vel = static_cast<double>(_last_cmd_outputs[i]);
++		}
+ 
+-	for (int i = 0; i < actuators.velocity_size(); i++) {
+ 		esc_status.esc[i].timestamp = hrt_absolute_time();
+-		esc_status.esc[i].esc_rpm = actuators.velocity(i);
++
++		if (leak_tel) {
++			esc_status.esc[i].actuator_function = static_cast<uint8_t>(_mixing_output.outputFunction(i));
++			esc_status.esc[i].esc_rpm = static_cast<int32_t>(lround(reported_vel * (60.0 / (2.0 * M_PI))));
++
++		} else {
++			esc_status.esc[i].esc_rpm = static_cast<int32_t>(lround(reported_vel));
++		}
++
+ 		esc_status.esc_online_flags |= 1 << i;
+ 
+-		if (actuators.velocity(i) > 0) {
++		if (reported_vel > 0) {
+ 			esc_status.esc_armed_flags |= 1 << i;
+ 		}
+ 	}
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+index 5ffe105..668de5f 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+@@ -34,6 +34,7 @@
+ #pragma once
+ 
+ #include <lib/mixer_module/mixer_module.hpp>
++#include <mathlib/mathlib.h>
+ 
+ #include <gz/msgs.hh>
+ #include <gz/transport.hh>
+@@ -84,4 +85,15 @@ private:
+ 
+ 	uORB::Publication<esc_status_s> _esc_status_pub{ORB_ID(esc_status)};
+ 
++	uint16_t _last_cmd_outputs[MAX_ACTUATORS] {};
++	float _fail_omega[MAX_ACTUATORS] {};
++	bool _fail_active[MAX_ACTUATORS] {};
++	hrt_abstime _last_fail_update_us{0};
++
++	DEFINE_PARAMETERS(
++		(ParamInt<px4::params::SIM_GZ_FAIL_MOT>) _sim_gz_fail_mot,
++		(ParamFloat<px4::params::SIM_GZ_FAIL_LVL>) _sim_gz_fail_lvl,
++		(ParamFloat<px4::params::SIM_GZ_FAIL_TAU>) _sim_gz_fail_tau,
++		(ParamInt<px4::params::SIM_GZ_FAIL_TEL>) _sim_gz_fail_tel
++	)
+ };
+diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
+index 0616da5..760648a 100644
+--- a/src/modules/simulation/gz_bridge/parameters.c
++++ b/src/modules/simulation/gz_bridge/parameters.c
+@@ -105,3 +105,266 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+  * @value 1 Enabled
+  */
+ PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
++
++/**
++ * Simulated propeller vibration on the accelerometer
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables. Added for matching the sim to a real drone's vibration.
++ *
++ * @unit m/s^2
++ * @min 0
++ * @max 30
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_ACC, 0.0f);
++
++/**
++ * Simulated propeller vibration on the gyro
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables.
++ *
++ * @unit rad/s
++ * @min 0
++ * @max 2
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GYR, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, fast part
++ *
++ * Pressure offset the barometer heads for within about 3 s at hover throttle (scaled by mean
++ * motor command / 0.5). Negative reads as higher altitude. 0 disables. The real drone's
++ * barometer (Nov 2026 logs) drops about 5 hPa right after take-off.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_F, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, slow part
++ *
++ * Pressure offset the barometer heads for with a 40 s time constant at hover throttle (scaled
++ * by mean motor command / 0.5). 0 disables. The real drone's barometer drifts about another
++ * 10 hPa over the first two minutes of a hover.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_S, 0.0f);
++
++/**
++ * Simulated propeller vibration: frequency scale
++ *
++ * Multiplies the vibration tone frequency (normally the sim motor's rotation rate). The sim's
++ * motor speeds are chosen for thrust, so this moves the tones to the real motors' frequency.
++ *
++ * @min 0.2
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_FSCL, 1.0f);
++
++/**
++ * Simulated propeller vibration: second harmonic
++ *
++ * Amplitude of a tone at twice the rotation rate (blade pass of a 2-blade prop), relative to
++ * the rotation-rate tone. 0 disables.
++ *
++ * @min 0
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_H2, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: send the sensor's own gyro
++ *
++ * 1: each flow message carries an integrated gyro (delta_angle) like the real MTF-01P, so PX4
++ * compensates rotation with it (EKF2_OF_GYR_SRC 0). 0: no gyro in the message (stock sim; PX4
++ * uses its own gyro, perfectly in time).
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_OF_GYRO, 0);
++
++/**
++ * Simulated MTF-01P flow: image delay
++ *
++ * The flow image is published this long after it was taken, stamped on arrival like the real
++ * MAVLink receiver does. Real MTF-01P (Kakute H7 logs 2026-11-25): 36 ms behind the FC gyro.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_IDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: gyro delay
++ *
++ * Age of the gyro integral sent with each flow message (needs SIM_OF_GYRO 1). Real MTF-01P:
++ * 6 ms behind the FC gyro, i.e. ~30 ms ahead of its own image.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_GDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: scale error
++ *
++ * Multiplies the simulated flow. Real MTF-01P reads ~1.12x (Flight 1, 2026-11-25), which
++ * SENS_FLOW_SCALE 0.90 corrects on the real drone.
++ *
++ * @min 0.5
++ * @max 2
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_SCALE, 1.0f);
++
++/**
++ * Simulated flow sensor: quantisation step
++ *
++ * Rounds each flow sample (after SIM_OF_SCALE) to whole counts of this many radians, like the
++ * MTF-01P, whose flow comes in steps of 0.00213 rad per 20 ms frame (sess140 log101: 0.001917 rad
++ * after SENS_FLOW_SCALE 0.9), i.e. 0.107 rad/s per count at 50 Hz. 0 = off.
++ *
++ * @min 0
++ * @max 0.01
++ * @decimal 5
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_QUANT, 0.0f);
++
++/**
++ * Simulated flow sensor: extra white noise
++ *
++ * Gaussian noise added to each flow sample, in rad/s (sigma of the rate over the sample's window),
++ * before SIM_OF_QUANT. The Gazebo flow is cleaner than the MTF-01P (hover residual ~0.05 vs ~0.09
++ * rad/s robust sigma, 2026-11-29). 0 = off.
++ *
++ * @min 0
++ * @max 1
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_NOISE, 0.0f);
++
++/**
++ * Simulated propeller vibration: x (forward) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AXW, 0.7f);
++
++/**
++ * Simulated propeller vibration: y (right) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AYW, 0.8f);
++
++/**
++ * Simulated propeller vibration: z (down) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AZW, 1.0f);
++
++/**
++ * Simulated propeller vibration: yaw gyro weight
++ *
++ * Multiplies SIM_VIB_GYR on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GZW, 0.4f);
++
++/**
++ * Simulated Gazebo failed motor index (1..4, 0 = none)
++ *
++ * Overrides the specified motor's velocity sent to Gazebo without informing
++ * ControlAllocator or FailureDetector, testing sensorless fault detection.
++ *
++ * @min 0
++ * @max 8
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_GZ_FAIL_MOT, 0);
++
++/**
++ * Simulated Gazebo failed motor remaining thrust fraction
++ *
++ * Fraction of commanded thrust retained by SIM_GZ_FAIL_MOT (0.0 = total loss,
++ * 0.2 = 20% thrust; mapped via sqrt(level) to rotor angular velocity).
++ *
++ * @min 0.0
++ * @max 1.0
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_GZ_FAIL_LVL, 0.0f);
++
++/**
++ * Simulated Gazebo failed motor spin-down time constant
++ *
++ * First-order rotor velocity coast-down time constant after failure onset.
++ *
++ * @unit s
++ * @min 0.0
++ * @max 2.0
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_GZ_FAIL_TAU, 0.175f);
++
++/**
++ * Expose Gazebo motor failure in simulated esc_status telemetry
++ *
++ * 0 (default): esc_status echoes commanded speed so PX4 stays blind (sensorless).
++ * 1: esc_status reports true degraded Gazebo rotor speed.
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_GZ_FAIL_TEL, 0);
++
+diff --git a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+index 4c0dac7..1620d97 100644
+--- a/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
++++ b/src/modules/simulation/gz_plugins/optical_flow/OpticalFlowSensor.cpp
+@@ -99,8 +99,13 @@ bool OpticalFlowSensor::Load(const sdf::Sensor &_sdf)
+ 
+ 	// Assume pinhole camera and 1:1 aspect ratio
+ 	float focal_length = (image_width / 2.0f) / tan(hfov / 2.0f);
++	// Output rate = 2 x the camera rate, so the library's rate limiter (publish when more than
++	// 1/rate has passed since the last output) lets every frame through as one 1/camera-rate window.
++	// At output = camera rate it published every other frame as a 40 ms window AND we sent the frame
++	// in between (quality -1, read as 255 by PX4) on its own: every image reached the EKF twice
++	// (jetson repo, journal 2026-11-29 "hover hold"). The MTF-01P sends one 20 ms window per frame.
+ 	_optical_flow = std::make_shared<OpticalFlowOpenCV>(focal_length, focal_length,
+-			update_rate, image_width, image_height);
++			2 * update_rate, image_width, image_height);
+ 
+ 	return true;
+ }
+@@ -151,6 +156,12 @@ bool OpticalFlowSensor::Update(const std::chrono::steady_clock::duration &_now)
+ 	int quality = _optical_flow->calcFlow(_last_image_gray.data, _last_image_timestamp,
+ 					      _integration_time_us, flow_x, flow_y);
+ 
++	if (quality < 0) {
++		// rate limiter holding this frame back for the next window: do not send it on its own
++		_new_image_available = false;
++		return true;
++	}
++
+ 	msg.set_integrated_x(flow_x);
+ 	msg.set_integrated_y(flow_y);
+ 	msg.set_integration_time_us(_integration_time_us);
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index 7cc39d1..1501036 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -53,8 +53,16 @@ publications:
+   - topic: /fmu/out/transponder_report
+     type: px4_msgs::msg::TransponderReport
+  
+-  # - topic: /fmu/out/vehicle_angular_velocity
+-  #   type: px4_msgs::msg::VehicleAngularVelocity
++  # Filtered flight-controller IMU for VIO (jetson repo, sim/patches/px4-dds-filtered-imu.patch):
++  # PX4's notch + low-pass filtered gyro and low-pass filtered accel. sensor_combined is a plain
++  # 4-5 ms average of the raw samples, which folds prop vibration (100-250 Hz) into the band VIO uses.
++  - topic: /fmu/out/vehicle_angular_velocity
++    type: px4_msgs::msg::VehicleAngularVelocity
++    rate_limit: 250.
++
++  - topic: /fmu/out/vehicle_acceleration
++    type: px4_msgs::msg::VehicleAcceleration
++    rate_limit: 250.
+ 
+   - topic: /fmu/out/vehicle_land_detected
+     type: px4_msgs::msg::VehicleLandDetected

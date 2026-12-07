@@ -18,6 +18,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
 | Kakute H7 FC: firmware, flashing, param backup, load / BEC check (skill `ap-fc-flash`) | [kakute-h7.md](kakute-h7.md) |
 | Kakute H7 on PX4: where it is limited (height hold, vibration, SD CPU), what to change, sim results | [kakute-h7-improvements.md](kakute-h7-improvements.md) |
+| 3-motor emergency spinning landing (sensorless fault detector, low-spin FTC, proactive ground cut, Kakute H7 flash) | [3motor-emergency-landing.md](3motor-emergency-landing.md) |
 | VIO + flow + depth for position hold on that drone (Jetson -> FC) | [vio-flow-fusion.md](vio-flow-fusion.md) |
 | Relocalisation twin: laptop fixes over wfb + Jetson onboard backup, one filter (design, offline results) | [reloc-twin.md](reloc-twin.md) |
 | VIO into PX4 EKF2 on the Kakute drone (vio_px4.py, SITL test, PX4 EV traps) | [vio-px4.md](vio-px4.md) |
@@ -34,9 +35,10 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
 | ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |
 | Contest course runs, sim bugs found (Nov 21-22) | [journal/2026-11_competition-p2p.md](journal/2026-11_competition-p2p.md) |
-| RL policy: FC fit, reward fixes, Kaggle runs, SITL runs (Nov 23-24) | [journal/2026-11_rl-policy.md](journal/2026-11_rl-policy.md) |
+| RL policy: FC fit, reward fixes, Kaggle runs, SITL runs, PX4 + drift fine-tuning (Nov 23-Dec 5) | [journal/2026-11_rl-policy.md](journal/2026-11_rl-policy.md) |
 | Kakute H7 PX4 flights 1-6 analysed, sim tests of the fixes (Nov 26) | [journal/2026-11_kakute-h7-px4.md](journal/2026-11_kakute-h7-px4.md) |
-| VIO -> PX4 SITL runs, lidar localisation offline + closed loop (Dec 2) | [journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) |
+| Kakute H7 PB04 BAMU / fw 1.1.6, BMI088, TEL1 DDS, in-flight checks (Dec 1-4) | [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-px4.md) |
+| VIO -> PX4, D430 ToneMapper, Kakute IMU, real airborne lidar ICP & supervisor (Dec 2-5) | [journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) |
 | T810 plate measurement from photos, placement sweep, FEA, generated clamp on Kaggle, payload layout (Nov 26-27) | [journal/2026-11_t810-quad-frame.md](journal/2026-11_t810-quad-frame.md) |
 
 ## Writing docs here
