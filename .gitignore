@@ -48,3 +48,23 @@ real/frame/t810_quad/out/t810_quad_print (*)/
 real/frame/t810_quad/tetgen-tmpfile*
 real/frame/t810_quad/**/*.npz
 /still.json
+
+# KiCad per-user/temp files and local history (pcb/)
+*.kicad_prl
+*.lck
+.history/
+fp-info-cache
+*-backups/
+/tmp*.kicad_*
+
+# Wi-Fi password for wifi_ap.sh / wifi_mode.sh (template: real/wifi.env.example)
+/real/wifi.env
+
+# Generated PCB schematic exports (regenerate from KiCad; erc.json / drc.json stay tracked)
+pcb/*/outputs/schematic/*.svg
+pcb/*/outputs/schematic/*.png
+pcb/*/outputs/schematic/*.pdf
+pcb/*/outputs/schematic/*.net
+
+# Vietnamese manual PDF (generated from docs/HUONG_DAN_DU_AN_JETSON_DRONE.md)
+docs/HUONG_DAN_DU_AN_JETSON_DRONE.pdf
