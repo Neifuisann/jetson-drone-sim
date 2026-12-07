@@ -129,7 +129,7 @@ class PPO(object):
         self.last_ret = R.mean().item()
         return O.flatten(0, 1), A.flatten(0, 1), LP.flatten(0, 1), adv.flatten(), ret.flatten(), V[:H].flatten()
 
-    def update(self, frac):
+    def update(self, frac, vf_only=False):
         for g in self.opt.param_groups:
             g["lr"] = self.lr0 * max(0.05, 1.0 - frac)
         O, A, LP, ADV, RET, V0 = self.collect()
@@ -141,39 +141,53 @@ class PPO(object):
             perm = torch.randperm(n, device=self.dev)
             for j in range(self.mb):
                 idx = perm[j * mbs:(j + 1) * mbs]
-                adv = ADV[idx]
-                adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-                dist = self.ac.dist(O[idx])
-                lp = dist.log_prob(A[idx]).sum(1)
-                ratio = (lp - LP[idx]).exp()
-                l1 = ratio * adv
-                l2 = ratio.clamp(1 - self.clip, 1 + self.clip) * adv
-                pi_loss = -torch.min(l1, l2).mean()
-                v = self.ac.vf(O[idx]).squeeze(1)
-                v_clip = V0[idx] + (v - V0[idx]).clamp(-self.clip * 10, self.clip * 10)
-                v_loss = 0.5 * torch.max((v - RET[idx]) ** 2, (v_clip - RET[idx]) ** 2).mean()
-                ent = dist.entropy().sum(1).mean()
-                loss = pi_loss + self.vf_coef * v_loss - self.ent_coef * ent
-                self.opt.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.ac.parameters(), self.max_grad)
-                self.opt.step()
-                with torch.no_grad():
-                    st["pi_loss"] += pi_loss.item()
-                    st["v_loss"] += v_loss.item()
-                    st["kl"] += ((ratio - 1) - (lp - LP[idx])).mean().item()
-                    st["clipfrac"] += ((ratio - 1).abs() > self.clip).float().mean().item()
+                if vf_only:
+                    v = self.ac.vf(O[idx]).squeeze(1)
+                    v_loss = 0.5 * ((v - RET[idx]) ** 2).mean()
+                    loss = v_loss
+                    self.opt.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.ac.parameters(), self.max_grad)
+                    self.opt.step()
+                    with torch.no_grad():
+                        st["v_loss"] += v_loss.item()
+                else:
+                    adv = ADV[idx]
+                    adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+                    dist = self.ac.dist(O[idx])
+                    lp = dist.log_prob(A[idx]).sum(1)
+                    ratio = (lp - LP[idx]).exp()
+                    l1 = ratio * adv
+                    l2 = ratio.clamp(1 - self.clip, 1 + self.clip) * adv
+                    pi_loss = -torch.min(l1, l2).mean()
+                    v = self.ac.vf(O[idx]).squeeze(1)
+                    v_clip = V0[idx] + (v - V0[idx]).clamp(-self.clip * 10, self.clip * 10)
+                    v_loss = 0.5 * torch.max((v - RET[idx]) ** 2, (v_clip - RET[idx]) ** 2).mean()
+                    ent = dist.entropy().sum(1).mean()
+                    loss = pi_loss + self.vf_coef * v_loss - self.ent_coef * ent
+                    self.opt.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(self.ac.parameters(), self.max_grad)
+                    self.opt.step()
+                    with torch.no_grad():
+                        st["pi_loss"] += pi_loss.item()
+                        st["v_loss"] += v_loss.item()
+                        st["kl"] += ((ratio - 1) - (lp - LP[idx])).mean().item()
+                        st["clipfrac"] += ((ratio - 1).abs() > self.clip).float().mean().item()
                 cnt += 1
         st = {k: v / cnt for k, v in st.items()}
         st["std"] = float(self.ac.log_std.exp().mean().item())
         return st
 
     def state(self):
-        return {"ac": self.ac.state_dict(), "norm_mean": self.norm.mean.cpu(), "norm_var": self.norm.var.cpu(),
+        return {"ac": self.ac.state_dict(), "opt": self.opt.state_dict(),
+                "norm_mean": self.norm.mean.cpu(), "norm_var": self.norm.var.cpu(),
                 "norm_count": self.norm.count, "hidden": list(self.hidden), "steps": self.steps}
 
     def load(self, ck):
         self.ac.load_state_dict(ck["ac"])
+        if "opt" in ck:
+            self.opt.load_state_dict(ck["opt"])
         self.norm.mean = ck["norm_mean"].to(self.dev)
         self.norm.var = ck["norm_var"].to(self.dev)
         self.norm.count = ck["norm_count"]

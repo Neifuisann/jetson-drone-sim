@@ -88,6 +88,12 @@ def main():
     ap.add_argument("--goal", action="append", default=[])
     ap.add_argument("--vmax", type=float, default=1.0)
     ap.add_argument("--lidar", action="store_true", help="use /scan (ydlidar_s2.py) for the lidar sectors")
+    ap.add_argument("--px4", action="store_true",
+                    help="Kakute H7 PX4 shadow mode: read EKF pose/vel/att/HAGL from /fmu/out/* (still sends NOTHING)")
+    ap.add_argument("--cam-pitch", type=float, default=None,
+                    help="deg, D430 nose-down tilt on frame (default 8.6 with --px4, 0.0 on bench)")
+    ap.add_argument("--rmin", type=float, default=None,
+                    help="m, min depth/lidar range (default 0.35 with --px4 to clear arms/props, 0.20 on bench)")
     ap.add_argument("--fx", type=float, default=385.0, help="depth intrinsics (factory, 640x480)")
     ap.add_argument("--hagl", type=float, default=1.0, help="m above the floor, for the depth band (no FC link)")
     ap.add_argument("--log", default="/data/rl_shadow")
@@ -96,9 +102,13 @@ def main():
     a = ap.parse_args()
     if a.bench:
         return bench(a)
+    cam_pitch_deg = (8.6 if a.px4 else 0.0) if a.cam_pitch is None else float(a.cam_pitch)
+    rmin = (0.35 if a.px4 else 0.2) if a.rmin is None else float(a.rmin)
+    lidar_rmin = 0.35 if a.px4 else 0.1
     goals_rel = parse_goals(a.goal or ["3,0"])
     pol = rp.Policy(a.policy)
-    db = rp.DepthBins(a.fx, a.fx, 320.0, 240.0, 640, 480, step=4)
+    db = rp.DepthBins(a.fx, a.fx, 320.0, 240.0, 640, 480, step=4, rmin=rmin,
+                      cam_pitch=-math.radians(cam_pitch_deg))
 
     import rclpy
     from geometry_msgs.msg import PoseWithCovarianceStamped
@@ -110,9 +120,10 @@ def main():
     log = open(path, "w")
     log.write("t,stamp,x,y,z,vx,vy,yaw_deg,roll_deg,pitch_deg,goal_i,goal_x,goal_y,goal_dist,depth_min,lidar_min,"
               "act_x,act_y,cmd_fwd,cmd_left,cmd_x,cmd_y,policy_ms,step_ms,pose_age_ms\n")
-    print("rl_shadow: %s (%s), vmax %.1f m/s, %d goals, log %s. SHADOW: nothing is sent." % (
-        a.policy, pol.meta, a.vmax, len(goals_rel), path), flush=True)
-    st = {"poses": [], "goals": None, "act": np.zeros(2), "scan": None, "n": 0, "ms": 0.0, "t_print": time.time()}
+    print("rl_shadow: %s (%s), vmax %.1f m/s, cam_pitch %.1f deg, rmin %.2f m, %d goals, log %s. SHADOW: nothing is sent." % (
+        a.policy, pol.meta, a.vmax, cam_pitch_deg, rmin, len(goals_rel), path), flush=True)
+    st = {"poses": [], "px4_state": None, "px4_att": None, "hagl": a.hagl,
+          "goals": None, "act": np.zeros(2), "scan": None, "n": 0, "ms": 0.0, "t_print": time.time()}
 
     def on_pose(m):
         p, o = m.pose.pose.position, m.pose.pose.orientation
@@ -125,20 +136,26 @@ def main():
 
     def on_depth(raw):
         t0 = time.perf_counter()
-        P = st["poses"]
-        if len(P) < 3:
-            return
-        (t1, p1, _, _), (t2, p2, _, _), (t3, p3, R, rx) = P
-        if t3 - t1 <= 0:
-            return
-        # 3-point derivative at the newest pose (2nd order, as vio_mavlink.py)
-        h1, h2 = t2 - t1, t3 - t2
-        v = (p1 * h2 / (h1 * (h1 + h2)) - p2 * (h1 + h2) / (h1 * h2) + p3 * (h1 + 2 * h2) / (h2 * (h1 + h2)))
-        yaw = math.atan2(R[1, 0], R[0, 0])
-        pitch = math.asin(max(-1.0, min(1.0, R[2, 0])))   # nose up positive (FLU body)
-        roll = math.atan2(R[2, 1], R[2, 2])               # right side down positive
+        if a.px4:
+            ps = st["px4_state"]
+            if ps is None:
+                return
+            t3, p3, v, roll, pitch, yaw, rx = ps
+        else:
+            P = st["poses"]
+            if len(P) < 3:
+                return
+            (t1, p1, _, _), (t2, p2, _, _), (t3, p3, R, rx) = P
+            if t3 - t1 <= 0:
+                return
+            # 3-point derivative at the newest pose (2nd order, as vio_mavlink.py)
+            h1, h2 = t2 - t1, t3 - t2
+            v = (p1 * h2 / (h1 * (h1 + h2)) - p2 * (h1 + h2) / (h1 * h2) + p3 * (h1 + 2 * h2) / (h2 * (h1 + h2)))
+            yaw = math.atan2(R[1, 0], R[0, 0])
+            pitch = math.asin(max(-1.0, min(1.0, R[2, 0])))   # nose up positive (FLU body)
+            roll = math.atan2(R[2, 1], R[2, 2])               # right side down positive
         if st["goals"] is None:
-            # goals were given in the frame of the drone now: put them in the VIO frame
+            # goals were given in the frame of the drone now: put them in the navigation frame
             R0 = rp.rot2(yaw)
             g = []
             for (x, y, k, nx, ny, hw) in goals_rel:
@@ -146,7 +163,7 @@ def main():
                 n = R0.dot([nx, ny])
                 g.append((q[0], q[1], k, n[0], n[1], hw))
             st["goals"] = rp.Goals(g)
-            print("rl_shadow: goals in the VIO frame: %s" % ", ".join("(%.2f, %.2f)" % (q[0], q[1]) for q in g),
+            print("rl_shadow: goals in the navigation frame: %s" % ", ".join("(%.2f, %.2f)" % (q[0], q[1]) for q in g),
                   flush=True)
         G = st["goals"]
         G.update(p3[:2], v[:2])
@@ -157,12 +174,12 @@ def main():
         if enc != "16UC1":
             return
         z = data.view(np.uint16).reshape(h, w).astype(np.float32) * 0.001
-        dbins = db.bins(z, roll, pitch, a.hagl)
+        dbins = db.bins(z, roll, pitch, st["hagl"])
         lb = None
         if a.lidar:
             lb = np.full(rp.N_LIDAR, np.inf)
             if st["scan"] is not None and time.time() - st["scan"][0] < 0.5:
-                lb = rp.lidar_bins(st["scan"][1], st["scan"][2])
+                lb = rp.lidar_bins(st["scan"][1], st["scan"][2], rmin=lidar_rmin)
         o = rp.build_obs(p3[:2], v[:2], yaw, roll, pitch, g1, g2, a.vmax, st["act"], dbins, lb)
         tp = time.perf_counter()
         act = pol(o)
@@ -191,10 +208,45 @@ def main():
 
     rclpy.init()
     node = rclpy.create_node("rl_shadow")
-    node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 20)
+    if a.px4:
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from px4_msgs.msg import VehicleAttitude, VehicleLocalPosition
+        from px4_cdr import AttitudeParser, LocalPositionParser
+        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                         history=HistoryPolicy.KEEP_LAST, depth=1)
+        att_p = AttitudeParser(VehicleAttitude)
+        lpos_p = LocalPositionParser(VehicleLocalPosition)
+
+        def on_px4_att(raw):
+            _, _, qw, qx, qy, qz = att_p.unpack(raw)
+            # FRD/NED quaternion -> NWU/FLU roll (right side down +), pitch (nose up +), yaw (CCW +)
+            roll_n = math.atan2(2.0 * (qw * qx + qy * qz), 1.0 - 2.0 * (qx * qx + qy * qy))
+            pitch_n = -math.asin(max(-1.0, min(1.0, 2.0 * (qw * qy - qz * qx))))
+            yaw_n = -math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            st["px4_att"] = (roll_n, pitch_n, yaw_n)
+
+        def on_px4_lpos(raw):
+            (ts, _, xy_valid, _, v_xy_valid, _, x, y, z, _, vx, vy, vz, _, _,
+             db_valid, dist_bottom) = lpos_p.unpack(raw)
+            if db_valid and math.isfinite(dist_bottom):
+                st["hagl"] = float(dist_bottom)
+            if not (xy_valid and v_xy_valid) or st["px4_att"] is None:
+                return
+            roll_n, pitch_n, yaw_n = st["px4_att"]
+            # NED -> NWU (x forward/north, y left/west, z up)
+            st["px4_state"] = (ts * 1e-6, np.array([float(x), -float(y), -float(z)]),
+                               np.array([float(vx), -float(vy), -float(vz)]),
+                               roll_n, pitch_n, yaw_n, time.time())
+
+        node.create_subscription(VehicleAttitude, "/fmu/out/vehicle_attitude", on_px4_att, qos, raw=True)
+        for nm in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
+            node.create_subscription(VehicleLocalPosition, nm, on_px4_lpos, qos, raw=True)
+    else:
+        node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 20)
     node.create_subscription(Image, "/camera/depth/image_rect_raw", on_depth, 2, raw=True)
     if a.lidar:
-        node.create_subscription(LaserScan, "/scan", on_scan, 5)
+        from rclpy.qos import qos_profile_sensor_data
+        node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -1,8 +1,15 @@
 """Deterministic evaluation on held-out layouts (pool seed 999, never trained on)."""
+import argparse
 import json
+import os
+import sys
 
 import numpy as np
 import torch
+
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "rlnav"
 
 from . import layouts as LY
 from .env import Cfg, NavEnv, DT
@@ -17,6 +24,7 @@ def eval_pool(n=100):
 def run(policy_fn, pool, vmax=1.0, lidar=True, device="cpu", seed=5, n_traj=0, cfg_kw=None):
     """policy_fn(obs tensor) -> action tensor (mean). Returns (summary, per-episode list, trajectories)."""
     n = len(pool["nseg"])
+    n_traj = max(0, min(n_traj, n))
     c = Cfg(n=n, device=device, **(cfg_kw or {}))
     env = NavEnv.__new__(NavEnv)
     env.fixed_layout = np.arange(n)
@@ -122,3 +130,115 @@ def plot_traj(pool, traj, res, path, k=12):
 def dump(path, obj):
     with open(path, "w") as f:
         json.dump(obj, f, indent=1)
+
+
+SUITES = {
+    "std": {},
+    "px4_drift": dict(fc_preset="px4", est_bias_hi=0.8, est_bias_p=1.0, drift_hi=0.06),
+    "px4_only": dict(fc_preset="px4", est_bias_hi=0.0, drift_hi=0.04),
+    "drift_only": dict(fc_preset="ap", est_bias_hi=0.8, est_bias_p=1.0, drift_hi=0.06),
+}
+
+CASES = {
+    "v1_lidar": (1.0, True),
+    "v2_lidar": (2.0, True),
+    "v1_depth": (1.0, False),
+}
+
+
+def load_ckpt_policy(path, device="cpu"):
+    from .env import OBS_DIM
+    from .ppo import ActorCritic, RunningNorm
+
+    ck = torch.load(path, map_location=device)
+    hidden = tuple(ck.get("hidden", [256, 256]))
+    ac = ActorCritic(OBS_DIM, 2, hidden).to(device)
+    ac.load_state_dict(ck["ac"])
+    ac.eval()
+    norm = RunningNorm(OBS_DIM, device)
+    norm.mean = ck["norm_mean"].to(device)
+    norm.var = ck["norm_var"].to(device)
+    norm.count = ck["norm_count"]
+
+    def fn(obs):
+        return ac.pi(norm(obs)).clamp(-1, 1)
+
+    return fn
+
+
+def load_npz_policy(path, device="cpu"):
+    d = np.load(path)
+    mean = torch.as_tensor(d["obs_mean"], dtype=torch.float32, device=device)
+    std = torch.as_tensor(d["obs_std"], dtype=torch.float32, device=device)
+    clip = float(d["obs_clip"]) if "obs_clip" in d else 5.0
+    n = int(d["n_layers"])
+    W = [torch.as_tensor(d["W%d" % i], dtype=torch.float32, device=device) for i in range(n)]
+    b = [torch.as_tensor(d["b%d" % i], dtype=torch.float32, device=device) for i in range(n)]
+
+    def fn(obs):
+        x = ((obs - mean) / std).clamp(-clip, clip)
+        for i in range(n):
+            x = x @ W[i].t() + b[i]
+            if i < n - 1:
+                x = torch.tanh(x)
+        return x.clamp(-1, 1)
+
+    return fn
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--ckpt", help="path to ckpt.pt")
+    src.add_argument("--npz", help="path to exported policy.npz")
+    ap.add_argument("--out", required=True, help="output directory for eval_*.json and traj_*.png")
+    ap.add_argument("--tag", default="eval", help="filename prefix for eval_<tag>_*.json and traj_<tag>_*.png")
+    ap.add_argument("--suites", nargs="+", default=None, choices=sorted(SUITES))
+    ap.add_argument("--px4-only", action="store_true", help="ablation: fc_preset=px4, est_bias_hi=0.0, drift_hi=0.04")
+    ap.add_argument("--drift-only", action="store_true",
+                    help="ablation: fc_preset=ap, est_bias_hi=0.8, est_bias_p=1.0, drift_hi=0.06")
+    ap.add_argument("--cases", nargs="+", default=["v1_lidar", "v2_lidar", "v1_depth"], choices=list(CASES))
+    ap.add_argument("--n-eval", type=int, default=100)
+    ap.add_argument("--n-traj", type=int, default=12)
+    ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--seed", type=int, default=5)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    if a.n_eval < 1:
+        ap.error("--n-eval must be >= 1")
+    a.n_traj = max(0, a.n_traj)
+
+    if a.threads:
+        torch.set_num_threads(a.threads)
+    os.makedirs(a.out, exist_ok=True)
+
+    suites = list(a.suites) if a.suites is not None else []
+    if a.px4_only and "px4_only" not in suites:
+        suites.append("px4_only")
+    if a.drift_only and "drift_only" not in suites:
+        suites.append("drift_only")
+    if not suites:
+        suites = ["std", "px4_drift"]
+
+    fn = load_ckpt_policy(a.ckpt, a.device) if a.ckpt else load_npz_policy(a.npz, a.device)
+    pool = eval_pool(a.n_eval)
+
+    for suite in suites:
+        subtag = a.tag if suite == "std" else "%s_%s" % (a.tag, suite)
+        kw = SUITES[suite]
+        for case in a.cases:
+            vmax, lidar = CASES[case]
+            summ, res, traj = run(fn, pool, vmax=vmax, lidar=lidar, device=a.device, seed=a.seed,
+                                  n_traj=a.n_traj, cfg_kw=kw)
+            jpath = os.path.join(a.out, "eval_%s_%s.json" % (subtag, case))
+            dump(jpath, {"summary": summ, "episodes": res})
+            if a.n_traj > 0:
+                ppath = os.path.join(a.out, "traj_%s_%s.png" % (subtag, case))
+                plot_traj(pool, traj, res, ppath, k=a.n_traj)
+            print("%s %s: succ=%.2f crash=%.2f to=%.2f gf=%.2f clr_med=%.2f" % (
+                subtag, case, summ["success"], summ["crash"], summ["timeout"],
+                summ["goal_frac"], summ["minclr_med_success"]), flush=True)
+
+
+if __name__ == "__main__":
+    main()

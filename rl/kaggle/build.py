@@ -27,18 +27,27 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 RL = os.path.dirname(HERE)
 ROOT = os.path.dirname(RL)
-FILES = ["train.py", "rlnav/__init__.py", "rlnav/layouts.py", "rlnav/env.py", "rlnav/ppo.py", "rlnav/evaluate.py"]
+FILES = ["train.py", "export.py", "rlnav/__init__.py", "rlnav/layouts.py", "rlnav/env.py", "rlnav/ppo.py", "rlnav/evaluate.py"]
 
 TEMPLATE = '''# rl/ navigation policy training, bundled by rl/kaggle/build.py from commit %(commit)s
 # args: %(args)s
 import base64, io, os, shutil, subprocess, sys, time, zipfile
+import glob as _glob
 BLOB = "%(blob)s"
+RESUME_REL = %(resume_rel)r
 src = "/kaggle/working/src"
 zipfile.ZipFile(io.BytesIO(base64.b64decode(BLOB))).extractall(src)
 os.makedirs("/kaggle/working/run", exist_ok=True)
 subprocess.run(["nvidia-smi"], check=False)
 t0 = time.time()
 cmd = [sys.executable, "-u", os.path.join(src, "train.py"), "--out", "/kaggle/working/run"] + %(argv)r
+if RESUME_REL:
+    cands = sorted(_glob.glob("/kaggle/input/**/" + os.path.basename(RESUME_REL), recursive=True))
+    print("kaggle input resume candidates:", cands, flush=True)
+    hit = [p for p in cands if p.endswith("/" + RESUME_REL.lstrip("/"))] or cands
+    if not hit:
+        raise FileNotFoundError("Could not find %%s under /kaggle/input" %% RESUME_REL)
+    cmd += ["--resume", hit[0]]
 print(" ".join(cmd), flush=True)
 with open("/kaggle/working/run/train.log", "w") as log:
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -49,6 +58,8 @@ with open("/kaggle/working/run/train.log", "w") as log:
     rc = p.wait()
 print("train.py exit %%d after %%.2f h" %% (rc, (time.time() - t0) / 3600), flush=True)
 shutil.rmtree(src, ignore_errors=True)
+if rc:
+    sys.exit(rc)
 '''
 
 
@@ -57,17 +68,21 @@ def main():
     ap.add_argument("--slug", required=True)
     ap.add_argument("--user", default="neifuisan")
     ap.add_argument("--gpu", default="true")
-    ap.add_argument("--resume", help="local ckpt.pt to bundle and continue from")
+    ap.add_argument("--resume", help="local ckpt.pt to bundle (or relative path inside --kernel-source)")
+    ap.add_argument("--kernel-source", help="Kaggle kernel ref (<user>/<slug>) mounted in /kaggle/input")
     ap.add_argument("train_args", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     argv = [x for x in a.train_args if x != "--"]
-    if a.resume:
+    resume_rel = None
+    if a.resume and a.kernel_source:
+        resume_rel = a.resume
+    elif a.resume:
         argv += ["--resume", "/kaggle/working/src/ckpt_in.pt"]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
             z.write(os.path.join(RL, f), f)
-        if a.resume:
+        if a.resume and not a.kernel_source:
             z.write(a.resume, "ckpt_in.pt")
     blob = base64.b64encode(buf.getvalue()).decode()
     try:
@@ -78,11 +93,11 @@ def main():
         commit = "?"
     out = HERE  # rl/kaggle: kernel-metadata.json + train_kernel.py (generated, git-ignored)
     with open(os.path.join(out, "train_kernel.py"), "w") as f:
-        f.write(TEMPLATE % {"commit": commit, "args": " ".join(argv), "blob": blob, "argv": argv})
+        f.write(TEMPLATE % {"commit": commit, "args": " ".join(argv), "blob": blob, "argv": argv, "resume_rel": resume_rel})
     meta = {"id": "%s/%s" % (a.user, a.slug), "title": a.slug, "code_file": "train_kernel.py",
             "language": "python", "kernel_type": "script", "is_private": "true", "enable_gpu": a.gpu,
             "enable_tpu": "false", "enable_internet": "false", "dataset_sources": [], "competition_sources": [],
-            "kernel_sources": [], "model_sources": []}
+            "kernel_sources": [a.kernel_source] if a.kernel_source else [], "model_sources": []}
     json.dump(meta, open(os.path.join(out, "kernel-metadata.json"), "w"), indent=1)
     print("%s (%d kB): kaggle kernels push -p %s" % (out, len(blob) // 1024, out))
 

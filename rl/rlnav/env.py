@@ -41,7 +41,11 @@ A_LEAN = G * math.tan(math.radians(30))
 
 # FC model fitted by rl/fit_fc.py to the SITL velocity-step flight logs/rl/sysid_s1 (2026-11-23):
 # rms 0.165 m/s on 93 s of 1-3 m/s steps and random commands (ArduPilot defaults: 0.281)
-FC = dict(kp=2.3657, ki=2.3923, tau=0.369, acc=2.4397, jerk=5.6935, delay=0.0267)
+FC = dict(kp=2.3657, ki=2.3923, tau=0.369, acc=2.4397, jerk=5.6935, delay=0.0267, tilt_deg=30.0)
+# Kakute H7 T810 PX4 parameters flown in log85_20000101_070920.ulg (2026-12-04):
+# MPC_XY_VEL_P_ACC=1.8, MPC_XY_VEL_I_ACC=0.4, MPC_ACC_HOR=1.5, MPC_JERK_AUTO=2.0, MPC_TILTMAX_AIR=15 deg
+FC_PX4 = dict(kp=1.80, ki=0.40, tau=0.24, acc=1.50, jerk=2.00, delay=0.033, tilt_deg=15.0)
+FC_PRESETS = {"ap": FC, "px4": FC_PX4}
 
 
 class Cfg(object):
@@ -51,6 +55,7 @@ class Cfg(object):
         self.vmax_lo, self.vmax_hi, self.vmax_one_p = 1.0, 3.0, 0.3
         self.lat_lo, self.lat_hi = 4, 10          # 60 Hz steps: 67-167 ms
         self.drift_lo, self.drift_hi = 0.01, 0.04
+        self.est_bias_hi, self.est_bias_p = 0.0, 0.35
         self.wind_hi, self.wind_p = 6.0, 0.7
         self.mass_lo, self.mass_hi = 2.5, 4.0
         self.lidar_p = 0.75
@@ -58,11 +63,16 @@ class Cfg(object):
         self.hole_hi, self.speck_hi = 0.08, 0.01
         self.difficulty = 1.0                     # scales disturbances (curriculum)
         self.max_level = 4
+        self.fc_preset = "ap"                     # "ap" | "px4" | "mixed"
+        self.px4_p = 0.5
+        self.rand_tilt = False
         self.fc = dict(FC)
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise KeyError(k)
             setattr(self, k, v)
+        if self.fc_preset in FC_PRESETS and "fc" not in kw:
+            self.fc = dict(FC_PRESETS[self.fc_preset])
 
 
 def _u(n, lo, hi, dev):
@@ -90,11 +100,12 @@ class NavEnv(object):
         self.pe, self.gust, self.wind = z2(), z2(), z2()
         self.yaw, self.yaw_obs_err, self.drift_rate, self.drift_dir = z1(), z1(), z1(), z1()
         self.kp, self.ki, self.tau, self.acc, self.jerk = z1(), z1(), z1(), z1(), z1()
+        self.a_lean = torch.full((N,), A_LEAN, device=d)
         self.mass, self.cd, self.gust_sig, self.vmax = z1(), z1(), z1(), z1()
         self.hole_p, self.speck_p, self.lidar_acc = z1(), z1(), z1()
         self.lat = torch.zeros(N, dtype=torch.long, device=d)
         self.lidar_on = torch.zeros(N, dtype=torch.bool, device=d)
-        self.qlen = cfg.lat_hi + 1
+        self.qlen = cfg.lat_hi + 4
         self.cmdq = torch.zeros(N, self.qlen, 2, device=d)
         self.last_act = z2()
         self.lidar_bins = torch.full((N, N_LIDAR), float("inf"), device=d)
@@ -144,13 +155,43 @@ class NavEnv(object):
         self.yaw_obs_err[idx] = torch.deg2rad(_u(n, -1.5, 1.5, d)) * D
         self.drift_rate[idx] = _u(n, c.drift_lo, c.drift_hi, d) * D
         self.drift_dir[idx] = _u(n, -math.pi, math.pi, d)
+        if c.est_bias_hi > 0 and D > 0:
+            use_b = torch.rand(n, device=d) < c.est_bias_p
+            bmag = _u(n, 0.25 * c.est_bias_hi, c.est_bias_hi, d) * D * use_b.float()
+            bang = _u(n, -math.pi, math.pi, d)
+            bias = torch.stack([bmag * torch.cos(bang), bmag * torch.sin(bang)], 1)
+            gf = self.goals[idx, self.ngoal[idx] - 1, :2]
+            clr_f = self._seg_dist(gf - bias, self.segs[idx]).min(1).values - DRONE_R
+            bias = torch.where((clr_f >= 0.35)[:, None], bias, torch.zeros_like(bias))
+            self.pe[idx] = st + bias
         r = c.rand_fc
-        f = c.fc
-        self.kp[idx] = f["kp"] * _u(n, 1 - r, 1 + r, d)
-        self.ki[idx] = f["ki"] * _u(n, 1 - r, 1 + r, d)
-        self.tau[idx] = f["tau"] * _u(n, 1 - r, 1 + r, d)
-        self.acc[idx] = f["acc"] * _u(n, 1 - r, 1 + r, d)
-        self.jerk[idx] = f["jerk"] * _u(n, 1 - r, 1 + r, d)
+        if c.fc_preset == "mixed":
+            use_px4 = (torch.rand(n, device=d) < c.px4_p).float()
+            lerp = lambda k: FC[k] * (1.0 - use_px4) + FC_PX4[k] * use_px4
+            self.kp[idx] = lerp("kp") * _u(n, 1 - r, 1 + r, d)
+            self.ki[idx] = lerp("ki") * _u(n, 1 - r, 1 + r, d)
+            self.tau[idx] = lerp("tau") * _u(n, 1 - r, 1 + r, d)
+            self.acc[idx] = lerp("acc") * _u(n, 1 - r, 1 + r, d)
+            self.jerk[idx] = lerp("jerk") * _u(n, 1 - r, 1 + r, d)
+            tdeg = FC["tilt_deg"] * (1.0 - use_px4) + FC_PX4["tilt_deg"] * use_px4
+            if c.rand_tilt and r > 0:
+                tdeg = tdeg * _u(n, 0.9, 1.1, d)
+            self.a_lean[idx] = G * torch.tan(torch.deg2rad(tdeg.clamp(12.0, 35.0)))
+            f_delay = 0.5 * (FC["delay"] + FC_PX4["delay"])
+        else:
+            f = c.fc
+            self.kp[idx] = f["kp"] * _u(n, 1 - r, 1 + r, d)
+            self.ki[idx] = f["ki"] * _u(n, 1 - r, 1 + r, d)
+            self.tau[idx] = f["tau"] * _u(n, 1 - r, 1 + r, d)
+            self.acc[idx] = f["acc"] * _u(n, 1 - r, 1 + r, d)
+            self.jerk[idx] = f["jerk"] * _u(n, 1 - r, 1 + r, d)
+            tdeg = f.get("tilt_deg", 30.0)
+            if c.rand_tilt and r > 0:
+                tdeg = tdeg * _u(n, 0.9, 1.1, d)
+                self.a_lean[idx] = G * torch.tan(torch.deg2rad(tdeg.clamp(12.0, 35.0)))
+            else:
+                self.a_lean[idx] = G * math.tan(math.radians(tdeg))
+            f_delay = f["delay"]
         self.mass[idx] = _u(n, c.mass_lo, c.mass_hi, d)
         self.cd[idx] = _u(n, 0.02, 0.05, d)
         wmag = _u(n, 0, c.wind_hi, d) * (torch.rand(n, device=d) < c.wind_p).float() * D
@@ -161,7 +202,7 @@ class NavEnv(object):
         vm = torch.where(torch.rand(n, device=d) < c.vmax_one_p, torch.full_like(vm, 1.0), vm)
         self.vmax[idx] = vm
         lat = torch.randint(c.lat_lo, c.lat_hi + 1, (n,), device=d)
-        self.lat[idx] = torch.clamp(torch.round(c.lat_lo + (lat - c.lat_lo) * D).long() + int(round(c.fc["delay"] / DTS)),
+        self.lat[idx] = torch.clamp(torch.round(c.lat_lo + (lat - c.lat_lo) * D).long() + int(round(f_delay / DTS)),
                                     0, self.qlen - 1)
         self.lidar_on[idx] = torch.rand(n, device=d) < c.lidar_p
         self.lidar_acc[idx] = torch.rand(n, device=d)
@@ -242,6 +283,19 @@ class NavEnv(object):
         d = self._seg_dist(p, S)
         i = d.topk(k, dim=1, largest=False).indices
         return torch.gather(S, 1, i[:, :, None].expand(-1, -1, 4))
+
+    def _clearance_and_closing(self):
+        a, b = self.segs[:, :, :2], self.segs[:, :, 2:]
+        ab = b - a
+        ap = self.p[:, None, :] - a
+        t = ((ap * ab).sum(2) / (ab * ab).sum(2).clamp(min=1e-12)).clamp(0, 1)
+        q = a + t[:, :, None] * ab
+        diff = q - self.p[:, None, :]
+        dist = diff.norm(dim=2)
+        dmin, imin = dist.min(1)
+        qmin = diff[torch.arange(self.N, device=self.dev), imin]
+        v_close = ((qmin / dmin[:, None].clamp(min=1e-6)) * self.v).sum(1).clamp(min=0.0)
+        return dmin - DRONE_R, v_close
 
     def _clearance(self):
         return self._seg_dist(self.p, self.segs).min(1).values - DRONE_R
@@ -349,7 +403,7 @@ class NavEnv(object):
             self.I = self.I * torch.clamp(3.0 / In.clamp(min=1e-9), max=1.0)
             a_cmd = self.as_ + self.kp[:, None] * e + self.I
             acn = a_cmd.norm(dim=1, keepdim=True)
-            a_cmd = a_cmd * torch.clamp(A_LEAN / acn.clamp(min=1e-9), max=1.0)
+            a_cmd = a_cmd * torch.clamp(self.a_lean[:, None] / acn.clamp(min=1e-9), max=1.0)
             self.aa = self.aa + (a_cmd - self.aa) * (DTS / self.tau)[:, None]
             air = self.wind - self.v
             drag = (self.cd / self.mass)[:, None] * air.norm(dim=1, keepdim=True) * air
@@ -364,7 +418,10 @@ class NavEnv(object):
         self.pe = self.pe + (self.p - p0) + (self.drift_rate * step_len)[:, None] * dd
         self.t += 1
         self.last_act = act
-        # goals
+        clr, v_close = self._clearance_and_closing()
+        self.minclr = torch.minimum(self.minclr, clr)
+        crash = clr < 0
+        # goals (never award pass/success on a step that contacts an obstacle)
         passed = torch.zeros(N, device=d)
         success = torch.zeros(N, dtype=torch.bool, device=d)
         for _ in range(2):
@@ -373,9 +430,9 @@ class NavEnv(object):
             kind, n, hw = g[:, 2], g[:, 3:5], g[:, 5]
             along = (rel * n).sum(1)
             side = (-rel[:, 0] * n[:, 1] + rel[:, 1] * n[:, 0]).abs()
-            ok_plane = (kind == 1) & (along > 0) & (side < hw + 1.0)
-            ok_point = (kind == 0) & (rel.norm(dim=1) < 1.0)
-            fin = (kind == -1) & (rel.norm(dim=1) < 0.3) & (self.v.norm(dim=1) < 0.3)
+            ok_plane = (kind == 1) & (along > 0) & (side < hw + 1.0) & ~crash
+            ok_point = (kind == 0) & (rel.norm(dim=1) < 1.0) & ~crash
+            fin = (kind == -1) & (rel.norm(dim=1) < 0.3) & (self.v.norm(dim=1) < 0.3) & ~crash
             success |= fin
             adv = (ok_plane | ok_point) & (self.gi < self.ngoal - 1)
             passed += adv.float()
@@ -386,9 +443,6 @@ class NavEnv(object):
         phi = self._phi()
         prog = self.phi - phi
         self.phi = phi
-        clr = self._clearance()
-        self.minclr = torch.minimum(self.minclr, clr)
-        crash = clr < 0
         lost = phi > 40.0
         timeout = self.t >= self.tlim
         self._lidar()
@@ -399,8 +453,14 @@ class NavEnv(object):
         # and hovering must cost something: timeouts are bootstrapped, so with 0.002 per step and
         # -20 for contact the noisy policy found hovering in front of a gate better than risking
         # it (local_easy_v3). 0.01 x 600 steps = 6 < the contact penalty 10.
+        a_eff = torch.minimum(self.acc, self.a_lean)
+        t_lag = (self.lat.float() * DTS) + self.tau + 0.5 * a_eff / self.jerk
+        d_hor = torch.clamp(1.1 * (v_close * t_lag + 0.5 * v_close * v_close / a_eff), min=0.60, max=3.20)
+        m_close = ((d_hor - clr) / d_hor).clamp(0.0, 1.0)
+        close_pen = 0.30 * (v_close - 0.20).clamp(min=0.0) * (m_close * m_close)
+        clr_pen = 0.5 * ((0.50 - clr) / 0.50).clamp(0.0, 1.0) ** 2
         rew = (prog + 3.0 * passed + 10.0 * success.float() - 10.0 * crash.float() - 5.0 * lost.float()
-               - 0.5 * ((0.4 - clr) / 0.4).clamp(0, 1) - 0.005 * (da * da).sum(1) - 0.01)
+               - clr_pen - close_pen - 0.005 * (da * da).sum(1) - 0.01)
         done = success | crash | lost
         trunc = timeout & ~done
         info = {"success": success, "crash": crash, "lost": lost, "timeout": trunc,

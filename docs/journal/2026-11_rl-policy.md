@@ -223,3 +223,95 @@ Not timed: the Jetson was not connected on 2026-11-23/24 (ssh to 192.168.55.1 ti
 network interface on the laptop); the user chose to skip it. On the laptop: forward pass 0.067 ms
 median, depth binning 1.10 ms (`rl_shadow.py --bench`); policy step in the SITL bridge 1.5-2.3 ms.
 
+## 2026-12-05: Kakute H7 PX4 braking model (`15 deg` tilt), displaced-gate training, `DepthBins` 3D tilt+roll fix, and Kaggle/Colab runners
+
+1. **Gap exposed by `log85_20000101_070920.ulg` (`2026-12-04` real Kakute H7 flight):**
+   - `rl-nav-t2` / `t3` were trained on ArduPilot SITL (`30 deg` lean limit = `5.66 m/s^2`, `acc = 2.44 m/s^2`,
+     `jerk = 5.69 m/s^3`, `pe[0] = p[0]`). The real T810 Kakute H7 flew with `MPC_TILTMAX_AIR = 15.0 deg`
+     (`2.63 m/s^2` max braking — `2.15x` weaker), `MPC_ACC_HOR = 1.50 m/s^2`, `MPC_JERK_AUTO = 2.00 m/s^3`,
+     `MPC_XY_VEL_P_ACC = 1.80`, `MPC_XY_VEL_I_ACC = 0.40`.
+   - Evaluating `rl-nav-t2` on the 100 held-out layouts (`seed 999`) under `FC_PX4` + `0.8 m` initial estimate offset +
+     `6 %` drift (`rl/runs/2026-12-04/rl-nav-px4-ft/eval_init_px4_drift_*.json`):
+     - `1 m/s` depth + lidar: **`63 %` success / `33 %` contact** (vs `79 % / 15 %` standard — **2.2x crash rate**).
+     - `2 m/s` depth + lidar: **`42 %` success / `55 %` contact** (vs `56 % / 39 %` standard).
+     - `1 m/s` depth only: **`33 %` success / `67 %` contact** (vs `43 % / 57 %` standard).
+2. **Fixes implemented (`rl/rlnav/env.py`, `rl/train.py`, `rl/rlnav/evaluate.py`, `real/jetson/rl_policy_np.py`, `real/jetson/rl_shadow.py`, `rl/colab_run.py`):**
+   - Added `FC_PX4` and `--fc-preset ap|px4|mixed` (`mixed` randomizes 50/50 between `ap` 30 deg and `px4` 15 deg per
+     episode), `--est-bias` (solvable initial `pe` offset in `35 %` of episodes so gate goals sit on/behind posts),
+     fixed `step()` crash-before-goal ordering (previously contacting a gate post on the plane still paid `+3.0`), and
+     added radial closing-speed penalty `0.25 * v_close * ((0.5 - clr)/0.5)` inside `0.50 m` clearance.
+   - Added joint (`std + px4_drift`) best-eval checkpointing (`best_ckpt.pt`, `best_policy.npz`) to `rl/train.py`. On a
+     `4M`-step 6-core CPU check (`rl-nav-px4-ft`, `150.47M -> 154.5M`), critic warm-up dipped score `0.305 -> 0.230`
+     (though median success clearance rose `0.36 -> 0.41 m`) and `best_policy.npz` cleanly preserved `0.305`.
+   - Bundled and pushed full `120M`-step (`150.5M -> 270M`, `16,384` envs) T4 GPU kernel `neifuisan/rl-nav-px4` to
+     Kaggle (`queued`; pull when complete via `PATH="$HOME/.local/bin:$PATH" bash rl/kaggle/wait_pull.sh rl-nav-px4 rl/runs/2026-12-04/rl-nav-px4`),
+     and added `rl/colab_run.py` (`--check` + `finally: colab stop`) for Colab Pro/Ultra once Google's `/tun/m/assign`
+     `HTTP 503` clears.
+   - Fixed `DepthBins.bins()` in `real/jetson/rl_policy_np.py` to apply airframe `cam_pitch` before body `roll` (verified
+     `0 / 32` false floor bins at `15 deg` roll + `8.6 deg` nose-down camera at `1.0 m` HAGL; `test_obs.py` 5/5 pass;
+     `rl_shadow.py --bench` forward pass `0.081 ms` med, depth binning `1.08 ms` med), and added `--px4`, `--cam-pitch`,
+     `--rmin` to `real/jetson/rl_shadow.py` (strictly shadow-only, 0 publishers).
+
+## 2026-12-05 (M3, Cycles 1-4): Kaggle `rl-nav-px4` runs, `301M` promotion, `481M` gate rejection & `px4_drift` plateau forensics
+
+Four hypothesis -> code -> Kaggle T4 GPU training -> `std`/`px4_drift` eval -> Gazebo `sim/ap/p2p_test.py` ->
+`.png` visual-critique cycles (`sim/ap/p2p_plot.py`). Google Colab (`rl/colab_run.py --check`) remained blocked by
+HTTP `503` on `/tun/m/assign` across every 15-min poll (`2500.00` compute units untouched); Kaggle pulled 3 runs
+(`rl-nav-px4` `0.63 h`, `rl-nav-px4-c2` `1.00 h`, `rl-nav-px4-c3` `0.99 h`; `29.01/30.00 h` quota remaining after refresh).
+
+**1. Code improvements (`rl/rlnav/env.py`, `rl/rlnav/ppo.py`, `rl/rlnav/evaluate.py`, `rl/train.py`, `rl/kaggle/build.py`, `sim/ap/p2p_plot.py`):**
+- `env.py`: `Cfg.px4_p`, `Cfg.rand_tilt` (with `mixed` `r > 0` guard), `NavEnv.qlen = cfg.lat_hi + 4` (`14`), velocity/lag-aware
+  braking horizon `d_hor` `close_pen` (`clamp(1.1*(v*t_lag + 0.5*v^2/a_eff), 0.60, 3.20)`) + quadratic `0.50 m` `clr_pen`.
+- `ppo.py` & `train.py`: `PPO.update(..., vf_only=False)` (preserves `pi`/`log_std` weights & Adam moments during critic warmup),
+  Adam `"opt"` checkpoint persistence, `--est-bias-p`, `--px4-p`, `--lidar-p`, `--critic-warmup`, `--resume-curr`, `n_traj=12`,
+  and dual `best_ckpt.pt` + `best_v1_lidar_ckpt.pt` tracking.
+- `evaluate.py`: standalone CLI with `px4_only`/`drift_only` suites (`EVAL_SEED = 999` and `SUITES["px4_drift"]` unchanged).
+- `build.py`: `--kernel-source` (`/kaggle/input` mount staying under Kaggle's `< 1 MB` bundle limit) and `export.py` bundled.
+- `sim/ap/p2p_plot.py`: new single-run & multi-run Gazebo trajectory/clearance/telemetry plotter.
+
+**2. Offline benchmark progression (`n=100`, `EVAL_SEED=999`):**
+
+| Cycle / Source | Checkpoint | Suite | `v1_lidar` (Succ/Crash/TO) | `v2_lidar` (Succ/Crash/TO) | `v1_depth` (Succ/Crash/TO) | Notes (`v1_lidar` `route` / `contest` / `clr_med`) |
+|---|---|---|---|---|---|---|
+| C1 Baseline | `rl-nav-t2` (`150.5M`, old prod) | `std` | `0.79 / 0.15 / 0.06` | `0.56 / 0.39 / 0.05` | `0.43 / 0.57 / 0.00` | `0.83 / 0.72 / 0.363 m` |
+| C1 Baseline | `rl-nav-t2` (`150.5M`, old prod) | `px4_drift` | `0.63 / 0.33 / 0.04` | `0.42 / 0.55 / 0.03` | `0.33 / 0.67 / 0.00` | `0.62 / 0.65 / 0.348 m` |
+| C1 Baseline | `rl-nav-t3` (`450.4M`) | `std` / `px4_drift` | `0.77/0.16` / `0.70/0.26` | `0.65/0.31` / `0.53/0.44` | `0.42/0.58` / `0.35/0.65` | `px4_drift`: `0.70 / 0.70 / 0.384 m` |
+| C1/C2 Pull | `rl-nav-px4` (`241M` best) | `std` / `px4_drift` | `0.84/0.12` / `0.72/0.22` | `0.69/0.27` / `0.47/0.47` | `0.47/0.53` / `0.33/0.67` | (`c2 init` re-eval: `std 0.86/0.10`, `px4_drift 0.74/0.20`) |
+| **C3 Pull (PROMOTED)** | **`rl-nav-px4-c2` (`301M` `best_v1_lidar`)** | **`std`** | `0.85 / 0.11 / 0.04` | `0.67 / 0.28 / 0.05` | `0.46 / 0.54 / 0.00` | `0.917 / 0.750 / 0.439 m` (`clr_p10 0.200 m`) |
+| **C3 Pull (PROMOTED)** | **`rl-nav-px4-c2` (`301M` `best_v1_lidar`)** | **`px4_drift`** | **`0.76 / 0.18 / 0.06`** | `0.51 / 0.44 / 0.05` | `0.34 / 0.66 / 0.00` | **`0.767 / 0.750 / 0.354 m`** (`clr_p10 0.101 m`) |
+| C4 Pull | `rl-nav-px4-c3` (`421M` mid) | `std` / `px4_drift` | **`0.90/0.05`** / `0.70/0.25` | **`0.72/0.24`** / **`0.58/0.37`** | `0.49/0.51` / `0.34/0.66` | Peak `std v1_lidar` & `px4_drift v2_lidar` |
+| C4 Pull | `rl-nav-px4-c3` (`481M` `best_policy`) | `std` / `px4_drift` | `0.88/0.07` / `0.75/0.20` | `0.70/0.24` / `0.55/0.40` | **`0.53/0.47`** / **`0.37/0.63`** | `px4_drift`: `0.717 /` **`0.800`** `/ 0.384 m` (`clr_p10 0.140 m`) |
+
+- **Cycle 1 ablation:** at `1 m/s` (`v1_lidar`), `px4_only` (`t2: 0.75/0.20`) and `drift_only` (`t2: 0.73/0.22`) degrade moderately alone
+  but combine superadditively (`0.63/0.33`); at `2 m/s` (`v2_lidar`), `px4_only` (`0.38/0.56`) accounts for `100 %` of the crash jump.
+- **`px4_drift` plateau forensics (`301M` `0.76/0.18`, `481M` `0.75/0.20` vs `> 0.80` / `< 0.10` target):**
+  (a) **`5 %` deterministic `rl/rlnav/layouts.py:248-255` geometry floor** (`#25` spawns inside `B_last` at `d_st = -0.154 m` crashing
+  at `t=0.067 s`; `#50/#75/#86` trapped inside `B_last`; `#65` `FINAL` pad at `d_gf = +0.150 m < 0.50 m` `clr_pen`) — on the `95`
+  solvable layouts, `301M px4_drift` is **`76/95` (`80.0 %`)** and `421M std` is `90/95` (`94.7 %`);
+  (b) **`4 %` non-drift baseline crashes** (`#39, #51, #59, #88` crash in both `std` and `px4_drift`);
+  (c) **`16 %` drift/PX4/memoryless `OBS_DIM=81` observability crashes** (`est_err` median `1.07 m`, `true_err` `1.42 m`, `15 deg`
+  tilt `t_lag ~ 0.63 s`). Breaking `< 10 %` crash requires temporal memory / scan-matching state estimation beyond `OBS_DIM=81`.
+
+**3. Gazebo closed-loop verification (`sim/ap/p2p_test.py --task t4 --seed 1`) & promotion gate (`301M` retained, `481M` rejected):**
+
+| Cycle | Tag | Policy | Config | Status (`elem`, `fail`) | `min_clr` (`at`) | `gate_dy_max` | `est_err` mean/max | `land_err` | `flight_s` |
+|---|---|---|---|---|---|---:|---:|---|---:|---:|
+| C1 | `c1_t2_aruco` | `150M` (`t2`) | `aruco` only, `1 m/s` | `CONTACT` (`4/6`) | **`-0.189 m`** (`gate1_post_r`) | `2.995 m` | `1.368 / 4.165 m` | `0.063 m` | `194.0 s` |
+| C3 | `c3_base241m_aruco` | `241M` (`c1`) | `aruco` only, `1 m/s` | `FAIL` (`2/2`, `fell`) | **`-0.308 m`** (`gate1_post_r`) | — | `1.053 / 1.971 m` | `nan` | `341.6 s` |
+| **C3** | **`c3_px4_map`** | **`301M` (PROMOTED)** | `both+depth`, `1 m/s` | **`PASS` (`5/5`)** | **`0.336 m`** (`building_2`) | `0.161 m` | `0.175 / 1.049 m` | **`0.039 m`** | `149.0 s` |
+| **C3** | **`c3_px4_px4tilt_wind`** | **`301M` (PROMOTED)** | `wind=3@90+fans+PX4` | **`PASS` (`5/5`)** | **`0.244 m`** (`gate2_post_l`) | `0.346 m` | `0.208 / 1.193 m` | **`0.156 m`** | `151.0 s` |
+| **C3** | **`c3_px4_v2_map`** | **`301M` (PROMOTED)** | `both+depth`, `2.0 m/s` | **`PASS` (`6/6`)** | **`0.264 m`** (`building_3`) | `0.261 m` | `0.234 / 1.275 m` | **`0.424 m`** | `100.0 s` |
+| **C3** | **`c3_px4_aruco`** | **`301M` (PROMOTED)** | `aruco` only, `1 m/s` | **`PASS` (`5/5`)** | **`0.253 m`** (`building_2`) | `0.237 m` | `0.732 / 2.001 m` | **`0.290 m`** | `154.0 s` |
+| C4 | `c4_px4_map` | `481M` (`c3`) | `both+depth`, `1 m/s` | `PASS` (`6/6`) | **`0.073 m`** (`building_3`) | `0.233 m` | `0.139 / 0.701 m` | `0.132 m` | `152.0 s` |
+| C4 | `c4_px4_px4tilt_wind` | `481M` (`c3`) | `wind=3@90+fans+PX4` | `PASS` (`6/6`) | `0.310 m` (`building_3`) | `0.167 m` | `0.133 / 1.119 m` | `0.135 m` | `158.0 s` |
+| C4 | `c4_px4_v2_map` | `481M` (`c3`) | `both+depth`, `2.0 m/s` | `PASS` (`6/6`) | `0.302 m` (`building_3`) | `0.224 m` | `0.231 / 1.264 m` | **`1.240 m`** | `95.0 s` |
+| C4 | `c4_px4_aruco` | `481M` (`c3`) | `aruco` only, `1 m/s` | `PASS` (`6/6`) | **`0.139 m`** (`building_3`) | `0.119 m` | `0.952 / 2.421 m` | `0.142 m` | `157.0 s` |
+
+- `301M` (`rl-nav-px4-c2` `best_v1_lidar_policy.npz`, `352,772 B`, SHA256 `612408f557f10b1d9f4d405aba90a27e60099423163f100baaf8244341266c63`)
+  is promoted to `real/jetson/rl_policy.npz`: `4/4 PASS` in Gazebo (`>= 0.244 m` min clearance, `<= 0.424 m` landing error),
+  including surviving `2.001 m` open-loop drift in `c3_px4_aruco` where `150M` and `241M` hit `gate1_post_r`.
+- `481M` was rejected by Promotion Gate **G2** (`0.073 m` at `building_3` in `c4_px4_map`, `0.139 m` in `c4_px4_aruco` `< 0.22 m` floor),
+  **G4** (`1.240 m` landing error in `c4_px4_v2_map` `> 0.50 m`), and Tier 2 (`mean_clr = 0.2060 m` vs `301M` `0.2742 m`).
+- **Not verified:** Jetson Nano ARM64 live timing/shadow run with the new `301M` `real/jetson/rl_policy.npz` (still shadow-only; sends nothing to FC).
+
+

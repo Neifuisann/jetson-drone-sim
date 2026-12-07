@@ -163,9 +163,12 @@ class DepthBins(object):
         valid = np.isfinite(z) & (z > 0)
         z = np.where(valid, z, 0.0)
         fwd, left, up = z, -self.xn * z, -self.yn * z
-        # camera level on the frame (pitch 0); body -> level: undo roll (about x), then pitch (about y)
-        p = pitch + self.cam_pitch
-        cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(p), math.sin(p)
+        if self.cam_pitch:
+            # camera -> body first (camera tilt is fixed to the airframe, before roll/pitch levelling)
+            cq, sq = math.cos(self.cam_pitch), math.sin(self.cam_pitch)
+            fwd, up = cq * fwd - sq * up, sq * fwd + cq * up
+        # body -> level: undo roll (about x), then pitch (about y)
+        cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
         # roll positive = right side down: a point on the left goes up in the level frame
         l1 = cr * left - sr * up
         u1 = sr * left + cr * up

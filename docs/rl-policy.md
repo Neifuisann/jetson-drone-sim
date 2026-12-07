@@ -8,13 +8,20 @@ sim (`rl/`), checked in the ArduPilot + Gazebo + OpenVINS loop (`sim/ap/p2p_test
 and packaged for the Jetson in **shadow mode only** (it logs what it would command, sends
 nothing). Dated runs: [journal/2026-11_rl-policy.md](journal/2026-11_rl-policy.md).
 
-**Status (2026-11-24):** the shipped policy (`real/jetson/rl_policy.npz` = `rl-nav-t2`, 150M steps,
-0.68 GPU h) passes 80 % of 100 held-out random layouts in the training sim (16 % contact). In the
-ArduPilot SITL contest course it flew 12/12 runs clean (T4, T5, 3 m/s wind + fans) when given the
-baseline's map-matched position estimate: T5 in 255-258 s vs the baseline's 256-257 s, closest
-0.30-0.52 m vs 0.41-0.52 m. With ArUco anchors only (no map at all) the estimate drifts 1-2 m and
-1 of 12 runs was clean. `rl-nav-t3` (450M steps) is better in the training sim (84 %) but passes
-closer in SITL (0.21-0.35 m). Not timed on the Jetson yet; nothing has been sent to a real FC.
+**Status (2026-12-05):** the shipped policy (`real/jetson/rl_policy.npz`, `352,772` B, SHA256
+`612408f557f10b1d9f4d405aba90a27e60099423163f100baaf8244341266c63`) is **`301M`** (`rl-nav-px4-c2`
+`best_v1_lidar_policy.npz` from Kaggle T4). On `n=100` held-out layouts (`EVAL_SEED=999`): `std v1_lidar`
+`0.85 / 0.11 / 0.04` (`0.67/0.28` at `2 m/s`), **`px4_drift v1_lidar` `0.76 / 0.18 / 0.06`** (up from
+`0.63 / 0.33` on `rl-nav-t2` `150M` and `0.70 / 0.26` on `rl-nav-t3` `450M`; **`80.0 %`** on the `95` solvable
+layouts, plateauing below `>0.80 / <0.10` due to a `5 %` `rl/rlnav/layouts.py:248-255` start/goal geometry floor,
+`4 %` non-drift baseline crashes, and `16 %` memoryless `OBS_DIM=81` drift observability crashes). In Gazebo
+closed-loop (`sim/ap/p2p_test.py --task t4 --seed 1`), `301M` passed **`4/4` (`c3_px4_*`)** with worst clearance
+**`0.244 m`** and landing error **`<= 0.424 m`**, including surviving `2.001 m` open-loop VIO+flow drift in
+`c3_px4_aruco` (where `150M` `-0.189 m` and `241M` `-0.308 m` hit `gate1_post_r`). `481M` (`rl-nav-px4-c3`) scored
+`std 0.88/0.07` and `px4_drift 0.75/0.20` (`contest 0.800`) but was rejected by the Gazebo promotion gate (`0.073 m`
+wall hug at `building_3` in `c4_px4_map`, `1.240 m` landing error in `c4_px4_v2_map`). Google Colab remained blocked
+by HTTP `503` on `/tun/m/assign` across all polls (`2500.00` compute units untouched). Not timed live on the Jetson
+Nano after merge; nothing has been sent to a real FC.
 
 ## Rules for this work
 
@@ -121,6 +128,19 @@ All the cases in the results (T4 / T5 / wind / 2 m/s, with and without the map; 
 python3 sim/ap/batch.py sim/ap/cases_rl.txt --p2p --parallel 4 --out logs/rl
 ```
 
+Plot Gazebo closed-loop trajectories, clearances, and telemetry (`sim/ap/p2p_plot.py`):
+
+```bash
+python3 sim/ap/p2p_plot.py logs/rl_c3/c3_px4_map --out diag_plots/c3_px4_map.png
+python3 sim/ap/p2p_plot.py logs/rl_c3/c3_px4_map logs/rl_c4/c4_px4_map --out diag_plots/compare.png
+```
+
+Continue a Kaggle run from an existing kernel output (`--kernel-source` mounts `/kaggle/input` to stay `< 1 MB`):
+
+```bash
+python3 rl/kaggle/build.py --slug rl-nav-px4-c2 --kernel-source neifuisan/rl-nav-px4 --resume /kaggle/input/rl-nav-px4/run/best_ckpt.pt -- --steps 2e8
+```
+
 The FC-model fit (once per FC parameter change):
 
 ```bash
@@ -134,15 +154,19 @@ python3 rl/fit_fc.py logs/rl/sysid_s1/sysid.csv --plot logs/rl/sysid_s1/fit.png
 ### On the Jetson (shadow mode)
 
 Copy the chosen `policy.npz` to `real/jetson/rl_policy.npz` (git-ignored), `real/jetson/sync.sh`,
-start live VIO with depth (`./vio_bench.sh`), then beside it:
+start live VIO with depth (`./vio_bench.sh --px4 --lidar --supervisor`), then beside it:
 
 ```bash
-ssh jetson 'docker exec drone-ros-vio python3 /scripts/rl_shadow.py --policy /scripts/rl_policy.npz --goal 3,0'
+ssh jetson 'docker exec drone-ros-vio python3 /scripts/rl_shadow.py --px4 --lidar --policy /scripts/rl_policy.npz --goal 3,0'
 ```
 
-Goals are in the frame of the drone when the script starts (x forward, y left); `--goal 2,0,plane:1:0:1.0`
-for a gate. The CSV in `~/drone_ws/data/rl_shadow/` has, per depth frame, the pose, goal, nearest
-depth, the action and the velocity it would command, and the step time.
+`--px4` reads the Kakute H7 EKF pose/velocity/attitude/`dist_bottom` HAGL over uXRCE-DDS and defaults
+`--cam-pitch 8.6` (`DepthBins` now applies camera tilt before body roll so banking `15 deg` over a flat
+floor creates `0/32` false depth bins) and `--rmin 0.35` (clearing the T810 arms/props); it still opens
+**zero** publishers and sends **nothing**. Goals are in the frame of the drone when the script starts
+(x forward, y left); `--goal 2,0,plane:1:0:1.0` for a gate. The CSV in `~/drone_ws/data/rl_shadow/` has,
+per depth frame, the pose, goal, nearest depth, the action and the velocity it would command, and the
+step time.
 
 ## Results
 
@@ -196,10 +220,30 @@ What this says:
   0.16 m (`rlm_t5_*`, `--return-course`).
 - Policy step incl. depth binning: 1.5-2.3 ms on the laptop.
 
-Next, if this goes on: goals from gate / pad detection instead of the course map (the policy needs
-goals right to ~0.5 m); training with goals that sit behind obstacles (estimate error larger than
-in training) so it learns to trust its sensors; keeping the checkpoint with the best evaluation
-(`train.py` keeps only the last); a real tethered test only after the shadow logs are reviewed.
+Next, if this goes on:
+- **Done in code (2026-12-05, `rl/rlnav/env.py`, `rl/train.py`, `real/jetson/rl_policy_np.py`, `real/jetson/rl_shadow.py`):**
+  1. **Kakute H7 PX4 dynamics (`FC_PX4`, `--fc-preset px4|mixed`)**: `log85_20000101_070920.ulg` flew with
+     `MPC_TILTMAX_AIR = 15.0 deg` (`2.63 m/s^2` max lean vs ArduPilot's `30 deg = 5.66 m/s^2`),
+     `MPC_ACC_HOR = 1.5 m/s^2`, `MPC_JERK_AUTO = 2.0 m/s^3`, `kp = 1.8`, `ki = 0.4`. Evaluated on the 100
+     held-out layouts under `px4 + 0.8 m est_bias` (`eval_init_px4_drift_*.json`), `rl-nav-t2` dropped from
+     `79 / 15 %` (succ/crash) to **`63 / 33 %`** at `1 m/s` with lidar (`56 / 39 % -> 42 / 55 %` at `2 m/s`).
+  2. **Displaced-gate bias & obstacle closing-speed shaping**: `--est-bias 0.9` offsets initial `pe` in `35 %`
+     of episodes (checked solvable at final hover goal), `step()` masks goal pass/success on contact steps
+     (`clr < 0`), and `close_pen` penalizes radial closing velocity inside `0.50 m` clearance without
+     penalizing parallel gate threading.
+  3. **Best-eval checkpointing (`best_ckpt.pt` / `best_policy.npz`)**: `train.py` scores periodic evaluations
+     across both standard and `px4_drift` suites and exports the best checkpoint instead of blindly overwriting
+     with the final step (verified on a 4M-step CPU smoke fine-tune `rl/runs/2026-12-04/rl-nav-px4-ft`, where
+     critic warm-up dipped `0.305 -> 0.230` at 4M steps and `best_policy.npz` preserved `0.305`; full 120M-step
+     `16,384`-env GPU run `neifuisan/rl-nav-px4` pushed to Kaggle + `rl/colab_run.py` ready once Colab 503 clears).
+  4. **2026-12-05 (`rl-nav-px4`, `-c2`, `-c3` Kaggle runs, `301M` promoted):** `301M` (`rl-nav-px4-c2`
+     `best_v1_lidar_policy.npz`) raised `px4_drift v1_lidar` to `0.76 / 0.18` (`80.0 %` on `95` solvable layouts) and
+     passed `4/4` Gazebo `t4` runs (`>= 0.244 m` clearance, `<= 0.424 m` landing error, surviving `2.001 m` `aruco` drift);
+     `481M` (`rl-nav-px4-c3`) regressed to `0.073 m` at `building_3` and `1.240 m` landing error and was rejected.
+     Breaking `< 10 %` crash on `px4_drift` requires temporal memory / scan-matching beyond `OBS_DIM=81` (plus `5 %`
+     `layouts.py:248-255` geometry floor). Colab remained HTTP `503` blocked (`2500.00` units untouched).
+- Still open: Jetson Nano live timing/shadow test with `301M` `rl_policy.npz`, gates/pads from visual detection
+  instead of course coordinates, and tethered test after reviewing `--px4` shadow logs.
 
 ### Jetson
 

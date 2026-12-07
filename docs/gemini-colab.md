@@ -5,7 +5,7 @@ Set up 2026-12-03. Google AI Pro gives two things Claude Code can call from the 
 | Tool | What | Installed | Auth |
 |---|---|---|---|
 | `agy` 1.5.11 (Antigravity CLI) | Gemini agent, headless with `-p` | `~/.local/bin/agy` (came with Antigravity) | already signed in |
-| `colab` 0.8.0 (google-colab-cli) | Colab VMs with T4 / L4 / G4 / A100 / H100 GPUs | `~/.local/colab-lib` + wrapper `~/.local/bin/colab` | **not yet**: run `colab sessions` once and paste the browser code |
+| `colab` 0.8.0 (google-colab-cli) | Colab VMs with T4 / L4 / G4 / A100 / H100 GPUs | `~/.local/colab-lib` + wrapper `~/.local/bin/colab` | signed in (2026-12-04, `2500.00` compute units; check allocation with `python3 rl/colab_run.py --check`) |
 
 The point: Claude's weekly quota is the scarce one. Work that is mostly reading or drafting goes to
 Gemini on Google's quota; GPU work goes to Colab instead of Kaggle. Claude stays the one that
@@ -62,18 +62,23 @@ First time (needs a browser, user does it):
 ```bash
 colab sessions
 ```
-Then `colab usage` shows the compute-unit balance the Pro plan gives (number not checked yet).
+Then `colab usage` shows the compute-unit balance (`2500.00 compute units` on Pro/Ultra, checked 2026-12-04).
 
-Typical job: RL policy training ([rl-policy.md](rl-policy.md)) when Kaggle's ~30 GPU h/week runs
-out or a faster GPU helps, or SuperPoint/reloc batch work. Sketch, not run yet:
+**Server status check (2026-12-04 22:50 +07):** OAuth and `colab usage` / `colab sessions` succeed (`0` active
+assignments, `2500.00` units), but `POST https://colab.research.google.com/tun/m/assign` returned `HTTP 503 Service
+Unavailable` (`{"outcome": 5}`) across `T4`, `L4`, `A100`, and CPU (matching the web UI block on this account). Probe
+whether runtime assignment is healthy again without leaking compute units:
 ```bash
-colab new -s rl --gpu L4
-colab upload -s rl rl/ /content/rl
-colab install -s rl torch numpy
-colab ssh -s rl -- 'cd /content && nohup python3 rl/train.py --steps 1.5e8 --n-envs 16384 --out run > train.log 2>&1 &'
-colab ssh -s rl -- 'tail -5 /content/train.log'
-colab download -s rl /content/run rl/runs/<date>/colab
-colab stop -s rl
+python3 rl/colab_run.py --check
+```
+
+Typical job: RL policy training ([rl-policy.md](rl-policy.md)) via `rl/colab_run.py` (uploads a tarball of `rl/`,
+runs `train.py`, downloads `/content/rl_work/run`, and **always** calls `colab stop` in `finally:` so compute units
+never leak; fall back to `rl/kaggle/build.py` + `kaggle kernels push` whenever Colab returns 503):
+```bash
+python3 rl/colab_run.py --gpu L4 --out rl/runs/2026-12-05/colab-px4 \
+  --resume rl/runs/2026-11-23/rl-nav-t2/run/ckpt.pt \
+  -- --steps 4e8 --n-envs 16384 --horizon 32 --minibatches 8 --fc-preset mixed --est-bias 0.9 --drift-hi 0.06 --eval-every 5e7
 ```
 - Always `-s <name>`, always `colab stop` at the end: an idle VM still burns compute units.
 - A wrong `--gpu` name silently becomes A100 (most expensive). Spell exactly: T4, L4, G4, A100, H100.

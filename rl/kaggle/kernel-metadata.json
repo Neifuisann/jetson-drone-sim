@@ -1,6 +1,6 @@
 {
- "id": "neifuisan/rl-nav-t3",
- "title": "rl-nav-t3",
+ "id": "neifuisan/rl-nav-px4-c3",
+ "title": "rl-nav-px4-c3",
  "code_file": "train_kernel.py",
  "language": "python",
  "kernel_type": "script",
@@ -10,6 +10,8 @@
  "enable_internet": "false",
  "dataset_sources": [],
  "competition_sources": [],
- "kernel_sources": [],
+ "kernel_sources": [
+  "neifuisan/rl-nav-px4-c2"
+ ],
  "model_sources": []
 }
