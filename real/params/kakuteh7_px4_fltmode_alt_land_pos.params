@@ -1,0 +1,14 @@
+# Flight mode switch SB (RC ch6, RC_MAP_FLTMODE=6): Altitude (up) > Land (middle) > Position (down)
+#
+# Replaces Position (up) / Stabilized (middle) / Land (down) from 2026-12-04:
+# passing through Stabilized in the middle caused raw throttle jump (M2 hit 1.00 at log95 takeoff).
+# All three modes (Altitude=1, Land=11, Position=2) keep center throttle = hover.
+# Verified RC ch6 PWM polarity in log95: up=999us (FLTMODE1/2), mid=1503us (FLTMODE3/4), down=2000us (FLTMODE5/6).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	COM_FLTMODE1	1	6
+1	1	COM_FLTMODE2	1	6
+1	1	COM_FLTMODE3	11	6
+1	1	COM_FLTMODE4	11	6
+1	1	COM_FLTMODE5	2	6
+1	1	COM_FLTMODE6	2	6

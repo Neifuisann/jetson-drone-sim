@@ -85,3 +85,6 @@ estimator_aid_src_ev_yaw 100 0
 obstacle_distance 0 0
 obstacle_distance_fused 100 0
 collision_constraints 100 0
+
+# --- 3-motor fault-tolerant landing (2026-12-07) ---
+failure_detector_status 0 0

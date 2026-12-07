@@ -1,0 +1,6 @@
+# 2026-12-04: SB (ch6, RC_MAP_FLTMODE 6) middle position Altitude (1) -> Stabilized (8), user request.
+# Switch now: up Position (2), middle Stabilized (8), down Land (11). Backup fc_backup/kakuteh7_px4_1170_20261204_1604.params.
+# Stabilized: throttle stick = thrust directly (no height hold); it is not centre = hover (MPC_THR_CURVE only
+# affects Position/Altitude), so expect to hold the throttle near hover (~0.35-0.43) yourself.
+1	1	COM_FLTMODE3	8	6
+1	1	COM_FLTMODE4	8	6

@@ -1,0 +1,24 @@
+# Auto Land & touchdown optimization for Holybro Kakute H7 + T810 (3.087 kg) under EKF2_HGT_REF=2
+#
+# Why (2026-12-07 log94_20000101_071050.ulg, t=641.7..645.4 s):
+# - With EKF2_HGT_REF=2 (Rangefinder primary height), PX4 EKF2 leaves dist_bottom_valid=0,
+#   so FlightTaskAuto skips MPC_LAND_CRWL (0.28 m/s) and descends at MPC_LAND_SPEED (0.60 m/s)
+#   all the way into the floor.
+# - Touching down at 0.60 m/s kept EKF vz > LNDMC_Z_VEL_MAX (0.20 m/s) for 1.0 s on the floor
+#   while XY position control tilted the frame to +14.5 deg roll / -10.9 deg pitch before pilot Kill.
+# - MPC_THR_HOVER was still 0.35 (3.087 kg T810 measured hover thrust is 0.447-0.450 across log67..94).
+#
+# Changes:
+# - MPC_LAND_SPEED  0.60 -> 0.30 m/s  (gentle crawl touchdown; > 1.1 * LNDMC_Z_VEL_MAX = 0.22 m/s)
+# - MPC_THR_HOVER   0.35 -> 0.45      (matches measured 3.087 kg hover thrust & fallback low-thrust gate)
+# - LNDMC_TRIG_TIME 1.00 -> 0.75 s    (0.25 s ground_contact cuts XY fight fast; 0.75 s to disarm)
+#
+# Apply (reboot after applying — PX4 v1.17 DynamicSparseLayer safety):
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_land_opt.params
+#   python3 real/laptop/px4_params.py shell "param save"
+#   python3 real/laptop/px4_params.py reboot
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_LAND_SPEED	0.30	9
+1	1	MPC_THR_HOVER	0.45	9
+1	1	LNDMC_TRIG_TIME	0.75	9

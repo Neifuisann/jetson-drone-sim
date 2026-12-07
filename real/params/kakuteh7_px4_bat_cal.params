@@ -1,0 +1,12 @@
+# Battery current & capacity calibration for Holybro Kakute H7 + T810 (4S Ovonic 5200 mAh pack)
+#
+# Derived from 2026-12-07 log94_20000101_071050.ulg (440 s airborne, 16.52 V -> 14.82 V / 15.1 V rested):
+# - FC logged 2401 mAh at BAT1_A_PER_V = 17.0
+# - Balance charger put back 3169 mAh FULL to 16.80 V (minus ~380 mAh for 16.52->16.80 V start offset = ~2789 mAh)
+# - Scale factor: 2789 / 2401 = 1.162x -> BAT1_A_PER_V = 19.8 (hover ~22.5 A / 337 W)
+# - Real usable pack capacity (~28%->100% = 3169 mAh): ~4500 mAh
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	BAT1_A_PER_V	19.8	9
+1	1	BAT1_CAPACITY	4500.0	9
+1	1	BAT_AVRG_CURRENT	22.5	9

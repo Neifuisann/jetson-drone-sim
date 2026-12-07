@@ -608,3 +608,178 @@ arming. User OK'd the pin: applied both as user values with `px4_params.py apply
 ~16:05 (they now show as saved, `+`), now also in `kakuteh7_px4_airframe_pin.params`. After a reboot:
 `SYS_HAS_MAG 0`, `CBRK_BUZZER 782090`, `SENS_IMU_MODE 1`, accel 6953225 / gyro 2490402, no compass fail.
 The FC's USB MAVLink once went silent (0 bytes in 4 s, no laptop USB reset) until the cable was replugged.
+
+## 2026-12-04: SB middle position Altitude -> Stabilized
+
+User request. `COM_FLTMODE3/4` 1 -> 8 (`real/params/kakuteh7_px4_mid_stabilized.params`), saved ~16:05; backup
+`fc_backup/kakuteh7_px4_1170_20261204_1604.params`. `SB` (ch6) is now up Position / middle Stabilized / down Land.
+
+## 2026-12-04 19:37: PB04 firmware 1.1.6 check and EKF2/driver optimization
+
+PB04 updated to firmware 1.1.6 on Windows (`<Agreement:N>` now persists, MAVLink gyro = NaN, MAVLink
+out-of-range distance = 0 cm / 0.0 m, continuous PAA3905 SQUAL in both BAMU and PX4 modes; MAVLink
+`DISTANCE_SENSOR` still truncated to 14 B with `signal_quality = 0`; rate still ~50 Hz; flow step still
+1928 urad / 20 ms = 0.0964 rad/s) and plugged back into the Kakute H7.
+
+**Initial bench check (before changes):**
+- The `pb04` driver (`SENS_PB04_CFG 300`, `MAV_1_CONFIG 0`) automatically switched the module back from
+  MAVLink to BAMU (`<Agreement:0>`), and fw 1.1.6 saved it. BAMU stays preferred over MAVLink because
+  byte 15 provides real dTOF confidence (`22-100 %` live; 100 % on the legs) vs always-0 in MAVLink,
+  and 18 B frames save ~5.5 ms wire time vs ~82 B MAVLink.
+- Live 5 s sample (still on legs at 0.198-0.200 m, FC rate max 0.0015 rad/s): 49.6 Hz (`20.17 ms` avg),
+  SQUAL `81-103` (med 91), dTOF confidence `100 %`, raw step `1928 urad` (`0x0788` / `0xFFFFF878`).
+  On the smooth bench at 0.20 m still flow std was `0.26-0.68 / 0.38-1.20 rad/s` (max `3.73 rad/s`),
+  which triggered `Preflight Fail: horizontal velocity unstable` on the ground.
+- **SQUAL variance bug exposed:** under `EKF2_OF_QMIN 15`, `EKF2_OF_N_MIN 0.15`, `EKF2_OF_N_MAX 0.50`,
+  PX4 `calcOptFlowMeasVar()` linearly maps `quality = 91` (real SQUAL, vs old constant `245`) to
+  `sigma = 0.389 rad/s` (`observation_variance = 0.147` live, vs `0.027` at `q=245` — **5.6x higher**),
+  weakening velocity fusion and widening the 3-sigma gate 2.3x.
+
+**Offline fit on PB04 BAMU flight logs (`log67_flight.ulg`, `log77`, `log82`, `sess152_log100_rock.ulg`):**
+- **Delay (`EKF2_OF_DELAY`):** unbiased IMU-dv vs flow-dv (0.6 s window, h > 0.6 m) and pure rock:
+  `sess152_rock` best **25 ms** (corr 0.964/0.974), `log67` **25-30 ms** (dv rms `0.453` vs `0.675 m/s`
+  at 100 ms), `log77` **10-20 ms** (`0.101-0.104` vs `0.312 m/s`, corr `0.986` vs `0.882`), `log82`
+  **20-30 ms** (`0.318` vs `0.404 m/s`). Since PX4 subtracts `dt_ekf_avg/2 = 5 ms` in
+  `estimator_interface.cpp`, `EKF2_OF_DELAY = 20 ms` gives 25 ms total shift and cuts simulated airborne
+  `> 0.5 rad/s` innovations `12.9 -> 6.5 %` (`log67`) and `6.1 -> 1.5 %` (`log77`).
+- **Scale (`SENS_FLOW_SCALE`):** unbiased regression at 20-30 ms gave `0.905` (`log67`, n=2986),
+  `0.883` (`log77`, n=132), `0.870` (`log82`, n=1223) -> mean `0.886`; `0.90` kept.
+- **Steady hover noise:** `log77` std `0.098/0.103` (robust `0.083/0.091`), `log82` `0.154/0.156`
+  (robust `0.098/0.085`), `log67` `0.223/0.133` rad/s.
+- **dTOF confidence (`PB04_CONF_MIN`):** across 103,427 flight samples (`log67`/`77`/`79`/`80`/`82`),
+  99.95 % of floor returns had `confidence = 100 %`; `< 50 %` occurred only on 27 glint/edge/pre-dropout
+  samples in `log67` (0 in `log77`/`79`/`80`/`82`).
+
+**Applied (`real/params/kakuteh7_px4_pb04_fw116_opt.params`):**
+- Backup: `real/params/fc_backup/kakuteh7_px4_1170_20261204_1937.params` (924/924).
+- Changed: `EKF2_OF_DELAY` `100 -> 20.0 ms`, `EKF2_OF_QMIN` `15 -> 25`, `EKF2_OF_N_MIN` `0.15 -> 0.10`,
+  `EKF2_OF_N_MAX` `0.50 -> 0.22`, `PB04_CONF_MIN` `-1 -> 50 %`, `SENS_FLOW_MAXR` `8.0 -> 7.4 rad/s`.
+- Verified after `param save` + reboot: all 6 match; `pb04 status` 352 frames / 0 bad, `20.12 ms` avg
+  (49.7 Hz), `<Agreement:0> sent 0` (BAMU persisted), `PB04_CONF_MIN 50`, confidence `100 %`;
+  `ekf2 status` 1 instance (`dt 0.0100 s`), `sensor_selection` accel `6953225` (BMI088) + gyro `2490402`
+  (ICM-42688P), `control_allocator` 4 actuators; `estimator_aid_src_optical_flow` `observation_variance`
+  dropped `0.147 -> 0.0344-0.0348` (`fused: True`); `estimator_aid_src_rng_hgt` `fused: True`.
+
+**Voice-guided bench test on fw 1.1.6 (`~/Documents/log_bay/kakute_20261130/flowbench_pb04_fw116_20261204.json`, 19:47–19:49):**
+`pb04 status` after test: `35,757` frames, `0` bad, `20.18 ms` avg (`49.55 Hz`), `<Agreement:0> sent 0`,
+`no-return frames 0`, `confidence min 0 max 100`, `PB04_CONF_MIN 50`.
+
+| Phase | Height | Flow std (x / y) or rock fit | SQUAL min / med / max | dTOF `signal_quality` |
+|---|---:|---|---:|---|
+| `texture_still` (9.6 s settled) | `0.55 m` | std `0.066 / 0.037 rad/s`, p90 `0.087 / 0.087` | `94 / 104 / 116` | `100` (496/496) |
+| `texture_rock` (1254 > 0.3 rad/s) | `0.63–1.38 m` (med 1.00) | **`ROT 0` rms `0.319 rad/s`**, corr `0.97 / 0.97`, gain `+1.19 / +1.17`, **delay fit `25 ms`** (next best `ROT 8` `1.419`) | `87 / 109 / 133` | `100` (1487/1487) |
+| `white_still` (9.9 s settled) | `0.20 m` | std `0.380 / 0.426 rad/s`, p90 `0.607 / 0.694` (~7x noisier) | `77 / 88 / 101` | `100` (496/496) |
+| `far` (`> 6 m`) | `0.00 m` (496/496) | std `0.048 / 0.053 rad/s` | `108 / 117 / 128` | **`0` / rejected (496/496)** (`MAVLink sq=1`) |
+| `back` (bench) | `0.20 m` | std `0.401 / 0.535 rad/s` | `83 / 93 / 103` | `100` (297/297) |
+
+Takeaways:
+- **`SENS_FLOW_ROT 0`** and **`EKF2_OF_DELAY 20 ms`** (delay fit `25 ms` = `20 + 5 ms`) are both confirmed on fw 1.1.6.
+- **`PB04_CONF_MIN 50` works as the fw 1.1.6 no-return fix without reflashing:** BAMU 1.1.6 sends `distance_mm = 0`
+  and `confidence = 0` on no-return, so `PB04_CONF_MIN 50` marks all 496/496 `far` frames `signal_quality = 0`
+  (engaging `EKF2_RNG_QLTY_T = 1.0 s`) with 0 false rejections across all 2,776 valid readings. Minor: `PB04.cpp`
+  still publishes `flow.distance_m = 0.0` (not `NaN`) during `far` because `no_return` only checks `>= 5000 mm`;
+  EKF2 ignores `flow.distance_m` while `distance_sensor` updates, so only fix if rebuilding firmware anyway.
+- **Plain white sheet:** noise jumped ~7x (`0.38/0.43` vs `0.066/0.037 rad/s`), yet SQUAL only dropped to `77–101`
+  (med 88), overlapping `texture_rock` (`min 87`). SQUAL cannot reject a white floor; keep flying over texture
+  (and/or VIO/lidar).
+- **Flight-verified (`data_bench/fclog/log85_20000101_070920.ulg`, 2026-12-04 night, `422.7 s` airborne at `0.92 m` median HAGL):**
+  - `estimator_aid_src_optical_flow` (`n = 4,227` airborne): **99.74 % fused** (`0.26 %` rejected), `observation_variance`
+    median **`0.0303`** (`sigma = 0.174 rad/s`, confirming the bench SQUAL fix in real flight), flow innovation std
+    `0.088 / 0.068 rad/s`.
+  - `distance_sensor` (`n = 20,947` airborne, `50 Hz`): `signal_quality = 100` on **100.0 %** of samples (`0` drops,
+    `PB04_CONF_MIN = 50` caused zero false rejections over the real hall floor).
+  - Dual-IMU in-flight check: selected BMI088 accel (`IMU[1]`, `6953225`) airborne vibration metrics mean **`0.275 m/s^2`**
+    vs unselected ICM-42688P (`IMU[0]`, `2490402`) `1.116 m/s^2` (**4.1x cleaner**), EKF `vz` mean **`-0.007 m/s`**,
+    `0` airborne `vxy/z/vz/hdg` resets.
+  - Flown MPC limits recorded in `log85` (`MPC_TILTMAX_AIR = 15.0 deg`, `MPC_ACC_HOR = 1.5 m/s^2`, `MPC_JERK_AUTO = 2.0 m/s^3`,
+    `MPC_XY_VEL_P_ACC = 1.8`, `MPC_XY_VEL_I_ACC = 0.4`) now also parameterise `FC_PX4` in `rl/rlnav/env.py`.
+
+
+## 2026-12-05 evening: Afternoon flight `log86` hardware audit (Motor 1 cross-flight comparison, BMI088 bias, `#28093` flash stall, and `EKF2_HGT_REF=2` baro drift fix)
+
+Audit of `data_bench/fclog/log86_20000101_070604.ulg` (`sess165/log100.ulg`, `211 s` airborne `140.70-351.60 s`, ended by Motor 1 cutout at `351.60 s`, pilot kill `352.00 s`, floor hit `352.30 s` at `roll +27.9 deg`, `az -19.7 m/s^2`, disarm `361.73 s`) compared across `log67`, `log77`, `log82`, and `log85` (the only flight >3 min where Motor 1 did not fail):
+
+**1. Motor 1 (front-right, FC output 4 / TIM2 CH3) cross-flight forensic comparison:**
+
+| Flight (`data_bench/fclog/`) | Date / ESC fw | Air time | Outcome | Mean M1/M2/M3/M4 | Yaw split `(M1+M2)-(M3+M4)` | M1 jitter RMS / p99 20 ms step | `imu0` vib / `imu0_T` max | `|dV|` p95 / max | Energy |
+|---|---|---:|---|---|---|---|---|---|---:|
+| `log67_flight.ulg` | 2026-12-02 / BLHeli_S 16.7 | `176 s` | **M1 FAIL** | `0.459/0.491/0.464/0.471` | `+0.015` | `0.0365 / 0.145` | `1.39 m/s^2` / `54.7 C` | `1.34 / 2.38 V` | `14.1 Wh` |
+| `log77_20000101_070209.ulg` | 2026-12-03 / Bluejay 0.21 | `124 s` | OK | `0.386/0.453/0.448/0.422` | `-0.031` | `0.0169 / 0.064` | `1.47 m/s^2` / `60.6 C` | `1.38 / 2.41 V` | `9.8 Wh` |
+| `log82_20000101_071444.ulg` | 2026-12-03 / Bluejay 0.21 | `299 s` | **M1 FAIL** | `0.517/0.483/0.427/0.426` | `+0.146` | `0.0252 / 0.088` | `1.65 m/s^2` / `65.1 C` | `1.39 / 2.41 V` | `24.8 Wh` |
+| `log85_20000101_070920.ulg` | 2026-12-04 / Bluejay 0.21 | `428 s` | **OK** | `0.390/0.453/0.494/0.456` | `-0.108` | `0.0086 / 0.028` | `1.12 m/s^2` / `69.7 C` | `1.44 / 2.71 V` | `36.0 Wh` |
+| `log86_20000101_070604.ulg` | 2026-12-05 / Bluejay 0.21 | `211 s` | **M1 FAIL** | `0.385/0.456/0.480/0.448` | `-0.087` | `0.0086 / 0.026` | `1.01 m/s^2` / `61.2 C` | `1.51 / 2.34 V` | `17.5 Wh` |
+
+- **Exact `log86` cutout trace**: steady hover (`10 s` after descending `1.23 -> 0.88 m`), zero stick input, zero EKF reset. Battery current dropped `22.23 A (351.51 s) -> 9.31 A (351.72 s) -> 0.00 A (351.92 s)` while `M1` (`actuator_outputs[3]`) climbed `857 -> 1260 -> 1960 -> 1999` (`control[0] -> 1.000`).
+- **Why `log85` survived while `log86` failed**: `log85` and `log86` had **identical** flight-control parameters (only `BAT1_R_INTERNAL`, `COM_FLIGHT_UUID`, `LND_FLIGHT_T_LO` differed), identical M1 command (`0.390` vs `0.385`, M1 was the *lightest* loaded motor), identical jitter (`0.0086` rms), and `log85` flew **2x longer** (`36.0` vs `17.5 Wh`) and **8.5 C hotter** (`69.7` vs `61.2 C`). M1 failed across both BLHeli_S 16.7 (`log67`) and Bluejay 0.21 (`log82`, `log86`).
+- **Verdict**: intermittent hardware fault on the Motor 1 power/signal path (4-in-1 ESC channel 1 MOSFET/gate driver/DShot pad, phase solder joint/bullet, or Motor 1 winding). Also check ESC main low-ESR capacitor (`|dV|` p95 `1.34-1.51 V` across all 5 flights) and arm twist in the T-joints (yaw split flipped `+0.146` in `log82` to `-0.108 / -0.087` in `log85`/`log86`). **Do not fly again before hardware isolation** (swap M1 with M3 motor, inspect ESC ch 1 solder joints/signal pad, or replace 4-in-1 ESC).
+
+**2. BMI088 (`imu1`, `6953225`) X-axis offset & live PX4 v1.17 `#28093` flash erase stall:**
+- BMI088 read `[-0.44, -0.01, -9.80] m/s^2` on the level floor at `t = 5 s` vs ICM `[-0.08, -0.08, -9.87]`, hidden until the `245-260 s` 360 deg yaw turn made X accel bias observable (`acc_bias[0]` moved `+0.123 -> -0.355 m/s^2`, triggering `Preflight Fail: High Accelerometer Bias` at `276.85 s`). PX4 automatically committed `CAL_ACC1_XOFF: -0.058 -> -0.416` on disarm at `361.74 s` (verify level accel cal on next bench check).
+- `320 ms` after disarm (`361.73 s`), that parameter commit triggered PX4 v1.17's STM32H7 sector-15 inline flash erase (`#28093`), stalling `/fmu_imu` for **`1,561.1 ms`** at `362.06 s` (post-disarm only; safe in flight since no param saves happen while armed).
+
+**3. Thermal baro drift (`-2.90 m` in `log86`) & verified `EKF2_HGT_REF=2` fix (`real/params/kakuteh7_px4_rng_hgt_ref.params`, NOT applied):**
+- In `log86`, `imu0_T` rose `32.7 -> 61.9 C` and baro drifted `-2.90 m`, dragging `ekf_z` `+1.00 -> -1.67 m` (same `-2.06 m` in `log85`) because `EKF2_HGT_REF = 0` (Baro) freezes `HeightBiasEstimator` on the barometer.
+- PX4 v1.17 SITL A/B test (`x500_full + pos_supervisor`, `--baro real`, `45 s` waypoint flight, `+74.6 m` baro drift):
+
+| Config (`EKF2_BARO_CTRL=1`) | `baro_alt_drift` | `ekf_z_drift` (max `|err|`) | `z / vz` resets | `baro_bias` | Flight / Landing |
+|---|---:|---:|---:|---|---|
+| `EKF2_HGT_REF=0, EKF2_RNG_CTRL=2` (`log86` baseline) | `+23.91 m` (aborted) | **`-23.015 m`** (`41.291 m`) | `1 / 1` | `none` (frozen) | FAIL (`rc=1`) |
+| `EKF2_HGT_REF=2, EKF2_RNG_CTRL=1` (`Conditional`) | `+73.27 m` | `+0.020 m` (`0.239 m`) | **`9 / 9`** (switched mid-move) | `0.349 -> 1.311 m` | PASS, bad resets |
+| **`EKF2_HGT_REF=2, EKF2_RNG_CTRL=2`** (`Enabled`, 2/2 runs) | **`+74.59 / +74.64 m`** | **`-0.030 / -0.028 m`** (`0.264 / 0.257 m`) | **`0 / 0`** | **`0.31 -> 85.3 m`** | **PASS (`landed=1`, `0` warns)** |
+
+- Prepared `real/params/kakuteh7_px4_rng_hgt_ref.params` (`EKF2_HGT_REF 0 -> 2`, keeping `EKF2_RNG_CTRL 2` and `EKF2_BARO_CTRL 1` so `fuseVerticalPosition()` keeps `_time_last_hgt_fuse` fresh without the `BARO_CTRL=0` `vz`-reset bug). **Applied to the real FC on 2026-12-07 (below).**
+
+
+## 2026-12-07: 3-Motor Emergency Spinning Landing (`FT_3MOT_EN`) — System ID, `39/39` SITL/ULog verification, Kakute H7 flash & Jetson DDS bench check
+
+Built and verified a low-altitude (`1.05–4.0 m`) 3-motor emergency spinning landing system in an isolated worktree (`/home/neifui/Desktop/jetson_wt_3motor`, branch `feat/px4-3motor-land`), then cross-compiled for Holybro Kakute H7 v1.5 and deployed to both FC and Jetson (topic doc: `docs/3motor-emergency-landing.md`).
+
+**1. Real ULog System ID (`log67`, `log79`, `log80`, `log82`, `log83`, `log85`, `log86`):**
+- Pooled hover throttle (`88,701` motor samples): `0.447` at `15.2 V` (`-0.0207 / V`), HTE `0.446` at `15.2 V` (`log85` quiet hover: `m_avg = 0.450`, `HTE = 0.454`, `14.99 V`, `20.51 A`; `sensor_combined` quiet hover std `acc = [0.143, 0.212, 0.249] m/s^2`, `gyr = [0.028, 0.027, 0.023] rad/s`).
+- Measured real Motor-1 cutout spin-down time constants (linear-`u` fit): `205 ms` (`log67`, `r2=0.987`), `160 ms` (`log82`, `r2=0.993`), `175 ms` (`log86`, `r2=0.985`); `t_onset = 1435.67 s` (`log67`), `306.48 s` (`log82`), `351.66 s` (`log86`).
+- Reproduced the exact unpatched `log67` failure mode in Gazebo `t810_loaded_full` (`3.087 kg`): killing 1 motor drove `Vz = 2.51–3.03 m/s`, `13.8–180.0 deg` post-touchdown flips, and `109.9–135.6 g` impacts.
+
+**2. Firmware design & frozen Cycle 5f verification (`logs/3motor_land/m5_tier4_final/report.md`: `39/39 PASS, 0 FAIL`):**
+- Implemented `FT_3MOT_EN` + 28 tuning params (`FD_ACT_MOT_RPM` + `FT_3MOT_*`) across `FailureDetector` (sensorless 3-axis roll/pitch/thrust deficit + CUSUM), `mc_att_control` + `mc_rate_control` (reduced-attitude primary-axis control tilted `FT_3MOT_PTILT=14.0 deg` toward the failed motor + gyroscopic feedforward, `FT_3MOT_RATE_I=0`), `control_allocator` (`yaw_weight=0`, failed motor forced to `0`, `CA_R0..3_SLEW` bypassed to `0` on fault), `mc_pos_control` (`FT_3MOT_DESC_VZ=0.80 m/s`, `FT_3MOT_TILT_MX=10.0 deg`), `ekf2` (`isSpinHardened()` halts EV/mag/bias fusion on fault or `|wz| > 6 rad/s`), `commander` (`250 Hz` tilt-compensated PB04 proactive near-ground motor cut `FT_3MOT_CUT_H=0.170 m`, `FT_3MOT_CUT_VZ=1.00 m/s`, `FT_3MOT_IMP_G=3.3 g0` fallback), and `failsafe` (non-deferrable `Action::Descend`).
+- Offline replay across all `9/9` real ULog slices (`log67`, `log79`, `log80`, `log82_clean/fail`, `log83`, `log85`, `log86_clean/fail`): **`0` false positives**, real Motor-1 isolation latency `61.2 ms` (`log82`), `85.4 ms` (`log86`), `108.5 ms` (`log67`).
+- Closed-loop SITL (`t810_loaded_full`, `3.087 kg`):
+  - `1.8 m` (`8/8`, `M1..4` × 2 seeds): detect `88–108 ms`, proactive cut `-68..-36 ms` pre-touchdown at `0.06–0.09 m` AGL, final tilt `0.004–0.04 deg`, stabilized spinning tilt `14.4–22.0 deg`, touchdown `Vz = 0.61–0.87 m/s`, XY drift `0.16–1.10 m`, steady `wz = 12.2–13.8 rad/s`, impact `8.0–10.8 g`.
+  - `4.0 m` (`8/8`, `M1..4` × 2 seeds): detect `88–108 ms`, cut `-68..-48 ms` at `0.06–0.08 m`, final tilt `0.01–0.07 deg`, `Vz = 0.43–0.91 m/s`, XY drift `0.12–1.12 m`, steady `wz = 16.9–18.3 rad/s`.
+  - `1.05 m` indoor `log67`-twin (`4/4`): detect `96–108 ms`, cut `-68..-32 ms` at `0.06–0.09 m`, final tilt `0.01–0.05 deg`, `Vz = 0.73–0.95 m/s` (vs `2.51–3.03 m/s` unpatched), XY drift `0.17–1.08 m`, steady `wz = 9.2–10.5 rad/s`.
+  - `1.0 m/s` move + `1.5 m/s^2` gust (`2/2`): detect `88–100 ms`, final tilt `0.11–0.20 deg`, `Vz = 0.56–0.62 m/s`, XY drift `1.82–1.86 m`.
+  - Partial `20%` thrust (`2/2`): detect `124 ms` (`92 ms` phys), final tilt `0.02–0.03 deg`, `Vz = 0.70–0.74 m/s`, XY drift `0.14–0.17 m`.
+  - Healthy 4-motor aggressive flights (`2/2`, default + `CA_R0..3_SLEW=0.08`): `0` false positives; `32/32` `ctest`, `43/43` unit tests, `0/3,312` FP sweep; `0` EKF2 resets and `ground_active_cmd_max = 0.00` across all `24/24` fault runs.
+
+**3. Kakute H7 v1.5 build, flash, parameter application, and Jetson bench verification:**
+- Clean-built `holybro_kakuteh7_default` with `usart3_tel3.patch` + `usart1_dma.patch` + all Kakute H7 patches + 3-motor FTC: `0` errors, `.bin = 1,623,256 B` (`88.46%` flash, `80,680 B` under the `1,703,936 B` bootloader limit). Exported `real/firmware/px4_kakuteh7/px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4` (`SHA-256 c6b326e0...8852`) + `3motor_ftc_v1.17.0_kakuteh7.patch` (`154 KB`) + `kakuteh7_v1.17.0_full_3motor_20261207.patch` (`190 KB`).
+- Backed up FC params (`924/924`) to `real/params/fc_backup/kakuteh7_px4_1170_20261207_1743.params`, flashed via `px_uploader.py` (`Verify 100.0%`, `25.844 s`), applied `real/params/kakuteh7_px4_3motor_land.params` (`FT_3MOT_EN=1`, `EKF2_OF_TERR=0`, `CA_R0..3_SLEW=0.08`) and `real/params/kakuteh7_px4_rng_hgt_ref.params` (`EKF2_HGT_REF 0 -> 2`), saved and rebooted.
+- Live FC bench check (props OFF, `415 s` uptime after clean power cycle): `Build Dec 7 2026 17:40:28`, `SENS_IMU_MODE=1` via SD `config.txt`, `ICM42688P` gyro `7915.6 Hz FIFO` (`0` gaps), `BMI088` accel `100.0 Hz` (`0` gaps), `PB04` `/dev/ttyS4` `21,756` frames / `0` bad (`49.55 Hz`, conf `100%`), `ekf2:0 dt=0.0100 s` (`230.4 us` avg, `0` missed IMUs), `GPS` opened `/dev/ttyS2`, `dshot` outputs `104/102/103/101`, `battery_status` live (`16.57 V`, `0.42–0.58 A`, `BAT1_V_CHANNEL=-1`, `BAT1_I_CHANNEL=-1`), `failure_detector_status` `fd_motor=False` / `motor_failure_mask=0`, CPU `47.3%` (`52.0%` idle).
+- **Transient `BAT1_V_CHANNEL=49` / `BAT1_I_CHANNEL=26` diagnosis**: immediately after applying params at runtime (before power cycle), `BAT1_V_CHANNEL` read `49` in `runtime_defaults` and froze `battery_status` at `t = 0.999 s`. Checking backup history proved this is an existing upstream PX4 v1.17.0 `DynamicSparseLayer::_grow()` heap race (already seen on Dec 2 firmware: `20261203_1918 BAT1_I_CHANNEL=26`, `20261203_2036 BAT1_V_CHANNEL=49`, `20261204_1937 BAT1_I_OVERWRITE=27`, `20261207_1743 BAT1_I_CHANNEL=26` pre-flash; fixed in PX4 v1.18 `02ecfd477` + `1c3295965`). Clean power cycle restored `BAT1_V_CHANNEL=-1` / `BAT1_I_CHANNEL=-1` and live `100 Hz` `battery_status`. Always reboot after changing params and verify live battery voltage before arming.
+- **Jetson Nano sync & live TEL1 DDS smoke**: `real/jetson/sync.sh` (`23/23` files in sync, `py_compile` clean) + `hall_flight_map_20261205_r11.npz` copied to `~/drone_ws/data/`. Live `MicroXRCEAgent` on CP2102 (`921600` baud) inside `drone-ros:vio` received `vehicle_angular_velocity 82.6 Hz`, `vehicle_acceleration 33.6 Hz`, `vehicle_local_position_v1 17.0 Hz` (`xy_ok=True`, `z_ok=True`, `dist_bottom=0.182 m`), `battery_status_v1` (`16.554 V`, `0.524 A`, `93.0%`), `vehicle_status_v1` (`failsafe=False`, `fd=0`).
+- **SD logger, clean backup & `preflight.py` (`data_bench/flight_sessions/20261207_181306`)**: appended `failure_detector_status 0 0` to `/fs/microsd/etc/logging/logger_topics.txt`, dumped clean post-reboot `956/956` params to `real/params/fc_backup/kakuteh7_px4_1170_20261207_post3mot.params` (`BAT1_V_CHANNEL=-1`, `BAT1_I_CHANNEL=-1`, `FT_3MOT_EN=1`, `EKF2_HGT_REF=2`, `EKF2_OF_TERR=0`, `CA_R0..3_SLEW=0.08`), and ran `preflight.py`: all FC hardware checks `OK` (`CPU 45%`, `16.52 V / 0.48 A`, level `roll -1.2 / pitch +1.5 deg`, PB04 `19 cm` / flow qual `144`, EKF2 att/vel/pos `OK`, smooth-move profile `8/8` match).
+- **Not verified yet**: props-off `preflight.py motortest`, Motor 1 hardware fault isolation, full Jetson VIO flight stack test, and props-on flight.
+
+## 2026-12-07 evening: `log94` flight audit (7.3 min clean flight, 2× `1000 uF 35 V` caps, IMU thermal, landing optimization & `pos_supervisor` OdometryParser fix)
+
+First real flight on the 3-motor FTC firmware (`data_bench/fclog/log94_20000101_071050.ulg`, `44.97 MB`, `0` dropouts; dashboard `flight_sessions/20261207_181438/console.jsonl`; Jetson `rec_20261207_112145`, `pos_supervisor_20261207_112013.csv`, `pos_lidar_20261207_112013.csv`):
+- **Flight result**: `440.0 s` airborne (`207.76–647.72 s`), `35.4 Wh`, **`0` crashes**, **`0` failsafes**, **`0` airborne EKF resets** (`xy/vxy/z/vz/hdg = 0`), **`0` 3-motor false positives** (`failure_detector_status` `fd_motor = 0`, offline residual replay `res_false_positives = 0`, peak healthy `0.1335 < FT_3MOT_GATE 0.145`).
+- **`EKF2_HGT_REF = 2` height hold**: raw SPA06 baro drifted `-1.81 m` ground-to-ground while EKF height held `1.22 m` with only **`-0.031 m`** ground-to-ground drift (`rng_hgt` / `baro_hgt` / `ev_pos` / `ev_yaw` all `100%` fused).
+- **2× `1000 uF 35 V` low-ESR caps (Chongx) + `CA_R0..3_SLEW = 0.08 s`**: battery voltage ripple `|dV|` dropped **`-47% to -51%`** (`med 0.260 V`, `p95 0.744 V`, `max 1.188 V` vs `0.49–0.54 / 1.34–1.51 / 2.00–2.73 V` across `log67–86`), current ripple `|dA|` p95 dropped `6.0–7.1 -> 5.10 A`, M1 `10 ms` RMS / `20 ms` p99 step dropped to `0.0061 / 0.0158` (`-40%` vs `log85`), mean motors `0.441/0.448/0.447/0.466` (yaw split `-0.024`).
+- **IMU thermal & vibration**: `ICM-42688P` `42.3 -> 44.9 -> 63.3 C` (`+17.8 C`, accel vib `0.702 m/s^2`, `0` clips; still gyro drift `+1.40/+1.68/+1.80 mrad/s` tracked cleanly by EKF); external `BMI088` vib **`0.189 m/s^2`** (`3.7x` cleaner, `0` clips, `d(BMI-ICM)` accel slope `-3.7 mm/s^2/C`, still drift `< 0.08 m/s^2`; driver does not publish BMI088 die temp -> `NaN`). `EKF acc_bias_Y` hit the `+0.400 m/s^2` clamp from hovering at constant `-9.6 deg` yaw (`roll +2.0..+2.5 deg` unobservable coupling, not BMI088 thermal drift). `SPA06` baro temp hit PX4's `60.0 C` `TEMPERATURE_MAX_CELSIUS` clamp at `t = 370 s`.
+- **Jetson localization**: `pos_supervisor.py` ran `10.00 Hz` (`0` gaps `> 250 ms`, `97.76%` LiDAR ICP, `1.99%` VIO, `0.26%` holdover, `0%` dropouts, `innov_m` med `0.037 m` / p95 `0.124 m`), `obstacle_distance` `8.02 Hz` (max gap `358 ms`, `0` gaps `> 1 s`), `rs_ir_pub` `15.0 Hz` clean + `15.0 Hz` depth (`4` total drops vs `3,476` in `log86`, `0` stalls).
+- **Fixes applied after `log94` audit**:
+  1. **Landing optimization (`real/params/kakuteh7_px4_land_opt.params`, applied & verified after reboot)**: under `EKF2_HGT_REF = 2`, EKF2 leaves `dist_bottom_valid = 0`, so `FlightTaskAuto` skipped `MPC_LAND_CRWL (0.28 m/s)` and landed at `MPC_LAND_SPEED (0.60 m/s)`, delaying `ground_contact` by `1.0 s` while XY control tilted to `+14.5 deg` roll before pilot Kill. Applied `MPC_LAND_SPEED 0.60 -> 0.30 m/s`, `MPC_THR_HOVER 0.35 -> 0.45`, `LNDMC_TRIG_TIME 1.0 -> 0.75 s` (backup `kakuteh7_px4_1170_20261207_1919_prelandopt.params`; post-reboot verified `BAT1_V_CHANNEL = -1`, `BAT1_I_CHANNEL = -1`).
+  2. **`pos_supervisor.py` `OdometryParser` startup race fix (synced to Jetson)**: `log94` `vio_live.log` showed `no vehicle_odometry after 1.5 s -> falling back to vehicle_attitude + vehicle_angular_velocity` because `1.5 s` timed out before `MicroXRCEAgent` finished connecting, leaving BOTH `on_odom` and `on_att`/`on_ang_vel` active (`441 Hz` wakeups + shared `st_gyro`). Fixed to start the `1.5 s` timer only after the first `vehicle_local_position` arrives and to destroy `odom_subs` + guard `on_odom` if fallback ever triggers.
+  3. **Switched default map to `hall_flight_map_20261205_r11.npz` (`rmax = 11.5 m`, `7,689` occ)** in `real/laptop/flight_console.py`, `docs/flight-console.md`, and `jetson:~/drone_ws/data/.vio_args.json`.
+  4. **Battery current & capacity calibration (`real/params/kakuteh7_px4_bat_cal.params`)**: balance-charging the 4S Ovonic 5200 mAh pack from `15.1 V` rested to `16.80 V` FULL put back `3,169 mAh` (minus `~380 mAh` for `log94`'s `16.52 -> 16.80 V` start offset = `~2,789 mAh` vs `2,401 mAh` logged → `1.162x` low, true hover `~22.5 A` / `337 W`, `109 W/kg`, usable capacity `~4,500 mAh`). Applied `BAT1_A_PER_V 17.0 -> 19.8`, `BAT1_CAPACITY 3300 -> 4500 mAh`, `BAT_AVRG_CURRENT 15.0 -> 22.5 A` (backup `kakuteh7_px4_1170_20261207_2020_prebatcal.params`).
+
+## 2026-12-07 night: `log95` moving + 360° yaw flight (`390 s`, `r11` map, `OdometryParser`, smooth Auto Land, loose `CUR` pin caught, `SB` -> `Altitude / Land / Position`)
+
+First moving + full-360° yaw flight on the 3-motor FTC firmware + `hall_flight_map_20261205_r11.npz` + `OdometryParser` + optimized landing (`data_bench/fclog/log95_20000101_070840.ulg`, `36.33 MB`, `0` dropouts; dashboard `flight_sessions/20261207_202506/console.jsonl`; Jetson `rec_20261207_132547`, `pos_supervisor_20261207_132531.csv`, `pos_lidar_20261207_132531.csv`, live IR/depth snaps in `data_bench/rec_20261207_132547/ir_depth_snap/`):
+- **Flight & maneuver envelope**: `390.0 s` airborne (`128.09–518.05 s`), `0` crashes, `0` failsafes, `6.45 × 4.07 m` XY span, `0.77 m/s` max speed, full `360°` yaw (`-180..+180 deg`, max `41.8 deg/s`), climbs up to `2.57 m` AGL, roll/pitch `[-6.8..+8.6] / [-7.3..+7.1] deg`.
+- **3-motor FTC (`FT_3MOT_EN = 1`)**: `0` false positives (`fd_motor = 0`, `motor_failure_mask = 0`), even through a takeoff `Stabilized -> Position` jump where `M2` hit `1.00` (`t = 129.1 s`); offline residual replay `PASS` (`0` FP).
+- **Optimized Auto Land (`MPC_LAND_SPEED=0.30, MPC_THR_HOVER=0.45, LNDMC_TRIG_TIME=0.75`)**: descended smoothly at `0.30–0.37 m/s`, touched down at `516.35 s` (`vz 0.01 m/s`), `ground_contact` at `517.25 s`, `maybe_landed` at `517.85 s`, `landed` at `518.45 s`, auto-disarmed at `519.31 s` with **max floor tilt `0.6 deg`** (vs `14.5 deg` before Kill in `log94`).
+- **EKF2 & thermal**: `EKF2_HGT_REF = 2` held `-0.020 m` ground-to-ground height drift against `-2.22 m` raw baro drift (`0` `vxy/z/vz/hdg` resets, `1` `xy` reset). The 360° yaw turn cleanly broke `log94`'s `acc_bias_Y = +0.400` clamp (`acc_bias_X/Y` settled at `+0.097 / +0.048 m/s^2`, auto-committing `CAL_ACC1 [-0.416,-0.037,0.059] -> [-0.316,0.008,-0.190]` on disarm). `ICM-42688P` `34.0 -> 43.3 -> 66.7 C`, `BMI088` accel vib `0.191 m/s^2` (`0` clips), 2× `1000 uF` cap `|dV|` p95 `0.783 V`.
+- **Jetson `OdometryParser` + `r11` map**: **`0` OdometryParser fallbacks** (`98 Hz` `/fmu/out/vehicle_odometry` all flight), `hall_flight_map_20261205_r11.npz` (`7,689` occ, `rmax 11.5 m`) held `97.6%` rank-3 ICP (`98.1%` med inliers, `innov_m` med `0.064 m`), `pos_supervisor` `0` gaps `> 250 ms`, `obstacle_distance` `8.06 Hz` (max gap `343 ms`, `0` gaps `> 1 s`).
+- **Hardware fault caught — floating/loose ESC `CUR` wire**: pre-arm disarmed current read `16.09 A` (vs `0.52 A` in `log94`) and tracked `VBAT` downward (`16.1 -> 13 A`) during flight with an intermittent `22–26 A` jump at `225–275 s` (causing logged `2,316 mAh` / `16.02 A` despite full `16.8 -> 15.1 V` discharge). Inspect/reseat the 8-pin ESC-to-FC `CUR` pin.
+- **Mode switch updated (`real/params/kakuteh7_px4_fltmode_alt_land_pos.params`)**: changed `SB` (ch6) from `Position / Stabilized / Land` to **`Altitude (up, 1) / Land (middle, 11) / Position (down, 2)`** to remove the `Stabilized` middle-position raw-throttle jump (backup `kakuteh7_px4_1170_20261207_2046_prefltmode.params`).

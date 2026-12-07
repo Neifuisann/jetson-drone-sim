@@ -1,0 +1,31 @@
+# Rangefinder primary height reference for Kakute H7 on PX4 v1.17 (2026-12-05).
+# NOT APPLIED to the FC yet. Apply ONLY with explicit user OK and after Motor 1 hardware check.
+#
+# Before applying, back up current params first:
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_rng_hgt_ref.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_rng_hgt_ref.params
+#
+# Why (2026-12-05 afternoon flight log86_20000101_070604.ulg + log85_20000101_070920.ulg):
+# - With EKF2_HGT_REF=0 (Baro), PX4 freezes baro_bias at 0 while IMU/baro heats up (32.7 -> 61.9 C
+#   in log86), dragging ekf_z down -2.90 m (+1.00 -> -1.67 m in log86; -2.06 m in log85) while the
+#   terrain state absorbs the fake climb/drop.
+# - Keeping EKF2_BARO_CTRL=1 and EKF2_RNG_CTRL=2 (already set on the FC) and switching ONLY
+#   EKF2_HGT_REF 0 -> 2 (Range):
+#   1) Enables HeightBiasEstimator on the barometer so baro_bias tracks and absorbs thermal drift.
+#   2) Keeps baro calling fuseVerticalPosition(), refreshing _time_last_hgt_fuse so PX4 v1.17's
+#      fuseHaglRng vz-reset / no-landing bug (seen with EKF2_BARO_CTRL=0) does NOT occur.
+#   3) Keeps EKF2_RNG_CTRL=2 (always enabled): SITL proved RNG_CTRL=1 (conditional) caused 9 z/vz
+#      resets during horizontal waypoint moves under baro drift, whereas RNG_CTRL=2 had 0/0 resets.
+#
+# PX4 v1.17 SITL proof (x500_full + pos_supervisor, --baro real injecting +74.6 m baro drift):
+#   HGT_REF=0, RNG_CTRL=2 (log86 baseline): ekf_z_drift -23.015 m (max 41.291 m), z/vz rst 1/1, FAIL
+#   HGT_REF=2, RNG_CTRL=1 (conditional):    ekf_z_drift +0.020 m, z/vz rst 9/9 (switches mid-move)
+#   HGT_REF=2, RNG_CTRL=2 (2/2 confirm):    ekf_z_drift -0.030 / -0.028 m, z/vz rst 0/0, landed=1,
+#                                           baro_bias smoothly absorbed 0.31 -> 85.3 m, 0 warnings.
+#
+# Caveat: indoor flat-floor flights only (below PB04 5 m range); flying over deep pits/tables shifts
+# local z by the step height while range is primary. Revert to EKF2_HGT_REF=0 for outdoor high flights.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_HGT_REF	2	6

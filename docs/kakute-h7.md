@@ -182,6 +182,36 @@ driver change (sequential capture per timer) or ArduPilot's `KakuteH7-bdshot` bu
   the EKF jumped 1.8 m while VIO was out (log sess152/log100). With 0: corr +0.97 / +0.97, slope
   +1.17 / +1.08 (hand pivot), 0.31 m/s rms. The flow follows the gyro linearly through both signs, so
   the int32 parsing is right. 49.2 Hz, quality 245, 0 errors.
+- **PB04 firmware 1.1.6 check & optimization (2026-12-04, applied + flight-verified in `log85`)**: after flashing PB04
+  fw 1.1.6 on Windows (`<Agreement:N>` now persists, MAVLink gyro is NaN, no-return distance is 0,
+  real PAA3905 SQUAL instead of 0/245), the `pb04` driver auto-switched it back to BAMU (`<Agreement:0>`,
+  now saved across boots: `<Agreement:0> sent 0` after reboot, 49.7 Hz, 0 bad frames). Kept BAMU over
+  MAVLink because BAMU carries real dTOF confidence (100 % on the legs, 99.95 % = 100 % across
+  103,427 logged flight samples) while fw 1.1.6 MAVLink truncates `DISTANCE_SENSOR` to 14 B (`signal_quality`
+  always 0), and BAMU is 18 B vs ~82 B (~5.5 ms lower latency). Real SQUAL reads 81–103 (med 91) on the
+  bench, which under the old `EKF2_OF_N_MIN/MAX` (0.15 / 0.50) inflated live `observation_variance` 5.6x
+  (0.027 -> 0.147–0.151). Applied `real/params/kakuteh7_px4_pb04_fw116_opt.params` (backup
+  `fc_backup/kakuteh7_px4_1170_20261204_1937.params`, 6/6 verified after reboot): `EKF2_OF_DELAY`
+  100 -> 20 ms (matches 20–25 ms PB04 lag across 5 logs; cuts `log67`/`log77` >0.5 rad/s innovations
+  12.9 -> 6.5 % and 6.1 -> 1.5 %), `EKF2_OF_QMIN` 15 -> 25 (PAA3905 `0x19` floor), `EKF2_OF_N_MIN/MAX`
+  0.15/0.50 -> 0.10/0.22 rad/s (live `observation_variance` 0.147 -> 0.0344–0.0348, `fused: True`),
+  `PB04_CONF_MIN` -1 -> 50 % (rejects glints/weak returns), `SENS_FLOW_MAXR` 8.0 -> 7.4 rad/s (PAA3905
+  limit). `SENS_FLOW_SCALE 0.90` kept (unbiased IMU-dv fit across `log67`/`log77`/`log82`: 0.87–0.91).
+  **Bench-verified (`flowbench_pb04_fw116_20261204.json`, 35,757 frames / 0 bad, 49.55 Hz):**
+  `SENS_FLOW_ROT 0` confirmed (`texture_rock` 1.00 m: rms 0.319 rad/s, corr 0.97/0.97, gain +1.19/+1.17;
+  next best 1.419), delay fit **25 ms** (matches `EKF2_OF_DELAY 20 + 5 ms`), `texture_still` 0.55 m
+  std 0.066/0.037 rad/s (SQUAL 94–116 med 104), `far` (> 6 m) sends `distance_mm = 0`, `confidence = 0`,
+  so `PB04_CONF_MIN 50` rejected **496/496** no-return frames (`signal_quality = 0`, 0 false drops on
+  2,776 valid frames), and `white_still` 0.20 m noise jumped 7x (`0.38/0.43 rad/s`) while SQUAL only
+  dipped to 77–101 (med 88, overlapping `texture_rock` min 87, so PX4 cannot gate plain white floors by
+  SQUAL alone). Minor: `PB04.cpp` only marks `distance_mm >= 5000` as `no_return`, so `flow.dist` logs
+  `0.00 m` instead of `NaN` during `far` (harmless; EKF2 uses `distance_sensor`).
+  **Flight-verified (`data_bench/fclog/log85_20000101_070920.ulg`, 2026-12-04, 422.7 s airborne hover at 0.92 m med HAGL):**
+  `estimator_aid_src_optical_flow` fused **99.74 %** (`n = 4,227`, rejected `0.26 %`), live `observation_variance`
+  median **0.0303** (`sigma = 0.174 rad/s`), flow innovation std `0.088 / 0.068 rad/s`; dTOF `distance_sensor`
+  (`n = 20,947`) held `signal_quality = 100` on **100.0 %** of airborne samples (`0` drops); BMI088 accel (`IMU[1]`)
+  airborne vibration `0.275 m/s^2` vs ICM-42688P (`IMU[0]`) `1.116 m/s^2`, EKF `vz` mean `-0.007 m/s`.
+  Journal `journal/2026-12_kakute-h7-px4.md`.
 - **GPS on T3/R3 = TELEM3 (2026-12-02, flashed + applied 12:50)**: stock PX4 uses USART3 (T3/R3) as the
   NuttX console, so no driver can open it. `usart3_tel3.patch` makes it TELEM3 (`/dev/ttyS2`); then
   `real/params/kakuteh7_px4_gps_tel3.params` sets `GPS_1_CONFIG 103`, `SER_TEL3_BAUD 0` (auto).
@@ -340,6 +370,10 @@ driver change (sequential capture per timer) or ArduPilot's `KakuteH7-bdshot` bu
     - `COM_FLTMODE5 / COM_FLTMODE6` `8 -> 11` (**Land**, replacing Stabilized on `SB` ch6 high:
       `SB` is now **Position / Altitude / Land**; flipping `SB` back to Altitude or Position aborts
       landing immediately, and Land blocks arming if left on).
+    - **2026-12-04: middle position Altitude -> Stabilized** (`COM_FLTMODE3/4 1 -> 8`,
+      `real/params/kakuteh7_px4_mid_stabilized.params`, backup `fc_backup/kakuteh7_px4_1170_20261204_1604.params`,
+      saved). `SB` is now **Position / Stabilized / Land**. Stabilized has no height hold: the throttle stick is
+      thrust, so hover needs the stick near 0.35-0.43, not centre.
     - Smooth descent & touchdown tuning: `MPC_LAND_ALT3 2.0 m` (rangefinder crawl below 2.0 m),
       `MPC_LAND_CRWL 0.28 m/s`, `LNDMC_Z_VEL_MAX 0.20 m/s` (`<= 0.28/1.2`, `1.1*0.20 <= 0.28`,
       vs `0.024 m/s` grounded noise in Flight 3), `MPC_LAND_SPEED 0.6 m/s`, `MPC_Z_V_AUTO_DN 0.8 m/s` (PX4 caps it at `MPC_Z_VEL_MAX_DN`, so it reads `0.6 m/s` since Flight 4),

@@ -1,0 +1,47 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 v1.5 (PX4 v1.17.0) - PB04 optical flow + dTOF optimization for firmware 1.1.6 (2026-12-04)
+#
+# Usage (QGC closed, props off, back up first):
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1170_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_pb04_fw116_opt.params
+#   python3 real/laptop/px4_params.py shell "param save"
+#   python3 real/laptop/px4_params.py reboot
+#
+# Why (keeps native BAMU driver SENS_PB04_CFG 300; BAMU provides real dTOF confidence 0-100 % whereas
+# fw 1.1.6 MAVLink truncates DISTANCE_SENSOR to 14 B with signal_quality always 0, and BAMU is 18 B
+# vs ~82 B = ~5.5 ms lower wire latency):
+# - EKF2_OF_DELAY 100.0 -> 20.0 ms (reboot required): 100 ms was carried over from MTF-01P Flight 1
+#   (2026-11-25). Across 5 PB04 datasets (flowbench_pb04_20261201.json 25 ms, sess152_log100_rock.ulg
+#   25 ms, log67 25-30 ms, log77 15-20 ms, log82 20-25 ms) true lag is 20-25 ms; PX4 also subtracts
+#   dt_ekf_avg/2 (5 ms) in estimator_interface.cpp, so 20 ms aligns EKF2_OF_GYR_SRC 1 gyro and
+#   velocity to 25 ms. Offline on log67/log77 this cuts >0.5 rad/s innovations 12.9 -> 6.5 % /
+#   6.1 -> 1.5 % and IMU-dv residual 0.675 -> 0.455 / 0.312 -> 0.104 m/s.
+# - EKF2_OF_QMIN 15 -> 25: fw 1.1.6 outputs real PAA3905E1 SQUAL (~81-128 on indoor surfaces) instead
+#   of constant 245. Matches the PAA3905 datasheet Bright-mode cutoff (0x19 = 25, PAA3905.cpp:359).
+#   EKF2_OF_QMIN_GND stays 0 so Position mode can arm on the ground.
+# - EKF2_OF_N_MIN 0.15 -> 0.10, EKF2_OF_N_MAX 0.50 -> 0.22 rad/s: PX4 linearly interpolates flow
+#   noise between N_MIN (q=255) and N_MAX (q=QMIN). Under the old params, fw 1.1.6's real SQUAL
+#   (q=82-103 live on bench, 100-119 on desk) inflated observation_variance 5.6x (0.027 -> 0.147-0.151,
+#   sigma 0.165 -> 0.383-0.389 rad/s), weakening Kalman velocity fusion and widening the 3-sigma gate
+#   2.3x. With (25, 0.10, 0.22), q=90-130 maps to sigma 0.165-0.186 rad/s (R=0.027-0.035), matching
+#   measured PB04 airborne hover noise (0.10-0.20 rad/s in log77/log82) and restoring fw 1.1.5 gating.
+# - PB04_CONF_MIN -1 -> 50 %: across 103,427 logged PB04 flight samples (log67/77/79/80/82), 99.95 %
+#   of normal floor returns had confidence = 100 %; < 50 % occurred only on 27 glint/edge/pre-dropout
+#   readings in log67 (0 in log77/79/80/82). Rejects weak returns (signal_quality = 0) and arms
+#   EKF2_RNG_QLTY_T (1.0 s) on fw 1.1.6 no-return frames if BAMU sends distance_mm = 0, conf < 50.
+# - SENS_FLOW_MAXR 8.0 -> 7.4 rad/s: matches PAA3905E1 datasheet max flow rate (PAA3905.cpp:328).
+#
+# Unchanged (already optimal): SENS_PB04_CFG 300, MAV_1_CONFIG 0, EKF2_OF_GYR_SRC 1,
+# SENS_FLOW_SCALE 0.90 (unbiased IMU-dv fit across log67/77/82 = 0.87-0.91, raw step still 1928 urad),
+# SENS_FLOW_ROT 0 (confirm on fw 1.1.6 with a rock test), SENS_FLOW_RATE 70, EKF2_MIN_RNG 0.18.
+#
+# Rollback: real/params/fc_backup/kakuteh7_px4_1170_20261204_1937.params
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_OF_DELAY	20.0	9
+1	1	EKF2_OF_QMIN	25	6
+1	1	EKF2_OF_N_MIN	0.10	9
+1	1	EKF2_OF_N_MAX	0.22	9
+1	1	PB04_CONF_MIN	50	6
+1	1	SENS_FLOW_MAXR	7.4	9
