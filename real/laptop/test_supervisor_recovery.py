@@ -5,28 +5,13 @@ Use measured residuals and scan order, not full flights. Synthetic EKF motion
 No ROS, bags, FC or scan matcher; tests begin at the supervisor's input callbacks.
 """
 import math
-import sys
 import unittest
-from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jetson"))
-from pos_supervisor import PositionSupervisor
-
-
-def frame(s, t, residual=(0., 0.), quality=100):
-    """Feed fresh EKF and prealigned VIO, returning the EKF north coordinate."""
-    x = .25 * t
-    s.on_ekf_att(t, (1., 0., 0., 0.))
-    s.on_ekf_lpos(t, x, 0., -1., .25, 0., 0.)
-    s.on_vio_pose(t, (x + residual[0], residual[1], -1.), (0., 0., 0., 1.),
-                  None, t, prealigned_ned=True, ext_quality=quality)
-    return x
-
-
-def innovation(out):
-    return np.subtract(out["pos"][:2], out["ekf_xy"])
+from real.laptop.handoff_study import (
+    CONTROLS, MODES, RECORDED, STRESS, PositionSupervisor, frame, innovation, replay,
+)
 
 
 class RecoveryTest(unittest.TestCase):
@@ -40,20 +25,9 @@ class RecoveryTest(unittest.TestCase):
         return s
 
     def test_live_handoff(self):
-        # 2026-12-12 pos_supervisor_{113022,125944}.csv (145,146):
-        # VIO row t, dt to lidar, pub-EKF before, ref-EKF after, observed
-        # norm of innovation change (m). Upper bounds, NOT desired jumps.
-        cases = [
-            (1797075176.655, .118, (-.0875, .0099), (.1338, .0066), .08691),
-            (1797075179.780, .077, (-.0135, -.1431), (-.0017, .0462), .14250),
-            (1797075384.153, .104, (-.0927, -.0147), (1.4006, 1.2286), .07943),
-            (1797080523.552, .122, (-.1072, .0623), (.1116, -.0352), .12100),
-            (1797080567.868, .100, (.1190, .0011), (-.3600, .0004), .11900),
-            ("same side", .1, (.08, .05), (.16, .10), 0.),
-            ("orthogonal", .1, (.10, 0.), (0., .12), 0.),
-        ]
-        for label, dt, old, target, limit in cases:
-            with self.subTest(case=label):
+        for case in RECORDED + CONTROLS:
+            with self.subTest(case=case.label):
+                dt, old, target, limit = case.dt, case.old, case.target, case.observed
                 s = self.mapped()
                 # Let lidar expire, then ramp VIO to its recorded residual
                 # slowly enough to stay inside the ordinary slew limit.
@@ -150,3 +124,38 @@ class RecoveryTest(unittest.TestCase):
             if i >= 6:
                 self.assertEqual(out["source"], "holdover" if 7 <= i < 20 else "vio")
                 np.testing.assert_allclose(innovation(out), 0., atol=1e-8)
+
+
+class HandoffStudyTest(unittest.TestCase):
+    def test_reconstruct_observed_projection_and_bound_alternatives(self):
+        for case in RECORDED + CONTROLS:
+            with self.subTest(case=case.label):
+                base, carry, bounded = (replay(case, m) for m in MODES)
+                self.assertLessEqual(base["first_m"], case.observed + .0002)
+                self.assertAlmostEqual(carry["first_m"], 0.)
+                self.assertLessEqual(bounded["first_m"], PositionSupervisor().v_nudge_max * case.dt + 1e-8)
+                self.assertLessEqual(bounded["first_m"], base["first_m"] + 1e-8)
+                for row in (base, carry, bounded):
+                    self.assertIsNotNone(row["t_cap_s"])
+                    self.assertAlmostEqual(row["gap_m"], np.linalg.norm(np.subtract(case.old, case.target)))
+                    self.assertGreaterEqual(row["peak_m"], row["first_m"])
+
+    def test_cap_does_not_hide_raw_error(self):
+        for mode in MODES:
+            r = replay(RECORDED[2], mode)
+            self.assertIsNone(r["t_raw_s"])
+            self.assertIsNotNone(r["t_cap_s"])
+            self.assertGreater(r["end_raw_m"], 1.6)
+            self.assertGreater(r["raw_m_s"], 6.4)
+
+    def test_dropouts_and_false_fixes(self):
+        for mode in MODES:
+            rows = {c.label: replay(c, mode) for c in STRESS}
+            self.assertGreater(rows["dropout"]["off_lidar_s"], 0.)
+            self.assertGreater(rows["dropout"]["t_raw_s"], rows["opposite"]["t_raw_s"])
+            self.assertIsNone(rows["no return"]["t_raw_s"])
+            self.assertIsNone(rows["no return"]["t_cap_s"])
+            self.assertAlmostEqual(rows["zero"]["first_m"], 0.)
+            self.assertLess(rows["false pair"]["oracle_m_s"], rows["false lock"]["oracle_m_s"])
+            self.assertAlmostEqual(rows["false lock"]["end_raw_m"], 0.)
+            self.assertAlmostEqual(rows["false lock"]["oracle_peak_m"], .30)
