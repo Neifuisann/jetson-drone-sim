@@ -71,6 +71,8 @@ Why each default is what it is:
                      touchdown and while parked disarmed the message also carries zero horizontal velocity (0.03 m/s). log146 (2026-12-12 evening):
                      the hold ended at disarm, the EKF had slid 1.35 m at up to 0.78 m/s (belly 0.01 m/s) and VIO
                      re-anchored onto it, so the self-built lidar map never matched in flights 2-3.
+  --log DIR         With a self-built map also write pos_timing_*.csv: monotonic tick and local publish
+                     intervals, including overlap with the first SelfMap.build (not save, indexing or rebuilds).
   --fusion-shadow   With --log, compare a continuous XY estimate using FC sample time. CSV only.
   --lidar-stale-s 0.9 s  A lidar fix stays usable this long, carried forward with the EKF's motion. Fixes arrive
                      0.24-0.44 s after their scan (167 ms turn + 86-270 ms ICP); with 0.5 s, log146 flipped lidar <-> VIO
@@ -309,6 +311,71 @@ class AsyncLogWriter(object):
             self._f.close()
         except OSError:
             pass
+
+
+class SupervisorTiming(object):
+    """Best-effort trace of the first self-map build and the EV timer; never used by the estimator.
+
+    One row per completed tick, plus map worker landmarks. Sort by mono_s (the threads can interleave).
+    ros_s is the supervisor time used for that tick, or the triggering scan stamp on map_request.
+    tick_dt_ms is start-to-start. pub_dt_ms is between local publish() returns (including velocity_only
+    and empty_ev), NOT FC receipt. pub_build_overlap_ms is the intersection of that interval with the first
+    build, not a claim that the build caused a delay. Empty cells mean unavailable, not zero.
+    """
+
+    HEADER = "event,mono_s,ros_s,tick_mono_s,tick_dt_ms,pub_dt_ms,pub_build_overlap_ms\n"
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.writer = None
+        self.tick = self.prev_tick = self.prev_pub = None
+        self.build = (None, None)
+
+    def open(self, path):
+        try:
+            self.writer = AsyncLogWriter(path, self.HEADER)
+        except Exception:  # diagnostics must not prevent EV startup
+            pass
+
+    def mark(self, event, ros=None):
+        if self.writer is None:
+            return
+        try:
+            now = self.clock()
+            if event == "tick":
+                self.prev_tick, self.tick = self.tick, now
+                return  # enqueue once, after publishing or deciding to skip
+            tick = tick_dt = pub_dt = overlap = ""
+            if event.startswith("map_"):
+                # Only the first-build worker replaces this immutable pair. No supervisor lock or
+                # waiting for that worker in the timer, even if both build edges fall between ticks.
+                if event == "map_start":
+                    self.build = (now, None)
+                elif event in ("map_built", "map_failed"):
+                    self.build = (self.build[0], now)
+            else:
+                tick = "%.6f" % self.tick
+                if self.prev_tick is not None:
+                    tick_dt = "%.3f" % ((self.tick - self.prev_tick) * 1000)
+                if event in ("published", "velocity_only", "empty_ev"):
+                    if self.prev_pub is not None:
+                        pub_dt = "%.3f" % ((now - self.prev_pub) * 1000)
+                        start, end = self.build
+                        stop = now if end is None else min(now, end)
+                        dt = 0.0 if start is None else max(0.0, stop - max(start, self.prev_pub))
+                        overlap = "%.3f" % (dt * 1000)
+                    self.prev_pub = now
+            self.writer.write("%s,%.6f,%s,%s,%s,%s,%s\n" % (
+                event, now, "" if ros is None else "%.9f" % ros, tick, tick_dt, pub_dt, overlap))
+        except Exception:  # never propagate a clock, formatting or trace writer failure to the publisher
+            pass
+
+    def close(self):
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
 
 
 class PositionSupervisor(object):
@@ -1895,11 +1962,14 @@ def main():
     log_f = None
     lidar_log = None
     scan_log = None
+    timing = SupervisorTiming()
     if a.log:
         os.makedirs(a.log, exist_ok=True)
         ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         lpath = os.path.join(a.log, "pos_supervisor_%s.csv" % ts_tag)
         log_f = AsyncLogWriter(lpath, PositionSupervisor.LOG_HEADER)
+        if self_map is not None:
+            timing.open(os.path.join(a.log, "pos_timing_%s.csv" % ts_tag))
         if a.fusion_shadow:
             from xy_fusion import ShadowXY
             shadow = ShadowXY(a.stale_s, a.lidar_stale_s, a.holdover_s)
@@ -2216,6 +2286,11 @@ def main():
         msg.reset_counter = 0
         msg.quality = int(out["quality"])
         pub.publish(msg)
+        if out.get("belly_only"):
+            # A temporary velocity block can suppress even the velocity-only fallback.
+            timing.mark("velocity_only" if bv is not None else "empty_ev", n)
+        else:
+            timing.mark("published", n)
         lag = max(0.0, n - out["stamp"])
         va = out.get("vio_age")
         w_t = time.time()
@@ -2245,18 +2320,27 @@ def main():
     mapst = {"gmap": gmap}
 
     def build_self_map():
-        g = self_map.build()
+        timing.mark("map_start")
+        g = None
+        try:
+            g = self_map.build()
+        finally:
+            timing.mark("map_built" if g is not None else "map_failed")
         if g is not None and a.log:
             try:
                 path = os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
                 g.save(path, poses=g.extra["poses"], rmax=np.array(11.5))
                 self_map.info += ", saved %s" % path
+                timing.mark("map_saved")
             except Exception as e:  # noqa: BLE001
                 self_map.info += ", save failed %r" % e
+                timing.mark("map_save_failed")
         if g is not None:
             _thick_wall_tables_of(g)
+            timing.mark("map_indexed")
             with lock:
                 mapst["gmap"] = g
+            timing.mark("map_installed")
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
@@ -2301,6 +2385,7 @@ def main():
                 self_map.add(t_scan, L, ek)
                 if self_map.ready(t_scan):
                     self_map.state = "building"
+                    timing.mark("map_request", t_scan)
                     threading.Thread(target=build_self_map, daemon=True).start()
                 continue
             with lock:
@@ -2533,6 +2618,7 @@ def main():
         return hold, (low and h < 0.35), zero
 
     def tick():
+        timing.mark("tick")
         if (not st["legacy_sub"] and st["odom_rx"] == 0
                 and st["lpos_first_w"] is not None and (time.monotonic() - st["lpos_first_w"]) > 1.5):
             st["legacy_sub"] = True
@@ -2545,9 +2631,11 @@ def main():
         if poll is not None:
             poll.drain()   # EKF, belly and VIO state as fresh as possible for this publish
         if not st["ts_ok"] or st["off_us"] is None:
+            timing.mark("wait_sync")
             return
         n = now_s()
         if n <= 0.0:
+            timing.mark("wait_clock", n)
             return
         with lock:
             hold, low_h, zero_v = land_state(sup)
@@ -2585,6 +2673,8 @@ def main():
             if bv is not None and n < st.get("vel_block_until", -1e9):
                 bv = None
             emit_out(out, n, bv)
+        else:
+            timing.mark("no_output", n)
 
     def sub_first(msg_type, names, cb, q, raw=False, keep_all=True):
         """Subscribe to candidate topic names (e.g. unversioned + _v1) and prune unused ones on first msg."""
@@ -2856,6 +2946,7 @@ def main():
             lidar_log.close()
         if scan_log is not None:
             scan_log.close()
+        timing.close()
     return 0
 
 

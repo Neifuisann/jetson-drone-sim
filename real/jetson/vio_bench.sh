@@ -306,6 +306,11 @@ CAM_READY=/dev/shm/drone_vio/.camera_ready
 mkdir -p /dev/shm/drone_vio; rm -f $CAM_READY
 python3 /scripts/rs_ir_pub.py $RS_RESET --ready-file $CAM_READY $RS_ARGS &
 RS_PID=$!
+# A private directory in this disposable container, not the host-shared /dev/shm.
+if [ "$REC" -eq 0 ]; then
+	VIO_RESET_FIFO=$(mktemp -d)/reset
+	export VIO_RESET_FIFO
+fi
 python3 /scripts/vio_view.py $VIEW_ARGS &
 SCAN_TOPIC=
 FC_TOPICS=
@@ -397,19 +402,20 @@ fi
 if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
 	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG"
 fi
-# in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
-# re-initialises once the bench is held still.
+# vio_view.py requests a reset on divergence. vio_watchdog.py owns one child,
+# gives it 3 s after SIGINT and reaps it before this loop can launch another.
 # publish_*_tf:=false: stops 245 Hz x 3 unused /tf broadcasts in ROS2Visualizer::visualize_odometry.
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
 while true; do
 	# the binary itself, not "ros2 run": the Python launcher costs ~1.5 s per start on the Nano and its
 	# exit handler crashes on Python 3.6 (signal.valid_signals) every time OpenVINS is restarted
-	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 /ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python3 /scripts/vio_watchdog.py \
+		/ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 \
 		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
-		-p max_camera_queue:=2 $INIT_ARGS || true
+		-p max_camera_queue:=2 $INIT_ARGS
 	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again
 	kill -0 $RS_PID 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
 	echo "OPENVINS EXITED - restarting (hold the bench still)"

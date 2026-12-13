@@ -24,6 +24,8 @@ Order of a flight day (docs/flight-console.md):
                      data_bench/flight_sessions/<time>/console.jsonl (checks, actions, 1 Hz VIO/EKF/FC/obstacle
                      state), which survives a Jetson that dies in a crash as long as the link was up.
   5 After landing    Stop flight log, Copy last recording (cable), Download FC log (FC USB on this laptop).
+HOLDOVER means the supervisor propagates the EKF without an independent position fix.
+A fresh publication and q >= 50 do not imply fresh tracking. See position_status.py.
 The FC is never armed or changed from here except by the Fix / Motor test buttons, each after a
 confirmation; parameter fixes dump a backup to real/params/fc_backup first.
 """
@@ -44,6 +46,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import preflight as pf  # noqa: E402
+from position_status import position_announcement, position_status, status_age, waiting_on_ground  # noqa: E402
 from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, say, video_pipe, wfb_local  # noqa: E402
 
 REPO = pf.REPO
@@ -516,7 +519,7 @@ class Main(QtWidgets.QWidget):
         self.st = None
         self.fl = None
         self.busy = False
-        self.last_q_ok = None
+        self.position = None
         self.last_log_t = 0.0
         self.copy_proc = None
         self.checks = []
@@ -884,13 +887,14 @@ class Main(QtWidgets.QWidget):
                 b.clicked.connect(lambda _=False, k=c["fix"]: self.do_fix(k))
                 self.table.setCellWidget(r, 3, b)
         self.table.resizeRowsToContents()
+        # Apply local source warnings before reading the verdict aloud.
+        if self.fl:
+            self._refresh_live_table(self.fl)
         self._update_verdict_banner(speak=True)
         self.verdict.setToolTip(time.strftime("checked %H:%M:%S"))
         nf = sum(c["level"] == "fail" for c in res)
         nw = sum(c["level"] == "warn" for c in res)
         self.msg("checks: %d FAIL, %d WARN, %d total" % (nf, nw, len(res)))
-        if self.fl:
-            self._refresh_live_table(self.fl)
 
     def do_fix(self, key):
         if key == "motortest":
@@ -1037,7 +1041,7 @@ class Main(QtWidgets.QWidget):
     def _update_fc_hud(self, v, running):
         L = self.lbl
         fc = (v or {}).get("fc") or {}
-        v_fresh = bool(v and v.get("age", 99) < 3.5)
+        v_fresh = status_age(v) < 3.5
 
         # 1. Battery row
         bat = fc.get("battery") if v_fresh else None
@@ -1084,9 +1088,11 @@ class Main(QtWidgets.QWidget):
             else:
                 rng_b = '<b style="color:#d32f2f">PB04&nbsp;--</b>'
 
+            pos = self.position or position_status(v)
             f_badges = [
                 _pill("flow", "#2e7d32") if ekf.get("cs_opt_flow") else _pill("flow:off", "#546e7a", "#eceff1", False),
-                _pill("EV pos", "#2e7d32") if ekf.get("cs_ev_pos") else _pill("EV pos:off", "#ef6c00"),
+                _pill("EV pos", "#2e7d32" if pos.state == "tracking" else "#ef6c00")
+                if ekf.get("cs_ev_pos") else _pill("EV pos:off", "#ef6c00"),
                 _pill("EV yaw", "#2e7d32") if ekf.get("cs_ev_yaw") else _pill("EV yaw:off", "#ef6c00"),
             ]
             if ekf.get("cs_ev_vel"):
@@ -1095,7 +1101,7 @@ class Main(QtWidgets.QWidget):
             if src is not None:
                 src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "vio": "#2e7d32",
                            "holdover": "#ef6c00", "land": "#6a1b9a"}.get(src, "#c62828")
-                f_badges.append(_pill(src, src_col))
+                f_badges.append(_pill(pos.label, src_col if pos.state == "tracking" else "#ef6c00"))
                 if v.get("hover_hold"):
                     f_badges.append(_pill("hover_hold", "#00838f"))
 
@@ -1120,30 +1126,19 @@ class Main(QtWidgets.QWidget):
         updates = {}
         v = fl.get("vio_px4")
         cam = fl.get("cam") or {}
-        v_ok = bool(v and v.get("age", 99) < 2.0)
-        if v_ok:
-            is_sup = v.get("source") is not None
+        pos = position_status(v, cam)
+        if pos.state != "stale":
+            is_sup = "source" in v
             rate = v.get("rate_hz") or 0.0
             q = v.get("q")
             src = v.get("source")
             pub_hz = cam.get("pub_hz")
             cam_bad = pub_hz is not None and pub_hz < 5.0
-            ov_alive = bool(cam.get("ov_alive"))
-            fc_v = v.get("fc") or {}
-            land_v = fc_v.get("land") or {}
-            ekf_v = fc_v.get("ekf") or {}
-            rng_v = fc_v.get("rng") or {}
-            db_v = rng_v.get("dist_bottom")
-            on_ground = bool(
-                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
-                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
-                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
-            )
             if v.get("waiting_fc"):
                 lvl, det = "fail", "%.1f Hz, lag %s ms, q %s, session %s; waiting for PX4 vehicle_attitude" % (
                     rate, v.get("lag_ms"), q, v.get("session"))
-            elif is_sup and src == "none" and not cam_bad and ov_alive and on_ground:
-                if (v.get("session") or 0) == 0 and v.get("why") == "no vio":
+            elif waiting_on_ground(v, cam):
+                if pos.state == "standby":
                     lvl, det = "ok", "0.0 Hz (still on ground: OpenVINS ZUPT active, poses start on motion; lidar >= 35 cm)"
                 else:
                     lvl, det = "warn", "0.0 Hz, q %s %s [none], session %s (standby on ground: waits for q >= 50 or lidar >= 35 cm)" % (
@@ -1165,22 +1160,31 @@ class Main(QtWidgets.QWidget):
                 src_s = (" [%s%s]" % (src, " hover_hold" if v.get("hover_hold") else "")) if src else ""
                 det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
                     rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
+            if pos.state in ("holdover", "unknown"):
+                lvl = "fail"  # no independent position for a READY preflight verdict
+            elif pos.state not in ("tracking", "standby") and lvl == "ok":
+                lvl = "warn"
+            if is_sup:
+                det = "%s: %s; %s" % (pos.label, pos.detail, det)
             updates["VIO -> FC"] = (lvl, det)
             updates["VIO -> FC (vio_px4)"] = (lvl, det)
-            if v.get("ekf_pos") and v.get("vio_pos"):
+            if pos.state != "tracking":
+                # Comparing EKF to its own propagated position is not a cross-check.
+                updates["EKF vs VIO position"] = ("info" if pos.state == "standby" else "warn",
+                                                   "No independent comparison: %s" % pos.label)
+            elif v.get("ekf_pos") and v.get("vio_pos"):
                 d = math.hypot(v["ekf_pos"][0] - v["vio_pos"][0], v["ekf_pos"][1] - v["vio_pos"][1])
-                if q is not None and q >= 50:
-                    updates["EKF vs VIO position"] = ("ok" if d < 0.3 else ("warn" if d < 1.0 else "fail"),
-                                                      "%.2f m apart" % d)
-                else:
-                    updates["EKF vs VIO position"] = ("warn" if d >= 0.3 else "ok",
-                                                      "%.2f m apart, VIO not fused (q %s)" % (d, q))
+                updates["EKF vs VIO position"] = ("ok" if d < 0.3 else ("warn" if d < 1.0 else "fail"),
+                                                  "%.2f m apart" % d)
+            else:
+                updates["EKF vs VIO position"] = ("info", "Position comparison unavailable")
             if v.get("att_deg"):
                 att = v["att_deg"]
                 updates["Level on the ground"] = ("ok" if max(abs(att[0]), abs(att[1])) < 5 else "warn",
                                                   "roll %+.1f, pitch %+.1f deg" % (att[0], att[1]))
         elif fl.get("running"):
-            det = "no state (%s)" % ("missing" if not v else "%.1f s old" % v["age"])
+            det = pos.detail
+            updates["EKF vs VIO position"] = ("warn", det)
             updates["VIO -> FC"] = ("fail", det)
             updates["VIO -> FC (vio_px4)"] = ("fail", det)
 
@@ -1206,7 +1210,7 @@ class Main(QtWidgets.QWidget):
             updates["Obstacles -> FC"] = ("fail", "no state: with CP_DIST > 0 PX4 will not move sideways without it")
 
         fc = (v or {}).get("fc") or {}
-        if v and v.get("age", 99) < 5.0 and fc:
+        if status_age(v) < 5.0 and fc:
             st_fc = fc.get("status")
             if st_fc and st_fc.get("age", 99) <= 3.0:
                 updates["FC link (DDS via the Jetson)"] = (
@@ -1247,13 +1251,14 @@ class Main(QtWidgets.QWidget):
             if ekf:
                 faults = [n for n in ("cs_baro_fault", "cs_rng_fault", "cs_rng_stuck",
                                       "fs_bad_acc_vertical", "fs_bad_acc_clipping") if ekf.get(n)]
-                aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("belly vel", "cs_ev_vel"),
+                aid = [n for n, k in (("EV pos", "cs_ev_pos"), ("EV yaw", "cs_ev_yaw"), ("belly vel", "cs_ev_vel"),
                                       ("flow", "cs_opt_flow"), ("range hgt", "cs_rng_hgt"), ("baro hgt", "cs_baro_hgt"))
                        if ekf.get(k)]
                 if v.get("source") and v["source"] != "none":
                     aid.append("sup:" + v["source"] + ("+hover" if v.get("hover_hold") else ""))
                 tilt, yaw = ekf.get("cs_tilt_align"), ekf.get("cs_yaw_align")
-                lvl = "fail" if faults or not tilt else ("ok" if ekf.get("cs_ev_pos") and yaw else "warn")
+                lvl = "fail" if faults or not tilt else (
+                    "ok" if ekf.get("cs_ev_pos") and yaw and pos.state == "tracking" else "warn")
                 updates["EKF2 solution"] = (
                     lvl,
                     "%s; fusing %s%s" % (
@@ -1352,54 +1357,42 @@ class Main(QtWidgets.QWidget):
     def on_flight(self, fl):
         self.fl = fl
         L = self.lbl
+        v = (fl or {}).get("vio_px4")
+        running = bool(fl.get("running") if fl else (self.st or {}).get("vio_running"))
+        previous = self.position.state if self.position else None
+        pos = self.position = position_status(v, (fl or {}).get("cam"))
+        announcement = position_announcement(previous, pos.state)
+        if running and announcement:
+            say(announcement)
         if not fl:
+            self._update_fc_hud(None, running)
+            L["fc"].setText(pos.detail)
+            L["fc"].setStyleSheet("color:#e53935" if running else "")
+            if running:
+                self._refresh_live_table({"running": True})
             self.stage.update()
             return
-        v = fl.get("vio_px4")
-        running = bool(fl.get("running"))
         now_m = time.monotonic()
         # the text rows re-lay out the side panel: 4 Hz is plenty (they ran at 10 Hz and stalled the video)
-        labels_due = now_m - self._t_labels >= 0.25
+        labels_due = now_m - self._t_labels >= 0.25 or previous != pos.state
         if labels_due:
             self._t_labels = now_m
             self._update_fc_hud(v, running)
 
-        if v and v.get("age", 99) < 2:
-            q = v.get("q")
-            cam = fl.get("cam") or {}
-            pub_hz = cam.get("pub_hz")
-            cam_bad = pub_hz is not None and pub_hz < 5.0
-            fc_v = v.get("fc") or {}
-            land_v = fc_v.get("land") or {}
-            ekf_v = fc_v.get("ekf") or {}
-            rng_v = fc_v.get("rng") or {}
-            db_v = rng_v.get("dist_bottom")
-            on_ground = bool(
-                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
-                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
-                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
-            )
-            zupt_standby = bool(
-                v.get("source") == "none" and not v.get("waiting_fc") and not cam_bad
-                and cam.get("ov_alive") and on_ground and (v.get("session") or 0) == 0 and v.get("why") == "no vio"
-            )
-            ok = (q is not None and q >= 50 and not v.get("waiting_fc")) or zupt_standby
+        if pos.state != "stale":
             if labels_due:
-                if zupt_standby:
+                if pos.state == "standby":
                     L["fc"].setText("0.0 Hz (still on ground: OpenVINS ZUPT active, lidar >= 35 cm)")
-                elif v.get("source") is not None:
-                    src_desc = "%s%s" % (v["source"], " hover_hold" if v.get("hover_hold") else "")
+                else:
                     std_s = ", std %.2f m" % v["pos_std"] if v.get("pos_std") is not None else ""
                     lid_s = (", r%s inl %.2f" % (v["lidar_rank"], v["lidar_inl"])) if v.get("lidar_rank") is not None else ""
-                    L["fc"].setText("%.1f Hz, lag %s ms, q %s (%s%s%s), session %s" % (
-                        v.get("rate_hz") or 0, v.get("lag_ms"), q, src_desc, std_s, lid_s, v.get("session")))
-                else:
-                    L["fc"].setText("%.1f Hz, lag %s ms, quality %s %s, session %s" % (
-                        v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("why") or "", v.get("session")))
+                    lag = "%s ms" % v["lag_ms"] if v.get("lag_ms") is not None else "unknown"
+                    why = " " + v["why"] if v.get("why") and v["why"] != v.get("source") else ""
+                    L["fc"].setText("%s: %s%s; %.1f Hz, publish lag %s, q %s%s%s%s, session %s" % (
+                        pos.label, pos.detail, " hover_hold" if v.get("hover_hold") else "",
+                        v.get("rate_hz") or 0, lag, v.get("q"), why, std_s, lid_s, v.get("session")))
+                ok = pos.state in ("tracking", "standby")
                 L["fc"].setStyleSheet("color:#43a047" if ok else "color:#fb8c00")
-            if self.last_q_ok is not None and ok != self.last_q_ok and running:
-                say("V I O good." if ok else "V I O lost.")
-            self.last_q_ok = ok
             a = v.get("att_deg") or [0, 0, 0]
             e = v.get("ekf_pos")
             vel = v.get("ekf_vel") or [0, 0, 0]
@@ -1413,7 +1406,7 @@ class Main(QtWidgets.QWidget):
             self._update_home(v)
         else:
             if labels_due:
-                L["fc"].setText("no VIO -> FC state (%s)" % ("old" if v else "flight mode not running"))
+                L["fc"].setText(pos.detail if running else "flight mode not running")
                 L["fc"].setStyleSheet("color:#e53935" if running else "")
 
         o = fl.get("obstacles")
@@ -1452,7 +1445,7 @@ class Main(QtWidgets.QWidget):
                 L["obs"].setText("no obstacle state")
                 L["obs"].setStyleSheet("color:#e53935" if running else "")
 
-        if now_m - self._t_table >= 0.5:  # resizeRowToContents is the costly part: 2 Hz
+        if now_m - self._t_table >= 0.5 or previous != pos.state:  # 2 Hz plus changes of source health
             self._t_table = now_m
             self._refresh_live_table(fl)
 
@@ -1538,7 +1531,7 @@ class Main(QtWidgets.QWidget):
     def _fresh(self):
         """(vio_px4 state, fc dict, vehicle_status) when fresh, else ({}, {}, {})."""
         v = (self.fl or {}).get("vio_px4") or {}
-        if v.get("age", 99) > 3.5:
+        if status_age(v) > 3.5:
             return {}, {}, {}
         fc = v.get("fc") or {}
         stf = fc.get("status") or {}
@@ -1579,8 +1572,10 @@ class Main(QtWidgets.QWidget):
                 w.append(("RC LOST", "fail"))
         if not running:
             w.append(("VIO OFF", "fail" if armed else "warn"))
-        elif self.last_q_ok is False:
-            w.append(("VIO LOST", "fail" if armed else "warn"))
+        elif self.position and self.position.state == "holdover":
+            w.append(("HOLDOVER: EKF ONLY", "warn"))
+        elif self.position and self.position.state in ("lost", "unknown", "stale"):
+            w.append((self.position.label, "fail" if armed else "warn"))
         o = fl.get("obstacles")
         if running and not (o and o.get("age", 99) < 2):
             w.append(("NO OBSTACLE DATA", "warn"))
@@ -1666,10 +1661,9 @@ class Main(QtWidgets.QWidget):
         bf, irf = self.belly.fps(), self.ir.fps()
         items.append(("VIDEO %.0f / %.0f fps" % (bf, irf), "ok" if bf > 20 and irf > 10 else ("warn" if bf or irf else "fail")))
         if v:
-            q = v.get("q")
-            src = v.get("source")
-            items.append(("VIO %s q%s %.0f Hz" % (src or "", q, v.get("rate_hz") or 0),
-                          "ok" if self.last_q_ok else "warn"))
+            pos = self.position or position_status(v)
+            items.append(("%s q%s %.0f Hz" % (pos.label, v.get("q"), v.get("rate_hz") or 0),
+                          "ok" if pos.state == "tracking" else ("dim" if pos.state == "standby" else "warn")))
             rc = fc.get("rc")
             if stf:
                 items.append(("RC", "ok") if rc and rc.get("age", 99) <= 1.5 and rc.get("valid") else ("RC LOST", "fail"))

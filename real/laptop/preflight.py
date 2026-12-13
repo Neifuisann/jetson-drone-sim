@@ -56,7 +56,7 @@ PROFILE = os.path.join(REPO, "real", "params", "kakuteh7_px4_smooth_move.params"
 # key Jetson-side files: laptop path -> path under ~/drone_ws (what real/jetson/sync.sh copies)
 SYNCED = [("real/jetson/%s" % f, "scripts/%s" % f) for f in (
     "px4_cdr.py", "vio_px4.py", "pos_supervisor.py", "obstacle_px4.py", "vio_mavlink.py", "depth_obstacle.py",
-    "vio_view.py", "rs_ir_pub.py", "ydlidar_s2.py", "lidar_loc.py", "bench_ctl.py", "ir_tap.py",
+    "vio_view.py", "vio_watchdog.py", "rs_ir_pub.py", "ydlidar_s2.py", "lidar_loc.py", "bench_ctl.py", "ir_tap.py",
     "belly_cam.sh", "wfb_drone.sh", "wifi_mode.sh", "wifi_cap.sh", "wifi_watchdog.sh")] + [
     ("scripts/px4_imu_to_ros.py", "scripts/px4_imu_to_ros.py"), ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
     ("real/jetson/vio_bench.sh", "vio_bench.sh"),

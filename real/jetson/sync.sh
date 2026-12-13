@@ -13,7 +13,7 @@ rsync -e "ssh $SO" -a --delete --exclude build --exclude .git Micro-XRCE-DDS-Age
 rsync -e "ssh $SO" -a real/jetson/Dockerfile real/jetson/run.sh real/jetson/setup_lidar_pins.sh "$J":~/drone_ws/
 ssh $SO "$J" 'mkdir -p ~/drone_ws/scripts'
 rsync -e "ssh $SO" -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_view.py "$J":~/drone_ws/scripts/
-rsync -e "ssh $SO" -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/rs_alt_ae_probe.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/rs_alt_ae_probe.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_watchdog.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py "$J":~/drone_ws/scripts/
 # PX4 (Kakute) side, docs/vio-px4.md + docs/lidar-loc.md; scan_loc.py is the lidar map library (numpy only on the Jetson)
 rsync -e "ssh $SO" -a real/jetson/belly_flow.py real/jetson/belly_vel.py real/jetson/belly_calib.json "$J":~/drone_ws/scripts/
 rsync -e "ssh $SO" -a real/jetson/px4_cdr.py real/jetson/vio_px4.py real/jetson/pos_supervisor.py real/jetson/xy_fusion.py real/jetson/obstacle_px4.py real/jetson/lidar_loc.py real/loopclose/scan_loc.py "$J":~/drone_ws/scripts/
