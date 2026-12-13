@@ -11,9 +11,27 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
 - **`drone-ros:humble`**: `dustynv/ros:humble-ros-base-l4t-r32.7.1` + Micro-XRCE-DDS-Agent v2.4.3 +
   `px4_msgs` release/1.17 (`real/jetson/Dockerfile`). Build: `real/jetson/sync.sh --build` (~1 h).
   RMW is CycloneDDS (the laptop sim is Jazzy: check DDS interop first if topics do not cross).
+- **UDP receive buffer: `net.core.rmem_max = 8388608`** (`/etc/sysctl.d/60-dds-rmem.conf`, set 2026-12-12; one
+  sudo line: `echo net.core.rmem_max=8388608 | sudo tee /etc/sysctl.d/60-dds-rmem.conf && sudo sysctl -p
+  /etc/sysctl.d/60-dds-rmem.conf`). Cyclone sends over loopback UDP in 14.7 KB pieces: one 614 KB depth frame is
+  42 datagrams, and the stock 212992 B cap overflowed whenever a reader was late. Flight mode, load 5.7-7.9:
+  depth published 15 Hz, `obstacle_px4` got 4.5 Hz then 0 Hz, an idle test subscriber 9.5 Hz, UDP
+  `RcvbufErrors` 80/s (obstacle_px4 51/s, OpenVINS 15/s). After the change and a VIO restart: depth in 15.0 Hz,
+  processed 7.5 Hz (its `--depth-rate 10`), obstacles to PX4 8.5-9.0 Hz (was 6.0-7.5), `RcvbufErrors` +0 in 20 s.
+  `vio_bench.sh` also asks Cyclone for up to 8 MB (`SocketReceiveBufferSize max`, soft). A new Jetson / reflashed
+  SD card needs the sysctl again: check with `sysctl net.core.rmem_max`, or `grep ^Udp: /proc/net/snmp` twice
+  (5th number = RcvbufErrors) while VIO runs.
 - **`drone-ros:vio`**: the above + Ceres 2.0.0 (miniglog) + OpenVINS at the repo's pinned commit with
   the Jazzy header patch reversed (`real/jetson/Dockerfile.vio`). Build: `real/jetson/sync.sh --vio`
   (~45 min; apt inside the build needs internet, see systems.md).
+- **`drone-ros:vio` with the FC's own px4_msgs** (2026-12-08): `real/jetson/px4_msgs_update.sh <PX4 tree>` builds
+  the firmware tree's `msg/` + `msg/versioned/` + `srv/` as an overlay (`/px4msgs_ws`, `Dockerfile.px4msgs`) on
+  `drone-ros:vio-base` (the plain OpenVINS image), rebuilds the C++ IMU bridge, and tags the result
+  `drone-ros:vio-msgs-<hash>` and `drone-ros:vio` (~20-40 min, detached, log `~/drone_ws/px4_msgs_fw/build.log`).
+  **Rerun it after every firmware flash** and after `sync.sh --vio`. `--status` shows what the image carries,
+  `--rollback` goes back to `vio-base`. First run: PX4 `v1.18.0-12-g0cda9a8` (the 2026-12-08 flash,
+  `~/src/px4_v118_test`): of the topics the Jetson uses, VehicleStatus, FailsafeFlags and EstimatorStatusFlags
+  changed from release/1.17; odometry, IMU, attitude, local position and obstacle_distance did not.
 - `real/jetson/sync.sh` (no flag) only copies files: run it after editing anything in `real/jetson/`
   or `real/openvins_bench/`. It does not copy `real/laptop/`.
 - `~/drone_ws/run.sh [cmd]`: the `drone-ros:humble` container (host network, privileged, `/dev`,
@@ -36,7 +54,8 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
   on USB 2. `rs_ir_pub.py --alternate` is **default on** (whenever depth is on, across `rs_ir_pub.py`,
   `vio_bench.sh`, `bench_ctl.py`, `flight_console.py`, `preflight.py`, `bench_gui.py`, `record_loop.sh`, and
   `record_calib.sh`; pass `--no-alternate` or untick "dots" for passive 15 fps): 30 fps, projector on every other
-  frame, clean tone-mapped IR pair 15 Hz to OpenVINS, depth from the dotted frames 15 Hz.
+  frame, clean tone-mapped IR pair 15 Hz to OpenVINS, depth from the dotted frames 15 Hz. If the D430 drops to
+  USB 2 (480M), `rs_ir_pub.py` auto-falls back to passive 15 fps (18.4 MB/s, 0 stalls) and restores 30 fps if USB 3 returns.
   - **2026-12-04 firmware finding & fix**: live probes on fw `5.17.0.10` (`rs_alt_ae_probe.py`) proved that
     `emitter_on_off=1` **freezes** the camera's hardware AE permanently at its startup value (live setpoint/limit
     writes do nothing; live `laser_power` writes silently kill `emitter_on_off` and put dots on every frame).
@@ -88,6 +107,101 @@ The radio is the **RTL8812EU** (0bda:a81a, the same card wfb-ng will use), drive
 - **wfb-ng** (2026-11-21): `wfb-link.service` puts the card in monitor mode at boot and carries the belly
   camera + an IP tunnel (Jetson 10.5.0.2) to the laptop's RTL8812EU: [wfb-field.md](wfb-field.md).
   While it runs there is no Wi-Fi client; `wifi_mode.sh wifi` switches back until the next boot.
+
+## Boot and power loss (no UPS)
+
+Measured 2026-12-08 (L4T R32.7.1, one 58 GB ext4 root on `mmcblk0p1`, Docker overlay2 in `/var/lib/docker`):
+
+- Boot: `systemd-analyze` 2.3 s kernel + 11.4 s userspace = **13.7 s** to multi-user (bootloader not counted).
+  Critical chain: `docker.service` 7.5 s, then `bench-ctl.service` at 11.3 s. Already multi-user (no desktop);
+  apt timers, whoopsie, ModemManager, packagekit and gpsd masked earlier; `/` is `noatime`; zram swap only.
+- **VIO at boot**: `vio-autostart.service` runs `real/jetson/vio_autostart.py`, which waits for the D430 and
+  `bench_ctl.py`, lets the cron `@reboot` depth supervisor start (up to 40 s of uptime) and then POSTs `/apply`
+  to bench_ctl (default flight mode, lidar, pos_supervisor, and the lidar map a person last picked, kept in
+  `data/.lidar_map_pick` by bench_ctl on every `/apply` that is not the autostart's own, if its file is still in
+  `~/drone_ws/data`; until 2026-12-08 it started with no map, which left the 19:27 flight on VIO alone, and the
+  first fix read `.vio_args.json`, which the mapless boot start had already overwritten with no map; override in
+  `~/drone_ws/vio_autostart.json` with the `/apply` keys). After a crash it re-applies the last settings (`data/.vio_args.json`), backoff
+  30 / 60 / 120 s. It never starts a second VIO: it only acts when the `drone-ros-vio` container is not running.
+  - Off without sudo: `touch ~/drone_ws/NO_AUTOSTART`. The boot depth supervisor (cron `@reboot`) now runs only
+    when that file exists (old crontab: `~/drone_ws/crontab_backup_20261208.txt`). **Stop VIO** in the GUI/console writes
+    `/run/lock/vio_user_stop`: VIO then stays off until Start VIO or a reboot.
+  - Before `./vio_bench.sh --record N` or a camera check by hand: Stop VIO first (the container name and the
+    camera are taken).
+  - `field_start.sh` sets the Jetson clock around a running VIO (stop, set, re-apply the same settings) only
+    when the FC reports disarmed; otherwise it warns and leaves the clock.
+  - `vio_bench.sh` removes a dead `drone-ros-vio` container record before `docker run` (a power cut can leave one).
+- **Boot to VIO ready, 2026-12-08** (`vio_start_timing.py`, uptime = from kernel start; bootloader not measured,
+  no serial console): multi-user 12.7 s, autostart `/apply` 14.6 s, container 18.1 s, FC DDS topics 25.7 s,
+  camera frames 27.2 s, OpenVINS initialised 32.5 s (before these changes: first VIO 47.6 s). On a restart
+  (container start = 0): FC topics +8.7 s, OpenVINS initialised +11.7 s. "Ready" = OpenVINS initialised + FC data:
+  a still drone gets no VIO poses (zero-velocity update) until it moves or spins up.
+  What made it faster: FC link started before the camera; no separate factory-calibration camera pass with
+  Kalibr; ROS env cached per image (`data/.ros_env_<id>`, -3.7 s); OpenVINS binary run directly (-1.5 s); no
+  camera reset on a fresh boot; the uXRCE agent at `chrt -f 50`. **PX4 creates no DDS topic before 500
+  timesync replies under 10 ms each** (`uxrce_dds_client.cpp`, `Timesync.hpp`): a normal-priority agent next to
+  the starting camera and nodes took 46 s for that, real-time 6 s (the floor: 500 x ~12 ms).
+  **Under 20 s from power-on is not reachable with Docker**: kernel + userspace to Docker ready is ~13.5 s
+  (dockerd, a 92 MB binary, prints its first line 4.4 s after systemd starts it), the camera's first frames
+  come ~9 s after the container starts (Python imports + librealsense on a cold SD card), and PX4 timesync
+  needs >= 6 s. The remaining big lever is starting the same image without dockerd (systemd-nspawn on an
+  exported rootfs, untested).
+- `real/jetson/harden_boot.sh [--dry-run|--undo]` (sudo, backups and a change record in `/var/backups/harden_boot/`):
+  disables rsyslog (it wrote `/var/log/syslog` 27 MB + `kern.log` to the SD card) and nvweston, pins journald to RAM
+  (`Storage=volatile`, 50 MB), checks multi-user + `noatime`, installs and enables `vio-autostart.service`.
+- **No boot fsck on this L4T**: NVIDIA's `/boot/initrd` mounts `/` read-write itself and has no `e2fsck`, so
+  `systemd-fsck-root` is skipped and `fsck.repair=yes` would do nothing. ext4's journal (`data=ordered`) keeps the
+  file system consistent after a cut; files written in the last ~5 s (commit interval) can be lost or empty.
+  Live flight state already goes to `/dev/shm` (docs/gotchas.md).
+- **Recordings and power cuts** (no UPS since 2026-12-09: the Jetson runs from a TPS54560 buck, so a battery
+  unplug cuts it): `bench_ctl.py` records with `--storage-preset-profile resilient` (SQLite WAL, synchronous
+  NORMAL: a cut leaves a readable `.db3`) and a 1 MiB write cache for flight bags (20 MiB with images) instead of
+  the 100 MiB default, so a cut loses seconds. `meta.json`, `marks.csv` and the config yamls go into the bag folder
+  as soon as the bag has data and again on every mark (stop = "unfinished: power cut or crash before Stop"),
+  each fsync'ed and renamed. At the next bench_ctl start, once the VIO container is up, a folder with a `.db3`
+  but no `metadata.yaml` has its SQLite WAL checkpointed into the `.db3`, gets `ros2 bag reindex` in a scratch
+  folder holding only the `.db3` (Humble's reindex tries every file in the folder and fails on our yamls), and its
+  `meta.json` stop becomes "power cut or crash (metadata rebuilt ...)". Tested 2026-12-09: recorder killed with
+  SIGKILL 9 s after it started writing, 10.5 s of data back after the repair (`ros2 bag info` on the laptop reads it). Stop also kills a
+  `ros2 bag record` left running when its `timeout` wrapper died (it kept recording with no limit in that test).
+  The sidecar writes use a plain `docker exec ... python3` (~0.5 s): through `/ros_entrypoint.sh` each took ~10 s
+  under OpenVINS and a 20 s recording stopped at 49 s.
+- `/checks` "SD card file system" reads `/sys/fs/ext4/mmcblk0p1/errors_count` (0 on 2026-12-09): the only sign
+  of ext4 damage, since nothing fscks the root at boot.
+- **Read-only root (overlayroot), not done**: the package exists (0.40ubuntu1.1) but works through
+  initramfs-tools hooks, and extlinux boots NVIDIA's own initrd (`/boot/initrd`), not
+  `/boot/initrd.img-4.9.253-tegra`. It would need extlinux pointed at a rebuilt initramfs-tools initrd (untested
+  on this board; a bad initrd needs the serial console or a reflash), plus a writable ext4 for Docker (overlay2 cannot
+  sit on an overlay root) and for `~/drone_ws/data`: a second SD partition (shrinking `/` offline) or a USB drive.
+
+## CPU budget with the flight stack running
+
+Measured 2026-12-12 on the bench (drone disarmed, OpenVINS initialised, lidar, belly flow on, laptop console open
+over the Jetson's Wi-Fi AP), % of one core over 60 s with `/proc/<pid>/stat`; the Nano has 400 %:
+
+| Process | % of a core |
+|---|---|
+| `rs_ir_pub.py` (D430 30 fps alternate, tone map, publish) | 82 |
+| OpenVINS `run_subscribe_msckf` | 35 |
+| `belly_flow.py` (nice 5, takes what is left) | 27-35 |
+| `pos_supervisor.py` | 24-26 (55 before polling) |
+| `obstacle_px4.py` | 22 (30 before polling) |
+| `gst-launch` belly camera (HW decode/encode, MJPEG recording) | 18 |
+| `vio_view.py` | 17-27 (36-40 before) |
+| MicroXRCEAgent / `bench_ctl.py` / `px4_imu_to_ros` / `ydlidar_s2.py` / IR encoder / `ir_tap.py` | 12 / 10 / 8 / 8 / 7 / 6 |
+| **Total** | **~290** (348 before, same scene) |
+
+- **rclpy's executor costs 1.82 ms of CPU per delivered message on the Nano**, before the callback runs, even with
+  `raw=True` and an early return. High-rate topics (PX4 attitude / local position at 50 Hz each) go through
+  `px4_cdr.PolledSubs`: subscriptions on a node no executor waits on, drained by one timer (`--poll-hz 25` in
+  `pos_supervisor.py` and `obstacle_px4.py`). Bench test: the same 2 topics cost 17.2 % via callbacks, 6.9 % drained
+  at 25 Hz, 3.4 % at 10 Hz, no message lost.
+- **The load average stays at 7-9 with 20-40 % idle**: every camera frame wakes the publisher, OpenVINS, the
+  viewers and the DDS receive threads at once (28-44 k context switches/s, 0 threads in I/O wait). Judge health by
+  the consumers keeping up (VIO 14.4 of 15 Hz, `pos_supervisor` "lag med 0 ms", belly flow 14.9 fps), not by the
+  load number.
+- The console's IR picture without H.264 video (`bench_gui.py` -> `bench_ctl.py /ir.jpg`, 1 Hz) is the plain left
+  IR image; OpenVINS draws its 1.8 MB track images only while a browser keeps `vio_view`'s stream open > 4 s.
 
 ## FC link
 

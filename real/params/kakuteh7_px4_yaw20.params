@@ -1,0 +1,5 @@
+# 2026-12-09: slower manual yaw for VIO. OpenVINS loses its features above ~15-30 deg/s yaw: log127
+# (2026-12-08 19:27) VIO gaps 14.9 s and 7.3 s during full-stick yaw at MPC_MAN_Y_MAX 50; replay of
+# rec_20261204_131232: VIO velocity error 0.015 m/s median below 15 deg/s yaw, 0.14 m/s above.
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261209_1352_pre_yaw20.params (50.0)
+1	1	MPC_MAN_Y_MAX	20.0	9

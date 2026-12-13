@@ -1,0 +1,25 @@
+From 6561832d9943525c1d3975a24cac17d07058b341 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:47:06 +0000
+Subject: [PATCH 11/11] kakuteh7: drop bl_update (keep the ArduPilot
+ bootloader; -1.4 KB)
+
+---
+ boards/holybro/kakuteh7/default.px4board | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+index fdf8c00e31..2ca16c6647 100644
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -61,7 +61,6 @@ CONFIG_MODULES_SENSORS=y
+ CONFIG_MODULES_TEMPERATURE_COMPENSATION=y
+ CONFIG_MODULES_UXRCE_DDS_CLIENT=y
+ CONFIG_SYSTEMCMDS_ACTUATOR_TEST=y
+-CONFIG_SYSTEMCMDS_BL_UPDATE=y
+ CONFIG_SYSTEMCMDS_BSONDUMP=y
+ CONFIG_SYSTEMCMDS_DMESG=y
+ CONFIG_SYSTEMCMDS_DUMPFILE=y
+-- 
+2.43.0
+

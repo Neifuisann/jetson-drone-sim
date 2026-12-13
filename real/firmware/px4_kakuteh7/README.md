@@ -102,6 +102,14 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
   PX4-Autopilot/build/holybro_kakuteh7_default/holybro_kakuteh7_default.px4
 ```
 
+- `mpc_xy_i_hdg_v1.18.0.patch` (2026-12-11, on top of the v1.18 port tree `~/src/px4_v118_test`; **flashed
+  2026-12-12**, `MPC_XY_I_HDG 1`; `mpc_xy_i_hdg_v1.17.0_sitl.patch` is the same change for the v1.17 SITL tree): new param `MPC_XY_I_HDG`
+  (0..1, default 0 = stock). The horizontal velocity integral (the hover trim) turns with the heading by this
+  fraction, so a trim fixed to the airframe doesn't have to be re-learned in a yaw turn. SITL with GPS, 1 deg trim,
+  60-90 deg/s: wander during the turn `0.23-0.26 -> 0.12-0.13 m`. Use 1 indoors, 0 in wind. Image
+  `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %).
+  Journal 2026-12-11 "why the drone wanders when it yaws in place".
+
 Flashing through the Jetson (Kakute's USB-C in the Jetson; `real/jetson/sync.sh` puts pyserial in
 `~/drone_ws/pylib` and `px_uploader.py` in `~/drone_ws/firmware`; 27.8 s, 2026-12-02):
 

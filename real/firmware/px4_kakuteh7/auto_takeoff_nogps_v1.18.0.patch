@@ -1,0 +1,97 @@
+From ed0aa68a4fc8a56ea5bcf60ebd331d4e261d84cf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 10:40:56 +0000
+Subject: [PATCH] kakuteh7: Takeoff and Hold without GPS (local-frame fallback)
+
+Without a global position (no GPS, no EKF origin) stock v1.18:
+- selecting Takeoff in the air flies to the EKF local origin and to an
+  absolute MIS_TAKEOFF_ALT (navigator uses lat/lon 0,0 and alt 0),
+- never finishes Takeoff (global alt stays 0), and once it does, Hold
+  needs a global position, so the vehicle failsafes into Land.
+
+navigator: synthesise a global position from vehicle_local_position with
+the same reference FlightTaskAuto uses (ref_lat/lon/alt, else 0,0,0) while
+EKF2 publishes none. takeoff: when Takeoff is selected while flying, hold
+the current height. commander: multicopter Hold needs a local position only.
+
+SITL (SIH quad, EV position from ground truth, no GPS): in-air Takeoff at
+(1,1,-1.5) stock -> (0,0,-2.0); patched -> stays, then Hold. Ground
+takeoff from (4,3): climbs in place, then Hold, no failsafe.
+---
+ .../commander/ModeUtil/mode_requirements.cpp  |  4 ++-
+ src/modules/navigator/navigator_main.cpp      | 26 +++++++++++++++++++
+ src/modules/navigator/takeoff.cpp             |  6 +++++
+ 3 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/src/modules/commander/ModeUtil/mode_requirements.cpp b/src/modules/commander/ModeUtil/mode_requirements.cpp
+index 659b521..2869860 100644
+--- a/src/modules/commander/ModeUtil/mode_requirements.cpp
++++ b/src/modules/commander/ModeUtil/mode_requirements.cpp
+@@ -116,7 +116,9 @@ void getModeRequirements(uint8_t vehicle_type, failsafe_flags_s &flags)
+ 		setRequirement(vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER, flags.mode_req_local_position_relaxed);
+ 
+ 	} else {
+-		setRequirement(vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER, flags.mode_req_global_position);
++		// kakuteh7 no-GPS: navigator runs Hold in the local frame when there is no global position
++		// (navigator_main.cpp fallback), so a multicopter only needs a local position. Upstream also
++		// requires a global one, which turns every completed Takeoff into a failsafe Land without GPS.
+ 		setRequirement(vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER, flags.mode_req_local_position);
+ 	}
+ 
+diff --git a/src/modules/navigator/navigator_main.cpp b/src/modules/navigator/navigator_main.cpp
+index 82059d7..a066c7d 100644
+--- a/src/modules/navigator/navigator_main.cpp
++++ b/src/modules/navigator/navigator_main.cpp
+@@ -231,6 +231,32 @@ void Navigator::run()
+ 			_global_pos_sub.copy(&_global_pos);
+ 		}
+ 
++		// No-GPS fallback (kakuteh7 flow/VIO build): EKF2 publishes vehicle_global_position only with a
++		// global origin and an aligned yaw. Without it _global_pos stays zero, so Takeoff and Hold
++		// (set_takeoff_item / setLoiterItemFromCurrentPosition*) target lat/lon 0,0, which FlightTaskAuto
++		// projects to the EKF local origin: the vehicle would fly back to where the EKF started.
++		// Synthesise a global position from the local one with the same reference FlightTaskAuto uses
++		// (ref_lat/ref_lon/ref_alt when valid, else 0,0,0) so these modes act at the current position.
++		// Land already handles this (set_land_item uses NAN lat/lon when !xy_global).
++		if (_local_pos.xy_valid && _local_pos.z_valid
++		    && (_global_pos.timestamp == 0 || hrt_elapsed_time(&_global_pos.timestamp) > 500_ms)) {
++			const double ref_lat = _local_pos.xy_global ? _local_pos.ref_lat : 0.0;
++			const double ref_lon = _local_pos.xy_global ? _local_pos.ref_lon : 0.0;
++			const float ref_alt = _local_pos.z_global ? _local_pos.ref_alt : 0.f;
++			MapProjection local_ref{ref_lat, ref_lon};
++			local_ref.reproject(_local_pos.x, _local_pos.y, _global_pos.lat, _global_pos.lon);
++			_global_pos.alt = ref_alt - _local_pos.z;
++			_global_pos.lat_lon_valid = true;
++			_global_pos.alt_valid = true;
++			_global_pos.eph = _local_pos.eph;
++			_global_pos.epv = _local_pos.epv;
++			_global_pos.terrain_alt_valid = _local_pos.dist_bottom_valid;
++			_global_pos.terrain_alt = _global_pos.alt - _local_pos.dist_bottom;
++			_global_pos.timestamp_sample = _local_pos.timestamp_sample;
++			// timestamp is left as it was (0 or stale): the geofence keeps ignoring it, this block reruns
++			// every loop, and a real vehicle_global_position takes over as soon as EKF2 publishes one.
++		}
++
+ 		/* update last known position with GCS heartbeat */
+ 		for (auto &telemetry_sub : _telemetry_status_subs) {
+ 			telemetry_status_s telemetry;
+diff --git a/src/modules/navigator/takeoff.cpp b/src/modules/navigator/takeoff.cpp
+index b8994b3..b038333 100644
+--- a/src/modules/navigator/takeoff.cpp
++++ b/src/modules/navigator/takeoff.cpp
+@@ -201,6 +201,12 @@ Takeoff::set_takeoff_position()
+ 				    _navigator->get_param_mis_takeoff_alt());
+ 	}
+ 
++	if (!rep->current.valid && !_navigator->get_land_detected()->landed) {
++		// kakuteh7: Takeoff selected while already flying (e.g. mode switch flicked up in the air):
++		// hold the current height instead of climbing another MIS_TAKEOFF_ALT above it.
++		takeoff_altitude_amsl = _navigator->get_global_position()->alt;
++	}
++
+ 	if (takeoff_altitude_amsl < _navigator->get_global_position()->alt) {
+ 		// If the suggestion is lower than our current alt, let's not go down.
+ 		takeoff_altitude_amsl = _navigator->get_global_position()->alt;
+-- 
+2.43.0
+

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Drone Flight Console: pre-flight checks with fixes, VIO/lidar supervisor for flight, belly + IR
-video, VIO/EKF map, obstacles + depth, live 5 Hz FC/Battery HUD, and logging, in one window.
+video, VIO/EKF map with home point and return line, obstacles + depth, live FC/Battery HUD, and logging,
+in one window. DJI-style screen (docs/flight-console.md "Screen"): one big view (belly / map / IR /
+obstacles; click a tile or press 1-4), top status bar, warnings, attitude ball with home direction and near
+obstacles, flight numbers (distance / height to home, speeds, AGL). Home = EKF position when the FC arms.
 Desktop icon "Drone Flight Console" (real/laptop/field_start.sh --flight: Jetson clock + link first), or:
 
     python3 real/laptop/flight_console.py
@@ -25,9 +28,11 @@ The FC is never armed or changed from here except by the Fix / Motor test button
 confirmation; parameter fixes dump a backup to real/params/fc_backup first.
 """
 import base64
+import collections
 import html
 import math
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -39,7 +44,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import preflight as pf  # noqa: E402
-from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, PathView, Poller, Video, lab, say, wfb_local  # noqa: E402
+from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, say, video_pipe, wfb_local  # noqa: E402
 
 REPO = pf.REPO
 LEVEL_COL = {"ok": "#43a047", "warn": "#fb8c00", "fail": "#e53935", "info": "#0288d1"}
@@ -74,7 +79,7 @@ def wifi_ap_active(conn_name="DroneLink5G", ifname="wlp1s0"):
         if p.returncode == 0:
             for line in p.stdout.splitlines():
                 parts = line.strip().split(":")
-                if len(parts) >= 3 and parts[0] == conn_name and parts[1] == ifname and parts[2] == "activated":
+                if len(parts) >= 3 and parts[0] == conn_name and ifname in (None, parts[1]) and parts[2] == "activated":
                     return True
     except (OSError, subprocess.SubprocessError):
         pass
@@ -82,7 +87,7 @@ def wifi_ap_active(conn_name="DroneLink5G", ifname="wlp1s0"):
 
 
 class FlightPoller(QtCore.QThread):
-    """5 Hz (0.20 s) low-latency /flight poller over Link's thread-local HTTP/1.1 Keep-Alive socket."""
+    """10 Hz (wifi_ap/cable) or 5 Hz (radio/wifi) /flight poller over persistent HTTP/1.1 Keep-Alive."""
     flight = QtCore.pyqtSignal(object)
 
     def __init__(self, link):
@@ -94,109 +99,407 @@ class FlightPoller(QtCore.QThread):
             t0 = time.monotonic()
             self.flight.emit(self.link.get("/flight", timeout=1.2) if self.link.base else None)
             dt = time.monotonic() - t0
-            if dt < 0.20:
-                time.sleep(0.20 - dt)
+            period = 0.10 if self.link.name in ("wifi_ap", "cable") else 0.20
+            if dt < period:
+                time.sleep(period - dt)
 
 
-class FlightMap(PathView):
-    """EKF track (what the FC flies on, orange dot / blue line) and aligned VIO/supervisor ref (grey),
-    NED shown as x = east, y = north. Falls back to OpenVINS path (bench mode) when no /flight state."""
+C_GREEN, C_ORANGE, C_RED, C_BLUE, C_HOME, C_DIM = "#30d158", "#ff9f0a", "#ff453a", "#0a84ff", "#ffd60a", "#9aa4b2"
+LVL_HUD = {"ok": C_GREEN, "warn": C_ORANGE, "fail": C_RED, "info": C_BLUE, "dim": C_DIM}
+
+
+def _font(g, px, bold=False):
+    f = QtGui.QFont(g.font())
+    f.setPixelSize(max(6, int(px)))
+    f.setBold(bold)
+    g.setFont(f)
+    return QtGui.QFontMetricsF(f)
+
+
+def _text(g, x, y, s, col="#ffffff", px=14, bold=False, align="l", shadow=True):
+    """Text with a dark shadow so it reads over video; (x, y) is the baseline at left / centre / right."""
+    fm = _font(g, px, bold)
+    w = fm.horizontalAdvance(s)
+    if align == "c":
+        x -= w / 2.0
+    elif align == "r":
+        x -= w
+    if shadow:
+        g.setPen(QtGui.QColor(0, 0, 0, 210))
+        g.drawText(QtCore.QPointF(x + 1, y + 1), s)
+    g.setPen(QtGui.QColor(col))
+    g.drawText(QtCore.QPointF(x, y), s)
+    return w
+
+
+def _chip(g, x, y, s, bg, fg="#ffffff", px=13, bold=True, align="l", h=None):
+    """Rounded label with its top edge at y; x is its left (align l), centre (c) or right (r) edge."""
+    fm = _font(g, px, bold)
+    h = h or fm.height() + 6
+    w = fm.horizontalAdvance(s) + 16
+    if align == "r":
+        x -= w
+    elif align == "c":
+        x -= w / 2.0
+    r = QtCore.QRectF(x, y, w, h)
+    g.setPen(QtCore.Qt.NoPen)
+    g.setBrush(QtGui.QColor(bg))
+    g.drawRoundedRect(r, 5, 5)
+    g.setPen(QtGui.QColor(fg))
+    g.drawText(r, QtCore.Qt.AlignCenter, s)
+    return r
+
+
+class FrameSource(QtCore.QThread):
+    """Decoder thread for one RTP H.264 port (bench_gui.video_pipe). It builds the QImage here and keeps
+    only the newest one; the GUI is told once per frame it has not fetched yet. The old console sent
+    every decoded numpy frame through the Qt event queue to a QLabel: while the GUI thread was busy
+    (labels re-laid out the window at 10 Hz) frames piled up and then played in bursts."""
+    ready = QtCore.pyqtSignal()
+
+    def __init__(self, port):
+        super().__init__()
+        self.port = port
+        self.img = None
+        self.last_mono = 0.0   # IrPoller reads this to switch its /ir.jpg fallback off
+        self.http_img = None   # IR only: /ir.jpg fallback when no UDP video arrives
+        self.http_mono = 0.0
+        self._lock = threading.Lock()
+        self._pending = False
+        self._ts = collections.deque(maxlen=400)
+
+    def take(self):
+        with self._lock:
+            self._pending = False
+
+    def current(self):
+        with self._lock:
+            img, m = self.img, self.last_mono
+        if self.http_img is not None and self.http_mono > m:
+            return self.http_img
+        return img
+
+    def age(self):
+        m = max(self.last_mono, self.http_mono)
+        return time.monotonic() - m if m > 0 else float("inf")
+
+    def active(self, max_age=2.0):
+        return self.last_mono > 0.0 and (time.monotonic() - self.last_mono) <= max_age
+
+    def _recent(self, window):
+        now = time.monotonic()
+        with self._lock:
+            return [t for t in self._ts if now - t <= window]
+
+    def fps(self, window=2.0):
+        ts = self._recent(window)
+        if len(ts) < 2 or time.monotonic() - ts[-1] > 1.0:
+            return 0.0
+        return (len(ts) - 1) / max(ts[-1] - ts[0], 0.05)
+
+    def gaps(self, window=10.0, gap=0.3):
+        """Pauses longer than `gap` s between frames in the last `window` s: the stutter count."""
+        ts = self._recent(window)
+        return sum(1 for a, b in zip(ts, ts[1:]) if b - a > gap)
+
+    def run(self):
+        while True:
+            cap = cv2.VideoCapture(video_pipe(self.port), cv2.CAP_GSTREAMER)
+            if not cap.isOpened():
+                time.sleep(1.5)
+                continue
+            while True:
+                ok, a = cap.read()
+                if not ok:
+                    break
+                h, w = a.shape[:2]
+                q = QtGui.QImage(a.data, w, h, int(a.strides[0]), QtGui.QImage.Format_BGR888).copy()
+                m = time.monotonic()
+                with self._lock:
+                    self.img = q
+                    self.last_mono = m
+                    self._ts.append(m)
+                    emit = not self._pending
+                    self._pending = True
+                if emit:
+                    self.ready.emit()
+            cap.release()
+            time.sleep(0.5)
+
+
+def paint_video(g, r, src, big):
+    g.fillRect(r, QtGui.QColor("#000000"))
+    img = src.current()
+    if img is not None and img.width() > 0:
+        s = min(r.width() / img.width(), r.height() / img.height())
+        w, h = img.width() * s, img.height() * s
+        t = QtCore.QRectF(r.x() + (r.width() - w) / 2.0, r.y() + (r.height() - h) / 2.0, w, h)
+        g.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, not big)
+        g.drawImage(t, img)
+        g.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, False)
+    age = src.age()
+    if img is None or age > 1.5:
+        g.fillRect(r, QtGui.QColor(0, 0, 0, 120 if img is not None else 0))
+        msg = "NO SIGNAL" if img is None else "FROZEN %.0f s" % age
+        _text(g, r.center().x(), r.center().y() + 6, msg, C_DIM if img is None else C_ORANGE,
+              22 if big else 13, True, "c")
+
+
+class MapModel:
+    """Top-down map, north up, east right: EKF track (what the FC flies on), VIO/supervisor reference,
+    home point and the return line from the drone to it. Bench mode (no /flight state): OpenVINS path."""
 
     def __init__(self):
-        PathView.__init__(self)
-        self.ekf = []
-        self.viot = []
+        self.ekf, self.vio, self.ov = [], [], []
+        self.pos = None       # (n, e) EKF
+        self.frozen = False   # True from touchdown until take-off: pos (and the home distance) stop at touchdown
+        self.yaw_deg = None   # NED yaw, clockwise from north
+        self.home = None      # (n, e, d) EKF
+        self.home_locked = False
 
     def clear(self):
-        PathView.clear(self)
-        self.ekf, self.viot = [], []
+        self.ekf, self.vio, self.ov = [], [], []
+
+    @staticmethod
+    def _push(lst, p):
+        if not lst or math.hypot(p[0] - lst[-1][0], p[1] - lst[-1][1]) > 0.02:
+            lst.append(p)
+            del lst[:-6000]
 
     def add(self, ekf, vio):
-        if ekf:
-            p = (ekf[1], ekf[0])
-            if not self.ekf or math.hypot(p[0] - self.ekf[-1][0], p[1] - self.ekf[-1][1]) > 0.02:
-                self.ekf.append(p)
+        if ekf and not self.frozen:
+            self._push(self.ekf, (ekf[0], ekf[1]))
+            self.pos = (ekf[0], ekf[1])
         if vio:
-            p = (vio[1], vio[0])
-            if not self.viot or math.hypot(p[0] - self.viot[-1][0], p[1] - self.viot[-1][1]) > 0.02:
-                self.viot.append(p)
-        self.ekf, self.viot = self.ekf[-6000:], self.viot[-6000:]
+            self._push(self.vio, (vio[0], vio[1]))
 
-    def paintEvent(self, ev):
-        if not self.ekf:
-            return PathView.paintEvent(self, ev)
-        # reuse the grid/scale code: draw through PathView with the EKF as the "current" segment
-        self.segs = [self.viot, self.ekf]
-        self.pos = self.ekf[-1]
-        PathView.paintEvent(self, ev)
-        g = QtGui.QPainter(self)
-        fn = g.font()
-        fn.setPointSize(max(8, fn.pointSize() - 1))
-        g.setFont(fn)
-        g.setPen(QtGui.QColor("#9aa4b2"))
-        g.drawText(8, 16, "EKF (orange/blue)  VIO/lidar (grey)  E/N")
+    def paint(self, g, r, big):
+        g.fillRect(r, QtGui.QColor("#0f1317"))
+        pts = self.ekf + self.vio + self.ov
+        if self.pos:
+            pts = pts + [self.pos]
+        if self.home:
+            pts = pts + [(self.home[0], self.home[1])]
+        if not pts:
+            pts = [(0.0, 0.0)]
+        ns, es = [p[0] for p in pts], [p[1] for p in pts]
+        span = max(max(ns) - min(ns), max(es) - min(es), 3.0 if big else 2.0) * 1.25
+        cn, ce = (max(ns) + min(ns)) / 2.0, (max(es) + min(es)) / 2.0
+        s = min(r.width(), r.height()) / span
+        cx, cy = r.center().x(), r.center().y()
+
+        def m(n, e):
+            return QtCore.QPointF(cx + (e - ce) * s, cy - (n - cn) * s)
+
+        step = next(v for v in (0.25, 0.5, 1, 2, 5, 10, 20, 50, 100) if v * s >= (60 if big else 34))
+        g.setPen(QtGui.QPen(QtGui.QColor("#1f262e"), 1))
+        e = math.floor((ce - r.width() / 2.0 / s) / step) * step
+        while e < ce + r.width() / 2.0 / s:
+            x = m(0, e).x()
+            g.drawLine(QtCore.QPointF(x, r.top()), QtCore.QPointF(x, r.bottom()))
+            e += step
+        n = math.floor((cn - r.height() / 2.0 / s) / step) * step
+        while n < cn + r.height() / 2.0 / s:
+            y = m(n, 0).y()
+            g.drawLine(QtCore.QPointF(r.left(), y), QtCore.QPointF(r.right(), y))
+            n += step
+        for lst, col, wd in ((self.ov, "#55606e", 2), (self.vio, "#6b7785", 1.5), (self.ekf, "#4fc3f7", 2.2)):
+            if len(lst) >= 2:
+                g.setPen(QtGui.QPen(QtGui.QColor(col), wd))
+                g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in lst]))
+        # EKF origin (where the FC's EKF started)
+        o = m(0, 0)
+        g.setPen(QtGui.QPen(QtGui.QColor("#5f6b78"), 1))
+        g.drawLine(o + QtCore.QPointF(-5, 0), o + QtCore.QPointF(5, 0))
+        g.drawLine(o + QtCore.QPointF(0, -5), o + QtCore.QPointF(0, 5))
+        if self.home:
+            hp = m(self.home[0], self.home[1])
+            if self.pos:
+                dp = m(self.pos[0], self.pos[1])
+                pen = QtGui.QPen(QtGui.QColor(C_HOME), 2 if big else 1.5, QtCore.Qt.DashLine)
+                g.setPen(pen)
+                g.drawLine(dp, hp)
+                dist = math.hypot(self.pos[0] - self.home[0], self.pos[1] - self.home[1])
+                if dist > 0.15:
+                    mid = (dp + hp) / 2.0
+                    _text(g, mid.x() + 6, mid.y() - 6, "%.1f m" % dist, C_HOME, 15 if big else 11, True)
+            rad = 11 if big else 8
+            g.setPen(QtGui.QPen(QtGui.QColor(C_HOME), 2))
+            g.setBrush(QtGui.QColor(C_HOME) if self.home_locked else QtGui.QColor(0, 0, 0, 160))
+            g.drawEllipse(hp, rad, rad)
+            _font(g, rad * 1.3, True)
+            g.setPen(QtGui.QColor("#000000" if self.home_locked else C_HOME))
+            g.drawText(QtCore.QRectF(hp.x() - rad, hp.y() - rad, 2 * rad, 2 * rad), QtCore.Qt.AlignCenter, "H")
+        if self.pos:
+            p = m(self.pos[0], self.pos[1])
+            yaw = math.radians(self.yaw_deg or 0.0)
+            k = 13 if big else 9
+
+            def rot(dx, dy):  # body (forward = up on a north-up map when yaw = 0)
+                return QtCore.QPointF(p.x() + dx * math.cos(yaw) - dy * math.sin(yaw),
+                                      p.y() + dx * math.sin(yaw) + dy * math.cos(yaw))
+            g.setPen(QtGui.QPen(QtGui.QColor("#000000"), 1))
+            g.setBrush(QtGui.QColor("#ff6b35"))
+            g.drawPolygon(QtGui.QPolygonF([rot(0, -k), rot(-0.65 * k, 0.75 * k), rot(0, 0.35 * k),
+                                           rot(0.65 * k, 0.75 * k)]))
+        # north arrow + scale
+        nx, ny = r.right() - (22 if big else 14), r.top() + (34 if big else 26)
+        g.setPen(QtCore.Qt.NoPen)
+        g.setBrush(QtGui.QColor(C_RED))
+        g.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(nx, ny - 12), QtCore.QPointF(nx - 6, ny + 4),
+                                       QtCore.QPointF(nx + 6, ny + 4)]))
+        _text(g, nx, ny + 18, "N", "#ffffff", 12 if big else 10, True, "c")
+        _text(g, r.left() + 8, r.bottom() - 8, "grid %g m" % step, C_DIM, 12 if big else 10)
+        if big:
+            _text(g, r.left() + 12, r.bottom() - 28,
+                  "EKF (blue)   VIO / lidar (grey)   H home   dashed = return line", C_DIM, 12)
 
 
-class ObstacleView(QtWidgets.QWidget):
-    """The 72 x 5 deg bins PX4 gets (forward up, clockwise), CP_DIST ring, plus the depth preview."""
+class ObstacleModel:
+    """The 72 x 5 deg bins PX4 gets (forward up, clockwise), the CP_DIST ring, and the D430 depth preview."""
 
     def __init__(self):
-        super().__init__()
         self.bins = None
         self.cp = 0.7
         self.rmax = 4.0
         self.depth = None
+        self.depth_mono = 0.0
+        self.near = None  # (cm, deg) of the nearest bin
         self.note = "no obstacle data"
-        self.setMinimumSize(280, 260)
 
-    def paintEvent(self, _):
-        g = QtGui.QPainter(self)
-        g.setRenderHint(QtGui.QPainter.Antialiasing)
-        W, H = self.width(), self.height()
-        g.fillRect(0, 0, W, H, QtGui.QColor("#15181d"))
-        fn = g.font()
-        fn.setPointSize(max(8, fn.pointSize() - 1))
-        g.setFont(fn)
-        dh = 0
+    def paint(self, g, r, big):
+        g.fillRect(r, QtGui.QColor("#0f1317"))
+        pr = QtCore.QRectF(r)  # where the polar plot goes
         if self.depth is not None:
             img = self.depth
-            dh = min(H // 3, int(W * img.height() / max(img.width(), 1)))
-            dw = int(dh * img.width() / max(img.height(), 1))
-            g.drawImage(QtCore.QRect(8, H - dh - 4, dw, dh), img)
-            g.setPen(QtGui.QColor("#9aa4b2"))
-            g.drawText(14 + dw, H - dh // 2 + 4, "D430 depth (80x60)")
-        cx, cy = W / 2.0, (H - dh) / 2.0 + 6
-        R = max(20.0, min(W, H - dh) / 2.0 - 18)
+            if big:  # side by side: polar left, depth right
+                dw = min(r.width() * 0.42, (r.height() - 60) * img.width() / max(img.height(), 1))
+                dh = dw * img.height() / max(img.width(), 1)
+                t = QtCore.QRectF(r.right() - dw - 16, r.center().y() - dh / 2.0, dw, dh)
+                pr = QtCore.QRectF(r.left(), r.top(), r.width() - dw - 24, r.height())
+            else:  # small inset bottom-left, polar shifted right
+                dw = r.width() * 0.36
+                dh = dw * img.height() / max(img.width(), 1)
+                t = QtCore.QRectF(r.left() + 6, r.bottom() - dh - 6, dw, dh)
+                pr = QtCore.QRectF(r.left() + r.width() * 0.24, r.top(), r.width() * 0.76, r.height())
+            g.drawImage(t, img)
+            age = time.monotonic() - self.depth_mono
+            _text(g, t.left() + 4, t.top() - 6, "D430 depth%s" % (", %.1f s old" % age if age > 1.0 else ""),
+                  C_ORANGE if age > 1.0 else C_DIM, 13 if big else 10)
+        cx = pr.center().x()
+        cy = pr.center().y() - (0 if big else 4)
+        R = max(16.0, min(pr.width(), pr.height()) / 2.0 - (30 if big else 12))
         s = R / self.rmax
-        g.setPen(QtGui.QPen(QtGui.QColor("#2a2f37"), 1))
-        for r in (1, 2, 3, 4):
-            g.drawEllipse(QtCore.QPointF(cx, cy), r * s, r * s)
-        g.setPen(QtGui.QPen(QtGui.QColor("#e53935"), 1, QtCore.Qt.DashLine))
+        g.setBrush(QtCore.Qt.NoBrush)
+        g.setPen(QtGui.QPen(QtGui.QColor("#26303a"), 1))
+        for k in (1, 2, 3, 4):
+            g.drawEllipse(QtCore.QPointF(cx, cy), k * s, k * s)
+        g.setPen(QtGui.QPen(QtGui.QColor(C_RED), 1, QtCore.Qt.DashLine))
         g.drawEllipse(QtCore.QPointF(cx, cy), self.cp * s, self.cp * s)
         if self.bins:
             inc = 360.0 / len(self.bins)
+            g.setPen(QtCore.Qt.NoPen)
             for i, d in enumerate(self.bins):
-                a0 = math.radians(i * inc - inc / 2)
-                a1 = math.radians(i * inc + inc / 2)
+                a0, a1 = math.radians(i * inc - inc / 2), math.radians(i * inc + inc / 2)
                 if d >= UNKNOWN:
-                    col, r = QtGui.QColor(80, 80, 80, 90), self.rmax
+                    col, rr = QtGui.QColor(80, 80, 80, 70), self.rmax
                 else:
-                    r = min(d / 100.0, self.rmax)
-                    col = QtGui.QColor("#e53935" if r < self.cp + 0.2 else ("#fb8c00" if r < 1.5 else "#43a047"))
-                    col.setAlpha(170 if d < 790 else 35)  # >= 790 cm: nothing seen (clear to 8 m), faint
-                # bin i clockwise from the nose; screen: forward = up
-                pts = [QtCore.QPointF(cx, cy)]
-                for a in (a0, a1):
-                    pts.append(QtCore.QPointF(cx + r * s * math.sin(a), cy - r * s * math.cos(a)))
+                    rr = min(d / 100.0, self.rmax)
+                    col = QtGui.QColor(C_RED if rr < self.cp + 0.2 else (C_ORANGE if rr < 1.5 else "#2e9e5b"))
+                    col.setAlpha(190 if d < 790 else 35)  # >= 790 cm: nothing seen (clear to 8 m), faint
+                pts = [QtCore.QPointF(cx, cy)] + [QtCore.QPointF(cx + rr * s * math.sin(a), cy - rr * s * math.cos(a))
+                                                  for a in (a0, a1)]
                 g.setBrush(col)
-                g.setPen(QtCore.Qt.NoPen)
                 g.drawPolygon(QtGui.QPolygonF(pts))
         g.setBrush(QtGui.QColor("#ffffff"))
         g.setPen(QtCore.Qt.NoPen)
-        g.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(cx, cy - 10), QtCore.QPointF(cx - 6, cy + 6),
-                                       QtCore.QPointF(cx + 6, cy + 6)]))
-        g.setPen(QtGui.QColor("#9aa4b2"))
-        g.drawText(8, 16, "PX4 obstacles (1 m rings, CP_DIST)  %s" % self.note)
+        k = 9 if big else 6
+        g.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(cx, cy - k), QtCore.QPointF(cx - 0.6 * k, cy + 0.6 * k),
+                                       QtCore.QPointF(cx + 0.6 * k, cy + 0.6 * k)]))
+        if big:
+            _text(g, r.left() + 12, r.bottom() - 10, "1 m rings, red dashed = CP_DIST, forward up   %s" % self.note,
+                  C_DIM, 12)
+        else:
+            _text(g, r.right() - 6, r.bottom() - 6, self.note, C_DIM, 10, align="r")
+
+
+class Stage(QtWidgets.QWidget):
+    """DJI-style main screen: one big view (belly / IR / map / obstacles), the other three as tiles in the
+    bottom dock (click one, or press 1-4, to swap it in), a top status bar, an attitude/heading ball with
+    the home direction and near obstacles, and big flight numbers. Everything is painted here: no QLabel
+    re-layouts, one repaint per new frame or state."""
+    VIEWS = ("belly", "map", "ir", "radar")
+    TITLE = {"belly": "BELLY CAM", "map": "MAP", "ir": "LEFT IR", "radar": "OBSTACLES"}
+    TOP = 44
+
+    def __init__(self, main):
+        super().__init__()
+        self.m = main
+        self.order = list(self.VIEWS)
+        self.hits = []  # (rect, action)
+        self.setMinimumSize(900, 640)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+
+    def show_main(self, name):
+        if name in self.order and self.order[0] != name:
+            i = self.order.index(name)
+            self.order[0], self.order[i] = self.order[i], self.order[0]
+            self.update()
+
+    def mousePressEvent(self, ev):
+        for r, act in self.hits:
+            if r.contains(QtCore.QPointF(ev.pos())):
+                act()
+                return
+
+    def keyPressEvent(self, ev):
+        k = ev.key() - QtCore.Qt.Key_1
+        if 0 <= k < len(self.VIEWS):
+            self.show_main(self.VIEWS[k])
+        else:
+            super().keyPressEvent(ev)
+
+    def paintEvent(self, _):
+        m = self.m
+        g = QtGui.QPainter(self)
+        g.setRenderHint(QtGui.QPainter.Antialiasing)
+        W, H = float(self.width()), float(self.height())
+        g.fillRect(QtCore.QRectF(0, 0, W, H), QtGui.QColor("#000000"))
+        self.hits = []
+        B = max(180.0, min(270.0, H * 0.25))
+        main_r = QtCore.QRectF(0, self.TOP, W, H - self.TOP - B)
+        g.save()
+        g.setClipRect(main_r)
+        m.paint_view(self.order[0], g, main_r, True)
+        m.paint_main_overlay(g, main_r, self.order[0])
+        g.restore()
+
+        dock = QtCore.QRectF(0, H - B, W, B)
+        g.fillRect(dock, QtGui.QColor("#0b0d10"))
+        pad = 8.0
+        tele_w = 300.0
+        comp = B - 2 * pad
+        th = B - 2 * pad
+        tw = min(th * 4.0 / 3.0, (W - tele_w - comp - 6 * pad) / 3.0)
+        x = pad
+        for i, name in enumerate(self.order[1:]):
+            rr = QtCore.QRectF(x, H - B + pad, tw, th)
+            g.save()
+            g.setClipRect(rr)
+            m.paint_view(name, g, rr, False)
+            g.restore()
+            g.setBrush(QtCore.Qt.NoBrush)
+            g.setPen(QtGui.QPen(QtGui.QColor("#3a424d"), 1))
+            g.drawRoundedRect(rr, 4, 4)
+            _chip(g, rr.left() + 4, rr.top() + 4, "%d  %s" % (self.VIEWS.index(name) + 1, self.TITLE[name]),
+                  QtGui.QColor(0, 0, 0, 170), "#ffffff", 11)
+            self.hits.append((rr, lambda n=name: self.show_main(n)))
+            x += tw + pad
+        cr = QtCore.QRectF(x + pad, H - B + pad, comp, comp)
+        m.paint_compass(g, cr)
+        m.paint_telemetry(g, QtCore.QRectF(cr.right() + 2 * pad, H - B + pad, W - cr.right() - 3 * pad, th))
+        m.paint_topbar(g, QtCore.QRectF(0, 0, W, self.TOP), self)
 
 
 class Main(QtWidgets.QWidget):
@@ -219,41 +522,24 @@ class Main(QtWidgets.QWidget):
         self.checks = []
         self._maps_seen = None
         self._map_user_picked = False
+        self._last_depth_b64 = None
+        self._t_labels = 0.0
+        self._t_table = 0.0
+        self._armed_prev = None
+        self._airborne = False   # _update_touchdown
+        self.hud = {}
 
-        # --- views
-        self.video = QtWidgets.QLabel("belly camera (:5600): waiting for RTP H.264 stream...")
-        self.video.setAlignment(QtCore.Qt.AlignCenter)
-        self.video.setMinimumSize(480, 270)
-        self.video.setStyleSheet("background:#000;color:#aaa")
-        self.irimg = QtWidgets.QLabel("IR (:5601)")
-        self.irimg.setAlignment(QtCore.Qt.AlignCenter)
-        self.irimg.setFixedSize(240, 180)
-        self.irimg.setStyleSheet("background:#000;color:#aaa")
-        self.ir_cap = QtWidgets.QLabel("left IR (:5601)")
-        self.ir_cap.setAlignment(QtCore.Qt.AlignCenter)
-        self.ir_cap.setStyleSheet("color:#666;font-size:11px")
-        ir_box = QtWidgets.QVBoxLayout()
-        ir_box.setSpacing(2)
-        ir_box.addWidget(self.irimg, 0, QtCore.Qt.AlignTop)
-        ir_box.addWidget(self.ir_cap)
-        ir_box.addStretch(1)
+        # --- models drawn by the stage
+        self.map = MapModel()
+        self.obs = ObstacleModel()
+        self.belly = FrameSource(BELLY_PORT)
+        self.ir = FrameSource(IR_PORT)
+        self.stage = Stage(self)
 
-        self.map = FlightMap()
-        self.obs = ObstacleView()
-        views = QtWidgets.QHBoxLayout()
-        views.addWidget(self.map, 1)
-        views.addWidget(self.obs, 1)
-        left = QtWidgets.QVBoxLayout()
-        top = QtWidgets.QHBoxLayout()
-        top.addWidget(self.video, 3)
-        top.addLayout(ir_box, 0)
-        left.addLayout(top, 4)
-        left.addLayout(views, 5)
-
-        # --- live 5 Hz status HUD
+        # --- status details (the old HUD rows, kept as a tab for the full text)
         self.lbl = {}
         grid = QtWidgets.QGridLayout()
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(5)
         grid.setHorizontalSpacing(8)
         rows = [
             ("link", "Control link"),
@@ -264,18 +550,22 @@ class Main(QtWidgets.QWidget):
             ("vio", "OpenVINS"),
             ("fc", "VIO -> FC"),
             ("ekf", "EKF / attitude"),
+            ("home", "Home point"),
             ("obs", "Obstacles"),
             ("rec", "Flight log"),
             ("sess", "Console log"),
         ]
         for i, (k, t) in enumerate(rows):
-            grid.addWidget(lab(t + ":"), i, 0)
+            grid.addWidget(lab(t + ":"), i, 0, QtCore.Qt.AlignTop)
             self.lbl[k] = lab("-", bold=k in ("bat", "fc_state", "fc", "rec"))
             self.lbl[k].setWordWrap(True)
             grid.addWidget(self.lbl[k], i, 1)
         self.lbl["fc_state"].setTextFormat(QtCore.Qt.RichText)
         grid.setColumnStretch(1, 1)
+        grid.setRowStretch(len(rows), 1)
         self.lbl["sess"].setText(os.path.relpath(self.slog.dir, REPO))
+        status_w = QtWidgets.QWidget()
+        status_w.setLayout(grid)
 
         # --- checks
         self.table = QtWidgets.QTableWidget(0, 4)
@@ -293,33 +583,45 @@ class Main(QtWidgets.QWidget):
         f.setPointSize(f.pointSize() + 4)
         f.setBold(True)
         self.verdict.setFont(f)
-        self.fc_chk = QtWidgets.QCheckBox("include FC (USB-C here, else over Jetson DDS)")
+        self.fc_chk = QtWidgets.QCheckBox("include FC")
+        self.fc_chk.setToolTip("FC over its USB-C on this laptop, else over the Jetson's DDS link")
         self.fc_chk.setChecked(True)
+
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self.table, "Pre-flight checks")
+        self.tabs.addTab(status_w, "Status details")
 
         # --- buttons & selectors
         self.b = {}
 
         def btn(key, text, fn, tip=""):
             b = QtWidgets.QPushButton(text)
-            b.setMinimumHeight(34)
+            b.setMinimumHeight(32)
             b.setToolTip(tip)
             b.clicked.connect(fn)
             self.b[key] = b
             return b
 
-        r1 = QtWidgets.QHBoxLayout()
-        for w in (
+        def group(title, layout):
+            gb = QtWidgets.QGroupBox(title)
+            gb.setLayout(layout)
+            return gb
+
+        g1 = QtWidgets.QGridLayout()
+        for i, w in enumerate((
             btn("checks", "Run checks", self.do_checks, "laptop + Jetson + FC, ~15 s"),
             btn("link", "Start radio link", lambda: self.do_fix("wfb_gs"), "sudo real/laptop/wfb_gs.sh start"),
-            btn("wifi_ap", "5 GHz Hotspot", lambda: self.do_fix("wifi_ap"),
-                "Start direct 5 GHz laptop AP (DroneLink5G, 10.42.0.1/24) + Wi-Fi power-save off"),
+            btn("wifi_ap", "5 GHz Wi-Fi", lambda: self.do_fix("wifi_ap"),
+                "Join the Jetson's 5 GHz AP DroneJetson5G (10.43.0.1), else start the laptop AP DroneLink5G"),
             btn("sync", "Sync Jetson scripts", lambda: self.do_fix("sync"),
                 "real/jetson/sync.sh + restart bench_ctl"),
             btn("motor", "Motor test (props OFF)", self.do_motor_test),
-        ):
-            r1.addWidget(w)
+            btn("shutdown", "Shutdown Jetson", self.do_shutdown,
+                "Stop recording & VIO cleanly, sync SD card, and power off the Jetson"),
+        )):
+            g1.addWidget(w, i // 3, i % 3)
+        self.b["shutdown"].setStyleSheet("color:#ff6b60;font-weight:bold")
 
-        r2 = QtWidgets.QHBoxLayout()
         self.lidar = QtWidgets.QCheckBox("lidar")
         self.lidar.setChecked(True)
         self.alt = QtWidgets.QCheckBox("dots")
@@ -331,20 +633,24 @@ class Main(QtWidgets.QWidget):
         self.sup.setChecked(True)
         self.lidar_map_lbl = QtWidgets.QLabel("Map:")
         self.lidar_map = QtWidgets.QComboBox()
-        self.lidar_map.setMinimumWidth(185)
+        self.lidar_map.setMinimumWidth(160)
         self.lidar_map.setToolTip("2D lidar GridMap (.npz in ~/drone_ws/data on the Jetson) for scan-to-map localisation")
         self.lidar_map.addItem("none")
         self.lidar_map.activated.connect(self._on_map_activated)
         self.lidar.toggled.connect(self.lidar_map.setEnabled)
-        for w in (
-            btn("vio", "Start VIO (flight)", self.do_start_vio),
-            self.lidar, self.alt, self.sup,
-            self.lidar_map_lbl, self.lidar_map,
-            btn("viostop", "Stop VIO", self.do_stop_vio),
-        ):
-            r2.addWidget(w, 1 if w is self.lidar_map else 0)
+        g2 = QtWidgets.QGridLayout()
+        g2.addWidget(btn("vio", "Start VIO (flight)", self.do_start_vio), 0, 0)
+        g2.addWidget(btn("viostop", "Stop VIO", self.do_stop_vio), 0, 1)
+        opts = QtWidgets.QHBoxLayout()
+        for w in (self.lidar, self.alt, self.sup):
+            opts.addWidget(w)
+        opts.addStretch(1)
+        g2.addLayout(opts, 0, 2)
+        mrow = QtWidgets.QHBoxLayout()
+        mrow.addWidget(self.lidar_map_lbl)
+        mrow.addWidget(self.lidar_map, 1)
+        g2.addLayout(mrow, 1, 0, 1, 3)
 
-        r3 = QtWidgets.QHBoxLayout()
         self.rec_max = QtWidgets.QSpinBox()
         self.rec_max.setRange(30, 1800)
         self.rec_max.setValue(600)
@@ -353,93 +659,105 @@ class Main(QtWidgets.QWidget):
         self.rec_ir.setToolTip("Also record 9.2 MB/s raw stereo IR images (OFF by default: caused 37 s SD flush stalls "
                                "on obstacle_distance in log85; lightweight log keeps IMU, exposure, VIO, EKF, obstacles, /scan)")
         self.rec_ir.setChecked(False)
-        for w in (
-            btn("rec", "Start flight log", self.do_rec_start),
-            btn("recstop", "Stop flight log", self.do_rec_stop),
-            self.rec_max,
-            self.rec_ir,
-            btn("copy", "Copy rec (cable)", self.do_copy, "rsync newest rec_* from Jetson over USB cable"),
-            btn("fclog", "FC log (USB)", self.do_fclog, "Download newest ULog over FC USB-C"),
-            btn("clear", "Clear map", self.map.clear),
-        ):
-            r3.addWidget(w)
+        g3 = QtWidgets.QGridLayout()
+        g3.addWidget(btn("rec", "Start flight log", self.do_rec_start), 0, 0)
+        g3.addWidget(btn("recstop", "Stop flight log", self.do_rec_stop), 0, 1)
+        rr = QtWidgets.QHBoxLayout()
+        rr.addWidget(self.rec_max)
+        rr.addWidget(self.rec_ir)
+        g3.addLayout(rr, 0, 2)
+        g3.addWidget(btn("copy", "Copy rec (cable)", self.do_copy, "rsync newest rec_* from Jetson over USB cable"), 1, 0)
+        g3.addWidget(btn("fclog", "FC log (USB)", self.do_fclog, "Download newest ULog over FC USB-C"), 1, 1)
+
+        g4 = QtWidgets.QHBoxLayout()
+        g4.addWidget(btn("home", "Set home here", self.do_set_home,
+                         "Home is recorded automatically when the FC arms; this moves it to the drone's position now"))
+        g4.addWidget(btn("clear", "Clear track", self.map.clear, "Clear the map track (keeps the home point)"))
+        hint = QtWidgets.QLabel("views: click a tile or press 1-4")
+        hint.setStyleSheet("color:%s" % C_DIM)
+        g4.addWidget(hint, 1)
 
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
-        self.log.setFixedHeight(100)
+        self.log.setFixedHeight(96)
 
-        right = QtWidgets.QVBoxLayout()
-        right.setSpacing(6)
-        right.addLayout(grid)
+        side = QtWidgets.QWidget()
+        side.setMinimumWidth(500)
+        side.setMaximumWidth(640)
+        sv = QtWidgets.QVBoxLayout(side)
+        sv.setContentsMargins(6, 0, 0, 0)
+        sv.setSpacing(6)
         hr = QtWidgets.QHBoxLayout()
         hr.addWidget(self.verdict, 1)
         hr.addWidget(self.fc_chk)
-        right.addLayout(hr)
-        right.addWidget(self.table, 1)
-        right.addLayout(r1)
-        right.addLayout(r2)
-        right.addLayout(r3)
-        right.addWidget(self.log)
+        sv.addLayout(hr)
+        sv.addWidget(self.tabs, 1)
+        sv.addWidget(group("Link / Jetson / FC", g1))
+        sv.addWidget(group("VIO", g2))
+        sv.addWidget(group("Flight log", g3))
+        sv.addWidget(group("Map", g4))
+        sv.addWidget(self.log)
+
         root = QtWidgets.QHBoxLayout(self)
-        root.addLayout(left, 5)
-        root.addLayout(right, 5)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.addWidget(self.stage, 1)
+        root.addWidget(side, 0)
 
         # --- threads
-        self.vthread = Video(BELLY_PORT)
-        self.vthread.frame.connect(self.on_frame)
-        self.vthread.start()
-        self.ir_t = 0.0
+        self.belly.ready.connect(self._on_video)
+        self.ir.ready.connect(self._on_ir_video)
+        self.belly.start()
+        self.ir.start()
+        self.irthread = self.ir  # IrPoller watches its last_mono
         self.ir_http_t = 0.0
-        self.irthread = Video(IR_PORT)
-        self.irthread.frame.connect(self.on_ir_frame)
-        self.irthread.start()
         self.poller = Poller(self.link)
         self.poller.status.connect(self.on_status)
         self.poller.vio.connect(self.on_vio)
         self.poller.start()
-        self.irpoller = IrPoller(self.link, self.irthread)
+        self.irpoller = IrPoller(self.link, self.ir)
         self.irpoller.ir.connect(self.on_ir)
         self.irpoller.start()
         self.fpoll = FlightPoller(self.link)
         self.fpoll.flight.connect(self.on_flight)
         self.fpoll.start()
-        self.last_frame_t = 0.0
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(200)
+        self.timer.start(250)
         self.msg("console log: %s" % self.slog.dir)
         self._ensure_default_link()
         self.update_buttons()
+        self.stage.setFocus()
 
     # ---------- helpers
     def _ensure_default_link(self):
-        """Auto-start DroneLink5G 5 GHz AP in a daemon thread if neither wfb nor DroneLink5G is active."""
+        """In a daemon thread, if neither wfb nor a 5 GHz link is up: wifi_ap.sh auto (join the Jetson's AP
+        DroneJetson5G when in view, else start the laptop AP DroneLink5G)."""
         if os.environ.get("FLIGHT_NO_AUTO_AP") == "1" or wfb_sup_running():
             return
         ap_script = os.path.join(REPO, "real", "laptop", "wifi_ap.sh")
 
         def _worker():
-            if wfb_sup_running() or wifi_ap_active():
+            if wfb_sup_running() or wifi_ap_active() or wifi_ap_active("DroneJetson5G", None):
                 return
             if not os.path.isfile(ap_script):
                 self.say_sig.emit("5 GHz Hotspot auto-start skipped: real/laptop/wifi_ap.sh not found")
                 return
-            self.say_sig.emit("wfb radio off & DroneLink5G inactive: starting 5 GHz Hotspot ...")
+            self.say_sig.emit("wfb radio off & no 5 GHz link: joining the Jetson's AP (else laptop AP) ...")
             try:
                 p = subprocess.run(
-                    ["bash", ap_script, "start"],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=35,
+                    ["bash", ap_script, "auto"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60,
                 )
                 lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
                 summary = lines[-1] if lines else ("rc=%d" % p.returncode)
                 ok = p.returncode == 0
                 self.slog.write("auto_wifi_ap", {"ok": ok, "rc": p.returncode, "msg": summary})
-                self.say_sig.emit("5 GHz Hotspot %s: %s" % (
-                    "ready" if ok else "failed (click 5 GHz Hotspot for sudo)", summary))
+                self.say_sig.emit("5 GHz Wi-Fi %s: %s" % (
+                    "ready" if ok else "failed (click 5 GHz Wi-Fi for sudo)", summary))
             except Exception as e:  # noqa: BLE001
                 self.slog.write("auto_wifi_ap", {"ok": False, "msg": str(e)})
-                self.say_sig.emit("5 GHz Hotspot auto-start error: %s" % e)
+                self.say_sig.emit("5 GHz Wi-Fi auto-start error: %s" % e)
 
         threading.Thread(target=_worker, daemon=True).start()
     def _on_map_activated(self, _idx):
@@ -459,8 +777,10 @@ class Main(QtWidgets.QWidget):
             self.lidar_map.addItems(items)
             if self._map_user_picked and cur in items:
                 pick = cur
-            elif st.get("vio_running") and active_map and active_map in items:
-                pick = active_map
+            elif st.get("vio_running"):
+                # show what the running VIO uses, "none" included: showing the default map here hid that
+                # VIO had been restarted at boot without one (2026-12-08)
+                pick = active_map if active_map in items else "none"
             elif DEFAULT_LIDAR_MAP in items:
                 pick = DEFAULT_LIDAR_MAP
             else:
@@ -517,6 +837,7 @@ class Main(QtWidgets.QWidget):
         self.b["copy"].setEnabled(self.copy_proc is None and bool(rec.get("last")))
         self.b["fclog"].setEnabled(os.path.exists(pf.FC_USB))
         self.b["motor"].setEnabled(os.path.exists(pf.FC_USB))
+        self.b["shutdown"].setEnabled(up)
 
     # ---------- checks + fixes
     def do_checks(self):
@@ -578,9 +899,9 @@ class Main(QtWidgets.QWidget):
             title, fn = pf.FIXES[key]
         elif key == "wifi_ap":
             ap_sh = os.path.join(REPO, "real/laptop/wifi_ap.sh")
-            title = "Start 5 GHz laptop hotspot DroneLink5G"
+            title = "Join the Jetson's 5 GHz AP (else laptop AP)"
             fn = lambda log=None: pf.in_terminal(
-                "%s start || sudo %s start" % (ap_sh, ap_sh), "5 GHz Hotspot"
+                "%s auto || sudo %s start" % (ap_sh, ap_sh), "5 GHz Wi-Fi"
             )
         else:
             self.msg("unknown fix: %s" % key)
@@ -649,6 +970,41 @@ class Main(QtWidgets.QWidget):
             return
         self.run_bg("stop VIO", lambda: (lambda r: (r.get("ok"), r.get("msg")))(
             self.link.post("/vio_stop", {}) if self.link.base else pf.http_post("/vio_stop", {})))
+
+    def do_shutdown(self):
+        st_fc = (((self.fl or {}).get("vio_px4") or {}).get("fc") or {}).get("status") or {}
+        if st_fc.get("age", 99) < 5.0 and st_fc.get("arming_state") == 2:
+            QtWidgets.QMessageBox.warning(self, "FC is ARMED",
+                                          "Disarm the flight controller before shutting down the Jetson.")
+            return
+        rec_note = "\nAn active flight log will be stopped and saved first." if self.rec().get("active") else ""
+        if not self.confirm(
+                "Shutdown Jetson",
+                "Shut down the Jetson now?%s\n\nStops VIO cleanly, flushes the SD card, and powers off the Jetson "
+                "(Wi-Fi AP DroneJetson5G will disconnect). Wait ~10 s for the LED to turn off before unplugging the battery."
+                % rec_note):
+            return
+
+        def fn():
+            post = (lambda p, o, t=45.0: self.link.post(p, o, timeout=t)) if self.link.base else (
+                lambda p, o, t=45.0: pf.http_post(p, o, timeout=t))
+            r = post("/shutdown", {}, 45.0)
+            if r.get("ok"):
+                return True, r.get("msg") or "Jetson shutting down"
+            if r.get("needs_sudo"):
+                if self.rec().get("active"):
+                    post("/rec_stop", {}, 40.0)
+                if self.st and self.st.get("vio_running"):
+                    post("/vio_stop", {}, 30.0)
+                sargs = " ".join(shlex.quote(x) for x in pf.ssh_args())
+                cmd = ("stty sane icrnl 2>/dev/null || true; ssh -t %s 'sync && sudo /sbin/poweroff'; "
+                       "echo 'Jetson shutting down — wait ~10 s for the LED to turn off before unplugging the battery.'"
+                       % sargs)
+                return pf.in_terminal(cmd, "Shutdown Jetson")
+            return False, r.get("msg") or "shutdown failed"
+
+        say("Shutting down Jetson.")
+        self.run_bg("shutdown Jetson", fn)
 
     def do_rec_start(self):
         req = {"max_s": self.rec_max.value(), "images": self.rec_ir.isChecked()}
@@ -738,7 +1094,7 @@ class Main(QtWidgets.QWidget):
             src = v.get("source")
             if src is not None:
                 src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "vio": "#2e7d32",
-                           "holdover": "#ef6c00"}.get(src, "#c62828")
+                           "holdover": "#ef6c00", "land": "#6a1b9a"}.get(src, "#c62828")
                 f_badges.append(_pill(src, src_col))
                 if v.get("hover_hold"):
                     f_badges.append(_pill("hover_hold", "#00838f"))
@@ -763,26 +1119,52 @@ class Main(QtWidgets.QWidget):
             return
         updates = {}
         v = fl.get("vio_px4")
+        cam = fl.get("cam") or {}
         v_ok = bool(v and v.get("age", 99) < 2.0)
         if v_ok:
-            lvl, why = "ok", []
-            if v.get("waiting_fc"):
-                lvl, why = "fail", ["waiting for PX4 vehicle_attitude"]
-            min_rate = 5.0 if v.get("source") is not None else 8.0
-            rate = v.get("rate_hz") or 0
-            if rate < min_rate:
-                lvl = "fail" if lvl == "fail" or rate < 4 else "warn"
-                why.append("rate %.1f Hz (< %.0f)" % (rate, min_rate))
-            if v.get("lag_ms") is not None and v["lag_ms"] > 150:
-                lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
-                why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+            is_sup = v.get("source") is not None
+            rate = v.get("rate_hz") or 0.0
             q = v.get("q")
-            if q is None or q < 50:
-                lvl = "warn" if lvl == "ok" else lvl
-                why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
-            src_s = (" [%s%s]" % (v["source"], " hover_hold" if v.get("hover_hold") else "")) if v.get("source") else ""
-            det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
-                rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
+            src = v.get("source")
+            pub_hz = cam.get("pub_hz")
+            cam_bad = pub_hz is not None and pub_hz < 5.0
+            ov_alive = bool(cam.get("ov_alive"))
+            fc_v = v.get("fc") or {}
+            land_v = fc_v.get("land") or {}
+            ekf_v = fc_v.get("ekf") or {}
+            rng_v = fc_v.get("rng") or {}
+            db_v = rng_v.get("dist_bottom")
+            on_ground = bool(
+                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
+                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
+                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
+            )
+            if v.get("waiting_fc"):
+                lvl, det = "fail", "%.1f Hz, lag %s ms, q %s, session %s; waiting for PX4 vehicle_attitude" % (
+                    rate, v.get("lag_ms"), q, v.get("session"))
+            elif is_sup and src == "none" and not cam_bad and ov_alive and on_ground:
+                if (v.get("session") or 0) == 0 and v.get("why") == "no vio":
+                    lvl, det = "ok", "0.0 Hz (still on ground: OpenVINS ZUPT active, poses start on motion; lidar >= 35 cm)"
+                else:
+                    lvl, det = "warn", "0.0 Hz, q %s %s [none], session %s (standby on ground: waits for q >= 50 or lidar >= 35 cm)" % (
+                        q, v.get("why", ""), v.get("session"))
+            else:
+                lvl, why = "ok", []
+                min_rate = 5.0 if is_sup else 8.0
+                if rate < min_rate:
+                    lvl = "fail" if lvl == "fail" or rate < 4 else "warn"
+                    why.append("rate %.1f Hz (< %.0f)" % (rate, min_rate))
+                    if cam_bad:
+                        why.append("D430 camera %.1f Hz" % pub_hz)
+                if v.get("lag_ms") is not None and v["lag_ms"] > 150:
+                    lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
+                    why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+                if q is None or q < 50:
+                    lvl = "warn" if lvl == "ok" else lvl
+                    why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
+                src_s = (" [%s%s]" % (src, " hover_hold" if v.get("hover_hold") else "")) if src else ""
+                det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
+                    rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
             updates["VIO -> FC"] = (lvl, det)
             updates["VIO -> FC (vio_px4)"] = (lvl, det)
             if v.get("ekf_pos") and v.get("vio_pos"):
@@ -865,7 +1247,7 @@ class Main(QtWidgets.QWidget):
             if ekf:
                 faults = [n for n in ("cs_baro_fault", "cs_rng_fault", "cs_rng_stuck",
                                       "fs_bad_acc_vertical", "fs_bad_acc_clipping") if ekf.get(n)]
-                aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("VIO vel", "cs_ev_vel"),
+                aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("belly vel", "cs_ev_vel"),
                                       ("flow", "cs_opt_flow"), ("range hgt", "cs_rng_hgt"), ("baro hgt", "cs_baro_hgt"))
                        if ekf.get(k)]
                 if v.get("source") and v["source"] != "none":
@@ -881,6 +1263,8 @@ class Main(QtWidgets.QWidget):
                         ("; faults " + ", ".join(faults)) if faults else (
                             "" if ekf.get("cs_ev_pos") else " (no VIO position yet: OpenVINS initialised? quality >= 50?)")),
                 )
+            bc = pf.belly_check(v, self.fl)
+            updates[bc["name"]] = (bc["level"], bc["detail"])
             rc = fc.get("rc")
             if rc is not None:
                 if rc.get("age", 99) > 1.5 or not rc.get("valid"):
@@ -927,8 +1311,11 @@ class Main(QtWidgets.QWidget):
             self.update_buttons()
             return
         self._sync_lidar_maps(st)
-        L["link"].setText("%s, %.0f ms" % (self.link.name, (self.link.rtt or 0) * 1000))
-        L["link"].setStyleSheet("color:#43a047" if self.link.name in ("radio", "wifi_ap", "cable") else "color:#fb8c00")
+        scan_warn = self.link.name in ("wifi_ap", "wifi") and pf.gnome_settings_running()
+        L["link"].setText("%s, %.0f ms%s" % (
+            self.link.name, (self.link.rtt or 0) * 1000,
+            " — close GNOME Settings (Wi-Fi scanning!)" if scan_warn else ""))
+        L["link"].setStyleSheet("color:#43a047" if (self.link.name in ("radio", "wifi_ap", "cable") and not scan_warn) else "color:#fb8c00")
         sy = st.get("sys") or {}
         L["jet"].setText("load %.1f, %s MB free, %.0f C, %s GB disk" % (
             sy.get("load", 0), sy.get("mem_mb"), sy.get("temp_c") or 0, sy.get("disk_free_gb")))
@@ -955,51 +1342,79 @@ class Main(QtWidgets.QWidget):
         self.update_buttons()
 
     def on_vio(self, v):
-        if not self.map.ekf and v.get("ok"):  # bench mode: OpenVINS path
+        if not self.map.ekf and v.get("ok"):  # bench mode (no /flight state): OpenVINS path, x/y as north/east
             for p in v.get("path", []):
-                self.map.segs[-1].append((p[1], p[2]))
-            self.map.pos = v.get("pos")
-            self.map.yaw = v.get("yaw") or 0.0
-            self.map.update()
+                MapModel._push(self.map.ov, (p[1], p[2]))
+            if v.get("pos"):
+                self.map.pos = (v["pos"][0], v["pos"][1])
+            self.stage.update()
 
     def on_flight(self, fl):
         self.fl = fl
         L = self.lbl
         if not fl:
+            self.stage.update()
             return
         v = fl.get("vio_px4")
         running = bool(fl.get("running"))
-        self._update_fc_hud(v, running)
+        now_m = time.monotonic()
+        # the text rows re-lay out the side panel: 4 Hz is plenty (they ran at 10 Hz and stalled the video)
+        labels_due = now_m - self._t_labels >= 0.25
+        if labels_due:
+            self._t_labels = now_m
+            self._update_fc_hud(v, running)
 
         if v and v.get("age", 99) < 2:
             q = v.get("q")
-            ok = q is not None and q >= 50 and not v.get("waiting_fc")
-            if v.get("source") is not None:
-                src_desc = "%s%s" % (v["source"], " hover_hold" if v.get("hover_hold") else "")
-                std_s = ", std %.2f m" % v["pos_std"] if v.get("pos_std") is not None else ""
-                lid_s = (", r%s inl %.2f" % (v["lidar_rank"], v["lidar_inl"])) if v.get("lidar_rank") is not None else ""
-                L["fc"].setText("%.1f Hz, lag %s ms, q %s (%s%s%s), session %s" % (
-                    v.get("rate_hz") or 0, v.get("lag_ms"), q, src_desc, std_s, lid_s, v.get("session")))
-            else:
-                L["fc"].setText("%.1f Hz, lag %s ms, quality %s %s, session %s" % (
-                    v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("why") or "", v.get("session")))
-            L["fc"].setStyleSheet("color:#43a047" if ok else "color:#fb8c00")
+            cam = fl.get("cam") or {}
+            pub_hz = cam.get("pub_hz")
+            cam_bad = pub_hz is not None and pub_hz < 5.0
+            fc_v = v.get("fc") or {}
+            land_v = fc_v.get("land") or {}
+            ekf_v = fc_v.get("ekf") or {}
+            rng_v = fc_v.get("rng") or {}
+            db_v = rng_v.get("dist_bottom")
+            on_ground = bool(
+                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
+                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
+                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
+            )
+            zupt_standby = bool(
+                v.get("source") == "none" and not v.get("waiting_fc") and not cam_bad
+                and cam.get("ov_alive") and on_ground and (v.get("session") or 0) == 0 and v.get("why") == "no vio"
+            )
+            ok = (q is not None and q >= 50 and not v.get("waiting_fc")) or zupt_standby
+            if labels_due:
+                if zupt_standby:
+                    L["fc"].setText("0.0 Hz (still on ground: OpenVINS ZUPT active, lidar >= 35 cm)")
+                elif v.get("source") is not None:
+                    src_desc = "%s%s" % (v["source"], " hover_hold" if v.get("hover_hold") else "")
+                    std_s = ", std %.2f m" % v["pos_std"] if v.get("pos_std") is not None else ""
+                    lid_s = (", r%s inl %.2f" % (v["lidar_rank"], v["lidar_inl"])) if v.get("lidar_rank") is not None else ""
+                    L["fc"].setText("%.1f Hz, lag %s ms, q %s (%s%s%s), session %s" % (
+                        v.get("rate_hz") or 0, v.get("lag_ms"), q, src_desc, std_s, lid_s, v.get("session")))
+                else:
+                    L["fc"].setText("%.1f Hz, lag %s ms, quality %s %s, session %s" % (
+                        v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("why") or "", v.get("session")))
+                L["fc"].setStyleSheet("color:#43a047" if ok else "color:#fb8c00")
             if self.last_q_ok is not None and ok != self.last_q_ok and running:
                 say("V I O good." if ok else "V I O lost.")
             self.last_q_ok = ok
             a = v.get("att_deg") or [0, 0, 0]
             e = v.get("ekf_pos")
             vel = v.get("ekf_vel") or [0, 0, 0]
-            if e:
+            if e and labels_due:
                 L["ekf"].setText("N %+.2f E %+.2f D %+.2f m, %.2f m/s | roll %+.1f pitch %+.1f yaw %.0f deg" % (
                     e[0], e[1], e[2], math.hypot(vel[0], vel[1]), a[0], a[1], a[2]))
+            self._update_touchdown(v)
             self.map.add(e, v.get("vio_pos"))
             if a and len(a) >= 3:
-                self.map.yaw = math.radians(90.0 - a[2])  # NED yaw (CW from N) -> screen angle (CCW from E)
-            self.map.update()
+                self.map.yaw_deg = a[2]
+            self._update_home(v)
         else:
-            L["fc"].setText("no VIO -> FC state (%s)" % ("old" if v else "flight mode not running"))
-            L["fc"].setStyleSheet("color:#e53935" if running else "")
+            if labels_due:
+                L["fc"].setText("no VIO -> FC state (%s)" % ("old" if v else "flight mode not running"))
+                L["fc"].setStyleSheet("color:#e53935" if running else "")
 
         o = fl.get("obstacles")
         if o and o.get("age", 99) < 2:
@@ -1007,13 +1422,17 @@ class Main(QtWidgets.QWidget):
             known = [b for b in o["bins"] if b < UNKNOWN]
             near = min(known) if known else None
             k = o["bins"].index(near) if near is not None else 0
-            self.obs.note = "%.1f Hz, min %s" % (
-                o.get("rate_hz", 0), "%d cm" % near if near is not None else "-")
-            L["obs"].setText("%.1f Hz, lidar %s, depth %s, nearest %s" % (
-                o.get("rate_hz", 0), "on" if o.get("lidar") else "OFF", "on" if o.get("depth") else "OFF",
-                "%d cm at %d deg" % (near, k * o.get("inc_deg", 5)) if near is not None else "-"))
-            L["obs"].setStyleSheet("color:#43a047" if o.get("rate_hz", 0) >= 8 else "color:#fb8c00")
-            if o.get("depth_img"):
+            self.obs.near = (near, k * o.get("inc_deg", 5)) if near is not None else None
+            self.obs.note = "%.1f Hz (lidar %s, depth %s Hz)" % (
+                o.get("rate_hz", 0), o.get("lidar_hz", "on" if o.get("lidar") else "OFF"),
+                o.get("depth_hz", "on" if o.get("depth") else "OFF"))
+            if labels_due:
+                L["obs"].setText("%.1f Hz, lidar %s, depth %s (%s Hz of %s Hz in), nearest %s" % (
+                    o.get("rate_hz", 0), "on" if o.get("lidar") else "OFF", "on" if o.get("depth") else "OFF",
+                    o.get("depth_hz", "-"), o.get("depth_in_hz", "-"),
+                    "%d cm at %d deg" % (near, k * o.get("inc_deg", 5)) if near is not None else "-"))
+                L["obs"].setStyleSheet("color:#43a047" if o.get("rate_hz", 0) >= 8 else "color:#fb8c00")
+            if o.get("depth_img") and o["depth_img"] != self._last_depth_b64:
                 try:
                     a = np.frombuffer(base64.b64decode(o["depth_img"]), np.uint8).reshape(o["depth_h"], o["depth_w"])
                     col = cv2.applyColorMap(255 - a, cv2.COLORMAP_JET)
@@ -1021,16 +1440,21 @@ class Main(QtWidgets.QWidget):
                     col = np.ascontiguousarray(col)
                     self.obs.depth = QtGui.QImage(col.data, col.shape[1], col.shape[0], 3 * col.shape[1],
                                                   QtGui.QImage.Format_BGR888).copy()
+                    self.obs.depth_mono = time.monotonic()
+                    self._last_depth_b64 = o["depth_img"]
                 except (ValueError, KeyError):
                     pass
         else:
             self.obs.bins = None
+            self.obs.near = None
             self.obs.note = "no data"
-            L["obs"].setText("no obstacle state")
-            L["obs"].setStyleSheet("color:#e53935" if running else "")
-        self.obs.update()
+            if labels_due:
+                L["obs"].setText("no obstacle state")
+                L["obs"].setStyleSheet("color:#e53935" if running else "")
 
-        self._refresh_live_table(fl)
+        if now_m - self._t_table >= 0.5:  # resizeRowToContents is the costly part: 2 Hz
+            self._t_table = now_m
+            self._refresh_live_table(fl)
 
         now = time.time()
         if now - self.last_log_t >= 1.0:
@@ -1039,45 +1463,375 @@ class Main(QtWidgets.QWidget):
             if slim.get("obstacles"):
                 slim["obstacles"] = {k: v for k, v in slim["obstacles"].items() if k != "depth_img"}
             self.slog.write("flight", slim)
+        self.stage.update()
 
-    def on_ir_frame(self, img):
-        self.ir_t = time.time()
-        self.irpoller.mark_udp()
-        h, w = img.shape[:2]
-        q = QtGui.QImage(img.data, w, h, int(img.strides[0]), QtGui.QImage.Format_BGR888).copy()
-        self.irimg.setPixmap(QtGui.QPixmap.fromImage(q).scaled(
-            self.irimg.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation))
+    # ---------- home point (where the drone took off) + return line
+    def _set_home(self, ned, why, speak=True):
+        self.map.home = (float(ned[0]), float(ned[1]), float(ned[2]))
+        self.map.home_locked = True
+        self.home_why = why
+        self.slog.write("home", {"ned": list(self.map.home), "why": why})
+        self.msg("home point: N %+.2f E %+.2f m (%s)" % (ned[0], ned[1], why))
+        self.lbl["home"].setText("N %+.2f E %+.2f D %+.2f m, %s" % (self.map.home + (why,)))
+        if speak:
+            say("Home point recorded.")
+
+    def _update_home(self, v):
+        """Home = EKF position when the FC arms (the take-off spot), like a DJI home point. Before that it
+        follows the drone on the ground (hollow H). Console started while armed: the EKF origin."""
+        e = v.get("ekf_pos")
+        st_fc = (v.get("fc") or {}).get("status") or {}
+        if not e or st_fc.get("age", 99) > 3.5:
+            return
+        armed = st_fc.get("arming_state") == 2
+        if armed and self._armed_prev is False:
+            self._set_home(e, "recorded at arming %s" % time.strftime("%H:%M:%S"))
+        elif armed and self._armed_prev is None and self.map.home is None:
+            self._set_home((0.0, 0.0, 0.0), "EKF origin (console started while armed)")
+        elif not armed and not self.map.home_locked:
+            self.map.home = (e[0], e[1], e[2])
+            t = "follows the drone until the FC arms (then it is the take-off spot)"
+            if self.lbl["home"].text() != t:
+                self.lbl["home"].setText(t)
+        self._armed_prev = armed
+
+    def _update_touchdown(self, v):
+        """Freeze the drone's map position (and so D, the distance to home) at touchdown, until it is airborne
+        again. log145 (2026-12-12): after touchdown the EKF slid 1.38 m while the drone sat still (belly video
+        0.01 m), and the console read 1.78 m from home where 0.74 m was true. Touchdown = after being airborne
+        since arming, Land mode with the rangefinder under 0.30 m, or the FC's ground contact / landed. Airborne
+        again = rangefinder over 0.50 m while armed."""
+        fc = v.get("fc") or {}
+        st_fc = fc.get("status") or {}
+        lnd = fc.get("land") or {}
+        rng = fc.get("rng") or {}
+        if st_fc.get("age", 99) > 3.5:
+            return
+        armed = st_fc.get("arming_state") == 2
+        h = rng.get("dist_bottom") if rng.get("dist_bottom_valid") and rng.get("age", 99) < 1.0 else None
+        if armed and h is not None and h > 0.5:
+            self._airborne = True
+            if self.map.frozen:
+                self.map.frozen = False
+                self.msg("airborne again: map position live")
+        if self.map.frozen or not self._airborne:
+            return
+        down = ((st_fc.get("nav_state") == 18 and h is not None and h < 0.30)
+                or lnd.get("ground_contact") or lnd.get("landed") or not armed)
+        if down and self.map.pos:
+            self.map.frozen = True
+            self._airborne = False
+            pos = self.map.pos
+            hm = self.map.home
+            dist = math.hypot(pos[0] - hm[0], pos[1] - hm[1]) if hm else float("nan")
+            self.slog.write("touchdown", {"ned": [pos[0], pos[1]], "home_dist": dist})
+            self.msg("touchdown at N %+.2f E %+.2f, %.2f m from home (EKF); map position frozen" % (pos[0], pos[1], dist))
+
+    def do_set_home(self):
+        v = (self.fl or {}).get("vio_px4") or {}
+        if not v.get("ekf_pos") or v.get("age", 99) > 2:
+            self.msg("set home: no EKF position (VIO / DDS not running)")
+            return
+        self._set_home(v["ekf_pos"], "set by hand %s" % time.strftime("%H:%M:%S"))
+
+    # ---------- painting (called by Stage.paintEvent)
+    def _fresh(self):
+        """(vio_px4 state, fc dict, vehicle_status) when fresh, else ({}, {}, {})."""
+        v = (self.fl or {}).get("vio_px4") or {}
+        if v.get("age", 99) > 3.5:
+            return {}, {}, {}
+        fc = v.get("fc") or {}
+        stf = fc.get("status") or {}
+        return v, fc, (stf if stf.get("age", 99) <= 3.5 else {})
+
+    def _battery(self, fc):
+        """(text, level) for the battery, or None when there is no FC battery state."""
+        bat = fc.get("battery")
+        if not bat or bat.get("age", 99) > 5.0:
+            return None
+        if not bat.get("connected") or (bat.get("voltage_v") or 0) < 1.0:
+            return "NO BATT", "fail"
+        cells = max(1, int(bat.get("cell_count") or 4))
+        per = bat["voltage_v"] / cells
+        rem = bat.get("remaining")
+        pct = (" %.0f%%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
+        lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.70 else "fail")
+        return "%.1f V%s" % (bat["voltage_v"], pct), lvl
+
+    def _warnings(self):
+        if self.st is None:
+            return [("JETSON NOT REACHABLE", "fail")]
+        w = []
+        fl = self.fl or {}
+        running = bool(fl.get("running") or self.st.get("vio_running"))
+        v, fc, stf = self._fresh()
+        armed = stf.get("arming_state") == 2
+        if running and v and not stf:
+            w.append(("NO FC TELEMETRY", "fail"))
+        if stf:
+            b = self._battery(fc)
+            if b and b[0] == "NO BATT":
+                w.append(("NO BATTERY", "fail" if armed else "warn"))
+            elif b and b[1] == "fail":
+                w.append(("BATTERY LOW", "fail"))
+            rc = fc.get("rc")
+            if not rc or rc.get("age", 99) > 1.5 or not rc.get("valid"):
+                w.append(("RC LOST", "fail"))
+        if not running:
+            w.append(("VIO OFF", "fail" if armed else "warn"))
+        elif self.last_q_ok is False:
+            w.append(("VIO LOST", "fail" if armed else "warn"))
+        o = fl.get("obstacles")
+        if running and not (o and o.get("age", 99) < 2):
+            w.append(("NO OBSTACLE DATA", "warn"))
+        if not self.belly.active(2.0):
+            w.append(("BELLY VIDEO LOST", "warn"))
+        t = (self.st.get("sys") or {}).get("temp_c") or 0
+        if t >= 75:
+            w.append(("JETSON %.0f C" % t, "fail" if t >= 85 else "warn"))
+        return w
+
+    def paint_view(self, name, g, r, big):
+        if name == "belly":
+            paint_video(g, r, self.belly, big)
+        elif name == "ir":
+            paint_video(g, r, self.ir, big)
+        elif name == "map":
+            self.map.paint(g, r, big)
+        else:
+            self.obs.paint(g, r, big)
+
+    def _video_note(self, src):
+        if not src.active(2.5):
+            return "HTTP jpg" if src.http_img is not None and time.monotonic() - src.http_mono < 4 else "no video"
+        return "%.1f fps, %d stalls / 10 s" % (src.fps(), src.gaps())
+
+    def paint_main_overlay(self, g, r, name):
+        note = {"belly": lambda: self._video_note(self.belly), "ir": lambda: self._video_note(self.ir),
+                "map": lambda: "north up", "radar": lambda: self.obs.note}[name]()
+        _chip(g, r.left() + 10, r.top() + 10, "%s   %s" % (Stage.TITLE[name], note), QtGui.QColor(0, 0, 0, 150),
+              "#ffffff", 13, False)
+        warns = self._warnings()
+        if warns:
+            x = r.center().x()
+            fm = _font(g, 15, True)
+            total = sum(fm.horizontalAdvance(t) + 26 for t, _l in warns)
+            x -= total / 2.0
+            for t, lvl in warns:
+                rr = _chip(g, x, r.top() + 10, t, LVL_HUD[lvl], "#ffffff" if lvl != "warn" else "#1a1200", 15, True)
+                x = rr.right() + 10
+
+    def paint_topbar(self, g, r, stage):
+        grad = QtGui.QLinearGradient(0, r.top(), 0, r.bottom())
+        grad.setColorAt(0, QtGui.QColor("#1a1d22"))
+        grad.setColorAt(1, QtGui.QColor("#0d0f12"))
+        g.fillRect(r, grad)
+        v, fc, stf = self._fresh()
+        y = r.top() + 8
+        h = r.height() - 16
+        x = r.left() + 10
+        if stf:
+            armed = stf.get("arming_state") == 2
+            land = fc.get("land") or {}
+            in_air = armed and land.get("age", 99) < 3 and not land.get("landed")
+            rr = _chip(g, x, y, "IN FLIGHT" if in_air else ("ARMED" if armed else "DISARMED"),
+                       C_RED if armed else "#1f7a3a", px=15, h=h)
+            x = rr.right() + 8
+            nav = stf.get("nav_state")
+            rr = _chip(g, x, y, pf.NAV_STATES.get(nav, "mode %s" % nav), C_BLUE if nav == 2 else "#b35c00", px=15, h=h)
+            x = rr.right() + 8
+        else:
+            rr = _chip(g, x, y, "NO FC", "#444b55", px=15, h=h)
+            x = rr.right() + 8
+        nf = sum(c["level"] == "fail" for c in self.checks)
+        nw = sum(c["level"] == "warn" for c in self.checks)
+        if not self.checks:
+            vt, vc = "CHECKS NOT RUN", "#444b55"
+        elif nf:
+            vt, vc = "NOT READY  %d fail  %d warn" % (nf, nw), C_RED
+        else:
+            vt, vc = ("READY  %d warn" % nw) if nw else "READY", "#b35c00" if nw else "#1f7a3a"
+        rr = _chip(g, x + 6, y, vt, vc, px=14, h=h)
+        stage.hits.append((rr, lambda: self.tabs.setCurrentIndex(0)))
+
+        # right side, right to left
+        items = []
+        b = self._battery(fc) if fc else None
+        items.append(("BATT " + b[0], b[1]) if b else ("BATT -", "dim"))
+        if self.st is None:
+            items.append(("LINK down", "fail"))
+        else:
+            good = self.link.name in ("radio", "wifi_ap", "cable")
+            items.append(("%s %.0f ms" % (self.link.name, (self.link.rtt or 0) * 1000), "ok" if good else "warn"))
+        bf, irf = self.belly.fps(), self.ir.fps()
+        items.append(("VIDEO %.0f / %.0f fps" % (bf, irf), "ok" if bf > 20 and irf > 10 else ("warn" if bf or irf else "fail")))
+        if v:
+            q = v.get("q")
+            src = v.get("source")
+            items.append(("VIO %s q%s %.0f Hz" % (src or "", q, v.get("rate_hz") or 0),
+                          "ok" if self.last_q_ok else "warn"))
+            rc = fc.get("rc")
+            if stf:
+                items.append(("RC", "ok") if rc and rc.get("age", 99) <= 1.5 and rc.get("valid") else ("RC LOST", "fail"))
+        rec = self.rec()
+        if rec.get("active"):
+            items.append(("REC %.0f s" % rec.get("elapsed", 0), "fail"))
+        sy = (self.st or {}).get("sys") or {}
+        if sy:
+            items.append(("JETSON %.0f C" % (sy.get("temp_c") or 0), "ok" if (sy.get("temp_c") or 0) < 75 else "warn"))
+        xr = r.right() - 10
+        for t, lvl in items:
+            col = LVL_HUD[lvl]
+            fm = _font(g, 14, True)
+            w = fm.horizontalAdvance(t)
+            if xr - w - 22 < x + 280:
+                break
+            g.setPen(QtCore.Qt.NoPen)
+            g.setBrush(QtGui.QColor(col))
+            g.drawEllipse(QtCore.QPointF(xr - w - 12, r.center().y()), 4, 4)
+            _text(g, xr, r.center().y() + 5, t, "#ffffff" if lvl in ("ok", "dim") else col, 14, True, "r", False)
+            xr -= w + 30
+
+    def paint_compass(self, g, r):
+        """Heading-up attitude ball: horizon (roll / pitch), compass ring, obstacles closer than 4 m as arcs
+        (forward up), home direction H, nose up."""
+        v, fc, stf = self._fresh()
+        att = (v.get("att_deg") if v else None) or [0.0, 0.0, 0.0]
+        roll, pitch, yaw = att[0], att[1], att[2]
+        c = r.center()
+        R = r.width() / 2.0 - 2
+        Ri = R - 18
+        g.save()
+        g.setPen(QtCore.Qt.NoPen)
+        g.setBrush(QtGui.QColor("#11161c"))
+        g.drawEllipse(c, R, R)
+        clip = QtGui.QPainterPath()
+        clip.addEllipse(c, Ri, Ri)
+        g.setClipPath(clip)
+        g.translate(c)
+        g.rotate(-roll)
+        off = max(-Ri, min(Ri, pitch * Ri / 45.0))
+        g.fillRect(QtCore.QRectF(-2 * R, -2 * R + off, 4 * R, 2 * R), QtGui.QColor(30, 90, 160, 90))
+        g.fillRect(QtCore.QRectF(-2 * R, off, 4 * R, 2 * R), QtGui.QColor(120, 80, 40, 90))
+        g.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 120), 1))
+        g.drawLine(QtCore.QPointF(-2 * R, off), QtCore.QPointF(2 * R, off))
+        g.restore()
+        g.save()
+        g.translate(c)
+        bins = self.obs.bins
+        if bins:
+            inc = 360.0 / len(bins)
+            for i, d in enumerate(bins):
+                if d >= UNKNOWN or d >= 400:
+                    continue
+                rr = Ri * (0.28 + 0.72 * d / 400.0)
+                col = C_RED if d < (self.obs.cp + 0.2) * 100 else (C_ORANGE if d < 150 else C_HOME)
+                g.setPen(QtGui.QPen(QtGui.QColor(col), 4, QtCore.Qt.SolidLine, QtCore.Qt.FlatCap))
+                g.drawArc(QtCore.QRectF(-rr, -rr, 2 * rr, 2 * rr), int((90 - i * inc - inc / 2) * 16), int(inc * 16))
+        # compass ring: ticks rotate with heading
+        _font(g, 11, True)
+        for deg in range(0, 360, 10):
+            a = math.radians(deg - yaw)
+            sx, sy = math.sin(a), -math.cos(a)
+            major = deg % 30 == 0
+            g.setPen(QtGui.QPen(QtGui.QColor("#8b95a1" if major else "#4a535e"), 1.5 if major else 1))
+            g.drawLine(QtCore.QPointF(sx * (R - (9 if major else 5)), sy * (R - (9 if major else 5))),
+                       QtCore.QPointF(sx * R, sy * R))
+            if deg % 90 == 0:
+                lab_s = "NESW"[deg // 90]
+                p = QtCore.QPointF(sx * (R - 16), sy * (R - 16))
+                g.setPen(QtGui.QColor(C_RED if deg == 0 else "#e8eaed"))
+                g.drawText(QtCore.QRectF(p.x() - 8, p.y() - 8, 16, 16), QtCore.Qt.AlignCenter, lab_s)
+        # home direction
+        hm, pos = self.map.home, self.map.pos
+        if hm and pos:
+            dn, de = hm[0] - pos[0], hm[1] - pos[1]
+            dist = math.hypot(dn, de)
+            if dist > 0.2:
+                a = math.atan2(de, dn) - math.radians(yaw)
+                p = QtCore.QPointF(math.sin(a) * (Ri - 4), -math.cos(a) * (Ri - 4))
+                g.setPen(QtGui.QPen(QtGui.QColor(C_HOME), 1.5, QtCore.Qt.DashLine))
+                g.drawLine(QtCore.QPointF(0, 0), p)
+                g.setPen(QtCore.Qt.NoPen)
+                g.setBrush(QtGui.QColor(C_HOME) if self.map.home_locked else QtGui.QColor("#000000"))
+                g.drawEllipse(p, 9, 9)
+                g.setPen(QtGui.QColor("#000000" if self.map.home_locked else C_HOME))
+                _font(g, 11, True)
+                g.drawText(QtCore.QRectF(p.x() - 9, p.y() - 9, 18, 18), QtCore.Qt.AlignCenter, "H")
+        # aircraft symbol, nose up
+        g.setPen(QtGui.QPen(QtGui.QColor("#000000"), 1))
+        g.setBrush(QtGui.QColor("#ffffff"))
+        g.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(0, -12), QtCore.QPointF(-8, 8), QtCore.QPointF(0, 4),
+                                       QtCore.QPointF(8, 8)]))
+        g.restore()
+        g.setPen(QtGui.QPen(QtGui.QColor("#3a424d"), 1.5))
+        g.setBrush(QtCore.Qt.NoBrush)
+        g.drawEllipse(c, R, R)
+        _chip(g, c.x(), r.top() - 2, "%03.0f°" % (yaw % 360), QtGui.QColor(0, 0, 0, 200), "#ffffff", 12, True, "c")
+
+    def paint_telemetry(self, g, r):
+        v, fc, stf = self._fresh()
+        e = v.get("ekf_pos") if v else None
+        vel = (v.get("ekf_vel") if v else None) or [0.0, 0.0, 0.0]
+        hm = self.map.home
+
+        def f(x, fmt, unit):
+            return ("-", "") if x is None else (fmt % (round(x, 2) + 0.0), unit)  # + 0.0: no "-0.00"
+        dist = math.hypot(e[0] - hm[0], e[1] - hm[1]) if (e and hm) else None
+        hgt = -(e[2] - (hm[2] if hm else 0.0)) if e else None
+        rng = fc.get("rng") or {}
+        agl = rng.get("dist_bottom") if rng.get("age", 99) < 3 else None
+        agl = agl if (agl is not None and math.isfinite(agl)) else None
+        near = self.obs.near
+        cells = [
+            ("D  (to home)", f(dist, "%.1f", "m"), C_HOME if hm else "#ffffff"),
+            ("H  (over home)", f(hgt, "%.2f", "m"), "#ffffff"),
+            ("H.S", f(math.hypot(vel[0], vel[1]) if e else None, "%.2f", "m/s"), "#ffffff"),
+            ("V.S", f(-vel[2] if e else None, "%+.2f", "m/s"), "#ffffff"),
+            ("AGL  PB04", f(agl * 100 if agl is not None else None, "%.0f", "cm"),
+             "#ffffff" if rng.get("dist_bottom_valid", True) else C_ORANGE),
+            ("NEAREST", ("%d" % near[0], "cm @%d°" % near[1]) if near else ("-", ""),
+             (C_RED if near[0] < (self.obs.cp + 0.2) * 100 else (C_ORANGE if near[0] < 150 else "#ffffff")) if near else "#ffffff"),
+        ]
+        cols, rows = 2, 3
+        cw, rh = r.width() / cols, (r.height() - 22) / rows
+        vpx = max(18, min(30, rh * 0.5))
+        for i, (label, (val, unit), col) in enumerate(cells):
+            x = r.left() + (i % cols) * cw
+            y = r.top() + (i // cols) * rh
+            _text(g, x, y + 13, label, C_DIM, 11, True, shadow=False)
+            w = _text(g, x, y + 13 + vpx, val, col, vpx, True, shadow=False)
+            _text(g, x + w + 4, y + 13 + vpx, unit, C_DIM, 12, False, shadow=False)
+        ekf = fc.get("ekf") or {}
+        fus = [n for n, k in (("flow", "cs_opt_flow"), ("EV pos", "cs_ev_pos"), ("EV yaw", "cs_ev_yaw"),
+                              ("belly vel", "cs_ev_vel"), ("rng hgt", "cs_rng_hgt")) if ekf.get(k)]
+        _text(g, r.left(), r.bottom() - 4, "EKF fuses: " + (", ".join(fus) if fus else "-"), C_DIM, 12, shadow=False)
 
     def on_ir(self, data):
         if self.irpoller.udp_recent(2.5):
             return
         img = QtGui.QImage.fromData(data)
         if not img.isNull():
-            self.ir_http_t = time.time()
-            self.irimg.setPixmap(QtGui.QPixmap.fromImage(img).scaled(
-                self.irimg.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+            self.ir.http_img = img
+            self.ir.http_mono = time.monotonic()
+            self.stage.update()
 
-    def on_frame(self, img):
-        self.last_frame_t = time.time()
-        h, w = img.shape[:2]
-        q = QtGui.QImage(img.data, w, h, int(img.strides[0]), QtGui.QImage.Format_BGR888).copy()
-        self.video.setPixmap(QtGui.QPixmap.fromImage(q).scaled(
-            self.video.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation))
+    def _on_video(self):
+        self.belly.take()
+        self.stage.update()
+
+    def _on_ir_video(self):
+        self.ir.take()
+        self.irpoller.mark_udp()
+        self.stage.update()
 
     def tick(self):
-        now = time.time()
-        belly_on = self.vthread.active(2.0)
-        belly_fps = self.vthread.fps(2.0)
-        ir_on = self.irthread.active(2.5)
-        ir_fps = self.irthread.fps(2.5)
-        ir_http = not ir_on and (now - self.ir_http_t) < 4.0
-
-        self.ir_cap.setText(
-            "left IR: %.1f fps (:5601)" % ir_fps if ir_on else ("left IR: HTTP jpg" if ir_http else "left IR (:5601)")
-        )
+        belly_on = self.belly.active(2.0)
+        ir_on = self.ir.active(2.5)
+        ir_http = not ir_on and self.ir.http_img is not None and (time.monotonic() - self.ir.http_mono) < 4.0
         s = wfb_local("video_rx")
-        belly_s = "belly %.1f fps (:5600)" % belly_fps if belly_on else "belly waiting (:5600)"
-        ir_s = "IR %.1f fps (:5601)" % ir_fps if ir_on else ("IR HTTP jpg" if ir_http else "IR waiting (:5601)")
+        belly_s = "belly %s" % self._video_note(self.belly) if belly_on else "belly waiting (:5600)"
+        ir_s = "IR %s" % self._video_note(self.ir) if ir_on else ("IR HTTP jpg" if ir_http else "IR waiting (:5601)")
         if s is not None and s["age"] <= 3:
             txt = "%s, %s | wfb %s dBm, %d pkt/s, lost %d" % (belly_s, ir_s, s["rssi"], s["packets"], s["lost"])
         elif belly_on or ir_on or self.link.name != "none":
@@ -1089,6 +1843,7 @@ class Main(QtWidgets.QWidget):
         self.lbl["video"].setStyleSheet("color:#43a047" if belly_on and ir_on else (
             "color:#fb8c00" if (belly_on or ir_on or self.link.name != "none") else ""))
         self.update_buttons()
+        self.stage.update()
 
     def closeEvent(self, e):
         if self.rec().get("active") and not self.confirm(
@@ -1100,11 +1855,29 @@ class Main(QtWidgets.QWidget):
         os._exit(0)
 
 
+def dark_theme(app):
+    """Dark Fusion palette: the video and HUD read better on black, and the colours match the stage."""
+    app.setStyle("Fusion")
+    P = QtGui.QPalette
+    p = P()
+    for role, col in ((P.Window, "#15181d"), (P.WindowText, "#e8eaed"), (P.Base, "#0f1216"),
+                      (P.AlternateBase, "#1b1f26"), (P.Text, "#e8eaed"), (P.Button, "#252a32"),
+                      (P.ButtonText, "#e8eaed"), (P.Highlight, "#0a84ff"), (P.HighlightedText, "#ffffff"),
+                      (P.ToolTipBase, "#252a32"), (P.ToolTipText, "#e8eaed"), (P.Link, "#4fc3f7")):
+        p.setColor(role, QtGui.QColor(col))
+    for role in (P.ButtonText, P.Text, P.WindowText):
+        p.setColor(P.Disabled, role, QtGui.QColor("#5f6670"))
+    app.setPalette(p)
+    app.setStyleSheet("QGroupBox{border:1px solid #2c323b;border-radius:5px;margin-top:8px;padding-top:6px}"
+                      "QGroupBox::title{subcontrol-origin:margin;left:8px;color:#9aa4b2}")
+
+
 def main():
     app = QtWidgets.QApplication(sys.argv)
+    dark_theme(app)
     w = Main()
-    w.resize(1600, 950)
-    w.show()
+    w.resize(1900, 1120)
+    w.showMaximized()
     os._exit(app.exec_())
 
 

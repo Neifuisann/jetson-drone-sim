@@ -1,0 +1,40 @@
+From 588982edece6575b99fff2a7c7c914d5f0e722ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:30:04 +0000
+Subject: [PATCH 05/11] usart1_dma
+
+(cherry picked from commit b75c929534b4d1cdc0569d4df693fdbfe8eeada2)
+---
+ boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h | 3 +++
+ boards/holybro/kakuteh7/nuttx-config/nsh/defconfig           | 2 ++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h b/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
+index d23e0d4120..e39c4dcf72 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
++++ b/boards/holybro/kakuteh7/nuttx-config/include/board_dma_map.h
+@@ -36,4 +36,7 @@
+ #define DMAMAP_SPI4_RX    DMAMAP_DMA12_SPI4RX_1 /* DMA2 */
+ #define DMAMAP_SPI4_TX    DMAMAP_DMA12_SPI4TX_1 /* DMA2 */
+ 
++#define DMAMAP_USART1_RX   DMAMAP_DMA12_USART1RX_1 /* DMA2, TEL1 = uXRCE-DDS to the Jetson */
++#define DMAMAP_USART1_TX   DMAMAP_DMA12_USART1TX_1 /* DMA2 */
++
+ #define DMAMAP_USART2_RX   DMAMAP_DMA12_USART2RX_1 /* DMA2 */
+diff --git a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+index 73e073e306..4474117c23 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
++++ b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+@@ -232,7 +232,9 @@ CONFIG_UART7_RXBUFSIZE=600
+ CONFIG_UART7_TXBUFSIZE=1500
+ CONFIG_USART1_BAUD=57600
+ CONFIG_USART1_RXBUFSIZE=600
++CONFIG_USART1_RXDMA=y
+ CONFIG_USART1_TXBUFSIZE=1500
++CONFIG_USART1_TXDMA=y
+ CONFIG_USART2_BAUD=57600
+ CONFIG_USART2_RXBUFSIZE=600
+ CONFIG_USART2_RXDMA=y
+-- 
+2.43.0
+

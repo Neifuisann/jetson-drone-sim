@@ -1,0 +1,120 @@
+From 09d04e03ebcf7283ff1685d74fbaf4f3eab063ee Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:41:43 +0000
+Subject: [PATCH 10/11] 3motor FTC: v1.18 fixes (EKF2 fd topic, ref-model
+ setpoint, landing reason, geo include, fd check)
+
+---
+ src/modules/commander/Commander.cpp                         | 6 +++---
+ .../HealthAndArmingChecks/checks/failureDetectorCheck.cpp   | 2 +-
+ src/modules/commander/failure_detector/FailureDetector.cpp  | 1 +
+ src/modules/ekf2/EKF2.cpp                                   | 5 ++++-
+ src/modules/ekf2/EKF2.hpp                                   | 2 ++
+ .../mc_att_control/AttitudeControl/AttitudeControl.cpp      | 2 +-
+ 6 files changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/src/modules/commander/Commander.cpp b/src/modules/commander/Commander.cpp
+index 925158c4bc..2f465b4dca 100644
+--- a/src/modules/commander/Commander.cpp
++++ b/src/modules/commander/Commander.cpp
+@@ -2728,18 +2728,18 @@ void Commander::handleThreeMotorCutAndTouchdown()
+ 	case ThreeMotorCutAction::ProactiveCut:
+ 		PX4_INFO("3-motor proactive near-ground cut (agl=%.2f m, vz=%.2f m/s)",
+ 			 (double)in.out_agl_m, (double)in.lpos.vz);
+-		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		disarm(arm_disarm_reason_t::landing, true);
+ 		break;
+ 
+ 	case ThreeMotorCutAction::ImpactDisarm:
+ 		PX4_INFO("3-motor impact disarm (acc=%.2f g, agl=%.2f m)",
+ 			 (double)(in.acc_norm / CONSTANTS_ONE_G), (double)in.out_agl_m);
+-		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		disarm(arm_disarm_reason_t::landing, true);
+ 		break;
+ 
+ 	case ThreeMotorCutAction::StallContactDisarm:
+ 		PX4_INFO("3-motor touchdown stall/contact disarm");
+-		disarm(arm_disarm_reason_t::auto_disarm_land, true);
++		disarm(arm_disarm_reason_t::landing, true);
+ 		break;
+ 
+ 	case ThreeMotorCutAction::Hold:
+diff --git a/src/modules/commander/HealthAndArmingChecks/checks/failureDetectorCheck.cpp b/src/modules/commander/HealthAndArmingChecks/checks/failureDetectorCheck.cpp
+index 8fa056f398..7b8d0ef96d 100644
+--- a/src/modules/commander/HealthAndArmingChecks/checks/failureDetectorCheck.cpp
++++ b/src/modules/commander/HealthAndArmingChecks/checks/failureDetectorCheck.cpp
+@@ -108,7 +108,7 @@ void FailureDetectorChecks::checkAndReport(const Context &context, Report &repor
+ 	// FT_3MOT: the sensorless detector reports its motor through failure_detector_status. escCheck
+ 	// (which runs before this check) only sets fd_motor_failure from ESC telemetry, and not at all
+ 	// without esc_status (this FC has none), so OR the detector's flag in here.
+-	if (fd_status.fd_motor && !fd_status.fd_arm_escs) {
++	if (fd_status.fd_motor) {
+ 		reporter.failsafeFlags().fd_motor_failure = true;
+ 	}
+ 
+diff --git a/src/modules/commander/failure_detector/FailureDetector.cpp b/src/modules/commander/failure_detector/FailureDetector.cpp
+index fb414995e2..c718deab76 100644
+--- a/src/modules/commander/failure_detector/FailureDetector.cpp
++++ b/src/modules/commander/failure_detector/FailureDetector.cpp
+@@ -40,6 +40,7 @@
+ 
+ #include "FailureDetector.hpp"
+ 
++#include <geo/geo.h>
+ #include <stdio.h>
+ #include "../HealthAndArmingChecks/HealthAndArmingChecks.hpp"
+ 
+diff --git a/src/modules/ekf2/EKF2.cpp b/src/modules/ekf2/EKF2.cpp
+index 7d733ec935..ca5c6bc861 100644
+--- a/src/modules/ekf2/EKF2.cpp
++++ b/src/modules/ekf2/EKF2.cpp
+@@ -2829,9 +2829,12 @@ void EKF2::UpdateSystemFlagsSample(ekf2_timestamps_s &ekf2_timestamps)
+ 			flags.is_fixed_wing = (vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_FIXED_WING);
+ 			flags.in_transition = vehicle_status.in_transition_mode;
+ 
++			// v1.18 dropped vehicle_status.failure_detector_status: read the failure detector's own topic
++			failure_detector_status_s fd_status{};
++			_failure_detector_status_sub.copy(&fd_status);
+ 			const bool motor_failure_active = (_param_ft_3mot_en.get() > 0)
+ 							  && (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED)
+-							  && ((vehicle_status.failure_detector_status & vehicle_status_s::FAILURE_MOTOR) != 0);
++							  && fd_status.fd_motor;
+ 			flags.in_motor_failure = motor_failure_active;
+ 			_ekf.setMotorFailureSpin(motor_failure_active);
+ 
+diff --git a/src/modules/ekf2/EKF2.hpp b/src/modules/ekf2/EKF2.hpp
+index 5754156653..aaf5e8e001 100644
+--- a/src/modules/ekf2/EKF2.hpp
++++ b/src/modules/ekf2/EKF2.hpp
+@@ -87,6 +87,7 @@
+ #include <uORB/topics/vehicle_local_position.h>
+ #include <uORB/topics/vehicle_odometry.h>
+ #include <uORB/topics/vehicle_status.h>
++#include <uORB/topics/failure_detector_status.h>
+ #include <uORB/topics/yaw_estimator_status.h>
+ 
+ #if defined(CONFIG_EKF2_AIRSPEED)
+@@ -401,6 +402,7 @@ private:
+ 
+ 	uORB::Subscription _sensor_selection_sub{ORB_ID(sensor_selection)};
+ 	uORB::Subscription _status_sub{ORB_ID(vehicle_status)};
++	uORB::Subscription _failure_detector_status_sub{ORB_ID(failure_detector_status)};
+ 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
+ 	uORB::Subscription _launch_detection_status_sub{ORB_ID(launch_detection_status)};
+ 
+diff --git a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
+index 5a9a95057e..42755c19ed 100644
+--- a/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
++++ b/src/modules/mc_att_control/AttitudeControl/AttitudeControl.cpp
+@@ -221,7 +221,7 @@ matrix::Vector3f AttitudeControl::updateReducedPrimaryAxis(const Quatf &q, const
+ 		const Vector3f &omega_meas, float att_p_override) const
+ {
+ 	const Vector3f n_unit = (n_B.norm() > 1e-4f) ? n_B.normalized() : Vector3f(0.f, 0.f, 1.f);
+-	const Vector3f d_B = q.inversed().rotateVector(_attitude_setpoint_q.dcm_z()).normalized();
++	const Vector3f d_B = q.inversed().rotateVector(_q_ref.dcm_z()).normalized();
+ 
+ 	Vector3f eq_red = 2.f * Quatf(n_unit, d_B).canonical().imag();
+ 
+-- 
+2.43.0
+

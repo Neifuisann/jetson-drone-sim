@@ -1,0 +1,6 @@
+# 2026-12-12: hover trim turns with the heading (firmware patch mpc_xy_i_hdg_v1.18.0.patch, flashed 2026-12-12).
+# The drone needs ~1 deg of tilt fixed to its frame to hover still; stock PX4 holds that trim in north/east, so a
+# yaw turn in place has to re-learn it and the drone wanders (log140). SITL 60-90 deg/s: 0.23-0.26 -> 0.12-0.13 m.
+# 1 = indoors. Set 0 outdoors in wind (wind is fixed to the room, not the drone). Default 0 = stock PX4.
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261212_1325_pre_ihdg_flash.params
+1	1	MPC_XY_I_HDG	1.0	9

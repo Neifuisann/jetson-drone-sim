@@ -1010,3 +1010,135 @@ Full audit of the 2026-12-05 afternoon flight (`data_bench/fclog/log86_20000101_
 - `s4_wind_gusts`: **PASS (2/2)** (`ekf_p95 0.104 / 0.102 m`, `xy/vxy/hdg rst 0/0/0`, `mot20ms 0.0058 / 0.0055`).
 - `s2` / `s3` / `s5` (2 runs each, remaining spread is sim OpenVINS dropping features on 360 deg hover turns): `s2` `ekf_p95 0.170 / 0.296 m` (`p50 0.019 / 0.018 m`, `fin 0.008 / 0.009 m`), `s3` `0.213 / 0.350 m` (`p50 0.036 / 0.034 m`), `s5` **`0.152 / 0.263 m`** (`p50 0.047 / 0.044 m`, down from Cycle 4 `0.275 m`).
 - **Not verified yet**: live Jetson Nano ARM64 CPU/load/frame-drop rates (`rs_ir_pub.py` worker + `OdometryParser` + `OPENBLAS_NUM_THREADS=1`) and real in-air flight after `real/jetson/sync.sh` + copying `hall_flight_map_20261205_r11.npz` to `~/drone_ws/data/`.
+
+## 2026-12-08 night: why VIO dropped out and re-anchored in the 19:27 flight (`flight_sessions/20261208_192420`)
+
+Data: the flight console's 1 Hz log only. The Jetson (`rec_20261208_122709`, `pos_supervisor_*.csv`, `vio_live.log`)
+and the FC log were not reachable from the laptop that night.
+
+- **No lidar localisation in this flight.** VIO was not running 19:24-19:26; at 19:26:23 it started with
+  `lidar_map: ""` (`.vio_args.json` before: `hall_flight_map_20261205_r11.npz`, applied 18:18:53). No console
+  "Start VIO" action is logged, so it was `vio_autostart.py` at boot (built-in default had no map). The supervisor
+  status carried no `lidar_rank` all flight and the source was `vio` 194 / `holdover` 29 / `none` 25 of 248
+  airborne samples. On 2026-12-07 the same map was the source on 96 % (`log94`) and 87 % (`log95`) of airborne
+  console samples, so VIO's drop-outs were hidden behind lidar. The 20:40 start (`20261208_205935`) had no map either. Fixed in
+  `vio_autostart.py` (boot keeps the last applied map), `bench_ctl.py` (check "Lidar map: none loaded" warns)
+  and `flight_console.py` (the map box shows the running VIO's map, `none` included, instead of the default).
+- **VIO itself was no worse than on 2026-12-07.** Airborne `vio_q < 50`: 22 % of samples (`hyst` 26, `feat` 25,
+  `drift` 2) vs 26.7 % in `log95` (moving + 360 deg yaw) and 4.2 % in `log94` (hover only). VIO pose age
+  median / p90 175 / 265 ms vs 152 / 244 (`log94`) and 213 / 373 ms (`log95`); Jetson load 3.2-4.5. Nothing
+  points at CPU starvation from the RT-priority agent, autostart or the px4_msgs 1.18 layer.
+- **Long drop-outs = yaw spins.** 19:28:31-48 (17 s) and 19:31:18-27 (9 s) came with yaw at 30-55 deg/s and
+  0-4 SLAM features; a 6 deg/s turn (19:29:40-46) kept `q 100`. Laptop replay of `rec_20261204_131232`
+  (log85 flight, current drone config, 2 runs, identical): VIO vs EKF velocity error median / p90
+  0.015 / 0.034 m/s below 15 deg/s yaw, 0.14 / 0.52 m/s at 15 deg/s and more.
+- **Feature count live vs replay.** In that replay OpenVINS held 22-25 SLAM features (the `max_slam 25` cap) on the
+  ground and in the air; the supervisor's quality (`feat_min 3`, `feat_good 10`) fell below 50 on 0.4 % of
+  airborne time. Live on the drone it sits at 5-10 in hover and 0-6 on the ground (18:20 and after landing at
+  19:33), with the camera at its caps in the evening hall (`exp 14000 us gain 248 grey 39-44`, `vio_live.log`
+  2026-12-07). Not explained yet: needs a drone recording with the IR pair to replay against the live run.
+
+## 2026-12-11: belly camera as a second optical flow (simulated, no video recorded yet)
+
+No belly video has ever been saved (the console only streams it), so `real/laptop/belly_flow_sim.py` renders the
+150 deg icSpring fisheye (equidistant, 640x360, tracked at 320x180) over a synthetic floor like the hall's. It flies
+`log140` 250-300 s (includes the 360 deg turn at 18 deg/s) and tracks with KLT + a levelled 2D rigid RANSAC fit.
+Each run scores the per-frame velocity against the rendered motion:
+
+| Errors added | median / p95 (m/s) | integrated alone 50 s, end |
+|---|---|---|
+| none | `0.029 / 0.080` | `0.27 m` |
+| rolling shutter 25 ms (not corrected) | `0.029 / 0.079` | `0.24 m` |
+| height `+5 %` | `0.027 / 0.076` | `0.21 m` |
+| attitude bias `0.5 deg` | `0.027 / 0.074` | `0.25 m` |
+| attitude `20 ms` late | `0.034 / 0.087` | `0.24 m` |
+| attitude white noise `0.05 deg` per frame | `0.074 / 0.147` | `0.30 m` |
+| attitude white noise `0.2 deg` per frame | `0.220 / 0.431` | `1.03 m` |
+
+Only frame-to-frame attitude noise hurts. Over a `33 ms` frame the FC's gyro-integrated attitude changes far less
+than `0.05 deg`, so the tracker should level with the gyro-integrated attitude change between the two frames, not
+two separate attitude estimates. The `1.03 m` partly comes from the model: it draws new noise for the same frame in
+each pair, so errors don't cancel.
+
+PB04 on the same segment (`data_bench/belly_sim/pb04_compare.py`, vs the FC velocity, 10 Hz): `0.049 / 0.149 m/s`,
+`1.07 m` integrated. Best-fit axis scale `0.59-0.67`: PB04 reads about 35 % low against the FC velocity, or the
+VIO-driven velocity reads high; check against lidar on the next flight. The comparison favours the sim, which is
+scored against perfect motion on a synthetic floor.
+
+Next: record real belly video on the next flight (the console doesn't record it now) and run the tracker on it.
+
+## 2026-12-12: belly video recorded on the Jetson, lidar self-map on the Nano
+
+Applied on the drone (FC backup `real/params/fc_backup/kakuteh7_px4_1180_20261212_1301_pre_lidar_belly.params`,
+988/988, no FC params changed; Jetson scripts backup `data_bench/jetson_backup/drone_ws_cfg_20261212_1302_pre_lidar_belly.tgz`).
+
+- **Belly video**: `belly_cam.sh` tees the camera's MJPEG frames, before any decode, into 60 s Matroska segments in
+  `~/drone_ws/data/belly/` (30-file ring). Bench: `89.8 MB` per 60 s (`1.5 MB/s`), 30 fps 1280x720 frames read back
+  with OpenCV on the laptop, `gst-launch` CPU unchanged at ~11 % of one core. Two traps: `jpegparse` cannot parse this
+  camera's JPEG header ("need more than N bytes"), drops width/height and `matroskamux` then fails `not-negotiated`,
+  so the tee sits before `jpegparse`; and `gst-launch -e` hangs after an error waiting for EOS, so the loop never
+  restarted (removed).
+- **Lidar self-map**: `pos_supervisor.py` + `scan_loc.py` synced; the console pick set to no map, so the boot VIO
+  runs `--self-map`. The Jetson container is Python 3.6.9 with no `scipy`; the numpy `GridMap.build` took
+  `4.9-5.7 s` per build on the Nano with VIO live, too slow for a rebuild every 15 s. New `_Cv2Ndimage`
+  (`cv2.distanceTransformWithLabels`, 5x5 mask, distance recomputed exactly to the labelled cell; `cv2.boxFilter`):
+  `0.7-1.4 s`. Against scipy on log140 maps: distances within `0.26` cells (`1.3 cm`) inside the 0.6 m ICP range,
+  p99 0. Replay of log140 through the 360 deg turn: fixes `0.05` (scipy) / `0.07` (OpenCV) / `0.12 m` (numpy)
+  median, EKF `0.26 m`. Bench lidar: 6.1 Hz, 70-87 points per turn (log140 had ~210; things close around the
+  bench block much of the view).
+
+## 2026-12-12 evening: Jetson load 6.8-8.5 with the flight stack on the bench
+
+Drone on the bench, disarmed, VIO stack from boot autostart (lidar, `pos_supervisor.py` self-map, belly flow on),
+laptop console connected over the `DroneJetson5G` AP (cable out). CPU per process from `/proc/<pid>/stat` over
+30-60 s windows (`/tmp/cpu_by_cmd.sh` on the Jetson), load from `/proc/loadavg`.
+
+- **Before**: 348 % of 400 % in use, load 6.8-12.8 (higher while OpenVINS initialised). `rs_ir_pub.py` 81 %,
+  `pos_supervisor.py` 55 %, `vio_view.py` 36-40 %, OpenVINS 33 %, `belly_flow.py` 30 %, `obstacle_px4.py` 30 %,
+  belly `gst-launch` 19 %, `bench_ctl.py` 14 %, MicroXRCEAgent 13 %.
+- **Why the Python nodes cost that much**: an empty raw subscriber to `vehicle_attitude` + `vehicle_local_position_v1`
+  (95 msgs/s) in the container used 17.2 % = **1.82 ms per message** of executor overhead. `pos_supervisor.py`
+  (FC odometry/attitude, local position, RC, 5 status topics, VIO pose, 2 feature clouds: ~150 wake-ups/s) and
+  `obstacle_px4.py` (attitude + local position, 100/s) paid that even where their callbacks returned at once.
+  Drained by one timer from an unspun node instead: 6.9 % at 25 Hz, 3.4 % at 10 Hz, 1464 vs 1417 messages in 15 s.
+  CycloneDDS (Humble) gives `received_timestamp = 0` but a valid `source_timestamp` (writer's send time, 20 ms
+  apart at 50 Hz), used as each drained message's "now".
+- **`vio_view.py`**: `bench_gui.py` on Wi-Fi without H.264 video fetches `/ir.jpg` once a second; `bench_ctl.py`
+  takes it off `vio_view`'s MJPEG stream, which kept a viewer "active": `vio_view` deserialized and JPEG-encoded
+  7 fps of 1.8 MB track images and OpenVINS drew them at 15 Hz, to deliver 1 frame/s.
+- **Changes** (`px4_cdr.PolledSubs`; `pos_supervisor.py` / `obstacle_px4.py --poll-hz 25`; `vio_view.py` encodes only
+  when a client takes a frame, CDR fast-path decode, track image only for streams open > 4 s; `pos_supervisor.py`
+  retries the belly UDP bind):
+  `pos_supervisor.py` 55 -> 24-26 %, `obstacle_px4.py` 30 -> 22 %, `vio_view.py` 36-40 -> 17-27 %;
+  total 348 -> 286-292 %. `belly_flow.py` took part of the freed CPU (27 -> 35 %, processing p95 90 -> 66 ms at
+  14.9 fps). Load average stayed 7-9: all of it runnable threads (0 in D state), bursts on every camera frame,
+  28-44 k context switches/s, 18-40 % idle in `vmstat`.
+- **Checks after the change**: FC still fusing EV position + yaw and flow (`estimator_status_flags`); supervisor
+  "sent 50 in 5 s, lag med 0 ms"; obstacle publish 36-42 msgs / 5 s (as before); console status ages 0.0-0.9 s;
+  feature counts read independently (msckf 0, slam 9 per message while still) match the supervisor's; belly
+  frames received again (405 in the first minute, held back at 0.24 m height as designed). One EKF xy reset
+  counted when EV fusion restarted after a VIO feature drop on the still bench (PX4 EV-start behaviour, not new).
+- Trap hit while restarting by hand: `docker exec ... kill <host pid>` does nothing (container PID namespace), so
+  old and new `pos_supervisor.py` ran together for ~37 s (two EV publishers, drone disarmed) and the new one
+  never got UDP 14670 for belly frames.
+- Not changed: `rs_ir_pub.py` (already tuned: LUT + CLAHE + glare bbox, decoupled publish thread) and
+  `belly_flow.py`'s 15 fps / 640x360 (its calibration was fitted at that size).
+
+## 2026-12-12 evening: depth lost between rs_ir_pub and obstacle_px4 = UDP receive buffer cap
+
+Bench, flight mode (`--px4 --lidar --supervisor`, dots on, no map), Jetson load 5.7-7.9.
+
+- Seen in the flight console: the depth preview and the depth half of the obstacle circle lagged.
+  `rs_ir_pub` reported depth published 15.0 Hz; `obstacle_px4` `depth_in_hz` 4.5-5.0 (17:39), then 0.0 (19:03).
+- `/proc/net/snmp` UDP `RcvbufErrors` +799 in 10 s. Per socket (`/proc/net/udp` drops): port 7419 =
+  `obstacle_px4` +510 / 10 s, port 7411 = OpenVINS `run_subscribe_msckf` +152 / 10 s.
+- `net.core.rmem_max` was the stock 212992. Cyclone 0.10.3 fragments at 14.7 KB, so one 614 KB depth frame is
+  42 datagrams; one dropped datagram loses the best-effort frame. A fresh idle raw subscriber got depth 9.5-9.6 Hz,
+  infra1 (307 KB) 15.0 Hz.
+- Cyclone config: `<Internal><SocketReceiveBufferSize max="8MB"/></Internal>` is accepted and soft. `min="4MB"`
+  under the 212992 cap makes node creation fail (`rmw handle is invalid`): never use `min`.
+- After `net.core.rmem_max=8388608` (`/etc/sysctl.d/60-dds-rmem.conf`): the idle subscriber got 15.0-15.1 Hz with
+  either config (Cyclone's own default request is enough). After a VIO restart with the new `vio_bench.sh`:
+  `depth_in_hz` 15.0, `depth_hz` 7.5 (`--depth-rate 10`), obstacles 8.5-9.0 Hz (was 6.0-7.5), RcvbufErrors +0 in 20 s.
+- Not checked yet: whether OpenVINS' own 15 drops/s were costing it anything (reliable IR = retransmits).
+  VIO quality after the restart was 42 ("feat 6"), the same dim bench scene as before (grey 46 at 14 ms / gain 248).

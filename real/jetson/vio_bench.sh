@@ -22,6 +22,13 @@
 #             the 11th DDS participant on the Jetson fails ("Failed to find a free participant
 #             index"); --px4 --lidar --lidar-map runs 10 nodes before any ros2 tool (2026-12-02:
 #             13 nodes, 4 failed without it, 0 with it).
+#             It also asks for socket receive buffers up to 8 MB (SocketReceiveBufferSize max, soft: Cyclone
+#             keeps what the kernel gives). With the kernel cap net.core.rmem_max at its 212992 default a
+#             614 KB depth frame (42 UDP datagrams of 14.7 KB) does not fit: 2026-12-12 flight mode, load
+#             5.7-7.9, rs_ir_pub published depth at 15 Hz, obstacle_px4 got 4.5 Hz and later 0 Hz, an idle
+#             test subscriber 9.6 Hz; UDP RcvbufErrors 80/s (obstacle_px4 51/s, OpenVINS 15/s). The cap is
+#             raised once per Jetson: /etc/sysctl.d/60-dds-rmem.conf net.core.rmem_max=8388608 (docs/jetson.md).
+#             Never use the "min" attribute: below the kernel cap every node then fails to start.
 # --obstacles (on by default with --px4; --no-obstacles to drop it) obstacle_px4.py: depth (+ lidar with
 #             --lidar) as obstacle_distance for PX4 collision prevention. The FC has CP_DIST 0.8 since
 #             2026-12-02, and PX4 then holds instead of moving sideways in Position mode once the
@@ -35,6 +42,9 @@
 #             with --supervisor, pos_supervisor.py runs scan-to-map ICP directly and uses VIO as backup;
 #             without --supervisor, lidar_loc.py takes the drift out of VIO before vio_px4.py (legacy).
 #             --lidar-mount "x y z" = lidar in the IMU frame, m (default 0 0 0.23).
+#             With --supervisor --lidar and NO map, pos_supervisor.py builds the map in flight from the first
+#             20 s of steady hover (--self-map, 2026-12-11): lidar holds position wherever the drone is,
+#             including yaw turns in place, where VIO drops. VIO alone flies those first 20 s.
 # --supervisor (with --px4) run real/jetson/pos_supervisor.py as the sole /fmu/in/vehicle_visual_odometry
 #             publisher (slow 10 Hz rate-limited position+yaw correction, lidar > VIO > none, hover-hold
 #             mode; replaces lidar_loc.py + vio_px4.py, keeps obstacle_px4.py running for CP_DIST > 0).
@@ -184,6 +194,12 @@ esac
 [ -n "$TIMESHIFT" ] || TIMESHIFT=0.0148
 
 # The boot depth supervisor (~/ps4cam-drone-depth) owns the camera: stop it until next reboot.
+# FRESH_CAM: in the first 2 min after boot with no supervisor and no VIO run before, the D430 has only
+# been enumerated, so the publisher skips its start-up hardware reset (~3 s; it still resets if no frames
+# arrive). The cron line skips the supervisor while vio-autostart is on (docs/jetson.md "Boot").
+FRESH_CAM=0
+if [ "$(cut -d. -f1 /proc/uptime)" -lt 120 ] && ! pgrep -f "[r]ealsense_depth.py|[r]ealsense_start.py" >/dev/null \
+	&& [ ! -e /dev/shm/drone_vio/.camera_ready ]; then FRESH_CAM=1; fi
 if [ -f ~/.cache/ps4cam/startup.lock ]; then kill "$(cat ~/.cache/ps4cam/startup.lock)" 2>/dev/null || true; fi
 pkill -f "ps4cam-drone-depth/realsense_depth" 2>/dev/null || true
 
@@ -194,35 +210,53 @@ mkdir -p data
 # DDS on lo. Otherwise Cyclone binds to one network interface at start; on 2026-11-17 it picked the
 # USB-cable link (l4tbr0), the cable was unplugged mid-run, every IMU/image message then failed to
 # send ("ddsi_udp_conn_write ... failed"), OpenVINS starved for 80 s and its position jumped to km.
+# A sudden power cut can leave a dead "drone-ros-vio" record behind (--rm never ran), and then every
+# docker run --name below fails. Plain "docker rm" refuses a running container, so a live VIO is safe.
+# After a docker stop, --rm removes the old container a moment later: wait up to 10 s for the name.
+for i in $(seq 20); do
+	r=$(docker inspect -f "{{.State.Running}}" drone-ros-vio 2>/dev/null) || break
+	[ "$r" = true ] && break
+	docker rm "drone-ros-vio" >/dev/null 2>&1 || sleep 0.5
+done
 TTY=; [ -t 0 ] && TTY=-it   # interactive when run from a terminal, plain when logged/backgrounded
-exec docker run $TTY --init --rm --name drone-ros-vio \
+# ROS environment cached per image: /ros_entrypoint.sh sources three setup.bash files, 3.7 s of every start
+# on the Nano (boot 2026-12-08; a bare container starts in 1.4 s). The cache is the env that entrypoint
+# produces (with PYTHONPATH=/opt/rs, as below), minus what this script sets itself. A failed dump falls
+# back to the entrypoint. Rebuilding the image changes its id and so the cache file.
+IMG_ID=$(docker image inspect -f "{{.Id}}" drone-ros:vio 2>/dev/null | sed "s/^sha256://" | cut -c1-12)
+ENVF=data/.ros_env_$IMG_ID
+if [ -n "$IMG_ID" ] && [ ! -s "$ENVF" ]; then
+	docker run --rm -e PYTHONPATH=/opt/rs drone-ros:vio env 2>/dev/null | grep "^[A-Z_][A-Z0-9_]*=" \
+		| grep -v -E "^(HOSTNAME|PWD|HOME|SHLVL|SHELL|_|ROS_LOCALHOST_ONLY|ROS_DOMAIN_ID)=" > "$ENVF.tmp" || true
+	if grep -q "^AMENT_PREFIX_PATH=.*ov_msckf" "$ENVF.tmp"; then mv "$ENVF.tmp" "$ENVF"; else rm -f "$ENVF.tmp"; fi
+fi
+if [ -s "$ENVF" ]; then ENTRY=(--env-file "$ENVF" --entrypoint /bin/bash); else ENTRY=(-e PYTHONPATH=/opt/rs); fi
+exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	--network host --ipc host --privileged -v /dev:/dev \
-	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" -e PYTHONPATH=/opt/rs \
+	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
-	-e CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery></Domain></CycloneDDS>" \
+	-e CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery><Internal><SocketReceiveBufferSize max=\"8MB\"/></Internal></Domain></CycloneDDS>" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
-	-e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" \
-	drone-ros:vio bash -c '
+	-e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
+	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
-# always: resets the camera and checks it; writes the factory calibration file
-python3 /scripts/rs_ir_pub.py --imu-rot "$ROT" --timeshift "$TIMESHIFT" --write-calib /config/kalibr_imucam_chain.yaml
-if [ "$CALIB" = kalibr ]; then
-	sed "s/^  timeshift_cam_imu: .*/  timeshift_cam_imu: $TIMESHIFT/" "/config/$KALIBR_FILE" > /config/kalibr_imucam_chain.yaml
-	echo "calibration: Kalibr ($KALIBR_FILE), timeshift $TIMESHIFT s"
-else
-	echo "calibration: factory, --imu-rot $ROT, timeshift $TIMESHIFT s"
-fi
+# The FC link (uXRCE agent / MAVLink) starts first, then the camera: the agent needs ~1 s for its
+# session and used to wait ~17 s behind the camera reset + calibration pass (boot 2026-12-08).
 if [ "$PX4" = 1 ]; then
 	# the DDS participant of the agent (Fast-DDS) stays on lo like the nodes here only with UXRCE_DDS_PTCFG 1 on the FC
 	# watchdog: no "session established" 15 s after a start = restart the agent (max 5 tries). 2026-12-03:
 	# one start sat 150 s with no session while the FC client was sending create_client (92 B in 4 s
 	# on the adapter); the next start connected at once. No IMU from the FC = OpenVINS never starts.
 	stty -F "$PX4_DEV" raw -echo 921600 2>/dev/null || true
+	RT=; chrt -f 50 true 2>/dev/null && RT="chrt -f 50"
 	: > /data/xrce_agent.log
 	(set +e; for try in 1 2 3 4 5 6; do
-		MicroXRCEAgent serial --dev "$PX4_DEV" -b 921600 >> /data/xrce_agent.log 2>&1 &
+		# real-time priority: before it creates any topic, the PX4 client waits for 500 timesync replies
+		# that each came back in < 10 ms (uxrce_dds_client.cpp + Timesync MAX_RTT_SAMPLE). With the camera,
+		# lidar and Python nodes all starting, a normal-priority agent took 46 s to get them (boot 2026-12-08).
+		$RT MicroXRCEAgent serial --dev "$PX4_DEV" -b 921600 >> /data/xrce_agent.log 2>&1 &
 		apid=$!
 		for i in $(seq 15); do sleep 1; grep -q "session established" /data/xrce_agent.log && break; done
 		if grep -q "session established" /data/xrce_agent.log || [ "$try" = 6 ]; then wait $apid; exit 0; fi
@@ -239,7 +273,22 @@ elif [ "$TOFC" = 1 ]; then
 else
 	python3 /scripts/fc_mavlink_imu.py --ros --quiet &
 fi
-python3 /scripts/rs_ir_pub.py --no-reset $RS_ARGS &
+# Kalibr: the calibration file is the Kalibr one, so the separate factory-calibration pass (a second
+# camera open, ~8 s) is skipped and the publisher does the start-up hardware reset itself.
+# Factory: that pass resets the camera, checks it and writes the factory intrinsics, as before.
+if [ "$CALIB" = kalibr ]; then
+	sed "s/^  timeshift_cam_imu: .*/  timeshift_cam_imu: $TIMESHIFT/" "/config/$KALIBR_FILE" > /config/kalibr_imucam_chain.yaml
+	echo "calibration: Kalibr ($KALIBR_FILE), timeshift $TIMESHIFT s"
+	RS_RESET=; [ "$FRESH_CAM" = 1 ] && RS_RESET=--no-reset
+else
+	python3 /scripts/rs_ir_pub.py --imu-rot "$ROT" --timeshift "$TIMESHIFT" --write-calib /config/kalibr_imucam_chain.yaml
+	echo "calibration: factory, --imu-rot $ROT, timeshift $TIMESHIFT s"
+	RS_RESET=--no-reset
+fi
+CAM_READY=/dev/shm/drone_vio/.camera_ready
+mkdir -p /dev/shm/drone_vio; rm -f $CAM_READY
+python3 /scripts/rs_ir_pub.py $RS_RESET --ready-file $CAM_READY $RS_ARGS &
+RS_PID=$!
 python3 /scripts/vio_view.py $VIEW_ARGS &
 SCAN_TOPIC=
 FC_TOPICS=
@@ -264,6 +313,11 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		SUP_MAP=
 		if [ -n "$LIDAR_MAP" ]; then
 			SUP_MAP="--lidar-map /data/$LIDAR_MAP --lidar-mount $LIDAR_MOUNT"
+		elif [ "$LIDAR" = 1 ]; then
+			# no map picked: pos_supervisor builds one from the first 20 s of steady hover (--self-map)
+			SUP_MAP="--lidar-mount $LIDAR_MOUNT"
+		else
+			SUP_MAP="--no-lidar"
 		fi
 		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
@@ -285,7 +339,11 @@ if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
 	case " $RS_ARGS " in *" --no-depth "*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
 fi
 trap "kill 0" EXIT
-sleep 3
+# OpenVINS starts once the camera delivers frames, + 2 s for librealsense global time to settle. Started
+# before that (2026-12-08, 0 s wait after the publisher) it sat in "unable to select window of IMU readings"
+# and crashed ~13 s in; the restart then initialised in 1.5 s. Up to 30 s, then it starts anyway.
+for i in $(seq 60); do [ -f $CAM_READY ] && break; kill -0 $RS_PID 2>/dev/null || break; sleep 0.5; done
+sleep 2
 if [ "$REC" -gt 0 ]; then
 	out=/data/rec_$(date +%Y%m%d_%H%M%S)
 	echo "RECORDING $REC s to $out (no OpenVINS)"
@@ -325,11 +383,15 @@ fi
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
 while true; do
-	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 ros2 run ov_msckf run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+	# the binary itself, not "ros2 run": the Python launcher costs ~1.5 s per start on the Nano and its
+	# exit handler crashes on Python 3.6 (signal.valid_signals) every time OpenVINS is restarted
+	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 /ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 \
 		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
 		-p max_camera_queue:=2 $INIT_ARGS || true
+	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again
+	kill -0 $RS_PID 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
 	echo "OPENVINS EXITED - restarting (hold the bench still)"
 	sleep 1
 done

@@ -1,0 +1,20 @@
+<sdf version="1.9">
+  <model name="rth_quad">
+    <include merge="true"><uri>model://x500_full</uri></include>
+    <!-- Gazebo FLU, inferred from belly_calib Q and lever_wz. Match range sensor z.
+         Gazebo uses a pinhole lens. The live adapter uses equidistant rays. -->
+    <link name="belly">
+      <pose relative_to="base_link">-0.217507 0.036058 -0.12 0 0 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>0.00001</ixx><iyy>0.00001</iyy><izz>0.00001</izz></inertia></inertial>
+      <sensor name="belly" type="camera">
+        <pose>0 0 0 0 1.570796327 2.981148</pose>
+        <topic>/rth/belly</topic><update_rate>15</update_rate><always_on>true</always_on>
+        <camera><horizontal_fov>1.972222055</horizontal_fov>
+          <image><width>640</width><height>360</height><format>L8</format></image>
+          <clip><near>0.025</near><far>8</far></clip>
+        </camera>
+      </sensor>
+    </link>
+    <joint name="belly_joint" type="fixed"><parent>base_link</parent><child>belly</child></joint>
+  </model>
+</sdf>

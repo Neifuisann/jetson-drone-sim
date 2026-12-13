@@ -69,6 +69,13 @@ and TIM2 (outputs 3-4), so `DSHOT_BIDIR_EN 1` would stop motors 3 and 4: keep it
 no serial telemetry wire (`dshot status`: telemetry on `/dev/ttyS5`, 0 frames). RPM would need a PX4
 driver change (sequential capture per timer) or ArduPilot's `KakuteH7-bdshot` build.
 
+**v1.18 (since 2026-12-08): one-way DShot300, `PWM_MAIN_TIM0/1 -4`, `DSHOT_BIDIR_EDT 0`.** v1.18 can run
+bidirectional DShot on both timers, but BDShot300 + EDT stopped motor 2 three times in `~7.3 min` airborne
+(2026-12-08/09; in `log134` the ESC's replies stopped `0.24 s` before the thrust). On the same build, one-way
+DShot300 flew `log139` (`65 s`) and `log140` (`498 s`, 2026-12-11) with `0` stops. Keep `-4` until BDShot runs
+clean on the bench (props off, `dshot status` errors) and the motor 2 signal wire / pad is checked. Journal:
+`docs/journal/2026-12_kakute-h7-px4.md` "`log140`".
+
 
 ### External BMI088 on I2C1 (2026-11-25)
 
@@ -628,3 +635,21 @@ near 0; if not, power-cycle.
 - Two programs on the port (Mission Planner + a script) drop the link with "device reports
   readiness to read but returned no data". That's not the board: the kernel log showed no USB
   disconnect.
+
+## Yaw in place (2026-12-11)
+
+The drone wanders in a yaw turn for two reasons: a hover trim fixed to the airframe that PX4 holds in a world-frame
+integrator, and VIO dropping above `~15-20 deg/s`. Both fixes are on the drone since 2026-12-12, not flown yet:
+- Firmware param `MPC_XY_I_HDG` (`real/firmware/px4_kakuteh7/mpc_xy_i_hdg_v1.18.0.patch`). SITL halves the wander at
+  `60-90 deg/s`. Flashed 2026-12-12 (`..._bdshotfd_ihdg_gcc10_20261211.px4`, verify 100 %, 25.9 s; `reboot -b` first,
+  the uploader alone timed out). All 988 params kept; `MPC_XY_I_HDG 1` set from `real/params/kakuteh7_px4_xy_i_hdg.params`,
+  saved, read back after a reboot; accel 6953225 / gyro 2490402 selected. Backup
+  `fc_backup/kakuteh7_px4_1180_20261212_1325_pre_ihdg_flash.params`. `ver all` still says "Build datetime Dec 8 17:43"
+  because `ver` was not recompiled in the incremental build; `MPC_XY_I_HDG` existing is the check. This image also
+  carries the never-flown 3-motor allocator change and the BDShot stall detector; both run only with `FT_3MOT_EN 1`
+  (and BDShot for the detector), and `FT_3MOT_EN` is 0. Set `MPC_XY_I_HDG 0` outdoors in wind.
+- `pos_supervisor.py --self-map`: the lidar map is built in flight when none is picked (`docs/vio-px4.md`).
+
+Keep `MPC_MAN_Y_MAX 20` until both have flown. `MPC_YAWRAUTO_MAX` is `60 deg/s`, so offboard / RL yaw can out-spin
+VIO.
+

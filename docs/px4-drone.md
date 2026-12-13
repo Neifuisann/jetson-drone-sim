@@ -158,3 +158,14 @@ autotune to land on higher, more even values once it is gone. Then set `SDLOG_PR
 When the firmware is rebuilt (for the DDS link to the Jetson: `real/firmware/README.md`), include the `gyro_fft` module and,
 if the ESCs support it (BLHeli32/AM32/Bluejay), bidirectional DShot. Then `IMU_GYRO_DNF_EN`
 follows the vibration as the motors speed up, which a static notch cannot.
+
+## Baro off (2026-12-11)
+
+The baro broke: `sensor_baro` is never published and arming failed (`health_error_flags 2`, absolute
+pressure). Set `SYS_HAS_BARO 0` and `EKF2_BARO_CTRL 0` (`real/params/micoair743_px4_baro_off.params`;
+backup before: `real/params/fc_backup/micoair743_px4_20261211_2105_pre_baro_off.params`). Height comes
+from the rangefinder only (`EKF2_HGT_REF 2`, `EKF2_RNG_CTRL 2`, unchanged). After the reboot:
+`health_error_flags 0`, arming allowed in Manual/Stabilized/Altitude/Position, `z_valid` and
+`dist_bottom_valid` true (`0.178 m` on the bench). Modes that need GPS (Mission, Hold, RTL) stay blocked.
+No height backup: if the rangefinder drops out (beyond `12 m`, or a bad surface), height is lost.
+Put `SYS_HAS_BARO 1` / `EKF2_BARO_CTRL 1` back once the baro is replaced.

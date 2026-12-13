@@ -1,0 +1,42 @@
+# Auto takeoff / landing, part A: params only, safe on stock-navigator firmware (PX4 v1.18 names)
+# Holybro Kakute H7 + T810 (3.087 kg), PB04 flow + rangefinder, Jetson VIO, no GPS. 2026-12-08.
+# Docs: docs/auto-takeoff-land.md. NOT APPLIED to the FC yet.
+#
+# Apply (back up first; v1.18 port flashed 2026-12-08):
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1180_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_land.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_land.params
+#
+# Why (log94_20000101_071050.ulg, Position-mode stick takeoff at t=206.0..209.5 s):
+# - The takeoff ramp starts the climb-rate limit at +2.45 m/s DOWN (-g / MPC_Z_VEL_P_ACC 4.0) and
+#   ramps it to the stick climb rate over MPC_TKO_RAMP_T. While it is still "down", the vertical
+#   velocity integrator (MPC_Z_VEL_I_ACC 3.0) winds up: at the end of the 1.0 s ramp the controller
+#   still asked +1.97 m/s^2 DOWN with a 0.22 m/s climb setpoint, so thrust sat at 0.28-0.40 (hover 0.45)
+#   and the frame lifted off only 2.4 s after the ramp started. The integrator unwinds at
+#   I x climb setpoint, so a timid stick (0.2 m/s) keeps the drone light on its skids for ~4 s with the
+#   XY controller already active (tilt up to MPC_TILTMAX_LND 10 deg): that's the slide/roll on takeoff.
+# - MPC_TKO_RAMP_T 1.0 -> 0.5 s: windup is proportional to the ramp time, so ~1.4 m/s^2 instead of
+#   ~2.8; at full stick or in Takeoff mode (0.7 m/s) it unwinds in ~0.7 s. Not lower: the ramp is what
+#   brings thrust up from 0, and CA_R*_SLEW 0.08 s is the only other smoothing.
+# - LNDMC_Z_VEL_MAX 0.20 -> 0.15 m/s: the land detector counts a stick-down "descend" only when the
+#   climb-rate setpoint is >= 1.1 x this (0.22 -> 0.165 m/s). Near the floor Position/Altitude mode caps
+#   descent at MPC_LAND_SPEED 0.30 m/s, so today the stick must be ~75 % down for the drone to ever
+#   detect touchdown; 0.165 gives margin. Still 6x above grounded |vz| noise (0.024 m/s, log100) and
+#   below MPC_LAND_SPEED / 1.1 (0.27) as auto Land requires.
+# - MIS_TAKEOFF_ALT 2.5 -> 1.0 m: Takeoff mode climbs this far above the current height. The patched
+#   1.5 m rangefinder ceiling (GF_MAX_VER_DIST) only acts in Altitude/Position, not in auto modes.
+# - NAV_MC_ALT_RAD 0.8 -> 0.2 m: Takeoff counts as done when within this of the target, then PX4 switches
+#   to Hold at the CURRENT height. With no GPS the home altitude is 0, so with 0.8 m "done" came at
+#   ~0.2 m above the floor (in ground effect). 0.2 m -> done at ~0.8 m clearance, Hold brakes to ~1.0 m.
+#
+# Unchanged on purpose: MPC_LAND_SPEED 0.30, COM_DISARM_LAND 0.5 s (log95: clean 0.30-0.37 m/s
+# touchdowns, <1 deg tilt), MPC_Z_VEL_MAX_UP 0.7, MPC_THR_HOVER 0.45, MPC_TILTMAX_LND 10.
+# Flight-mode switch change is in kakuteh7_px4_v118_fltmode_tko_pos_land.params and needs
+# real/firmware/px4_kakuteh7/auto_takeoff_nogps_v1.18.0.patch first: without GPS, stock v1.18 flies to
+# the EKF origin if Takeoff is selected in the air, and Hold after a takeoff failsafes into Land.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_TKO_RAMP_T	0.5	9
+1	1	LNDMC_Z_VEL_MAX	0.15	9
+1	1	MIS_TAKEOFF_ALT	1.0	9
+1	1	NAV_MC_ALT_RAD	0.2	9

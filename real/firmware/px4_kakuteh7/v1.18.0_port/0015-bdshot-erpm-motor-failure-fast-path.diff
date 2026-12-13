@@ -1,0 +1,335 @@
+diff --git a/src/modules/commander/failure_detector/FailureDetector.cpp b/src/modules/commander/failure_detector/FailureDetector.cpp
+index c718dea..02b38d6 100644
+--- a/src/modules/commander/failure_detector/FailureDetector.cpp
++++ b/src/modules/commander/failure_detector/FailureDetector.cpp
+@@ -408,11 +408,13 @@ void FailureDetector::updateSensorlessMotorStatus(const vehicle_status_s &vehicl
+ 		_sl_alpha_y_f = 0.f;
+ 		_sl_a_up_f = CONSTANTS_ONE_G;
+ 		_sl_fdot_f = 0.f;
++		_esc_rpm_verified_mask = 0;
+ 
+ 		for (int i = 0; i < 4; i++) {
+ 			_sl_f[i] = 0.f;
+ 			_sl_f_prev[i] = 0.f;
+ 			_sl_cusum[i] = 0.f;
++			_esc_stall_time[i] = 0.f;
+ 		}
+ 
+ 		return;
+@@ -435,6 +437,7 @@ void FailureDetector::updateSensorlessMotorStatus(const vehicle_status_s &vehicl
+ 	_sensorless_last_update_us = now;
+ 
+ 	actuator_motors_s actuator_motors{};
++	esc_status_s esc_status{};
+ 	vehicle_angular_velocity_s v_ang{};
+ 	vehicle_acceleration_s v_acc{};
+ 	sensor_combined_s sc{};
+@@ -442,12 +445,37 @@ void FailureDetector::updateSensorlessMotorStatus(const vehicle_status_s &vehicl
+ 	actuator_armed_s armed{};
+ 
+ 	_actuator_motors_sub.copy(&actuator_motors);
++	const bool esc_ok = _esc_status_sub.copy(&esc_status) && (esc_status.timestamp != 0)
++			    && ((now - esc_status.timestamp) < 150_ms) && (esc_status.esc_count >= 4);
+ 	const bool v_ang_ok = _vehicle_angular_velocity_sub.copy(&v_ang) && (v_ang.timestamp != 0) && ((now - v_ang.timestamp) < 100_ms);
+ 	const bool v_acc_ok = _vehicle_acceleration_sub.copy(&v_acc) && (v_acc.timestamp != 0) && ((now - v_acc.timestamp) < 100_ms);
+ 	const bool sc_ok = _sensor_combined_sub.copy(&sc) && (sc.timestamp != 0) && ((now - sc.timestamp) < 100_ms);
+ 	_vehicle_land_detected_sub.copy(&land_det);
+ 	_actuator_armed_sub.copy(&armed);
+ 
++	// Track per-motor BDShot eRPM (mapped by actuator_function -> motor 0..3)
++	float esc_rpm[4] {};
++	bool esc_online[4] {};
++
++	if (esc_ok) {
++		for (int j = 0; j < esc_status_s::CONNECTED_ESC_MAX; j++) {
++			const uint8_t fn = esc_status.esc[j].actuator_function;
++
++			if (fn >= esc_report_s::ACTUATOR_FUNCTION_MOTOR1 && fn < esc_report_s::ACTUATOR_FUNCTION_MOTOR1 + 4) {
++				const int k = fn - esc_report_s::ACTUATOR_FUNCTION_MOTOR1;
++				const bool ch_online = ((esc_status.esc_online_flags & (1u << j)) != 0)
++						       && (esc_status.esc[j].timestamp != 0)
++						       && ((now - esc_status.esc[j].timestamp) < 150_ms);
++				esc_online[k] = ch_online;
++				esc_rpm[k] = ch_online ? fabsf(static_cast<float>(esc_status.esc[j].esc_rpm)) : 0.f;
++
++				if (ch_online && esc_rpm[k] >= 1500.f) {
++					_esc_rpm_verified_mask |= static_cast<uint8_t>(1u << k);
++				}
++			}
++		}
++	}
++
+ 	float u[4] {};
+ 	float mean_u = 0.f;
+ 	const float tau_up = math::max(_param_ft_3mot_tau_up.get(), 1e-3f);
+@@ -463,6 +491,53 @@ void FailureDetector::updateSensorlessMotorStatus(const vehicle_status_s &vehicl
+ 
+ 	mean_u *= 0.25f;
+ 
++	// BDShot eRPM stall / desync fast path (~45 ms): runs whenever all 4 ESCs proved live RPM >= 1500
++	// after arming and we are airborne, even before IMU tilt develops. Falls through to IMU-residual
++	// detector for lost/slipped props (high RPM, low thrust) or when BDShot telemetry is unavailable.
++	const bool airborne_ok = armed.armed
++				 && !armed.kill
++				 && !armed.lockdown
++				 && !armed.termination
++				 && !land_det.landed
++				 && (mean_u > _param_ft_3mot_act_min.get());
++
++	if (!airborne_ok) {
++		for (int i = 0; i < 4; i++) {
++			_esc_stall_time[i] = 0.f;
++		}
++
++	} else if (_sensorless_motor_failure_mask == 0 && esc_ok && (_esc_rpm_verified_mask == 0x0f)) {
++		for (int k = 0; k < 4; k++) {
++			bool others_online = true;
++			float min_other_rpm = 1e9f;
++
++			for (int m = 0; m < 4; m++) {
++				if (m == k) {
++					continue;
++				}
++
++				others_online = others_online && esc_online[m];
++				min_other_rpm = math::min(min_other_rpm, esc_rpm[m]);
++			}
++
++			const bool commanded = (u[k] > 0.25f) && (_sl_f[k] > 0.25f);
++			const bool stalled = (!esc_online[k]) || (esc_rpm[k] < 600.f) || (esc_rpm[k] < 0.20f * min_other_rpm);
++
++			if (commanded && others_online && (min_other_rpm >= 2000.f) && stalled) {
++				_esc_stall_time[k] += dt;
++
++				if (_esc_stall_time[k] >= 0.045f) {
++					_sensorless_motor_failure_mask = static_cast<uint16_t>(1u << k);
++					_failure_detector_status.flags.motor = true;
++					return;
++				}
++
++			} else {
++				_esc_stall_time[k] = math::max(0.f, _esc_stall_time[k] - 2.0f * dt);
++			}
++		}
++	}
++
+ 	if (!v_ang_ok || (!v_acc_ok && !sc_ok)) {
+ 		for (int i = 0; i < 4; i++) {
+ 			_sl_cusum[i] = 0.f;
+diff --git a/src/modules/commander/failure_detector/FailureDetector.hpp b/src/modules/commander/failure_detector/FailureDetector.hpp
+index d138546..e777a18 100644
+--- a/src/modules/commander/failure_detector/FailureDetector.hpp
++++ b/src/modules/commander/failure_detector/FailureDetector.hpp
+@@ -56,6 +56,7 @@
+ #include <uORB/topics/failure_detector_status.h>
+ #include <uORB/topics/actuator_armed.h>
+ #include <uORB/topics/actuator_motors.h>
++#include <uORB/topics/esc_status.h>
+ #include <uORB/topics/sensor_combined.h>
+ #include <uORB/topics/vehicle_acceleration.h>
+ #include <uORB/topics/vehicle_angular_velocity.h>
+@@ -137,6 +138,9 @@ private:
+ 	float _sl_sr[4] {-1.f, 1.f, 1.f, -1.f};
+ 	float _sl_sp[4] {1.f, -1.f, 1.f, -1.f};
+ 	float _sl_sz[4] {1.f, 1.f, 1.f, 1.f};
++	// Bidirectional DShot eRPM fast-path state (OR'd with sensorless detector when all 4 ESCs verified live)
++	uint8_t _esc_rpm_verified_mask{0};
++	float _esc_stall_time[4] {};
+ 
+ 	struct RotorParamHandles {
+ 		param_t px{PARAM_INVALID}, py{PARAM_INVALID}, pz{PARAM_INVALID};
+@@ -147,6 +151,7 @@ private:
+ 
+ 	uORB::Subscription _actuator_armed_sub{ORB_ID(actuator_armed)};
+ 	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
++	uORB::Subscription _esc_status_sub{ORB_ID(esc_status)};
+ 	uORB::Subscription _sensor_combined_sub{ORB_ID(sensor_combined)};
+ 	uORB::Subscription _vehicle_acceleration_sub{ORB_ID(vehicle_acceleration)};
+ 	uORB::Subscription _vehicle_angular_velocity_sub{ORB_ID(vehicle_angular_velocity)};
+diff --git a/src/modules/commander/failure_detector/FailureDetectorAltitudeLossTest.cpp b/src/modules/commander/failure_detector/FailureDetectorAltitudeLossTest.cpp
+index aebd202..f96fa23 100644
+--- a/src/modules/commander/failure_detector/FailureDetectorAltitudeLossTest.cpp
++++ b/src/modules/commander/failure_detector/FailureDetectorAltitudeLossTest.cpp
+@@ -32,10 +32,15 @@
+  ****************************************************************************/
+ 
+ #include <gtest/gtest.h>
++#include <memory>
+ 
+ #include "FailureDetector.hpp"
+ 
+ #include <uORB/Publication.hpp>
++#include <uORB/topics/actuator_armed.h>
++#include <uORB/topics/actuator_motors.h>
++#include <uORB/topics/esc_status.h>
++#include <uORB/topics/vehicle_land_detected.h>
+ #include <uORB/topics/vehicle_local_position.h>
+ #include <uORB/topics/vehicle_local_position_setpoint.h>
+ 
+@@ -160,3 +165,166 @@ TEST_F(FailureDetectorAltitudeLossTest, NoTriggerOnSetpointJump)
+ 	EXPECT_FALSE(update(-97.f, -110.f)); // setpoint jumps, vehicle 13m below sp, but drop = 0m
+ 	EXPECT_FALSE(update(-97.f, -110.f)); // vehicle holds position, no trigger
+ }
++
++namespace
++{
++class BdshotMotorFailureTest : public ::testing::Test
++{
++public:
++	void SetUp() override
++	{
++		param_control_autosave(false);
++		int32_t one = 1;
++		param_set(param_handle(px4::params::FT_3MOT_EN), &one);
++		param_set(param_handle(px4::params::FT_3MOT_FD_EN), &one);
++		float act_min = 0.2f;
++		param_set(param_handle(px4::params::FT_3MOT_ACT_MIN), &act_min);
++		float tau = 0.01f;
++		param_set(param_handle(px4::params::FT_3MOT_TAU_UP), &tau);
++		param_set(param_handle(px4::params::FT_3MOT_TAU_DN), &tau);
++		_fd = std::make_unique<FailureDetector>(nullptr);
++	}
++
++	void step(const float u[4], const int32_t rpm[4], uint8_t online_mask = 0x0f, bool landed = false, bool armed_flag = true)
++	{
++		const hrt_abstime now = hrt_absolute_time();
++
++		actuator_armed_s armed{};
++		armed.timestamp = now;
++		armed.armed = armed_flag;
++		_armed_pub.publish(armed);
++
++		vehicle_land_detected_s land{};
++		land.timestamp = now;
++		land.landed = landed;
++		_land_pub.publish(land);
++
++		actuator_motors_s mot{};
++		mot.timestamp = now;
++
++		for (int i = 0; i < 4; i++) {
++			mot.control[i] = u[i];
++		}
++
++		_mot_pub.publish(mot);
++
++		// Deliberately permute esc slots (Kakute H7 maps Ch0->M4, Ch1->M2, Ch2->M3, Ch3->M1)
++		const uint8_t fn_map[4] = {104, 102, 103, 101};
++		esc_status_s esc{};
++		esc.timestamp = now;
++		esc.esc_count = 4;
++		esc.esc_online_flags = online_mask;
++
++		for (int j = 0; j < 4; j++) {
++			const int m_idx = fn_map[j] - 101;
++			esc.esc[j].timestamp = now;
++			esc.esc[j].actuator_function = fn_map[j];
++			esc.esc[j].esc_rpm = rpm[m_idx];
++		}
++
++		_esc_pub.publish(esc);
++
++		vehicle_status_s st{};
++		st.arming_state = armed_flag ? vehicle_status_s::ARMING_STATE_ARMED : vehicle_status_s::ARMING_STATE_DISARMED;
++		st.vehicle_type = vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
++
++		vehicle_control_mode_s cm{};
++		cm.flag_control_attitude_enabled = true;
++
++		_fd->update(st, cm);
++	}
++
++	std::unique_ptr<FailureDetector> _fd;
++	uORB::Publication<actuator_armed_s> _armed_pub{ORB_ID(actuator_armed)};
++	uORB::Publication<vehicle_land_detected_s> _land_pub{ORB_ID(vehicle_land_detected)};
++	uORB::Publication<actuator_motors_s> _mot_pub{ORB_ID(actuator_motors)};
++	uORB::Publication<esc_status_s> _esc_pub{ORB_ID(esc_status)};
++};
++} // namespace
++
++TEST_F(BdshotMotorFailureTest, StallTriggersFastOnExactMotor)
++{
++	const float u[4] = {0.45f, 0.45f, 0.45f, 0.45f};
++	const int32_t rpm_ok[4] = {6500, 6500, 6500, 6500};
++
++	// Spin up and verify all 4 ESCs live >= 1500 RPM + let _sl_f settle > 0.25
++	for (int i = 0; i < 8; i++) {
++		step(u, rpm_ok);
++		px4_usleep(5000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), 0u);
++
++	// Motor 2 (index 1, bit 0x02) desyncs/stalls to 0 RPM while others stay 6500 RPM
++	const int32_t rpm_m2_dead[4] = {6500, 0, 6500, 6500};
++
++	for (int i = 0; i < 12 && _fd->getMotorFailures() == 0; i++) {
++		step(u, rpm_m2_dead);
++		px4_usleep(6000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), (1u << 1));
++	EXPECT_TRUE(_fd->getStatusFlags().motor);
++}
++
++TEST_F(BdshotMotorFailureTest, EscOfflineTriggersFastOnExactMotor)
++{
++	const float u[4] = {0.45f, 0.45f, 0.45f, 0.45f};
++	const int32_t rpm_ok[4] = {6500, 6500, 6500, 6500};
++
++	for (int i = 0; i < 8; i++) {
++		step(u, rpm_ok);
++		px4_usleep(5000);
++	}
++
++	// Motor 1 is in esc slot 3 (fn_map = {104, 102, 103, 101}); drop slot 3 offline (mask 0x07)
++	for (int i = 0; i < 12 && _fd->getMotorFailures() == 0; i++) {
++		step(u, rpm_ok, 0x07);
++		px4_usleep(6000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), (1u << 0));
++	EXPECT_TRUE(_fd->getStatusFlags().motor);
++}
++
++TEST_F(BdshotMotorFailureTest, BriefGlitchDoesNotTrigger)
++{
++	const float u[4] = {0.45f, 0.45f, 0.45f, 0.45f};
++	const int32_t rpm_ok[4] = {6500, 6500, 6500, 6500};
++
++	for (int i = 0; i < 8; i++) {
++		step(u, rpm_ok);
++		px4_usleep(5000);
++	}
++
++	// Brief 18 ms drop (< 45 ms threshold) then recovery
++	const int32_t rpm_drop[4] = {6500, 0, 6500, 6500};
++
++	for (int i = 0; i < 3; i++) {
++		step(u, rpm_drop);
++		px4_usleep(6000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), 0u);
++
++	for (int i = 0; i < 6; i++) {
++		step(u, rpm_ok);
++		px4_usleep(6000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), 0u);
++}
++
++TEST_F(BdshotMotorFailureTest, UnverifiedEscsNeverFalseTrigger)
++{
++	const float u[4] = {0.45f, 0.45f, 0.45f, 0.45f};
++	const int32_t rpm_zero[4] = {0, 0, 0, 0};
++
++	// Without prior >=1500 RPM verification (e.g. SITL or BDShot disabled), zero RPM must not trigger
++	for (int i = 0; i < 15; i++) {
++		step(u, rpm_zero);
++		px4_usleep(6000);
++	}
++
++	EXPECT_EQ(_fd->getMotorFailures(), 0u);
++}

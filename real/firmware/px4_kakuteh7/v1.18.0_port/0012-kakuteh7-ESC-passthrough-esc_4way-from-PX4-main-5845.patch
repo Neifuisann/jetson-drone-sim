@@ -1,0 +1,4014 @@
+From a6b347e9c0445fc6e924a0516db456b3de52d863 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 8 Dec 2026 10:16:11 +0000
+Subject: [PATCH] kakuteh7: ESC passthrough (esc_4way from PX4 main 58453d9a20)
+ on v1.18
+
+---
+ Tools/esc_4way.py                             | 784 +++++++++++++++
+ Tools/mavlink_serial_bridge.py                | 306 ++++++
+ boards/holybro/kakuteh7/default.px4board      |   1 +
+ .../kakuteh7/nuttx-config/nsh/defconfig       |   1 +
+ docs/en/peripherals/esc_configuration_4way.md | 112 +++
+ platforms/nuttx/Kconfig                       |  15 +
+ .../bitbang_uart/bitbang_uart.cpp             | 681 +++++++------
+ .../src/px4/stm/stm32_common/dshot/dshot.c    |  12 +
+ .../nuttx/src/px4/stm/stm32f7/CMakeLists.txt  |   2 +-
+ .../nuttx/src/px4/stm/stm32h7/CMakeLists.txt  |   2 +-
+ .../cdcacm_autostart/cdcacm_autostart.cpp     | 111 ++-
+ .../cdcacm_autostart/cdcacm_autostart.h       |  17 +-
+ src/drivers/drv_bitbang_uart.h                |  29 +-
+ src/drivers/dshot/DShot.cpp                   |  20 +-
+ src/drivers/dshot/DShot.h                     |   1 +
+ src/drivers/esc_4way/CMakeLists.txt           |  43 +
+ src/drivers/esc_4way/Kconfig                  |  13 +
+ src/drivers/esc_4way/esc_4way.cpp             | 899 ++++++++++++++++++
+ src/drivers/esc_4way/esc_4way.hpp             | 124 +++
+ src/drivers/pwm_out/PWMOut.cpp                |   9 +
+ src/drivers/pwm_out/PWMOut.hpp                |   1 +
+ src/drivers/serialpassthrough/CMakeLists.txt  |   1 +
+ src/drivers/serialpassthrough/Kconfig         |  13 +-
+ .../serialpassthrough/serialpassthrough.cpp   |  66 +-
+ .../serialpassthrough/serialpassthrough.hpp   |   6 +-
+ src/lib/mixer_module/motor_outputs.hpp        |  75 ++
+ 26 files changed, 2973 insertions(+), 371 deletions(-)
+ create mode 100755 Tools/esc_4way.py
+ create mode 100755 Tools/mavlink_serial_bridge.py
+ create mode 100644 docs/en/peripherals/esc_configuration_4way.md
+ create mode 100644 src/drivers/esc_4way/CMakeLists.txt
+ create mode 100644 src/drivers/esc_4way/Kconfig
+ create mode 100644 src/drivers/esc_4way/esc_4way.cpp
+ create mode 100644 src/drivers/esc_4way/esc_4way.hpp
+ create mode 100644 src/lib/mixer_module/motor_outputs.hpp
+
+diff --git a/Tools/esc_4way.py b/Tools/esc_4way.py
+new file mode 100755
+index 0000000000..6423d9b0c3
+--- /dev/null
++++ b/Tools/esc_4way.py
+@@ -0,0 +1,784 @@
++#!/usr/bin/env python3
++############################################################################
++#
++#   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++#
++# Redistribution and use in source and binary forms, with or without
++# modification, are permitted provided that the following conditions
++# are met:
++#
++# 1. Redistributions of source code must retain the above copyright
++#    notice, this list of conditions and the following disclaimer.
++# 2. Redistributions in binary form must reproduce the above copyright
++#    notice, this list of conditions and the following disclaimer in
++#    the documentation and/or other materials provided with the
++#    distribution.
++# 3. Neither the name PX4 nor the names of its contributors may be
++#    used to endorse or promote products derived from this software
++#    without specific prior written permission.
++#
++# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++# COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++# OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++# AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++# POSSIBILITY OF SUCH DAMAGE.
++#
++############################################################################
++
++"""ESC configuration over a flight controller's MSP + 4way interface.
++
++Talks to the PX4 esc_4way server (USB port with SYS_USB_AUTO=1) or any other
++MSP + 4way flight controller.
++
++    Tools/esc_4way.py [--setup] [--no-exit] [-d DEVICE] [--target N] COMMAND
++
++    check [--no-esc] [--variant BTFL] [--toggle-direction]
++                          protocol self-check, every reply checked byte-exact
++    info                  ESC signature, MCU, bootloader pin and flash layout
++    read ADDR LEN [-o F]  raw flash read (byte offset from the flash start)
++    write ADDR FILE       raw flash write
++    dump FILE             whole flash (the bootloader region reads as 0xFF)
++    flash FILE [--force]  AM32 firmware (Intel hex or bin), verified before the boot byte is set
++    settings              AM32 settings block, raw and decoded
++    direction set 0|1     AM32 motor direction (or: direction toggle)
++
++A port that sends MAVLink heartbeats is first freed for the ESC configuration
++server: the tool sets SYS_USB_AUTO=1, which stays set, and reboots the board
++(needs pymavlink); --setup does that without listening for heartbeats first.
++--no-exit leaves the session open: the port then
++keeps DTR raised after it is closed, also for other programs, until a run without
++--no-exit or the board's next reboot. The board reboots after a session. A run
++started meanwhile waits for the port when -d is its /dev/serial/by-id name, which
++the bootloader's port does not share. Exit code 0 on success.
++
++"""
++
++import argparse
++import os
++import re
++import select
++import struct
++import sys
++import termios
++import time
++import tty
++
++TIMEOUT = 2.0  # seconds per exchange
++REBOOT_TIMEOUT = 15  # seconds for a board that reboots after its session to bring its port back
++
++# MSP v1 command ids
++MSP_API_VERSION = 1
++MSP_FC_VARIANT = 2
++MSP_FC_VERSION = 3
++MSP_BOARD_INFO = 4
++MSP_BUILD_INFO = 5
++MSP_STATUS = 101
++MSP_BATTERY_STATE = 130
++MSP_MOTOR_CONFIG = 131
++MSP_UID = 160
++MSP_SET_PASSTHROUGH = 245
++
++# 4way interface
++FOURWAY_REQ = 0x2F
++FOURWAY_REPLY = 0x2E
++TEST_ALIVE = 0x30
++GET_PROTOCOL_VERSION = 0x31
++GET_NAME = 0x32
++GET_IF_VERSION = 0x33
++EXIT = 0x34
++DEVICE_RESET = 0x35
++DEVICE_INIT_FLASH = 0x37
++DEVICE_READ = 0x3A
++DEVICE_WRITE = 0x3B
++ACK_OK = 0x00
++ACK_I_INVALID_CMD = 0x02
++ACK_I_INVALID_CRC = 0x03
++ACK_I_INVALID_PARAM = 0x09
++ACK_D_GENERAL_ERROR = 0x0F
++
++AM32_SETTINGS_ADDR = 0x7C00
++AM32_SETTINGS_LEN = 184
++AM32_MOTOR_DIRECTION = 17  # settings offset of "motor direction reversed" (eeprom.ts MOTOR_DIRECTION 0x11)
++AM32_MOTOR_POLES = 27      # eeprom.ts MOTOR_POLES 0x1B
++# settings block wire address by bootloader signature; G431 (128 KiB) addresses in 4-byte units
++AM32_SETTINGS_ADDR_BY_SIG = {0x1F06: 0x7C00, 0x3506: 0xF800, 0x1506: 0xE000, 0x2B06: 0x1F800 >> 2}
++# AM32 flash layout by signature (am32 configurator mcu.ts): name, flash size, flash base address,
++# application start, settings start; byte offsets from the flash base. A v3 bootloader reports its own.
++AM32_MCUS = {
++    0x1F06: ('STM32F051', 0x10000, 0x08000000, 0x1000, 0x7C00),
++    0x3506: ('ARM64K', 0x10000, 0x08000000, 0x1000, 0xF800),
++    0x1506: ('MCXA153', 0x10000, 0, 0x4000, 0xE000),
++    0x2B06: ('STM32G431', 0x20000, 0x08000000, 0x4000, 0x1F800),
++}
++DEVINFO_ADDR = 0x23  # v3 bootloader devinfo block
++DEVINFO_MAGIC = bytes.fromhex('dae32559d963b84e')
++RX_FAILSAFE = 1 << 2  # arming-disable flag bit in MSP_STATUS
++
++
++class CheckFailed(Exception):
++    pass
++
++
++def check(cond, msg):
++    if not cond:
++        raise CheckFailed(msg)
++
++
++def crc16_xmodem(data, crc=0):
++    for b in data:
++        crc ^= b << 8
++        for _ in range(8):
++            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
++    return crc
++
++
++def xor8(data):
++    x = 0
++    for b in data:
++        x ^= b
++    return x
++
++
++def read_n(fd, n, deadline, what='reply'):
++    """Read exactly n bytes; deadline is a time.monotonic() value or None (block)."""
++    buf = b''
++    while len(buf) < n:
++        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
++        if not select.select([fd], [], [], wait)[0]:
++            raise CheckFailed(f'{what}: timeout after {len(buf)} of {n} bytes')
++        chunk = os.read(fd, n - len(buf))
++        check(chunk, f'{what}: link closed')
++        buf += chunk
++    return buf
++
++
++def msp_encode(cmd, payload=b'', direction=b'<'):
++    body = bytes([len(payload), cmd]) + bytes(payload)
++    return b'$M' + direction + body + bytes([xor8(body)])
++
++
++def msp_read(fd, deadline, what='MSP'):
++    """Read an MSP v1 frame after its 3-byte header: (cmd, payload, checksum_ok)."""
++    size, cmd = read_n(fd, 2, deadline, what)
++    rest = read_n(fd, size + 1, deadline, what)
++    return cmd, rest[:-1], xor8(bytes([size, cmd]) + rest[:-1]) == rest[-1]
++
++
++def fourway_encode(start, cmd, addr, params, ack=None):
++    """4way frame: start cmd addrH addrL n params [ack] crc16 (n=0 means 256)."""
++    params = bytes(params) or b'\0'
++    check(0 <= addr <= 0xFFFF, f'wire address 0x{addr:X} out of range')
++    frame = bytes([start, cmd, addr >> 8, addr & 0xFF, len(params) & 0xFF]) + params
++    if ack is not None:
++        frame += bytes([ack])
++    return frame + crc16_xmodem(frame).to_bytes(2, 'big')
++
++
++def fourway_read(fd, deadline, start, what='4way'):
++    """Read a 4way frame after its start byte: (cmd, addr, params, ack, crc_ok)."""
++    head = read_n(fd, 4, deadline, what)
++    n = head[3] or 256
++    rest = read_n(fd, n + (start == FOURWAY_REPLY) + 2, deadline, what)
++    frame = bytes([start]) + head + rest
++    ack = rest[n] if start == FOURWAY_REPLY else None
++    crc_ok = crc16_xmodem(frame[:-2]) == int.from_bytes(frame[-2:], 'big')
++    return head[0], (head[1] << 8) | head[2], rest[:n], ack, crc_ok
++
++
++def open_serial(path, listen=1.2, keep_dtr=False):
++    """Raw 8N1 at 115200 (no echo, no line discipline): (fd, bytes received while listening).
++
++    Listening drops a banner or late replies of an earlier run, and covers one 1 Hz heartbeat.
++    Closing the port drops DTR, which ends a PX4 session; keep_dtr leaves it raised (--no-exit).
++    """
++    fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
++    attr = termios.tcgetattr(fd)
++    tty.cfmakeraw(attr)
++    attr[2] |= termios.CLOCAL | termios.CREAD
++    attr[2] = attr[2] & ~termios.HUPCL if keep_dtr else attr[2] | termios.HUPCL
++    attr[4] = attr[5] = termios.B115200
++    attr[6][termios.VMIN], attr[6][termios.VTIME] = 1, 0  # select() does the timing
++    termios.tcsetattr(fd, termios.TCSANOW, attr)
++    seen, deadline = b'', time.monotonic() + listen
++    while select.select([fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
++        chunk = os.read(fd, 4096)
++        if not chunk:
++            break
++        seen += chunk
++    return fd, seen
++
++
++def mavlink_heartbeat_seen(data):
++    """A MAVLink v2 or v1 HEARTBEAT header (payload length 9, message id 0) in raw bytes."""
++    return any(data[i + 7:i + 10] == b'\0\0\0' if data[i] == 0xFD else data[i + 5:i + 6] == b'\0'
++               for i in (m.start() for m in re.finditer(rb'[\xfd\xfe]\x09', data)))
++
++
++def msp(fd, cmd, payload=b''):
++    what = f'MSP {cmd}'
++    os.write(fd, msp_encode(cmd, payload))
++    deadline = time.monotonic() + TIMEOUT
++    hdr = read_n(fd, 3, deadline, what)
++    check(hdr == b'$M>', f'{what}: bad header {hdr!r}')
++    rcmd, data, ok = msp_read(fd, deadline, what)
++    check(ok, f'{what}: bad checksum')
++    check(rcmd == cmd, f'{what}: reply for command {rcmd}')
++    return data
++
++
++def check_fourway_reply(fd, deadline, cmd, addr, what):
++    rcmd, raddr, params, ack, ok = fourway_read(fd, deadline, FOURWAY_REPLY, what)
++    check(ok, f'{what}: CRC mismatch')
++    check(rcmd == cmd, f'{what}: reply cmd 0x{rcmd:02X}')
++    check(raddr == addr, f'{what}: reply address 0x{raddr:04X}, expected 0x{addr:04X}')
++    check(ack == ACK_OK, f'{what}: ack 0x{ack:02X}')
++    return params
++
++
++def fourway(fd, cmd, addr=0, params=b'\0', reply_addr=None):
++    what = f'4way 0x{cmd:02X}'
++    os.write(fd, fourway_encode(FOURWAY_REQ, cmd, addr, params))
++    deadline = time.monotonic() + TIMEOUT
++    start = read_n(fd, 1, deadline, what)[0]
++    check(start == FOURWAY_REPLY, f'{what}: bad start byte 0x{start:02X}')
++    return check_fourway_reply(fd, deadline, cmd, addr if reply_addr is None else reply_addr, what)
++
++
++def stray_exit(fd):
++    """InterfaceExit before MSP_SET_PASSTHROUGH: a 4way ack or silence, never a dropped link."""
++    what = 'stray InterfaceExit'
++    os.write(fd, fourway_encode(FOURWAY_REQ, EXIT, 0, b'\0'))
++    deadline = time.monotonic() + TIMEOUT
++    if not select.select([fd], [], [], TIMEOUT)[0]:
++        return 'ignored'
++    start = read_n(fd, 1, deadline, what)[0]
++    if start == ord('$'):
++        read_n(fd, 2, deadline, what)
++        msp_read(fd, deadline, what)
++        return 'MSP-level reply'
++    check(start == FOURWAY_REPLY, f'{what}: bad start byte 0x{start:02X}')
++    check_fourway_reply(fd, deadline, EXIT, 0, what)
++    return 'acked'
++
++
++def ms(t):
++    return round((time.monotonic() - t) * 1000)
++
++
++def init_flash(fd, target, passthrough_t):
++    """DeviceInitFlash the way the configurator does it: [sigLo, sigHi, pinCode, interfaceMode]."""
++    # the ESC app enters its bootloader 2 s after the signal stops; the configurator
++    # waits 2 s after passthrough and then allows two InitFlash attempts
++    time.sleep(max(0.0, passthrough_t + 2.0 - time.monotonic()))
++    for attempt in (1, 2):
++        t = time.monotonic()
++        try:
++            data = fourway(fd, DEVICE_INIT_FLASH, 0, bytes([target]), reply_addr=0)
++            break
++        except CheckFailed as e:
++            if attempt == 2:
++                raise
++            print(f'      DeviceInitFlash target {target} attempt {attempt}: {e}')
++        finally:
++            print(f'      DeviceInitFlash target {target} attempt {attempt}: {ms(t)} ms')
++    check(len(data) == 4, f'DeviceInitFlash: {len(data)} params, expected 4')
++    return data
++
++
++def run(fd, no_esc, variant, target, toggle_direction=False, no_exit=False):
++    def step(name, value=''):
++        print(f'  ok  {name} {value}'.rstrip())
++
++    data = msp(fd, MSP_API_VERSION)
++    check(len(data) == 3, f'API_VERSION: length {len(data)}')
++    step('MSP_API_VERSION', list(data))
++    step('stray InterfaceExit', stray_exit(fd))
++
++    data = msp(fd, MSP_FC_VARIANT)
++    check(len(data) == 4 and data == variant, f'FC_VARIANT: {data!r}, expected {variant!r}')
++    step('MSP_FC_VARIANT', repr(data.decode('ascii', 'replace')))
++
++    data = msp(fd, MSP_BATTERY_STATE)
++    check(len(data) >= 8, f'BATTERY_STATE: length {len(data)}, expected at least 8')
++    step('MSP_BATTERY_STATE', f'{len(data)} bytes')
++
++    data = msp(fd, MSP_MOTOR_CONFIG)
++    check(len(data) >= 7, f'MOTOR_CONFIG: length {len(data)}, expected at least 7')
++    check(data[6] >= 1, 'MOTOR_CONFIG: motor count 0')
++    step('MSP_MOTOR_CONFIG', f'{data[6]} motors')
++
++    data = msp(fd, MSP_STATUS)
++    if variant == b'BTFL':  # Betaflight: longer layout, arming flags at another offset
++        check(len(data) >= 22, f'STATUS: length {len(data)}, expected at least 22')
++    else:
++        # esc-configurator reads the reboot-required byte at offset 21
++        check(len(data) == 22, f'STATUS: length {len(data)}, expected 22')
++        # layout: cycle u16, i2c u16, sensors u16, modes u32, profile u8, load u16,
++        # gyro u16, extra mode bytes u8, arming flag count u8, arming disable flags u32, reboot required u8
++        check(int.from_bytes(data[17:21], 'little') & RX_FAILSAFE, 'STATUS: RX_FAILSAFE arming-disable bit not set')
++    step('MSP_STATUS', f'{len(data)} bytes')
++
++    data = msp(fd, MSP_UID)
++    check(len(data) == 12, f'UID: length {len(data)}, expected 12')
++    step('MSP_UID', data.hex())
++
++    btfl = variant == b'BTFL'  # Betaflight's version and info replies are longer
++    for cmd, name, size in ((MSP_FC_VERSION, 'FC_VERSION', 3), (MSP_BOARD_INFO, 'BOARD_INFO', 7),
++                            (MSP_BUILD_INFO, 'BUILD_INFO', 19)):
++        data = msp(fd, cmd)
++        if btfl:
++            size = {MSP_BOARD_INFO: 4}.get(cmd, size)
++            check(len(data) >= size, f'{name}: length {len(data)}, expected at least {size}')
++        else:
++            check(len(data) == size, f'{name}: length {len(data)}, expected {size}')
++        step(f'MSP_{name}', data.hex())
++
++    t = time.monotonic()
++    data = msp(fd, MSP_SET_PASSTHROUGH)
++    check(len(data) == 1 and data[0] >= 1, f'SET_PASSTHROUGH: reply {data.hex()}, expected 1 byte ESC count')
++    step('MSP_SET_PASSTHROUGH', f'{data[0]} ESCs, {ms(t)} ms')
++    passthrough_t = time.monotonic()
++
++    fourway(fd, TEST_ALIVE)
++    step('InterfaceTestAlive')
++    data = fourway(fd, GET_PROTOCOL_VERSION)
++    step('ProtocolGetVersion', data[0])
++    data = fourway(fd, GET_NAME)
++    step('InterfaceGetName', repr(data.decode('ascii', 'replace')))
++
++    if not no_esc:
++        data = init_flash(fd, target, passthrough_t)
++        sig = data[0] | data[1] << 8
++        step('DeviceInitFlash', f'target {target} signature 0x{sig:04X} pin 0x{data[2]:02X} mode {data[3]}')
++        addr = AM32_SETTINGS_ADDR_BY_SIG.get(sig, AM32_SETTINGS_ADDR)
++        t = time.monotonic()
++        data = fourway(fd, DEVICE_READ, addr, bytes([AM32_SETTINGS_LEN]))
++        check(len(data) == AM32_SETTINGS_LEN, f'DeviceRead: {len(data)} bytes, expected {AM32_SETTINGS_LEN}')
++        step('DeviceRead', f'{len(data)} bytes at wire address 0x{addr:04X}, {ms(t)} ms: {data[:16].hex()}...')
++        # write the block back unchanged and read it again; the bootloader sets byte 2 itself
++        t = time.monotonic()
++        fourway(fd, DEVICE_WRITE, addr, data)
++        step('DeviceWrite', f'{len(data)} bytes at wire address 0x{addr:04X}, {ms(t)} ms')
++        again = fourway(fd, DEVICE_READ, addr, bytes([AM32_SETTINGS_LEN]))
++        check(again[:2] + again[3:] == data[:2] + data[3:], f'write-back mismatch: {again.hex()} != {data.hex()}')
++        step('DeviceRead after write', 'matches')
++
++        if toggle_direction:
++            # flip "motor direction reversed", verify, then restore the original block
++            flipped = bytearray(data)
++            flipped[AM32_MOTOR_DIRECTION] ^= 1
++            for block, name in ((bytes(flipped), 'direction toggled'), (data, 'original restored')):
++                fourway(fd, DEVICE_WRITE, addr, block)
++                again = fourway(fd, DEVICE_READ, addr, bytes([AM32_SETTINGS_LEN]))
++                check(again[:2] + again[3:] == block[:2] + block[3:], f'{name}: read back {again.hex()} != {block.hex()}')
++                step(f'DeviceWrite {name}', f'direction {again[AM32_MOTOR_DIRECTION]}, bytes 0..24: {again[:25].hex(" ")}')
++
++    if not no_exit:
++        fourway(fd, EXIT)
++        step('InterfaceExit')
++
++
++# MAVLink entry (PX4 only)
++
++# These names carry the USB product string, which a board's bootloader and application normally
++# do not share, while both can be /dev/ttyACM0
++SERIAL_BY_ID = '/dev/serial/by-id'
++
++
++def _wait_port(path, timeout=30):
++    """Wait for a serial device to drop and come back (a reboot); returns its current path.
++
++    Follows the /dev/serial/by-id name when there is one: a bootloader that enumerates in between
++    under another name is not mistaken for the application.
++    """
++    names = sorted(os.listdir(SERIAL_BY_ID)) if os.path.isdir(SERIAL_BY_ID) else []
++    port = next((os.path.join(SERIAL_BY_ID, n) for n in names
++                 if os.path.realpath(os.path.join(SERIAL_BY_ID, n)) == os.path.realpath(path)), path)
++    deadline = time.monotonic() + 10
++    while os.path.exists(port) and time.monotonic() < deadline:
++        time.sleep(0.1)
++    # back and present for 3 s: a bootloader may enumerate under the same name first
++    deadline, since = time.monotonic() + timeout, None
++    while since is None or time.monotonic() - since < 3:
++        check(time.monotonic() < deadline, f'{port} did not come back within {timeout} s')
++        since = (since or time.monotonic()) if os.path.exists(port) else None
++        time.sleep(0.1)
++    return os.path.realpath(port)
++
++
++def _wait_gone(path, timeout=3.0):
++    """Wait for the serial device of a board that reboots after its session to drop (or timeout)."""
++    deadline = time.monotonic() + timeout
++    while os.path.exists(path) and time.monotonic() < deadline:
++        time.sleep(0.05)
++
++
++def _heartbeat(mav, timeout):
++    """First autopilot heartbeat within timeout, or None."""
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        hb = mav.recv_match(type='HEARTBEAT', blocking=True, timeout=deadline - time.monotonic())
++        if hb and hb.get_srcSystem() != 0 and hb.get_srcComponent() == 1:
++            return hb
++    return None
++
++
++def _mavutil():
++    try:
++        from pymavlink import mavutil
++    except ImportError:
++        raise CheckFailed('switching a MAVLink port needs pymavlink (pip install pymavlink)')
++    return mavutil
++
++
++def _after_reboot(path, timeout, baud):
++    """Wait for the port to return after a reboot: (path, first heartbeat within timeout or None).
++
++    A port that drops again while listening (another enumeration) is waited for once more.
++    """
++    mavutil = _mavutil()
++    for attempt in (1, 2, 3):
++        path = _wait_port(path)
++        try:
++            mav = mavutil.mavlink_connection(path, baud=baud)
++            try:
++                return path, _heartbeat(mav, timeout)
++            finally:
++                mav.close()
++        except OSError as e:
++            if attempt == 3:
++                raise CheckFailed(f'{path}: {e}')
++
++
++def mavlink_esc_mode(path, baud=115200):
++    """Free the MAVLink USB port of a PX4 board for the ESC configuration server.
++
++    SYS_USB_AUTO=1 (the port then starts whatever talks to it first, and stays that way), wait for
++    its echo and the parameter autosave, reboot, wait for the port to return and confirm it is
++    quiet (no heartbeat for 3 s). Returns the port path.
++    """
++    mavutil = _mavutil()
++    mav = mavutil.mavlink_connection(path, baud=baud)
++    hb = _heartbeat(mav, 3)
++    if hb is None:
++        mav.close()
++        print(f'{path}: no heartbeat, assuming the port already waits for its first program')
++        return path
++
++    mav.target_system, mav.target_component = hb.get_srcSystem(), hb.get_srcComponent()
++    print('Setting SYS_USB_AUTO=1 (stays set)')
++    mav.mav.param_set_send(mav.target_system, mav.target_component, b'SYS_USB_AUTO',
++                           struct.unpack('<f', struct.pack('<i', 1))[0], mavutil.mavlink.MAV_PARAM_TYPE_INT32)
++    deadline = time.monotonic() + 3
++    while time.monotonic() < deadline:
++        msg = mav.recv_match(type='PARAM_VALUE', blocking=True, timeout=deadline - time.monotonic())
++        if msg and msg.param_id == 'SYS_USB_AUTO':
++            check(struct.unpack('<i', struct.pack('<f', msg.param_value))[0] == 1,
++                  f'SYS_USB_AUTO echo {msg.param_value}')
++            break
++    else:
++        mav.close()
++        raise CheckFailed('no PARAM_VALUE echo for SYS_USB_AUTO')
++    time.sleep(3)  # parameter autosave
++    print('Rebooting')
++    for _ in range(5):  # commander may reject it briefly, e.g. right after boot
++        mav.mav.command_long_send(mav.target_system, mav.target_component,
++                                  mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 0, 1, 0, 0, 0, 0, 0, 0)
++        ack = mav.recv_match(type='COMMAND_ACK', blocking=True, timeout=1)
++        if ack and ack.command == mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
++            if ack.result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
++                break
++            print(f'reboot rejected (result {ack.result}), retrying')
++            time.sleep(1)
++    else:
++        mav.close()
++        raise CheckFailed('reboot not accepted')
++    mav.close()
++    path, hb = _after_reboot(path, 3, baud)
++    check(hb is None, f'{path}: still sending MAVLink heartbeats')
++    print(f'{path}: quiet for 3 s, waiting for its first program')
++    return path
++
++
++# Device commands through the 4way server
++
++class Esc:
++    """One ESC behind MSP_SET_PASSTHROUGH + DeviceInitFlash, with its AM32 flash layout."""
++
++    def __init__(self, fd, target):
++        self.fd = fd
++        msp(fd, MSP_API_VERSION)
++        count = msp(fd, MSP_SET_PASSTHROUGH)[0]
++        print(f'{count} ESCs, waiting for ESC {target} bootloader')
++        data = init_flash(fd, target, time.monotonic())
++        self.signature, self.pin, self.mode = data[0] | data[1] << 8, data[2], data[3]
++        self.name, self.flash_size, self.base, self.app, self.settings = AM32_MCUS.get(
++            self.signature, ('unknown', 0, 0, 0, 0))
++        self.shift, self.v3 = 0, False
++        try:
++            d = fourway(fd, DEVICE_READ, DEVINFO_ADDR, bytes([64])) if self.mode == 4 else b''
++        except CheckFailed:
++            d = b''
++            while select.select([fd], [], [], 0.3)[0] and os.read(fd, 1024):
++                pass  # drop the rest of a late or bad reply
++        # magic[8] deviceInfo[9] length shift firmware_start filename_start eeprom_start (u16 LE)
++        if d[:8] == DEVINFO_MAGIC and 27 <= d[17] <= 64 and d[18] <= 8:
++            self.shift, self.v3 = d[18], True
++            self.app, self.name_addr, self.settings = (int.from_bytes(d[o:o + 2], 'little') << self.shift
++                                                       for o in (19, 21, 23))
++        else:
++            self.name_addr = self.settings - 32  # firmware name, 32 bytes before the settings
++        self.layout_ok = self.flash_size and self.flash_size >> self.shift <= 0x10000
++
++    def cmd(self, cmd, addr, params):
++        """A 4way device command, sent again after a bad or lost reply (as the configurators do)."""
++        for attempt in (1, 2, 3):
++            try:
++                return fourway(self.fd, cmd, addr, params)
++            except CheckFailed as e:
++                if attempt == 3:
++                    raise
++                print(f'  retrying after a bad reply: {e}')
++                while select.select([self.fd], [], [], 0.3)[0] and os.read(self.fd, 1024):
++                    pass  # drop the rest of it
++
++    def describe(self):
++        mode = {1: 'SiLabs', 4: 'ARM'}.get(self.mode, '?')
++        return (f'signature 0x{self.signature:04X}, MCU {self.name}, pin P{chr(65 + (self.pin >> 4))}{self.pin & 15}, '
++                f'interface mode {self.mode} ({mode}), flash {self.flash_size // 1024} KiB, '
++                f'application 0x{self.app:05X}, settings 0x{self.settings:05X}' + (' (v3 bootloader)' if self.v3 else ''))
++
++    def wire(self, off):
++        check(off % (1 << self.shift) == 0, f'0x{off:X} not aligned to {1 << self.shift} bytes')
++        return off >> self.shift
++
++    def read(self, off, n, quiet=False):
++        out = b''
++        while len(out) < n:
++            step = min(128, n - len(out))
++            out += self.cmd(DEVICE_READ, self.wire(off + len(out)), bytes([step]))
++            if not quiet and (len(out) % 4096 == 0 or len(out) == n):
++                print(f'  read 0x{len(out):05X} of 0x{n:05X}', flush=True)
++        return out
++
++    def write(self, off, data, quiet=False):
++        for i in range(0, len(data), 256):
++            chunk = data[i:i + 256]
++            chunk += b'\xff' * (-len(chunk) % 8)  # STM32G4 flash programs 8-byte words
++            self.cmd(DEVICE_WRITE, self.wire(off + i), chunk)
++            if not quiet and ((i + 256) % 4096 == 0 or i + 256 >= len(data)):
++                print(f'  wrote 0x{min(i + 256, len(data)):05X} of 0x{len(data):05X}', flush=True)
++
++    def write_settings(self, block):
++        """Write the settings block and verify it; the bootloader sets byte 2 itself."""
++        self.write(self.settings, block, quiet=True)
++        again = self.read(self.settings, AM32_SETTINGS_LEN, quiet=True)
++        check(again[:2] + again[3:] == block[:2] + block[3:], f'settings read back {again.hex()} != {block.hex()}')
++        return again
++
++
++def load_image(path, esc):
++    """Application bytes from an Intel hex or bin file, as written from the application start."""
++    raw = open(path, 'rb').read()
++    if path.lower().endswith('.hex'):
++        data, upper, eof = {}, 0, False
++        for line in raw.decode('ascii', 'replace').split():
++            try:
++                rec = bytes.fromhex(line.lstrip(':'))
++            except ValueError:
++                raise CheckFailed(f'{path}: not an Intel hex line: {line!r}')
++            check(len(rec) >= 5 and len(rec) == rec[0] + 5 and sum(rec) & 0xFF == 0, f'{path}: bad hex record {line}')
++            n, addr, kind = rec[0], rec[1] << 8 | rec[2], rec[3]
++            if kind == 0:
++                check(esc.base <= upper + addr and upper + addr + n <= esc.base + esc.flash_size,
++                      f'{path}: data at 0x{upper + addr:X} outside the ESC flash')
++                for i, b in enumerate(rec[4:4 + n]):
++                    data[upper + addr + i] = b
++            elif kind in (2, 4):
++                check(n == 2, f'{path}: bad hex record {line}')
++                upper = int.from_bytes(rec[4:6], 'big') << (4 if kind == 2 else 16)
++            elif kind == 1:
++                eof = True
++                break
++        check(eof, f'{path}: no end-of-file record, the file is truncated')
++        check(data, f'{path}: no data')
++        image = bytearray(b'\xff' * (max(data) + 1 - esc.base))
++        for a, b in data.items():
++            image[a - esc.base] = b
++        raw = bytes(image)  # from the flash base, like a dump
++    elif len(raw) != esc.flash_size:
++        raw = b'\xff' * esc.app + raw  # application image
++    image = raw[esc.app:]
++    check(len(raw) == esc.flash_size or len(raw) <= esc.settings,
++          f'{path}: image reaches 0x{len(raw):X}, past the settings at 0x{esc.settings:X}')
++    image = image[:esc.settings - esc.app]
++    check(image.strip(b'\xff'), f'{path}: no application data at 0x{esc.app:X}')
++    return image
++
++
++def firmware_name(block):
++    """AM32 firmware name from the 32 bytes before the settings ('' if none)."""
++    return bytes(b for b in block.split(b'\0')[0] if 32 <= b < 127).decode()
++
++
++def run_command(fd, args):
++    esc = Esc(fd, args.target)
++    print(esc.describe())
++    if args.command != 'info':
++        check(esc.layout_ok, 'unknown flash layout')
++    if args.command in ('read', 'write'):
++        size = args.len if args.command == 'read' else os.path.getsize(args.file)
++        check(args.addr + size <= esc.flash_size, f'0x{size:X} bytes at 0x{args.addr:X} pass the flash end 0x{esc.flash_size:X}')
++
++    if args.command == 'read':
++        data = esc.read(args.addr, args.len)
++        if args.output:
++            open(args.output, 'wb').write(data)
++            print(f'saved {args.output}')
++        else:
++            for i in range(0, len(data), 16):
++                print(f'{args.addr + i:05X}: {data[i:i + 16].hex(" ")}')
++    elif args.command == 'write':
++        check(args.addr >= esc.app, f'refusing to write the bootloader (below 0x{esc.app:X})')
++        esc.write(args.addr, open(args.file, 'rb').read())
++    elif args.command == 'dump':
++        # the bootloader does not read itself out, so the dump starts at the application
++        data = b'\xff' * esc.app + esc.read(esc.app, esc.flash_size - esc.app)
++        open(args.file, 'wb').write(data)
++        print(f'saved {args.file} (bootloader region 0x00000-0x{esc.app - 1:05X} left as 0xFF)')
++    elif args.command == 'flash':
++        image = load_image(args.file, esc)
++        tag = esc.name_addr - esc.app
++        name = firmware_name(image[tag:tag + 32]) if 0 <= tag <= len(image) - 32 else ''
++        current = firmware_name(esc.read(esc.name_addr, 32, quiet=True))
++        check(args.force or name, f'{args.file} carries no firmware name, it may be truncated (--force to flash anyway)')
++        check(args.force or not current or name == current,
++              f'{args.file} is for {name!r}, the ESC runs {current!r} firmware (--force to flash anyway)')
++        settings = bytearray(esc.read(esc.settings, AM32_SETTINGS_LEN, quiet=True))
++        settings[0] = 0  # boot byte: cleared while the application is incomplete
++        esc.write(esc.settings, settings, quiet=True)
++        esc.write(esc.app, image)
++        check(esc.read(esc.app, len(image), quiet=True) == image, 'read-back differs, the ESC stays in its bootloader')
++        settings[0] = 1
++        esc.write(esc.settings, settings, quiet=True)
++        print(f'flashed and verified {len(image)} bytes at 0x{esc.app:05X}')
++    elif args.command == 'settings':
++        name = firmware_name(esc.read(esc.name_addr, 32, quiet=True))
++        data = esc.read(esc.settings, AM32_SETTINGS_LEN, quiet=True)
++        for i in range(0, len(data), 16):
++            print(f'  {esc.settings + i:05X}: {data[i:i + 16].hex(" ")}')
++        print(f'layout revision {data[1]}, firmware {data[3]}.{data[4]}, name {name!r}, '
++              f'direction {data[AM32_MOTOR_DIRECTION]}, poles {data[AM32_MOTOR_POLES]}')
++    elif args.command == 'direction':
++        block = bytearray(esc.read(esc.settings, AM32_SETTINGS_LEN, quiet=True))
++        old = block[AM32_MOTOR_DIRECTION]
++        block[AM32_MOTOR_DIRECTION] = old ^ 1 if args.action == 'toggle' else args.value
++        again = esc.write_settings(bytes(block))
++        print(f'direction {old} -> {again[AM32_MOTOR_DIRECTION]}')
++
++
++def main(argv=None):
++    # -h prints the usage and the command list itself: only the docstring's intro (description)
++    # and closing notes (epilog) are added, not its usage line and command table
++    paragraphs = __doc__.strip().split('\n\n')
++    parser = argparse.ArgumentParser(description='\n\n'.join(paragraphs[:2]),
++                                     formatter_class=argparse.RawDescriptionHelpFormatter, epilog=paragraphs[-1])
++    # the common options are accepted before and after the command
++    common = argparse.ArgumentParser(add_help=False)
++    for p, default in ((parser, None), (common, argparse.SUPPRESS)):
++        p.add_argument('-d', '--device', default=default or '/dev/ttyACM0', help='serial device (default /dev/ttyACM0)')
++        p.add_argument('--target', type=int, default=default or 0, help='ESC channel (default 0)')
++        p.add_argument('--setup', action='store_true', default=default or False,
++                       help='set SYS_USB_AUTO=1 and reboot over MAVLink without listening for heartbeats first')
++        p.add_argument('--no-exit', action='store_true', default=default or False,
++                       help='leave the session open (no InterfaceExit, no reboot)')
++    sub = parser.add_subparsers(dest='command')
++    c = sub.add_parser('check', parents=[common], help='[--no-esc] [--variant V] [--toggle-direction] - protocol self-check')
++    c.add_argument('dev', nargs='?', help='serial device path (same as -d)')
++    c.add_argument('--variant', default='PX4 ', help='expected 4-byte MSP_FC_VARIANT (default %(default)r)')
++    c.add_argument('--toggle-direction', action='store_true',
++                   help='flip the AM32 motor direction setting, verify, then restore it')
++    c.add_argument('--no-esc', action='store_true', help='skip DeviceInitFlash and DeviceRead')
++    sub.add_parser('info', parents=[common], help='ESC signature, MCU and flash layout')
++    c = sub.add_parser('read', parents=[common], help='ADDR LEN [-o F] - raw flash read')
++    c.add_argument('addr', type=lambda v: int(v, 0), help='byte offset from the flash start')
++    c.add_argument('len', type=lambda v: int(v, 0))
++    c.add_argument('-o', '--output', help='output file (hex on the console if omitted)')
++    c = sub.add_parser('write', parents=[common], help='ADDR FILE - raw flash write')
++    c.add_argument('addr', type=lambda v: int(v, 0), help='byte offset from the flash start')
++    c.add_argument('file')
++    sub.add_parser('dump', parents=[common], help='FILE - whole flash to a file').add_argument('file')
++    c = sub.add_parser('flash', parents=[common], help='FILE [--force] - AM32 firmware, Intel hex or bin')
++    c.add_argument('file')
++    c.add_argument('--force', action='store_true', help='flash an image whose firmware name differs from the ESC\'s')
++    sub.add_parser('settings', parents=[common], help='AM32 settings, raw and decoded')
++    c = sub.add_parser('direction', parents=[common], help='set 0|1 or toggle - AM32 motor direction')
++    c.add_argument('action', choices=['set', 'toggle'])
++    c.add_argument('value', nargs='?', type=int, choices=[0, 1])
++    args = parser.parse_args(argv)
++    if not args.command:  # no command: show the help instead of an error
++        parser.print_help()
++        return 0
++    if args.command == 'direction' and (args.action == 'set') != (args.value is not None):
++        parser.error('direction set takes 0 or 1, toggle takes no value')
++    device = getattr(args, 'dev', None) or args.device
++
++    setup = args.setup
++    try:
++        # The board of an earlier run is still rebooting. Only a by-id name is waited for: under
++        # another name the port that appears first can be the bootloader's.
++        if os.path.dirname(device) == SERIAL_BY_ID and not os.path.exists(device):
++            print(f'{device}: waiting for the port')
++            _wait_port(device, timeout=REBOOT_TIMEOUT)
++        if not setup:
++            fd, seen = open_serial(device, keep_dtr=args.no_exit)
++            setup = mavlink_heartbeat_seen(seen)
++            if setup:
++                os.close(fd)
++                print(f'{device}: MAVLink heartbeats, freeing the port for the ESC configuration server')
++        if setup:
++            device = mavlink_esc_mode(device)
++            fd = open_serial(device, keep_dtr=args.no_exit)[0]
++    except (CheckFailed, OSError) as e:
++        print(f'FAIL: {e}')
++        return 1
++    status, exited = 0, False
++    try:
++        if args.command == 'check':
++            run(fd, args.no_esc, args.variant.encode(), args.target, args.toggle_direction, args.no_exit)
++            exited = not args.no_exit
++        else:
++            run_command(fd, args)
++            if not args.no_exit:
++                fourway(fd, EXIT)
++                exited = True
++                print('InterfaceExit: the flight controller reboots')
++    except (Exception, KeyboardInterrupt) as e:
++        print(f'FAIL: {e}' if isinstance(e, (CheckFailed, OSError)) else f'FAIL: {type(e).__name__}: {e}')
++        try:  # leave the FC in MSP mode; an InterfaceExit before passthrough is harmless
++            os.write(fd, fourway_encode(FOURWAY_REQ, EXIT, 0, b'\0'))
++            time.sleep(0.5)
++            exited = True
++        except OSError:
++            pass
++        status = 1
++    finally:
++        os.close(fd)
++    # a session ends in a reboot after InterfaceExit or, on USB, when the port closes
++    if exited:
++        _wait_gone(device)  # a next run must not open the port of a board that is rebooting
++    if status:
++        return status
++    print('PASS' if args.command == 'check' else 'done')
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+diff --git a/Tools/mavlink_serial_bridge.py b/Tools/mavlink_serial_bridge.py
+new file mode 100755
+index 0000000000..68bcb722ac
+--- /dev/null
++++ b/Tools/mavlink_serial_bridge.py
+@@ -0,0 +1,306 @@
++#!/usr/bin/env python3
++"""
++Virtual COM port bridge via MAVLink SERIAL_CONTROL.
++
++Creates a virtual serial port (PTY) and forwards all traffic bidirectionally
++through MAVLink SERIAL_CONTROL messages to a PX4 serialpassthrough module.
++See docs/en/uart/serial_passthrough.md for the protocol this implements.
++
++Usage:
++    Tools/mavlink_serial_bridge.py --connection tcp:10.41.1.1:5790 --port esc0 --setup
++    Tools/mavlink_serial_bridge.py --connection udpin:0.0.0.0:14550 --port telem2 --port-baud 115200
++    Tools/mavlink_serial_bridge.py --connection udpin:0.0.0.0:14550 --port gps1 --port-baud 9600
++    Tools/mavlink_serial_bridge.py --connection udpin:0.0.0.0:14550 --port gps2 --port-baud 57600
++
++Add --verbose/-v to print a hex dump of every forwarded packet.
++Add --echo to echo each byte sent by the host back to the PTY, as a single-wire
++USB-serial adapter does, for tools that expect it.
++"""
++
++import argparse
++import os
++import pty
++import select
++import struct
++import sys
++import tty
++import threading
++import time
++
++try:
++    from pymavlink import mavutil
++except ImportError as e:
++    print("Failed to import pymavlink: " + str(e))
++    print("")
++    print("You may need to install it with:")
++    print("    pip3 install --user pymavlink")
++    print("")
++    sys.exit(1)
++
++# SERIAL_CONTROL_FLAG bitmask values
++SERIAL_CONTROL_FLAG_REPLY     = 1
++SERIAL_CONTROL_FLAG_RESPOND   = 2
++SERIAL_CONTROL_FLAG_EXCLUSIVE = 4
++
++MAX_PAYLOAD = 70
++
++# pymavlink is not thread-safe; hold this for every mav access from the bridge threads
++MAV_LOCK = threading.Lock()
++
++PORT_MAP = {
++    'telem1': 0,
++    'telem2': 1,
++    'gps1': 2,
++    'gps2': 3,
++    'telem3': 4,
++    'telem4': 5,
++    'esc0': 20,
++    'esc1': 21,
++    'esc2': 22,
++    'esc3': 23,
++    'esc4': 24,
++    'esc5': 25,
++    'esc6': 26,
++    'esc7': 27,
++}
++
++
++def send_serial_control(mav, device, port_baud, data=b''):
++    """Send a SERIAL_CONTROL message with the RESPOND|EXCLUSIVE flags used throughout the bridge."""
++    # pymavlink needs all 70 entries; MAVLink 2 trims trailing zeros on the wire
++    payload = list(data) + [0] * (MAX_PAYLOAD - len(data))
++    with MAV_LOCK:
++        mav.mav.serial_control_send(
++            device=device,
++            flags=SERIAL_CONTROL_FLAG_RESPOND | SERIAL_CONTROL_FLAG_EXCLUSIVE,
++            timeout=0,
++            baudrate=port_baud,
++            count=len(data),
++            data=payload,
++        )
++
++
++def setup_passthrough(mav):
++    """
++    Set PASSTHRU_EN=1 via PARAM_SET and reboot the FMU.
++    Waits for the FMU to come back online before returning.
++    """
++    param_id = b'PASSTHRU_EN'
++    param_id_padded = param_id[:16].ljust(16, b'\x00')
++
++    print("Setting PASSTHRU_EN=1...")
++    mav.mav.param_set_send(
++        target_system=mav.target_system,
++        target_component=mav.target_component,
++        param_id=param_id_padded,
++        param_value=struct.unpack('f', struct.pack('<i', 1))[0],
++        param_type=mavutil.mavlink.MAV_PARAM_TYPE_INT32,
++    )
++    # Wait for PARAM_VALUE confirmation (up to 3 s)
++    ack = mav.recv_match(type='PARAM_VALUE', blocking=True, timeout=3)
++    if ack:
++        print(f"PARAM_VALUE ack: {ack.param_id.rstrip(chr(0))} = {ack.param_value}")
++    else:
++        print("WARNING: no PARAM_VALUE ack received, continuing anyway")
++
++    print("Sending reboot command (MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN)...")
++    mav.mav.command_long_send(
++        target_system=mav.target_system,
++        target_component=mav.target_component,
++        command=mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
++        confirmation=0,
++        param1=1,  # reboot autopilot
++        param2=0,
++        param3=0,
++        param4=0,
++        param5=0,
++        param6=0,
++        param7=0,
++    )
++    print("Reboot command sent. Waiting for FMU to come back online...")
++    time.sleep(2)  # Give the FMU time to start rebooting
++    # Overall deadline: heartbeats from other components must not keep the wait alive
++    deadline = time.monotonic() + 30
++    while time.monotonic() < deadline:
++        hb = mav.recv_match(type='HEARTBEAT', blocking=True, timeout=deadline - time.monotonic())
++        if hb and hb.get_srcSystem() == mav.target_system and hb.get_srcComponent() == mav.target_component:
++            break
++    else:
++        raise TimeoutError("FMU did not come back online within 30 seconds")
++    print("FMU back online")
++
++
++class SerialBridge:
++    """Forwards bytes between a PTY and SERIAL_CONTROL messages for one FMU device."""
++
++    def __init__(self, mav, master_fd, device, port_baud, verbose=False, echo=False):
++        self.mav = mav
++        self.master_fd = master_fd
++        self.device = device
++        self.port_baud = port_baud
++        self.verbose = verbose
++        self.echo = echo
++        self.stop = threading.Event()
++
++    def pty_to_mavlink(self):
++        """Read from PTY master, forward as SERIAL_CONTROL messages."""
++        try:
++            while not self.stop.is_set():
++                try:
++                    data = os.read(self.master_fd, MAX_PAYLOAD)
++                except OSError:
++                    break
++                if self.stop.is_set():  # wake-up byte from shutdown, don't forward
++                    break
++                if not data:
++                    continue
++                if self.echo:
++                    os.write(self.master_fd, data)
++                send_serial_control(self.mav, self.device, self.port_baud, data)
++                if self.verbose:
++                    print(f"  PTY -> MAVLink: {len(data)} bytes: {data.hex(' ')}")
++        except Exception as e:
++            print(f"ERROR: pty_to_mavlink crashed: {e}", file=sys.stderr)
++        finally:
++            self.stop.set()
++
++    def mavlink_to_pty(self):
++        """Receive SERIAL_CONTROL FLAG_REPLY messages, write immediately to PTY."""
++        try:
++            while not self.stop.is_set():
++                with MAV_LOCK:
++                    msg = self.mav.recv_match(type='SERIAL_CONTROL', blocking=False)
++                if msg is None:
++                    # Nothing buffered (locally or at the OS level) right now —
++                    # block until the connection's fd has more data.
++                    select.select([self.mav.fd], [], [], 0.2)
++                    continue
++                if not (msg.flags & SERIAL_CONTROL_FLAG_REPLY):
++                    continue
++
++                if msg.device != self.device:
++                    if self.verbose:
++                        print(f"  Ignoring message for device {msg.device} (current device: {self.device})")
++                    # Stale reply for the previous ESC channel — discard.
++                    continue
++                reply = bytes(msg.data[:msg.count])
++                if reply:
++                    os.write(self.master_fd, reply)
++                    if self.verbose:
++                        print(f"  MAVLink -> PTY: {msg.count} bytes: {reply.hex(' ')}")
++        except Exception as e:
++            print(f"ERROR: mavlink_to_pty crashed: {e}", file=sys.stderr)
++        finally:
++            self.stop.set()
++
++    def stdin_listener(self):
++        """Read SWITCH <device_id> commands from stdin to hot-swap ESC channel."""
++        try:
++            for line in sys.stdin:
++                line = line.strip()
++                if line.startswith('SWITCH '):
++                    try:
++                        new_device = int(line.split()[1])
++                    except (IndexError, ValueError):
++                        continue
++                    self.device = new_device
++                    print(f"  Switching to device {self.device}")
++                    send_serial_control(self.mav, self.device, self.port_baud)
++        except Exception as e:
++            print(f"ERROR: stdin_listener crashed: {e}", file=sys.stderr)
++        finally:
++            self.stop.set()
++
++
++def run_bridge(connection_str, baud, device, port_baud, setup=False, verbose=False, echo=False):
++    master_fd, slave_fd = pty.openpty()
++    slave_path = os.ttyname(slave_fd)
++
++    # Set PTY to raw mode — prevents line discipline from transforming/buffering binary data
++    tty.setraw(master_fd)
++    tty.setraw(slave_fd)
++
++    print(f"Virtual COM port: {slave_path}", flush=True)
++
++    mav = mavutil.mavlink_connection(connection_str, baud=baud)
++    print(f"Waiting for heartbeat on {connection_str}...")
++    while True:
++        hb = mav.recv_match(type='HEARTBEAT', blocking=True)
++        if hb and hb.get_srcSystem() != 0 and hb.get_srcComponent() == 1:
++            mav.target_system = hb.get_srcSystem()
++            mav.target_component = hb.get_srcComponent()
++            break
++    print(f"Heartbeat received (sysid={mav.target_system}, compid={mav.target_component})")
++
++    if setup:
++        setup_passthrough(mav)
++
++    # Send an init message with count=0 to trigger FMU-side startForDevice()
++    # before any data arrives. baudrate field carries the target UART baud rate.
++    print(f"Initializing FMU passthrough: device={device}, port_baud={port_baud}...")
++    send_serial_control(mav, device, port_baud)
++    time.sleep(2)  # Give FMU time to spawn the task
++    print("Bridge running. Press Ctrl+C to stop.\n", flush=True)
++
++    bridge = SerialBridge(mav, master_fd, device, port_baud, verbose, echo)
++    threads = [threading.Thread(target=fn, daemon=True)
++               for fn in (bridge.pty_to_mavlink, bridge.mavlink_to_pty, bridge.stdin_listener)]
++    for t in threads:
++        t.start()
++
++    # stop.wait() only returns without a KeyboardInterrupt if a thread crashed.
++    crashed = True
++    try:
++        bridge.stop.wait()  # blocks until Ctrl+C (KeyboardInterrupt) or a thread crash
++    except KeyboardInterrupt:
++        print("\nShutting down.")
++        crashed = False
++    finally:
++        bridge.stop.set()
++        try: os.write(slave_fd, b'\x00')
++        except OSError: pass
++        try: os.close(slave_fd)
++        except OSError: pass
++        try: os.close(master_fd)
++        except OSError: pass
++        for t in threads:
++            t.join(timeout=0.5)
++        mav.close()
++
++    if crashed:
++        sys.exit(1)
++
++
++if __name__ == '__main__':
++    parser = argparse.ArgumentParser(description='Virtual COM port bridge via MAVLink SERIAL_CONTROL')
++    parser.add_argument('--connection', default='udpin:0.0.0.0:14550',
++                        help='MAVLink connection string (default: udpin:0.0.0.0:14550)')
++    parser.add_argument('--baud', type=int, default=57600,
++                        help='Serial baud rate if using serial connection (default: 57600)')
++    parser.add_argument('--port', default='esc0',
++                        choices=list(PORT_MAP.keys()),
++                        help='Target port on the FMU (default: esc0). SERIAL_CONTROL device IDs: '
++                             + ', '.join(f'{name}={dev}' for name, dev in PORT_MAP.items()))
++    parser.add_argument('--port-baud', type=int, default=115200,
++                        help='Baudrate to set on the target UART (default: 115200; ignored for esc ports, which use 19200)')
++    parser.add_argument('--setup', action='store_true', default=False,
++                        help='Set PASSTHRU_EN=1 and reboot FMU before starting bridge')
++    parser.add_argument('--verbose', '-v', action='store_true', default=False,
++                        help='Print a hex dump of every forwarded packet (noisy, disabled by default)')
++    parser.add_argument('--echo', action='store_true', default=False,
++                        help='Echo every byte written to the PTY back to it, like a single-wire USB-serial adapter')
++    args = parser.parse_args()
++
++    device = PORT_MAP[args.port]
++    port_baud = 19200 if args.port.startswith('esc') else args.port_baud
++    print(f"Port: {args.port} (device ID {device}), UART baud: {port_baud}")
++
++    run_bridge(
++        connection_str=args.connection,
++        baud=args.baud,
++        device=device,
++        port_baud=port_baud,
++        setup=args.setup,
++        verbose=args.verbose,
++        echo=args.echo,
++    )
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+index 2ca16c6647..e499f040e9 100644
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -9,6 +9,7 @@ CONFIG_DRIVERS_ADC_BOARD_ADC=y
+ CONFIG_COMMON_BAROMETERS=y
+ CONFIG_DRIVERS_BATT_SMBUS=y
+ CONFIG_DRIVERS_CDCACM_AUTOSTART=y
++CONFIG_DRIVERS_ESC_4WAY=y
+ CONFIG_COMMON_DISTANCE_SENSOR=y
+ CONFIG_DRIVERS_DSHOT=y
+ CONFIG_DRIVERS_GPS=y
+diff --git a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+index 4474117c23..5028018ece 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
++++ b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+@@ -209,6 +209,7 @@ CONFIG_STM32H7_SPI2=y
+ CONFIG_STM32H7_SPI4=y
+ CONFIG_STM32H7_SPI4_DMA=y
+ CONFIG_STM32H7_SPI4_DMA_BUFFER=1024
++CONFIG_STM32H7_TIM13=y
+ CONFIG_STM32H7_UART4=y
+ CONFIG_STM32H7_UART7=y
+ CONFIG_STM32H7_USART1=y
+diff --git a/docs/en/peripherals/esc_configuration_4way.md b/docs/en/peripherals/esc_configuration_4way.md
+new file mode 100644
+index 0000000000..4f22e457d0
+--- /dev/null
++++ b/docs/en/peripherals/esc_configuration_4way.md
+@@ -0,0 +1,112 @@
++# ESC Passthrough (AM32, Bluejay, BLHeli_S)
++
++PX4 can act as the link between an ESC configurator and the ESCs, so that you can read and change ESC settings and flash ESC firmware without disconnecting the ESCs from the flight controller.
++This works with the browser-based configurators [am32.ca](https://am32.ca) (AM32 ESCs) and [esc-configurator.com](https://esc-configurator.com) (Bluejay and BLHeli_S ESCs).
++
++Only ESCs on the first eight FMU PWM outputs that are assigned to a motor in [Actuator Configuration](../config/actuators.md) can be configured (IO outputs are not supported).
++The vehicle must be disarmed: requests are ignored while it is armed.
++
++The flight controller is connected to the computer with its USB cable (or [another serial port](#using-another-serial-port)), and the configurator talks to the ESCs through the ESC signal wires.
++While a configuration session is active, the `dshot` and `pwm_out` drivers are stopped, so every output they drive is off, including servos.
++
++::: info
++ESC passthrough is only in the firmware of some boards (see [Firmware Support](#firmware_support)).
++:::
++
++::: warning
++Remove the propellers before you connect a configurator.
++:::
++
++## Firmware Support {#firmware_support}
++
++ESC passthrough needs the `esc_4way` driver, which is only in the firmware of boards that set `CONFIG_DRIVERS_ESC_4WAY=y` in their `default.px4board`.
++
++You can check if it is present from the [MAVLink Shell](../debug/mavlink_shell.md) by entering the command `esc_4way status` (a response of `command not found` means it is not present).
++
++If it is not present you can add the key (`CONFIG_DRIVERS_ESC_4WAY=y`) in the board's `boards/<vendor>/<board>/default.px4board` or enable it in [`boardconfig`](../hardware/porting_guide_config.md#px4-menuconfig-setup) under **drivers > esc_4way**, then [build and upload the firmware](../dev_setup/building_px4.md).
++USB auto-detection also needs `CONFIG_DRIVERS_CDCACM_AUTOSTART=y`; without it, start the server [on a serial port](#using-another-serial-port).
++
++At time of writing (November 2026) it is present in the default firmware for these boards:
++
++- [AGAM FMU-v6XRT](../flight_controller/agam_v6xrt.md) (`agam_fmu-v6xrt`)
++- [ARK FMU-v6S](../flight_controller/ark_v6s.md) (`ark_fmu-v6s`)
++- [ARK FMU-v6X](../flight_controller/ark_v6x.md) (`ark_fmu-v6x`)
++- [ARK FMU-v6X RT](../flight_controller/ark_v6xrt.md) (`ark_fmu-v6xrt`)
++- [ARK FPV](../flight_controller/ark_fpv.md) (`ark_fpv`)
++- [ARK Pi6X Flow](../flight_controller/ark_pi6x.md) (`ark_pi6x`)
++- [NXP MR-NAVQ95](../flight_controller/nxp_mr_navq95.md) (`nxp_mr-navq95`): serial port only (see [Using Another Serial Port](#using-another-serial-port)); reboot the flight controller after the session
++- [NXP MR-VMU-RT1176](../flight_controller/nxp_mr_vmu_rt1176.md) (`px4_fmu-v6xrt`)
++- `nxp_mr-tropic`
++- [Pixhawk 6X-RT](../flight_controller/pixhawk6x-rt.md) (`px4_fmu-v6xrt`)
++
++### ESC Pin UART {#esc_pin_uart}
++
++The `esc_4way` driver and Serial Passthrough's ESC channel mode both drive the ESC signal pins as a half-duplex UART, which exists for STM32F7/H7, NXP i.MX RT1064/RT1176 and i.MX95 boards.
++On STM32 boards the UART bit timing comes from a spare hardware timer, `CONFIG_UART_BITBANG_TIMER` (default `13`).
++That timer must be enabled in the board's NuttX configuration (`CONFIG_STM32H7_TIM13=y` or `CONFIG_STM32F7_TIM13=y` in `nuttx-config/nsh/defconfig`), and nothing else on the board may use it: not the high-resolution timer (HRT), the tone alarm, an LED, or a PWM/DShot output timer.
++
++## Configure the ESCs
++
++1. Set the [parameter](../advanced_config/parameters.md) [SYS_USB_AUTO](../advanced_config/parameter_reference.md#SYS_USB_AUTO) to `1` (`Auto-detect`) and reboot the flight controller.
++2. Plug in the USB cable and power the ESCs (connect the battery).
++3. Before any other program opens the USB port, open [am32.ca](https://am32.ca) or [esc-configurator.com](https://esc-configurator.com) in a browser that supports WebSerial (_Chrome_ or _Edge_).
++4. Click **Connect** and select the flight controller's USB port.
++   The flight controller recognises the configurator and starts the ESC configuration server; the outputs are switched off at that moment.
++5. Read, change and write the ESC settings, or flash new ESC firmware.
++   The configurator numbers the ESCs by motor: ESC 1 is the output assigned to Motor 1, ESC 2 is Motor 2, and so on.
++6. Click **Disconnect** when you are done.
++   The flight controller reboots, so the USB connection drops.
++   After that reboot the outputs work normally again.
++
++If you unplug the USB cable or close the configurator without disconnecting, the flight controller also reboots.
++
++## Command Line Tools
++
++### Host Tool
++
++`Tools/esc_4way.py` reads and writes one ESC from a computer through the ESC configuration server, or through any flight controller that supports MSP (MultiWii Serial Protocol) and the BLHeli 4way interface:
++
++```sh
++Tools/esc_4way.py info                               # probe the ESC on Motor 1
++Tools/esc_4way.py settings                           # AM32 settings, raw and decoded
++Tools/esc_4way.py direction toggle                   # or: direction set 0|1
++Tools/esc_4way.py dump esc0_flash.bin
++Tools/esc_4way.py flash AM32_firmware.hex            # Intel hex or bin
++Tools/esc_4way.py read 0xF800 184 -o settings.bin
++Tools/esc_4way.py write 0xF800 settings.bin
++Tools/esc_4way.py check /dev/ttyACM0                 # protocol self-check
++```
++
++When the port sends MAVLink heartbeats, the tool first sets `SYS_USB_AUTO` to `1` over MAVLink and reboots the flight controller, which frees the port for the ESC configuration server.
++The parameter stays set.
++`--setup` does that without listening for heartbeats first.
++Use `-d` to select the serial device (default `/dev/ttyACM0`) and `--target` for the ESC (default `0` for the ESC on Motor 1).
++Set `--no-exit` to keep the session open.
++The flight controller reboots after a run without `--no-exit`.
++If `-d` is the port's `/dev/serial/by-id/` name, a run started during that reboot waits for the port.
++The tool needs `pymavlink` to set `SYS_USB_AUTO` over MAVLink.
++
++### Using Another Serial Port
++
++The ESC configuration server does not have to run on the USB port.
++`esc_4way start -d <device>` starts it on any serial port, which is useful for boards without USB, or for a UART connected to a companion computer:
++
++```sh
++esc_4way start -d /dev/ttyS3
++```
++
++Use the device node of the port, for example `/dev/ttyS3` for a UART or `/dev/ttyACM0` for USB.
++The port must not be used by another module, such as MAVLink (see [Serial Port Configuration](serial_configuration.md#default-serial-port-configuration)).
++Then connect the host tool or configurator to the other end of that serial link, for example with `Tools/esc_4way.py -d <host serial device> info`.
++The server is started manually in this case, so USB auto-detection is not involved.
++Stop it with `esc_4way stop`, or reboot the flight controller.
++
++## USB Vendor ID
++
++am32.ca only shows USB devices from a list of known flight controller vendor IDs, so use a version of the configurator whose list includes the vendor ID of your board's USB port.
++esc-configurator.com has an override for this and shows the port regardless of its vendor ID.
++
++## See Also
++
++- [Serial Passthrough (MAVLink SERIAL_CONTROL)](../uart/serial_passthrough.md): raw access to the ESC signal pins over MAVLink, for example from a companion computer.
++- [DShot ESCs](dshot.md)
+diff --git a/platforms/nuttx/Kconfig b/platforms/nuttx/Kconfig
+index 95cf6ea4f8..9dd2718ec8 100644
+--- a/platforms/nuttx/Kconfig
++++ b/platforms/nuttx/Kconfig
+@@ -24,3 +24,18 @@ config BOARD_PWM_FREQ
+ 	default 1000000 if !ARCH_CHIP_S32K3XX
+ 	---help---
+ 		Board default PWM frequency
++
++config UART_BITBANG
++	bool
++	---help---
++		Half-duplex UART on the ESC signal pins (drv_bitbang_uart.h).
++		Selected by the drivers that use it.
++
++config UART_BITBANG_TIMER
++	int "Timer instance for bit-bang UART"
++	depends on UART_BITBANG
++	default 13
++	range 1 17
++	---help---
++		Timer instance to use for bit-bang UART timing mode.
++		Default TIM13.
+diff --git a/platforms/nuttx/src/px4/stm/stm32_common/bitbang_uart/bitbang_uart.cpp b/platforms/nuttx/src/px4/stm/stm32_common/bitbang_uart/bitbang_uart.cpp
+index a783111c94..7d5e1ef7f1 100644
+--- a/platforms/nuttx/src/px4/stm/stm32_common/bitbang_uart/bitbang_uart.cpp
++++ b/platforms/nuttx/src/px4/stm/stm32_common/bitbang_uart/bitbang_uart.cpp
+@@ -34,335 +34,429 @@
+ /**
+  * @file bitbang_uart.cpp
+  *
+- * Simple bit-bang UART using timer for periodic interrupts and direct GPIO control.
+- * Note: due to interrupt latency and CPU overhead, reliable operation is only
+- * guaranteed up to 19200 baud. Higher baud rates are not supported.
++ * Half-duplex 8N1 UART on the ESC signal pins (drv_bitbang_uart.h) for the ESC bootloader at
++ * 19200 baud: one shared timer polls for start bits at about 4 x baud interrupts per second while
++ * listening, then samples or transmits once per bit. The timer stops while parked. Interrupt
++ * latency limits reliable operation to 19200 baud.
++ *
++ * Same contract as the NXP FlexIO backend: init claims the given ESC pins through io_timer (dshot
++ * and pwm_out cannot take them, and init fails with -EBUSY while they own one) and drives all of
++ * them high. Only the active channel ever listens; every other line, and a line that has received
++ * nothing for RX_IDLE_US, stays driven high, because the AM32 bootloader's boot check pulls the
++ * line down and leaves the bootloader if it reads low.
+  */
+ 
+ #include <drivers/drv_bitbang_uart.h>
+ 
+ #include <px4_platform_common/px4_config.h>
+-#include <px4_platform_common/log.h>
+ #include <px4_platform_common/atomic.h>
++#include <px4_platform_common/time.h>
+ #include <drivers/drv_hrt.h>
+ 
+ #include <px4_arch/io_timer.h>
+ #include <board_config.h>
+ 
+ #include <stm32_tim.h>
+-#include <stm32_gpio.h>
+-#include <nuttx/arch.h>
+ #include <nuttx/irq.h>
+ 
+-#include <string.h>
+ #include <errno.h>
++#include <limits.h>
+ 
+ #if !defined(CONFIG_ARCH_CHIP_STM32F7) && !defined(CONFIG_ARCH_CHIP_STM32H7)
+ # error "Not supported on this MCU, requires STM32 based MCU"
+ #endif
+ 
++// stm32_tim_init() only knows the timers enabled in the board's NuttX defconfig
++#if CONFIG_UART_BITBANG_TIMER == 13 && ((defined(CONFIG_ARCH_CHIP_STM32H7) && !defined(CONFIG_STM32H7_TIM13)) || \
++					(defined(CONFIG_ARCH_CHIP_STM32F7) && !defined(CONFIG_STM32F7_TIM13)))
++# error "CONFIG_UART_BITBANG_TIMER is 13: enable TIM13 in the board's NuttX defconfig (CONFIG_STM32H7_TIM13=y or CONFIG_STM32F7_TIM13=y)"
++#endif
++
+ // Timer interrupt sources
+ #define GTIM_SR_UIF   (1 << 0)
+ #define GTIM_DIER_UIE (1 << 0)
+ 
+ // UART frame format: 8N1 (8 data bits, no parity, 1 stop bit)
+ #define MAX_UART_CHANNELS 8
+-#define UART_TOTAL_BITS 10  // Start + 8 data + Stop
+-#define TX_BUFFER_SIZE 512  // Circular buffer for queued bytes
+-#define RX_BUFFER_SIZE 512  // Circular buffer for received bytes
++#define NO_CHANNEL 0xFF
++#define UART_TOTAL_BITS 10
++#define TX_BUFFER_SIZE 512
++#define RX_BUFFER_SIZE 512
++#define RX_IDLE_US 200000 // Longer than a bootloader reply, shorter than its signal-loss reset
++#define RX_OVERSAMPLE 4
++#define RX_LATENCY_TICKS 3 // interrupt entry plus re-phase time, so the samples center on the bits
++#define MAX_BAUDRATE 19200 // the start-bit poll runs at RX_OVERSAMPLE x baud
++#define TIMER_CLOCK_HZ 1000000
+ 
+ typedef struct {
+-	// Configuration
+ 	uint8_t channel;
++	uint32_t channel_mask;
+ 	uint32_t gpio_pin;
+ 	uint32_t bit_time_ticks;
+ 	bool initialized;
+-	bool single_wire; // true = half-duplex (TX and RX share one GPIO); false = full-duplex (not yet implemented)
+ 	struct stm32_tim_dev_s *timer;
+ 
+-	// TX state
+ 	px4::atomic_bool tx_busy;
+ 	uint16_t tx_shift_reg;
+ 	uint8_t tx_bit_count;
++	hrt_abstime tx_deadline;
+ 
+-	// TX buffer (circular queue)
+ 	uint8_t tx_buffer[TX_BUFFER_SIZE];
+-	volatile uint16_t tx_head;  // Write position
+-	volatile uint16_t tx_tail;  // Read position
++	// Wrapping counters allow all 512 slots to be queued before TX starts.
++	uint16_t tx_head;
++	uint16_t tx_tail;
+ 
+-	// RX state
+-	volatile bool rx_in_progress;
+-	volatile uint16_t rx_shift_reg;
+-	volatile uint8_t rx_bit_count;
++	bool rx_enabled;
++	bool rx_armed; // the line was seen high: a low poll is a start bit
++	bool rx_in_progress;
++	uint16_t rx_shift_reg;
++	uint8_t rx_bit_count;
++	hrt_abstime last_activity;
+ 
+-	// RX buffer (circular queue)
+ 	uint8_t rx_buffer[RX_BUFFER_SIZE];
+-	volatile uint16_t rx_head;  // Write position (interrupt)
+-	volatile uint16_t rx_tail;  // Read position (user)
++	uint16_t rx_head;
++	uint16_t rx_tail;
+ 
+ } bitbang_uart_t;
+ 
+-// Single UART instance (only one channel active at a time)
++// One session and one active channel. State transitions and ring access are protected against the timer ISR.
+ static bitbang_uart_t uart = {};
+ 
+-// Forward declarations
+-static int gpio_rx_interrupt_callback(int irq, void *context, void *arg);
+-
+-// Helper function to enable/disable GPIO interrupt for RX
+-static int set_gpio_interrupt(bool enable)
++static bool channel_valid(uint8_t channel)
+ {
+-	if (enable) {
+-		// Stop timer
+-		STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_DISABLED);
+-
+-		px4_arch_gpiowrite(uart.gpio_pin, true);
+-		// Configure new GPIO as input with pullup for RX
+-		px4_arch_configgpio(PX4_MAKE_GPIO_INPUT(uart.gpio_pin));
++	return uart.initialized && channel < MAX_UART_CHANNELS && (uart.channel_mask & (1u << channel));
++}
+ 
+-		// Enable falling edge interrupt for start bit detection
+-		return px4_arch_gpiosetevent(PX4_MAKE_GPIO_EXTI(uart.gpio_pin), false, true, true, &gpio_rx_interrupt_callback, &uart);
++static void idle_high(uint8_t channel)
++{
++	// The AM32 boot check overpowers an input's pull-up and leaves the bootloader on a low line.
++	const uint32_t pin = io_timer_channel_get_gpio_output(channel);
++	px4_arch_gpiowrite(pin, true);
++	px4_arch_configgpio(PX4_MAKE_GPIO_OUTPUT_SET(pin));
++}
+ 
+-	} else {
+-		// Disable interrupt
+-		return px4_arch_gpiosetevent(PX4_MAKE_GPIO_EXTI(uart.gpio_pin), false, false, false, nullptr, nullptr);
+-	}
++static void stop_timer()
++{
++	STM32_TIM_DISABLEINT(uart.timer, GTIM_DIER_UIE);
++	STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_DISABLED);
++	STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
+ }
+ 
+-// TIM update interrupt handler - fires every bit period
+-static int timer_update_isr(int, void *, void *)
++static void start_timer(uint32_t period, uint32_t counter = 0)
+ {
+-	// Clear update interrupt flag
++	// SETMODE generates UG to load buffered ARR on F7/H7; set the phase and clear UIF afterwards.
++	STM32_TIM_DISABLEINT(uart.timer, GTIM_DIER_UIE);
++	STM32_TIM_SETPERIOD(uart.timer, period - 1);
++	STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_UP);
++	STM32_TIM_SETCOUNTER(uart.timer, counter);
+ 	STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
++	STM32_TIM_ENABLEINT(uart.timer, GTIM_DIER_UIE);
++}
+ 
+-	// Handle TX
+-	if (uart.tx_busy.load()) {
+-		// Get current bit value from shift register
+-		bool bit_value = (uart.tx_shift_reg >> uart.tx_bit_count) & 0x01;
+-
+-		// Set GPIO directly
+-		px4_arch_gpiowrite(uart.gpio_pin, bit_value);
+-
+-		uart.tx_bit_count++;
+-
+-		// Check if transmission complete
+-		if (uart.tx_bit_count >= UART_TOTAL_BITS) {
+-			// Check if there's more data in the buffer
+-			if (uart.tx_tail != uart.tx_head) {
+-				// Start next byte immediately without returning to scheduler
+-				uint8_t next_byte = uart.tx_buffer[uart.tx_tail];
+-				uart.tx_tail = (uart.tx_tail + 1) % TX_BUFFER_SIZE;
+-
+-				// Build frame for next byte
+-				uart.tx_shift_reg = 0;
+-				uart.tx_shift_reg |= (0 << 0);           // Start bit
+-				uart.tx_shift_reg |= (next_byte << 1);   // Data bits
+-				uart.tx_shift_reg |= (1 << 9);           // Stop bit
+-				uart.tx_bit_count = 0;
+-				// tx_busy stays true
++static void stop_receiving()
++{
++	stop_timer();
++	uart.rx_enabled = false;
++	uart.rx_in_progress = false;
++}
+ 
+-			} else {
+-				// No more data, stop transmitting
+-				uart.tx_busy.store(false);
++static void listen_for_start_bit(bool line_high)
++{
++	// A line held low (unpowered ESC, framing error) must not restart a byte on every poll
++	uart.rx_armed = line_high;
++	uart.rx_in_progress = false;
++	start_timer(uart.bit_time_ticks / RX_OVERSAMPLE);
++}
+ 
+-				// Clear RX buffer
+-				uart.rx_tail = uart.rx_head;
++static void configure_rx()
++{
++	stop_timer();
++	px4_arch_configgpio(PX4_MAKE_GPIO_INPUT(uart.gpio_pin));
++	uart.rx_tail = uart.rx_head;
++	uart.rx_enabled = true;
++	uart.last_activity = hrt_absolute_time();
++	// The line was driven high until now (stop bit or parked), so the first low poll is a start bit
++	listen_for_start_bit(true);
++}
+ 
+-				// Re-enable RX interrupt after transmission
+-				set_gpio_interrupt(true);
+-			}
+-		}
+-	}
++static void park_active_channel()
++{
++	stop_receiving();
+ 
+-	// Handle RX
+-	else if (uart.rx_in_progress) {
+-		// Sample current pin state
+-		bool bit_value = px4_arch_gpioread(uart.gpio_pin);
++	if (uart.channel != NO_CHANNEL) {
++		idle_high(uart.channel);
++	}
++}
+ 
+-		// Accumulate all bits as seen on the wire
+-		if (bit_value) {
+-			uart.rx_shift_reg |= (1 << uart.rx_bit_count);
+-		}
++static uint16_t tx_queued()
++{
++	return (uint16_t)(uart.tx_head - uart.tx_tail);
++}
+ 
+-		uart.rx_bit_count++;
++static void load_tx_byte()
++{
++	const uint8_t byte = uart.tx_buffer[uart.tx_tail % TX_BUFFER_SIZE];
++	++uart.tx_tail;
++	uart.tx_shift_reg = (byte << 1) | (1 << (UART_TOTAL_BITS - 1));
++	uart.tx_bit_count = 0;
++}
+ 
+-		// Check if we've received the complete frame (start + 8 data + stop)
+-		if (uart.rx_bit_count >= UART_TOTAL_BITS) {
+-			// Extract data bits (bits 1-8) and reverse them (LSB-first on wire -> MSB-first in byte)
+-			const uint8_t received_byte = (uart.rx_shift_reg >> 1) & 0xFF;  // Skip start bit, get bits 1-8
++static void finish_tx()
++{
++	// Also discards any queued bytes when a timed-out transmission is cancelled.
++	uart.tx_tail = uart.tx_head;
++	configure_rx();
++	uart.tx_busy.store(false);
++}
+ 
+-			uart.rx_in_progress = false;
++static void start_tx(hrt_abstime deadline)
++{
++	// A partial RX byte must not suppress start-bit detection after this transmission.
++	stop_receiving();
++	idle_high(uart.channel);
++	load_tx_byte();
++	uart.tx_deadline = deadline;
++	uart.tx_busy.store(true);
++
++	// Starting from zero holds driven-high idle for one bit time before the first start bit.
++	start_timer(uart.bit_time_ticks);
++}
+ 
+-			// Store byte in RX buffer
+-			uint16_t next_head = (uart.rx_head + 1) % RX_BUFFER_SIZE;
++static int wait_for_tx()
++{
++	while (uart.tx_busy.load()) {
++		irqstate_t flags = px4_enter_critical_section();
+ 
+-			if (next_head != uart.rx_tail) {
+-				// Buffer not full, store byte
+-				uart.rx_buffer[uart.rx_head] = received_byte;
+-				uart.rx_head = next_head;
+-			}
++		if (uart.tx_busy.load() && hrt_absolute_time() >= uart.tx_deadline) {
++			finish_tx();
++			px4_leave_critical_section(flags);
++			return -ETIMEDOUT;
++		}
+ 
+-			// If buffer full, drop byte (overrun)
++		const bool sleep = tx_queued() > 2;
++		px4_leave_critical_section(flags);
+ 
+-			// Re-enable start bit detection
+-			set_gpio_interrupt(true);
++		// Poll the final bytes so consecutive writes need not wait for another scheduler tick.
++		if (sleep) {
++			px4_usleep(1000);
+ 		}
+ 	}
+ 
+-	return OK;
++	return 0;
+ }
+ 
+-// GPIO interrupt handler for RX - detects start bit only
+-static int gpio_rx_interrupt_callback(int irq, void *context, void *arg)
++// TIM update interrupt handler: quarter-bit polling while listening, full bits during RX/TX.
++// The only interrupt that touches the UART state, so it needs no critical section of its own.
++static int timer_update_isr(int, void *, void *)
+ {
+-	// Start bit detection (high to low transition)
+-	if (!uart.rx_in_progress) {
+-		// Disable further start bit detection until this byte completes
+-		set_gpio_interrupt(false);
++	// A stopped/restarted timer can still have an interrupt pending in the NVIC.
++	if (!uart.timer || !STM32_TIM_CHECKINT(uart.timer, GTIM_SR_UIF)) {
++		return OK;
++	}
++
++	STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
+ 
+-		uart.rx_in_progress = true;
+-		uart.rx_shift_reg = 0;
+-		uart.rx_bit_count = 0;
++	if (uart.tx_busy.load()) {
++		// The final stop bit stays driven for a full tick before RX takes over.
++		if (uart.tx_bit_count == UART_TOTAL_BITS) {
++			if (tx_queued() > 0) {
++				load_tx_byte();
+ 
+-		// Configure timer to sample in middle of each bit period
+-		STM32_TIM_SETCOUNTER(uart.timer, uart.bit_time_ticks / 2);
++			} else {
++				// Turn around in the ISR: a bootloader can reply before the task runs again.
++				finish_tx();
++			}
++		}
+ 
+-		// Clear any pending update interrupt
+-		STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
++		if (uart.tx_busy.load()) {
++			px4_arch_gpiowrite(uart.gpio_pin, (uart.tx_shift_reg >> uart.tx_bit_count) & 1);
++			++uart.tx_bit_count;
++		}
+ 
+-		// Start timer for RX sampling
+-		STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_UP);
++	} else if (uart.rx_enabled) {
++		const bool high = px4_arch_gpioread(uart.gpio_pin);
++
++		if (!uart.rx_in_progress) {
++			if (high) {
++				uart.rx_armed = true;
++
++			} else if (uart.rx_armed) {
++				uart.rx_in_progress = true;
++				uart.rx_shift_reg = 0;
++				uart.rx_bit_count = 0;
++				// Center the samples over the preceding poll interval's possible start edges; every
++				// sample is also read an interrupt latency after its update event.
++				const uint32_t poll_ticks = uart.bit_time_ticks / RX_OVERSAMPLE;
++				const uint32_t start_delay = uart.bit_time_ticks / 2 - poll_ticks / 2 - RX_LATENCY_TICKS;
++				start_timer(uart.bit_time_ticks, uart.bit_time_ticks - start_delay);
++			}
++
++		} else if (uart.rx_bit_count == 0 && high) {
++			// A high start-bit sample was a glitch.
++			listen_for_start_bit(true);
++
++		} else {
++			if (high) {
++				uart.rx_shift_reg |= (1 << uart.rx_bit_count);
++			}
++
++			if (++uart.rx_bit_count == UART_TOTAL_BITS) {
++				listen_for_start_bit(high);
++				const uint16_t next_head = (uart.rx_head + 1) % RX_BUFFER_SIZE;
++
++				// Data is LSB first between start and stop; drop on framing error or overrun. Only a
++				// valid byte counts as activity, so a line stuck low still parks after RX_IDLE_US.
++				if (high && next_head != uart.rx_tail) {
++					uart.rx_buffer[uart.rx_head] = (uart.rx_shift_reg >> 1) & 0xFF;
++					uart.rx_head = next_head;
++					uart.last_activity = hrt_absolute_time();
++				}
++			}
++		}
+ 	}
+ 
+ 	return OK;
+ }
+ 
+-static bool tim_initialized = false;
+-// Shared timer initialization (call once)
+-static int bitbang_uart_init_timer(uint32_t baudrate)
++static int bitbang_uart_init_timer()
+ {
+-	if (tim_initialized) {
+-		return 0; // Already initialized
+-	}
+-
+-	uart.bit_time_ticks = 1000000 / baudrate; // Assume 1MHz timer
+-
+-	// Initialize timer using NuttX API
+ 	uart.timer = stm32_tim_init(CONFIG_UART_BITBANG_TIMER);
+ 
+-	if (uart.timer == nullptr) {
+-		PX4_ERR("Failed to initialize timer %d", CONFIG_UART_BITBANG_TIMER);
+-		return -1;
++	// Not -EBUSY: callers take that as pins owned by an output driver
++	if (!uart.timer) {
++		return -ENODEV;
+ 	}
+ 
+-	// Set timer to 1MHz clock
+-	STM32_TIM_SETCLOCK(uart.timer, 1000000);
++	int ret = STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_DISABLED);
+ 
+-	// Set period for baud rate
+-	STM32_TIM_SETPERIOD(uart.timer, uart.bit_time_ticks - 1);
++	if (ret == 0) {
++		STM32_TIM_SETCLOCK(uart.timer, TIMER_CLOCK_HZ);
++		stop_timer();
++		ret = STM32_TIM_SETISR(uart.timer, timer_update_isr, nullptr, 0);
++	}
+ 
+-	// Attach interrupt handler for update event
+-	STM32_TIM_SETISR(uart.timer, timer_update_isr, nullptr, 0);
++	if (ret < 0) {
++		stm32_tim_deinit(uart.timer);
++		uart.timer = nullptr;
++	}
+ 
+-	// Enable update interrupt
+-	STM32_TIM_ENABLEINT(uart.timer, GTIM_DIER_UIE);
++	return ret;
++}
+ 
+-	tim_initialized = true;
++static void release_channels()
++{
++	for (uint8_t ch = 0; ch < MAX_UART_CHANNELS; ch++) {
++		if (uart.channel_mask & (1u << ch)) {
++			io_timer_unallocate_channel(ch);
++		}
++	}
+ 
+-	return 0;
++	uart.channel_mask = 0;
+ }
+ 
+-int bitbang_uart_init(uint32_t baudrate, bool single_wire)
++int bitbang_uart_init(uint32_t baudrate, bool single_wire, uint32_t channel_mask)
+ {
++	irqstate_t flags = px4_enter_critical_section();
++
++	if (uart.initialized) {
++		px4_leave_critical_section(flags);
++		return -EBUSY;
++	}
++
+ 	if (!single_wire) {
+-		PX4_ERR("bitbang_uart: full-duplex (dual-wire) mode is not yet implemented");
++		px4_leave_critical_section(flags);
+ 		return -ENOSYS;
+ 	}
+ 
+-	// Initialize timer once (shared across all channels)
+-	int ret = bitbang_uart_init_timer(baudrate);
++	// Faster rates would poll for start bits faster than the interrupt can run; the period must fit
++	// even a 16-bit general-purpose timer.
++	const uint32_t bit_time_ticks = baudrate ? TIMER_CLOCK_HZ / baudrate : 0;
+ 
+-	if (ret != 0) {
+-		return ret;
++	if (baudrate == 0 || baudrate > MAX_BAUDRATE || bit_time_ticks > UINT16_MAX + 1u) {
++		px4_leave_critical_section(flags);
++		return -EINVAL;
+ 	}
+ 
+-	// Initialize structure (no channel yet)
+-	uart.channel = 0xFF; // Mark as no channel selected
+-	uart.initialized = true;
+-	uart.single_wire = single_wire;
+-
+-	// Set all ESC signal pins (channels 0-3) to high (idle state)
+ 	for (uint8_t ch = 0; ch < MAX_UART_CHANNELS; ch++) {
+-		uint32_t gpio_pin = io_timer_channel_get_gpio_output(ch);
+-		PX4_DEBUG("bitbang_uart_init: channel %u gpio_pin=0x%08lx", ch, (unsigned long)gpio_pin);
++		if ((channel_mask & (1u << ch)) && io_timer_channel_get_gpio_output(ch) != 0) {
++			if (io_timer_allocate_channel(ch, IOTimerChanMode_Other) != 0) {
++				release_channels();
++				px4_leave_critical_section(flags);
++				return -EBUSY;
++			}
+ 
+-		if (gpio_pin == 0) {
+-			PX4_WARN("bitbang_uart_init: channel %u has no GPIO pin (not in timer_config?)", ch);
+-			continue;
++			uart.channel_mask |= 1u << ch;
+ 		}
+-
+-		px4_arch_configgpio(PX4_MAKE_GPIO_OUTPUT_SET(gpio_pin));
+ 	}
+ 
+-	return 0;
+-}
+-
+-int bitbang_uart_switch_channel(uint8_t channel)
+-{
+-	if (channel >= MAX_UART_CHANNELS) {
++	if (uart.channel_mask == 0) {
++		px4_leave_critical_section(flags);
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!uart.initialized) {
+-		return -EINVAL;
+-	}
++	// Claims must all succeed before touching the shared timer or any output pin.
++	uart.channel = NO_CHANNEL;
++	uart.gpio_pin = 0;
++	uart.bit_time_ticks = bit_time_ticks;
++	uart.tx_busy.store(false);
++	uart.tx_head = 0;
++	uart.tx_tail = 0;
++	uart.rx_enabled = false;
++	uart.rx_armed = false;
++	uart.rx_in_progress = false;
++	uart.rx_head = 0;
++	uart.rx_tail = 0;
+ 
+-	// If already on this channel, nothing to do
+-	if (uart.channel == channel) {
+-		return 0;
+-	}
++	const int ret = bitbang_uart_init_timer();
+ 
+-	// Disable previous channel's RX interrupt if a channel was active
+-	if (uart.channel != 0xFF) {
+-		set_gpio_interrupt(false);
++	if (ret != 0) {
++		release_channels();
++		px4_leave_critical_section(flags);
++		return ret;
++	}
+ 
+-		// Wait for any ongoing TX to complete
+-		while (uart.tx_busy.load()) {
+-			px4_usleep(10);
++	for (uint8_t ch = 0; ch < MAX_UART_CHANNELS; ch++) {
++		if (uart.channel_mask & (1u << ch)) {
++			idle_high(ch);
+ 		}
+-
+-		// Stop the timer and clear any pending interrupt so a remaining RX
+-		// transfer cannot fire and overwrite the buffer state
+-		STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_DISABLED);
+-		STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
+ 	}
+ 
+-	// Reset TX/RX buffers to avoid stale data from the previous channel
+-	uart.tx_head = 0;
+-	uart.tx_tail = 0;
+-	uart.rx_head = 0;
+-	uart.rx_tail = 0;
+-	uart.rx_in_progress = false;
++	uart.initialized = true;
++	px4_leave_critical_section(flags);
++	return 0;
++}
+ 
+-	// Update to new channel
++// Caller holds the critical section and chooses RX or TX before leaving it.
++static void select_channel(uint8_t channel)
++{
++	park_active_channel();
+ 	uart.channel = channel;
+ 	uart.gpio_pin = io_timer_channel_get_gpio_output(channel);
+-	PX4_DEBUG("bitbang_uart_switch_channel: channel %u gpio_pin=0x%08lx", channel, (unsigned long)uart.gpio_pin);
++	uart.tx_head = 0;
++	uart.tx_tail = 0;
++}
+ 
+-	if (uart.gpio_pin == 0) {
+-		PX4_ERR("bitbang_uart_switch_channel: channel %u has no GPIO pin", channel);
++static int bitbang_uart_switch_channel(uint8_t channel)
++{
++	if (!channel_valid(channel)) {
+ 		return -EINVAL;
+ 	}
+ 
+-	// Set up interrupt on falling edge for start bit detection
+-	int ret = set_gpio_interrupt(true);
++	const int ret = wait_for_tx();
+ 
+-	if (ret != PX4_OK) {
+-		PX4_ERR("Failed to setup GPIO interrupt for channel %d", channel);
++	if (ret != 0) {
+ 		return ret;
+ 	}
+ 
+-	PX4_DEBUG("Switched to channel %d", channel);
++	irqstate_t flags = px4_enter_critical_section();
++
++	// A read on the same channel preserves its state, including driven-high idle parking.
++	if (uart.channel != channel) {
++		select_channel(channel);
++		configure_rx();
++	}
+ 
++	px4_leave_critical_section(flags);
+ 	return 0;
+ }
+ 
+@@ -372,163 +466,134 @@ int bitbang_uart_deinit()
+ 		return -EINVAL;
+ 	}
+ 
+-	// Disable RX interrupt if a channel is active
+-	if (uart.channel != 0xFF) {
+-		set_gpio_interrupt(false);
+-	}
+-
+-	// Wait for TX to complete
+-	while (uart.tx_busy.load()) {
+-		px4_usleep(100);
+-	}
+-
+-	// Disable timer interrupts
+-	STM32_TIM_DISABLEINT(uart.timer, GTIM_DIER_UIE);
+-
+-	// Detach interrupt handler
++	const int ret = wait_for_tx();
++	irqstate_t flags = px4_enter_critical_section();
++	park_active_channel();
+ 	STM32_TIM_SETISR(uart.timer, nullptr, nullptr, 0);
+-
+-	// Stop timer
+-	STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_DISABLED);
+-
+-	// Deinitialize timer
+ 	stm32_tim_deinit(uart.timer);
+ 	uart.timer = nullptr;
+ 
++	for (uint8_t ch = 0; ch < MAX_UART_CHANNELS; ch++) {
++		if (uart.channel_mask & (1u << ch)) {
++			idle_high(ch);
++		}
++	}
++
++	release_channels();
++	uart.channel = NO_CHANNEL;
+ 	uart.initialized = false;
+-	tim_initialized = false;
+-	uart.channel = 0xFF;
++	px4_leave_critical_section(flags);
++	return ret;
++}
+ 
+-	return 0;
++int bitbang_uart_idle(uint8_t channel)
++{
++	if (!channel_valid(channel)) {
++		return -EINVAL;
++	}
++
++	const int ret = wait_for_tx();
++	irqstate_t flags = px4_enter_critical_section();
++	park_active_channel();
++	idle_high(channel);
++	px4_leave_critical_section(flags);
++	return ret;
+ }
+ 
+-static int bitbang_uart_write_byte(uint8_t channel, uint8_t byte)
++int bitbang_uart_write(uint8_t channel, const uint8_t *data, size_t length)
+ {
+-	if (!uart.initialized) {
++	if (!channel_valid(channel) || !data || length == 0 || length > INT_MAX) {
+ 		return -EINVAL;
+ 	}
+ 
+-	// Switch to requested channel if needed
+-	int ret = bitbang_uart_switch_channel(channel);
++	int ret = wait_for_tx();
+ 
+ 	if (ret != 0) {
+ 		return ret;
+ 	}
+ 
+-	// Check if buffer is full
+-	uint16_t next_head = (uart.tx_head + 1) % TX_BUFFER_SIZE;
++	const hrt_abstime deadline = hrt_absolute_time() + (length + 2ULL) * UART_TOTAL_BITS * 2 * uart.bit_time_ticks;
++	size_t queued = 0;
+ 
+-	while (next_head == uart.tx_tail) {
+-		// Buffer full, wait
+-		px4_usleep(10);
+-	}
++	while (queued < length) {
++		irqstate_t flags = px4_enter_critical_section();
+ 
+-	// Add byte to buffer
+-	uart.tx_buffer[uart.tx_head] = byte;
+-	uart.tx_head = next_head;
++		if (hrt_absolute_time() >= deadline) {
++			if (uart.tx_busy.load()) {
++				finish_tx();
++			}
+ 
+-	// If not currently transmitting, start transmission
+-	if (!uart.tx_busy.load()) {
+-		// In single-wire mode, disable RX interrupt during TX (shared GPIO)
+-		if (uart.single_wire) {
+-			set_gpio_interrupt(false);
++			px4_leave_critical_section(flags);
++			return -ETIMEDOUT;
+ 		}
+ 
+-		// Reconfigure GPIO as output for transmission
+-		px4_arch_configgpio(PX4_MAKE_GPIO_OUTPUT_SET(uart.gpio_pin));
+-
+-		// Get first byte from buffer
+-		uint8_t first_byte = uart.tx_buffer[uart.tx_tail];
+-		uart.tx_tail = (uart.tx_tail + 1) % TX_BUFFER_SIZE;
+-
+-		// Build frame: START(0) + DATA(8 bits) + STOP(1)
+-		uart.tx_shift_reg = 0;
+-		uart.tx_shift_reg |= (0 << 0);           // Start bit
+-		uart.tx_shift_reg |= (first_byte << 1);  // Data bits
+-		uart.tx_shift_reg |= (1 << 9);           // Stop bit
+-
+-		uart.tx_bit_count = 0;
+-		uart.tx_busy.store(true);
+-
+-		// Reset timer counter
+-		STM32_TIM_SETCOUNTER(uart.timer, 0);
+-
+-		// Clear any pending update interrupt
+-		STM32_TIM_ACKINT(uart.timer, GTIM_SR_UIF);
+-
+-		// Start timer
+-		STM32_TIM_SETMODE(uart.timer, STM32_TIM_MODE_UP);
+-	}
+-
+-	return 0;
+-}
+-
+-int bitbang_uart_write(uint8_t channel, const uint8_t *data, size_t length)
+-{
+-	if (!uart.initialized) {
+-		return -EINVAL;
+-	}
+-
+-	if (length == 0) {
+-		return -EINVAL;
+-	}
++		if (uart.channel != channel) {
++			select_channel(channel);
++		}
+ 
+-	// Switch to requested channel if needed
+-	int ret = bitbang_uart_switch_channel(channel);
++		// ESC frames fit in this ring: queue them fully before starting, so task latency cannot split a frame.
++		while (queued < length && tx_queued() < TX_BUFFER_SIZE) {
++			uart.tx_buffer[uart.tx_head % TX_BUFFER_SIZE] = data[queued++];
++			++uart.tx_head;
++		}
+ 
+-	if (ret != 0) {
+-		return ret;
+-	}
++		// Channel selection, queueing and TX startup must be atomic with respect to the timer ISR.
++		if (!uart.tx_busy.load()) {
++			start_tx(deadline);
++		}
+ 
+-	for (size_t i = 0; i < length; i++) {
+-		ret = bitbang_uart_write_byte(channel, data[i]);
++		px4_leave_critical_section(flags);
+ 
+-		if (ret < 0) {
+-			return ret;
++		if (queued < length) {
++			// Serial passthrough may send more than one ring's worth of bytes.
++			px4_usleep(1000);
+ 		}
+ 	}
+ 
+-	// Wait for last byte to complete
+-	while (uart.tx_busy.load()) {
+-		px4_usleep(10);
+-	}
+-
+-	return 0;
++	ret = wait_for_tx();
++	return ret == 0 ? (int)length : ret;
+ }
+ 
+ int bitbang_uart_read(uint8_t channel, uint8_t *data, size_t length, uint32_t timeout_us)
+ {
+-	if (!uart.initialized || !data || length == 0) {
++	if (!channel_valid(channel) || !data || length == 0 || length > INT_MAX) {
+ 		return -EINVAL;
+ 	}
+ 
+-	// Switch to requested channel if needed
+-	int ret = bitbang_uart_switch_channel(channel);
++	const int ret = bitbang_uart_switch_channel(channel);
+ 
+ 	if (ret != 0) {
+ 		return ret;
+ 	}
+ 
+-	hrt_abstime deadline = hrt_absolute_time() + timeout_us;
++	const hrt_abstime deadline = hrt_absolute_time() + timeout_us;
+ 	size_t bytes_read = 0;
+ 
+ 	while (bytes_read < length) {
+-		// Check for timeout
+-		if (timeout_us > 0 && hrt_absolute_time() >= deadline) {
+-			break; // Return partial read on timeout
+-		}
++		irqstate_t flags = px4_enter_critical_section();
+ 
+-		// Check if data available
+ 		if (uart.rx_tail != uart.rx_head) {
+-			// Read byte from buffer
+ 			data[bytes_read++] = uart.rx_buffer[uart.rx_tail];
+ 			uart.rx_tail = (uart.rx_tail + 1) % RX_BUFFER_SIZE;
++			px4_leave_critical_section(flags);
++			continue;
++		}
+ 
+-		} else {
+-			// No data available, yield briefly
+-			px4_usleep(10);
++		const hrt_abstime now = hrt_absolute_time();
++
++		if (timeout_us > 0 && now >= deadline) {
++			if (uart.rx_enabled && now - uart.last_activity > RX_IDLE_US) {
++				park_active_channel();
++			}
++
++			px4_leave_critical_section(flags);
++			break;
+ 		}
++
++		px4_leave_critical_section(flags);
++		// RX is buffered by the ISR; poll once per scheduler tick on these boards.
++		px4_usleep(1000);
+ 	}
+ 
+-	return bytes_read;
++	return (int)bytes_read;
+ }
+diff --git a/platforms/nuttx/src/px4/stm/stm32_common/dshot/dshot.c b/platforms/nuttx/src/px4/stm/stm32_common/dshot/dshot.c
+index 5c9cbe8a7e..5c707f7824 100644
+--- a/platforms/nuttx/src/px4/stm/stm32_common/dshot/dshot.c
++++ b/platforms/nuttx/src/px4/stm/stm32_common/dshot/dshot.c
+@@ -74,6 +74,7 @@
+ 
+ #define CHANNEL_OUTPUT_BUFF_SIZE    17u
+ #define CHANNEL_CAPTURE_BUFF_SIZE   32u
++#define BDSHOT_CYCLE_TIMEOUT_US     10000u // a burst and its capture take less than 1 ms
+ 
+ #define DSHOT_OUTPUT_BUFFER_SIZE(channel_count) (DMA_ALIGN_UP(sizeof(uint32_t) * CHANNEL_OUTPUT_BUFF_SIZE * channel_count))
+ #define DSHOT_CAPTURE_BUFFER_SIZE(channel_count) (DMA_ALIGN_UP(sizeof(uint16_t)* CHANNEL_CAPTURE_BUFF_SIZE * channel_count))
+@@ -970,6 +971,17 @@ int up_dshot_arm(bool armed)
+ {
+ 	int ret = PX4_OK;
+ 
++	if (!armed) {
++		// A capture in flight ends by claiming its timer's channels as outputs again and enabling
++		// them. Let it finish, so the outputs stay off and the caller can release the pins.
++		const hrt_abstime start = hrt_absolute_time();
++
++		for (int timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
++			while (!_bdshot_cycle_complete[timer_index] && hrt_elapsed_time(&start) < BDSHOT_CYCLE_TIMEOUT_US) {
++			}
++		}
++	}
++
+ 	for (int timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
+ 		io_timer_channel_mode_t mode = timer_configs[timer_index].bidirectional ? IOTimerChanMode_DshotInverted : IOTimerChanMode_Dshot;
+ 		ret |= io_timer_set_enable(armed, mode, io_timer_get_group(timer_index));
+diff --git a/platforms/nuttx/src/px4/stm/stm32f7/CMakeLists.txt b/platforms/nuttx/src/px4/stm/stm32f7/CMakeLists.txt
+index c9d5bff8db..34cc4716af 100644
+--- a/platforms/nuttx/src/px4/stm/stm32f7/CMakeLists.txt
++++ b/platforms/nuttx/src/px4/stm/stm32f7/CMakeLists.txt
+@@ -44,7 +44,7 @@ add_subdirectory(../stm32_common/spi spi)
+ add_subdirectory(../stm32_common/tone_alarm tone_alarm)
+ add_subdirectory(../stm32_common/version version)
+ 
+-if(CONFIG_SERIALPASSTHROUGH_BITBANG)
++if(CONFIG_UART_BITBANG)
+ 	add_subdirectory(../stm32_common/bitbang_uart bitbang_uart)
+ endif()
+ 
+diff --git a/platforms/nuttx/src/px4/stm/stm32h7/CMakeLists.txt b/platforms/nuttx/src/px4/stm/stm32h7/CMakeLists.txt
+index 36faef0877..aba1046203 100644
+--- a/platforms/nuttx/src/px4/stm/stm32h7/CMakeLists.txt
++++ b/platforms/nuttx/src/px4/stm/stm32h7/CMakeLists.txt
+@@ -45,7 +45,7 @@ add_subdirectory(../stm32_common/spi spi)
+ add_subdirectory(../stm32_common/tone_alarm tone_alarm)
+ add_subdirectory(../stm32_common/version version)
+ 
+-if(CONFIG_SERIALPASSTHROUGH_BITBANG)
++if(CONFIG_UART_BITBANG)
+ 	add_subdirectory(../stm32_common/bitbang_uart bitbang_uart)
+ endif()
+ 
+diff --git a/src/drivers/cdcacm_autostart/cdcacm_autostart.cpp b/src/drivers/cdcacm_autostart/cdcacm_autostart.cpp
+index f05741b488..81ad150165 100644
+--- a/src/drivers/cdcacm_autostart/cdcacm_autostart.cpp
++++ b/src/drivers/cdcacm_autostart/cdcacm_autostart.cpp
+@@ -47,7 +47,6 @@ __END_DECLS
+ #include <px4_platform_common/posix.h>
+ 
+ #include <errno.h>
+-#include <signal.h>
+ 
+ ModuleBase::Descriptor CdcAcmAutostart::desc{task_spawn, custom_command, print_usage};
+ 
+@@ -222,7 +221,7 @@ void CdcAcmAutostart::state_connecting()
+ 	// /dev/ttyACM0 immediately, but open() returns -ENOTCONN until the host has
+ 	// enumerated. mavlink exits if its own open retries run out, so only spawn it
+ 	// once the port is known to be openable, then release the probe.
+-	if (_sys_usb_auto.get() == 2) {
++	if (_param_sys_usb_auto.get() == 2) {
+ 		if (_ttyacm_fd < 0) {
+ 			_ttyacm_fd = px4_open(USB_DEVICE_PATH, O_RDONLY | O_NONBLOCK);
+ 		}
+@@ -248,7 +247,7 @@ void CdcAcmAutostart::state_connecting()
+ 	}
+ 
+ 	// SYS_USB_AUTO=0: sercon only, no protocol.
+-	if (_sys_usb_auto.get() == 0) {
++	if (_param_sys_usb_auto.get() == 0) {
+ 		close_ttyacm();
+ 		_state = UsbAutoStartState::connected;
+ 		_active_protocol = UsbProtocol::none;
+@@ -325,6 +324,24 @@ void CdcAcmAutostart::state_connecting()
+ 		return;
+ 	}
+ 
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++
++	// Parse for an MSP request from an ESC configurator.
++	if (scan_buffer_for_msp()) {
++		if (start_esc_4way()) {
++			_state = UsbAutoStartState::connected;
++			_active_protocol = UsbProtocol::esc_4way;
++
++		} else {
++			_state = UsbAutoStartState::disconnecting;
++			_reschedule_time = 100_ms;
++		}
++
++		return;
++	}
++
++#endif
++
+ 	// Parse for carriage returns indicating someone is trying to use the nsh.
+ 	if (scan_buffer_for_carriage_returns()) {
+ 		if (start_nsh()) {
+@@ -369,23 +386,6 @@ void CdcAcmAutostart::state_disconnecting()
+ {
+ 	PX4_DEBUG("state_disconnecting");
+ 
+-	// Wait for 'mavlink stop' to finish before serdis tears down the CDC/ACM
+-	// driver: until then mavlink can still have /dev/ttyACM0 open.
+-	if (_mavlink_stop_pid > 0) {
+-		const bool stop_running = (kill(_mavlink_stop_pid, 0) == 0);
+-
+-		if (stop_running && (hrt_elapsed_time(&_mavlink_stop_time) < 5_s)) {
+-			_reschedule_time = 100_ms;
+-			return;
+-		}
+-
+-		if (stop_running) {
+-			PX4_WARN("mavlink stop on %s did not finish", USB_DEVICE_PATH);
+-		}
+-
+-		_mavlink_stop_pid = -1;
+-	}
+-
+ 	close_ttyacm();
+ 
+ 	// Disconnect serial
+@@ -535,10 +535,45 @@ bool CdcAcmAutostart::scan_buffer_for_ublox_bytes()
+ 	return success;
+ }
+ 
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++bool CdcAcmAutostart::scan_buffer_for_msp()
++{
++	// A whole MSP v1 request with a valid checksum, the first frame the ESC configurators send:
++	// '$' 'M' '<' size cmd payload[size] checksum (XOR of size, cmd and payload)
++	static constexpr int MSP_OVERHEAD = 6;
++
++	for (int i = 0; i + MSP_OVERHEAD <= _bytes_read; i++) {
++		if (_buffer[i] != '$' || _buffer[i + 1] != 'M' || _buffer[i + 2] != '<') {
++			continue;
++		}
++
++		const int size = (uint8_t)_buffer[i + 3];
++
++		if (i + MSP_OVERHEAD + size > _bytes_read) {
++			continue;
++		}
++
++		uint8_t checksum = 0;
++
++		for (int j = i + 3; j < i + MSP_OVERHEAD - 1 + size; j++) {
++			checksum ^= (uint8_t)_buffer[j];
++		}
++
++		if (checksum == (uint8_t)_buffer[i + MSP_OVERHEAD - 1 + size]) {
++			PX4_INFO("%s: launching esc_4way", USB_DEVICE_PATH);
++			_msp_offset = i;
++			return true;
++		}
++	}
++
++	return false;
++}
++#endif
++
+ bool CdcAcmAutostart::start_mavlink()
+ {
+ 	char mavlink_mode_string[16];
+-	snprintf(mavlink_mode_string, sizeof(mavlink_mode_string), "%ld", _usb_mav_mode.get());
++	snprintf(mavlink_mode_string, sizeof(mavlink_mode_string), "%ld", _param_usb_mav_mode.get());
+ 
+ 	// Non-static argv: NuttX task_spawn copies argv into the new task stack before return.
+ 	char *argv[] { (char *)"mavlink", (char *)"start", (char *)"-d", (char *)USB_DEVICE_PATH,
+@@ -551,8 +586,7 @@ bool CdcAcmAutostart::start_mavlink()
+ void CdcAcmAutostart::stop_mavlink()
+ {
+ 	char *stop_argv[] { (char *)"mavlink", (char *)"stop", (char *)"-d", (char *)USB_DEVICE_PATH, nullptr };
+-	_mavlink_stop_pid = execute_process(stop_argv);
+-	_mavlink_stop_time = hrt_absolute_time();
++	execute_process(stop_argv);
+ }
+ 
+ bool CdcAcmAutostart::start_nsh()
+@@ -561,6 +595,26 @@ bool CdcAcmAutostart::start_nsh()
+ 	return execute_process(argv) > 0;
+ }
+ 
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++// The server stops the output drivers itself at the first valid request
++bool CdcAcmAutostart::start_esc_4way()
++{
++	// The detected request was read from the port: hand it and what followed it to esc_4way
++	// as hex, so that the configurator's first request is answered
++	char request[2 * sizeof(_buffer) + 1] {};
++
++	for (int i = _msp_offset; i >= 0 && i < _bytes_read; i++) {
++		snprintf(&request[2 * (i - _msp_offset)], 3, "%02x", (uint8_t)_buffer[i]);
++	}
++
++	_msp_offset = -1;
++
++	char *argv[] { (char *)"esc_4way", (char *)"start", (char *)"-d", (char *)USB_DEVICE_PATH, (char *)"-r", request, nullptr };
++
++	return execute_process(argv) > 0;
++}
++#endif
++
+ #if defined(CONFIG_SERIAL_PASSTHRU_UBLOX)
+ bool CdcAcmAutostart::start_ublox_serial_passthru(speed_t baudrate)
+ {
+@@ -592,11 +646,6 @@ int CdcAcmAutostart::execute_process(char *const *argv)
+ 	pid = exec_builtin(argv[0], argv, nullptr, 0);
+ 
+ 	sched_unlock();
+-
+-	if (pid <= 0) {
+-		PX4_ERR("exec_builtin(%s %s) failed: %d errno %d", argv[0], argv[1] ? argv[1] : "", pid, errno);
+-	}
+-
+ 	return pid;
+ }
+ 
+@@ -675,12 +724,16 @@ int CdcAcmAutostart::print_status()
+ 	case UsbProtocol::ublox:
+ 		protocol = "ublox";
+ 		break;
++
++	case UsbProtocol::esc_4way:
++		protocol = "esc_4way";
++		break;
+ 	}
+ 
+ 	PX4_INFO("State: %s", state);
+ 	PX4_INFO("Protocol: %s", protocol);
+ 	PX4_INFO("VBUS: %s", _vbus_present ? "present" : "absent");
+-	PX4_INFO("SYS_USB_AUTO: %ld", _sys_usb_auto.get());
++	PX4_INFO("SYS_USB_AUTO: %ld", _param_sys_usb_auto.get());
+ 
+ 	return PX4_OK;
+ }
+diff --git a/src/drivers/cdcacm_autostart/cdcacm_autostart.h b/src/drivers/cdcacm_autostart/cdcacm_autostart.h
+index 9687371261..f3228b15bb 100644
+--- a/src/drivers/cdcacm_autostart/cdcacm_autostart.h
++++ b/src/drivers/cdcacm_autostart/cdcacm_autostart.h
+@@ -39,7 +39,6 @@
+ #include <uORB/SubscriptionInterval.hpp>
+ #include <uORB/topics/parameter_update.h>
+ #include <uORB/topics/actuator_armed.h>
+-#include <drivers/drv_hrt.h>
+ 
+ #include <termios.h>
+ 
+@@ -81,6 +80,7 @@ private:
+ 		mavlink,
+ 		nsh,
+ 		ublox,
++		esc_4way,
+ 	};
+ 
+ 	void Run() override;
+@@ -100,10 +100,16 @@ private:
+ 	bool scan_buffer_for_mavlink_heartbeat();
+ 	bool scan_buffer_for_carriage_returns();
+ 	bool scan_buffer_for_ublox_bytes();
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++	bool scan_buffer_for_msp();
++#endif
+ 
+ 	bool start_mavlink();
+ 	void stop_mavlink();
+ 	bool start_nsh();
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++	bool start_esc_4way();
++#endif
+ #if defined(CONFIG_SERIAL_PASSTHRU_UBLOX)
+ 	bool start_ublox_serial_passthru(speed_t baudrate);
+ #endif
+@@ -117,16 +123,17 @@ private:
+ 	bool _vbus_present{false};
+ 	bool _vbus_present_prev{false};
+ 	int _ttyacm_fd{-1};
+-	int _mavlink_stop_pid{-1};
+-	hrt_abstime _mavlink_stop_time{0};
+ 
+ 	char _buffer[80] {};
+ 	int _bytes_read{0};
++#if defined(CONFIG_DRIVERS_ESC_4WAY)
++	int _msp_offset {-1};	///< start of the MSP request found in _buffer, handed to esc_4way
++#endif
+ 
+ 	uint32_t _reschedule_time{0};
+ 
+ 	DEFINE_PARAMETERS(
+-		(ParamInt<px4::params::SYS_USB_AUTO>) _sys_usb_auto,
+-		(ParamInt<px4::params::USB_MAV_MODE>) _usb_mav_mode
++		(ParamInt<px4::params::SYS_USB_AUTO>) _param_sys_usb_auto,
++		(ParamInt<px4::params::USB_MAV_MODE>) _param_usb_mav_mode
+ 	)
+ };
+diff --git a/src/drivers/drv_bitbang_uart.h b/src/drivers/drv_bitbang_uart.h
+index e60ac16f97..a65c022b24 100644
+--- a/src/drivers/drv_bitbang_uart.h
++++ b/src/drivers/drv_bitbang_uart.h
+@@ -36,8 +36,15 @@
+  *
+  * Architecture-agnostic interface for bit-bang UART.
+  *
+- * Currently implemented for STM32F7/H7 in:
++ * Implemented for STM32F7/H7 (timer and GPIO) in:
+  *   platforms/nuttx/src/px4/stm/stm32_common/bitbang_uart/
++ * and for NXP i.MX RT/i.MX95 (FlexIO) in:
++ *   platforms/nuttx/src/px4/nxp/nxp_common/flexio_uart/
++ *
++ * Init claims the ESC signal pins it is given (-EBUSY while another driver owns one) and drives all
++ * of them high. A write transmits, then the line listens; every other line, and a line that has
++ * received nothing for 200 ms (checked on a timed-out read), is driven high until the next write.
++ * A read on another channel parks the current one and listens on the new one.
+  *
+  * NOTE: Currently only single-wire (half-duplex) operation is implemented.
+  * The single_wire flag is provided in the API to make this explicit and to
+@@ -57,12 +64,14 @@ __BEGIN_DECLS
+ /**
+  * Initialize bit-bang UART
+  *
+- * @param baudrate    Baudrate (typically 19200)
+- * @param single_wire True for single-wire half-duplex (TX and RX share one GPIO).
+- *                    False for dual-wire full-duplex (separate TX/RX GPIOs) — not yet implemented.
++ * @param baudrate     Baudrate (typically 19200)
++ * @param single_wire  True for single-wire half-duplex (TX and RX share one GPIO).
++ *                     False for dual-wire full-duplex (separate TX/RX GPIOs) — not yet implemented.
++ * @param channel_mask Timer/GPIO channels of the ESC signal pins. A channel the backend cannot
++ *                     drive is left out; -EINVAL if none remains.
+  * @return 0 on success, negative error code on failure
+  */
+-int bitbang_uart_init(uint32_t baudrate, bool single_wire);
++int bitbang_uart_init(uint32_t baudrate, bool single_wire, uint32_t channel_mask);
+ 
+ /**
+  * Deinitialize bit-bang UART
+@@ -88,8 +97,16 @@ int bitbang_uart_write(uint8_t channel, const uint8_t *data, size_t length);
+  * @param data       Pointer to buffer for received data
+  * @param length     Number of bytes to read
+  * @param timeout_us Timeout in microseconds (0 = block until length bytes received)
+- * @return Number of bytes actually read
++ * @return Number of bytes actually read, or negative error code on failure
+  */
+ int bitbang_uart_read(uint8_t channel, uint8_t *data, size_t length, uint32_t timeout_us);
+ 
++/**
++ * Park the line: stop receiving and drive it high (UART idle level) until the next write
++ *
++ * @param channel Timer/GPIO channel
++ * @return 0 on success, negative error code on failure
++ */
++int bitbang_uart_idle(uint8_t channel);
++
+ __END_DECLS
+diff --git a/src/drivers/dshot/DShot.cpp b/src/drivers/dshot/DShot.cpp
+index 872383c9c0..4091009d15 100644
+--- a/src/drivers/dshot/DShot.cpp
++++ b/src/drivers/dshot/DShot.cpp
+@@ -60,6 +60,14 @@ DShot::~DShot()
+ 	// make sure outputs are off
+ 	up_dshot_arm(false);
+ 
++	// release the pins for other users (e.g. the ESC configuration UART); a motor output that
++	// up_dshot_init() could not claim belongs to another driver
++	for (unsigned i = 0; i < 32; i++) {
++		if (_claimed_mask & (1u << i)) {
++			io_timer_unallocate_channel(i);
++		}
++	}
++
+ 	perf_free(_cycle_perf);
+ 	perf_free(_bdshot_recv_perf);
+ 	perf_free(_bdshot_error_perf);
+@@ -1047,7 +1055,17 @@ void DShot::mixerChanged()
+ 		_bdshot_motor_mask = new_bdshot_motor_mask;
+ 		PX4_DEBUG("Motor mask: 0x%" PRIx32 ", BDShot motor mask: 0x%" PRIx32, _motor_mask, _bdshot_motor_mask);
+ 
+-		up_dshot_init(_output_mask, _bdshot_output_mask, _dshot_frequency, _bdshot_edt_enabled);
++		const int claimed_mask = up_dshot_init(_output_mask, _bdshot_output_mask, _dshot_frequency, _bdshot_edt_enabled);
++
++		if (claimed_mask < 0) {
++			_output_mask = 0;
++			_motor_mask = 0;
++			_motor_count = 0;
++			return;
++		}
++
++		_claimed_mask = claimed_mask;
++
+ 		up_dshot_arm(true);
+ 		_hardware_initialized = true;
+ 	}
+diff --git a/src/drivers/dshot/DShot.h b/src/drivers/dshot/DShot.h
+index e8c1b29ee6..9ea9e75b08 100644
+--- a/src/drivers/dshot/DShot.h
++++ b/src/drivers/dshot/DShot.h
+@@ -141,6 +141,7 @@ private:
+ 	// Actuator-order masks (indexed by output channel)
+ 	uint32_t _output_mask{0};
+ 	uint32_t _bdshot_output_mask{0};
++	uint32_t _claimed_mask{0};	///< channels claimed by up_dshot_init(), released on destruction
+ 
+ 	// Motor-order masks (indexed by motor number: Motor1=0, Motor2=1, etc.)
+ 	uint32_t _motor_mask{0};
+diff --git a/src/drivers/esc_4way/CMakeLists.txt b/src/drivers/esc_4way/CMakeLists.txt
+new file mode 100644
+index 0000000000..3ea0deb52b
+--- /dev/null
++++ b/src/drivers/esc_4way/CMakeLists.txt
+@@ -0,0 +1,43 @@
++############################################################################
++#
++#   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++#
++# Redistribution and use in source and binary forms, with or without
++# modification, are permitted provided that the following conditions
++# are met:
++#
++# 1. Redistributions of source code must retain the above copyright
++#    notice, this list of conditions and the following disclaimer.
++# 2. Redistributions in binary form must reproduce the above copyright
++#    notice, this list of conditions and the following disclaimer in
++#    the documentation and/or other materials provided with the
++#    distribution.
++# 3. Neither the name PX4 nor the names of its contributors may be
++#    used to endorse or promote products derived from this software
++#    without specific prior written permission.
++#
++# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++# "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++# LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++# FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++# COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++# INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++# BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++# OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++# AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++# ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++# POSSIBILITY OF SUCH DAMAGE.
++#
++############################################################################
++
++px4_add_module(
++	MODULE drivers__esc_4way
++	MAIN esc_4way
++	SRCS
++		esc_4way.cpp
++	DEPENDS
++		arch_bitbang_uart
++		crc
++		output_functions_header
++	)
+diff --git a/src/drivers/esc_4way/Kconfig b/src/drivers/esc_4way/Kconfig
+new file mode 100644
+index 0000000000..596fc68002
+--- /dev/null
++++ b/src/drivers/esc_4way/Kconfig
+@@ -0,0 +1,13 @@
++menuconfig DRIVERS_ESC_4WAY
++	bool "esc_4way (MSP and 4way ESC configuration server over USB or a serial port)"
++	default n
++	depends on PLATFORM_NUTTX
++	select UART_BITBANG
++	---help---
++		Serves the BLHeli/AM32 4way interface protocol to ESC configurators
++		(am32.ca, esc-configurator.com) through the flight controller: MSP on
++		the host side, the ESC bootloader protocol on the ESC signal pins via
++		the bit-bang UART backend. Started by cdcacm_autostart on an MSP
++		request when SYS_USB_AUTO=1, or by "esc_4way start -d <device>".
++		The outputs are stopped for the session and the board reboots
++		afterwards.
+diff --git a/src/drivers/esc_4way/esc_4way.cpp b/src/drivers/esc_4way/esc_4way.cpp
+new file mode 100644
+index 0000000000..e8f0d02390
+--- /dev/null
++++ b/src/drivers/esc_4way/esc_4way.cpp
+@@ -0,0 +1,899 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++
++/**
++ * @file esc_4way.cpp
++ *
++ * Host side: MSP v1 ('$M<' size cmd payload xor) until MSP_SET_PASSTHROUGH, then 4way frames
++ * ('/' cmd addrH addrL n params crc16-xmodem, n = 0 means 256), replied as
++ * '.' cmd addrH addrL n params ack crc16. A '$' frame is MSP and a '/' frame is 4way in either mode.
++ *
++ * ESC side: the BLHeli/AM32 bootloader at 19200 baud, half duplex on the ESC signal pin.
++ * Bootloader frames are a command or payload followed by a CRC16 (poly 0xA001, LSB first,
++ * low byte first). Each frame goes out in one bitbang_uart_write() because the bootloader
++ * drops a frame on an inter-byte gap of more than about 260 us.
++ *
++ * A session ends in a reboot (InterfaceExit after a device command, or the serial device going
++ * away), which restores the output drivers stopped at the first valid request.
++ */
++
++#include "esc_4way.hpp"
++
++#include <board_config.h>
++#include <drivers/drv_bitbang_uart.h>
++#include <drivers/drv_hrt.h>
++#include <lib/mixer_module/motor_outputs.hpp>
++#include <px4_platform_common/getopt.h>
++#include <px4_platform_common/log.h>
++#include <px4_platform_common/shutdown.h>
++#include <px4_platform_common/tasks.h>
++#include <uORB/Subscription.hpp>
++#include <uORB/topics/actuator_armed.h>
++#include <uORB/topics/battery_status.h>
++
++#include <ctype.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdlib.h>
++#include <string.h>
++#include <termios.h>
++#include <unistd.h>
++
++#if defined(CONFIG_CDCACM)
++#include <nuttx/usb/cdc.h>
++#include <nuttx/usb/cdcacm.h>
++#include <sys/ioctl.h>
++#endif // CONFIG_CDCACM
++
++extern "C" {
++#include <lib/crc/crc.h>
++	int dshot_main(int argc, char *argv[]);
++	int pwm_out_main(int argc, char *argv[]);
++}
++
++ModuleBase::Descriptor Esc4way::desc{task_spawn, custom_command, print_usage};
++
++static constexpr uint8_t MOTOR_COUNT = DIRECT_PWM_OUTPUT_CHANNELS < 8 ? DIRECT_PWM_OUTPUT_CHANNELS : 8;
++
++// 4way interface
++static constexpr uint8_t FOURWAY_REQ = 0x2F;
++static constexpr uint8_t FOURWAY_REPLY = 0x2E;
++static constexpr uint8_t TEST_ALIVE = 0x30;
++static constexpr uint8_t GET_PROTOCOL_VERSION = 0x31;
++static constexpr uint8_t GET_NAME = 0x32;
++static constexpr uint8_t GET_IF_VERSION = 0x33;
++static constexpr uint8_t EXIT = 0x34;
++static constexpr uint8_t DEVICE_RESET = 0x35;
++static constexpr uint8_t DEVICE_INIT_FLASH = 0x37;
++static constexpr uint8_t DEVICE_PAGE_ERASE = 0x39;
++static constexpr uint8_t DEVICE_READ = 0x3A;
++static constexpr uint8_t DEVICE_WRITE = 0x3B;
++static constexpr uint8_t SET_MODE = 0x3F;
++static constexpr uint8_t ACK_OK = 0x00;
++static constexpr uint8_t ACK_I_INVALID_CMD = 0x02;
++static constexpr uint8_t ACK_I_INVALID_CRC = 0x03;
++static constexpr uint8_t ACK_I_INVALID_CHANNEL = 0x08;
++static constexpr uint8_t ACK_I_INVALID_PARAM = 0x09;
++static constexpr uint8_t ACK_D_GENERAL_ERROR = 0x0F;
++static constexpr uint8_t MODE_SIL_BLB = 1;	// SiLabs BLHeli_S / Bluejay bootloader
++static constexpr uint8_t MODE_ARM_BLB = 4;	// BLHeli_32 / AM32 bootloader
++
++// BLHeli bootloader
++static constexpr uint8_t BL_RUN = 0x00;
++static constexpr uint8_t BL_PROG_FLASH = 0x01;
++static constexpr uint8_t BL_ERASE_FLASH = 0x02;
++static constexpr uint8_t BL_READ_FLASH = 0x03;
++static constexpr uint8_t BL_KEEP_ALIVE = 0xFD;
++static constexpr uint8_t BL_SET_BUFFER = 0xFE;
++static constexpr uint8_t BL_SET_ADDRESS = 0xFF;
++static constexpr uint8_t BL_ACK_OK = 0x30;
++static constexpr uint8_t BL_ACK_BAD_COMMAND = 0xC1;
++static constexpr uint32_t BL_NO_ACK_US = 2000;
++static constexpr uint32_t BL_ACK_TIMEOUT_US = 50000;
++static constexpr uint32_t BL_PROG_TIMEOUT_US = 1000000;
++static constexpr uint32_t BL_READ_TIMEOUT_US = 500000;
++
++static constexpr uint32_t SESSION_CONNECT_US = 1500000;	// inside the configurator's 2 s per InitFlash try
++static constexpr uint32_t REBOOT_DELAY_US = 500000;	// lets the last reply drain before the USB drops
++static constexpr int RX_GAP_MS = 100;			// a longer gap inside a host frame drops it
++static constexpr uint32_t DISARM_POLL_US = 100000;
++static constexpr hrt_abstime DTR_CLOSED_US = 1000000;	// DTR low this long: the host closed the port
++
++// MSP replies, byte-exact as the configurators parse them without bounds checks
++static constexpr uint8_t api_version[] {0, 1, 42};
++static constexpr uint8_t fc_variant[] {'P', 'X', '4', ' '};
++static constexpr uint8_t fc_version[] {3, 3, 1};
++static constexpr uint8_t board_info[] {'P', 'X', '4', ' ', 0, 0, 0};
++static constexpr char build_info[] = __DATE__ __TIME__;	// "Mmm dd yyyyhh:mm:ss", 19 bytes
++// cycle time, i2c errors, sensors, modes (u32), profile, load, gyro cycle, extra mode bytes,
++// arming flag count 26, arming disable flags (u32) with RX_FAILSAFE (bit 2): no motor test,
++// reboot required (esc-configurator reads it and fails the ESC read without it)
++static constexpr uint8_t status[22] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 26, 1 << 2, 0, 0, 0, 0};
++// 3D deadband low 1406, high 1514, neutral 1460
++static constexpr uint8_t motor_3d_config[] {0x7E, 0x05, 0xEA, 0x05, 0xB4, 0x05};
++// min throttle 1070, max throttle 2000, min command 1000, ESC count (set at start), poles 14, no 3D, no ESC sensor
++static uint8_t motor_config[] {0x2E, 0x04, 0xD0, 0x07, 0xE8, 0x03, 0, 14, 0, 0};
++static uint8_t uid[12];	// the CPU unique id, set at start
++static constexpr uint8_t NO_OUTPUT = 0xFF;
++static uint8_t esc_output[MOTOR_COUNT];	// 4way ESC index -> output channel, set at start
++static uint32_t esc_pins;	// the output channels in esc_output, set at start
++static constexpr uint8_t zeros[16] {};
++
++static const struct {
++	uint8_t cmd;
++	const uint8_t *data;
++	uint8_t len;
++} msp_replies[] {
++	{1, api_version, sizeof(api_version)},				// MSP_API_VERSION
++	{2, fc_variant, sizeof(fc_variant)},				// MSP_FC_VARIANT
++	{3, fc_version, sizeof(fc_version)},				// MSP_FC_VERSION
++	{4, board_info, sizeof(board_info)},				// MSP_BOARD_INFO
++	{5, (const uint8_t *)build_info, sizeof(build_info) - 1},	// MSP_BUILD_INFO
++	{36, zeros, 4},							// MSP_FEATURE_CONFIG
++	{101, status, sizeof(status)},					// MSP_STATUS
++	{104, zeros, 16},						// MSP_MOTOR
++	{124, motor_3d_config, sizeof(motor_3d_config)},		// MSP_MOTOR_3D_CONFIG
++	{131, motor_config, sizeof(motor_config)},			// MSP_MOTOR_CONFIG
++	{160, uid, sizeof(uid)},					// MSP_UID
++	{214, zeros, 0},						// MSP_SET_MOTOR: acked, motors are never driven
++	{245, &motor_config[6], 1},					// MSP_SET_PASSTHROUGH: ESC count, then 4way
++};
++
++static uint16_t bl_crc(const uint8_t *data, size_t len)
++{
++	uint16_t crc = 0;
++
++	for (size_t i = 0; i < len; i++) {
++		uint8_t b = data[i];
++
++		for (int bit = 0; bit < 8; bit++, b >>= 1) {
++			crc = ((b ^ crc) & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
++		}
++	}
++
++	return crc;
++}
++
++// Only the esc_4way task calls this
++static bool armed()
++{
++	static uORB::Subscription armed_sub{ORB_ID(actuator_armed)};
++	actuator_armed_s armed{};
++	armed_sub.copy(&armed);
++	return armed.armed;
++}
++
++// Starts the ESC pin UART on the motor outputs, stopping dshot and pwm_out first when they own them
++static int uart_begin()
++{
++	if (esc_pins == 0) {
++		PX4_ERR("no output is assigned to a motor");
++		return -ENODEV;
++	}
++
++	int ret = bitbang_uart_init(19200, true, esc_pins);
++
++	if (ret == -EBUSY) {
++		char stop[] = "stop";
++#if defined(CONFIG_DRIVERS_DSHOT)
++		char dshot[] = "dshot";
++		char *dshot_argv[] {dshot, stop, nullptr};
++		dshot_main(2, dshot_argv);
++#endif
++#if defined(CONFIG_DRIVERS_PWM_OUT)
++		char pwm_out[] = "pwm_out";
++		char *pwm_out_argv[] {pwm_out, stop, nullptr};
++		pwm_out_main(2, pwm_out_argv);
++#endif
++		(void)stop;
++		ret = bitbang_uart_init(19200, true, esc_pins);
++	}
++
++	if (ret != 0) {
++		PX4_ERR("ESC pin UART init failed (%d)", ret);
++	}
++
++	return ret;
++}
++
++// Raw binary stream: no echo, no line discipline, no output processing
++static int open_raw(const char *device)
++{
++	int fd = open(device, O_RDWR | O_NOCTTY);
++	termios t{};
++
++	if (fd >= 0 && tcgetattr(fd, &t) == 0) {
++		cfmakeraw(&t);
++		tcsetattr(fd, TCSANOW, &t);
++	}
++
++	return fd;
++}
++
++static bool usb_connected()
++{
++#if defined(CONFIG_DRIVERS_CDCACM_AUTOSTART)
++	return board_read_VBUS_state() == PX4_OK;
++#else
++	return true;	// no cdcacm_autostart to start a new instance: keep the port
++#endif
++}
++
++Esc4way::~Esc4way()
++{
++	if (_fd >= 0) {
++		close(_fd);
++	}
++}
++
++// Before the first valid request nothing was stopped. A host-side USB reset (VBUS still present,
++// e.g. a usbipd attach) only needs the port reopened; after an unplug the task exits and
++// cdcacm_autostart starts a new instance when the USB port comes back.
++void Esc4way::reopen()
++{
++	close(_fd);
++	_fd = -1;
++	_dtr_seen = false;
++	_dtr_low_since = 0;
++
++	do {
++		px4_usleep(200000);
++	} while (!should_exit() && usb_connected() && (_fd = open_raw(_device)) < 0);
++
++	if (_fd < 0) {
++		request_stop();
++	}
++}
++
++bool Esc4way::receive(uint8_t *buf, size_t len)
++{
++	while (len > 0 && _pending_pos < _pending_len) {
++		*buf++ = _pending[_pending_pos++];
++		len--;
++	}
++
++	while (len > 0) {
++		pollfd fds{_fd, POLLIN, 0};
++
++		if (poll(&fds, 1, RX_GAP_MS) <= 0) {
++			return false;
++		}
++
++		ssize_t n = read(_fd, buf, len);
++
++		if (n < 0 && errno == EINTR) {
++			continue;
++		}
++
++		if (n <= 0) {
++			// The serial device went away
++			if (_session) {
++				_reboot = true;
++
++			} else {
++				reopen();
++			}
++
++			return false;
++		}
++
++		buf += n;
++		len -= n;
++	}
++
++	return true;
++}
++
++// A USB host drops DTR when it closes the port, e.g. a configurator tab closed without Disconnect.
++// Only a drop that lasts, after DTR was seen raised in this session, counts: a host that never
++// raises it, or one that lowers it briefly, is not affected.
++bool Esc4way::host_closed()
++{
++#if defined(CONFIG_CDCACM)
++	int line = 0;
++
++	if (ioctl(_fd, CAIOC_GETCTRLLINE, (unsigned long)&line) == 0) {
++		if (line & CDCACM_UART_DTR) {
++			_dtr_seen = true;
++			_dtr_low_since = 0;
++
++		} else if (_dtr_seen) {
++			if (_dtr_low_since == 0) {
++				_dtr_low_since = hrt_absolute_time();
++			}
++
++			return hrt_elapsed_time(&_dtr_low_since) > DTR_CLOSED_US;
++		}
++	}
++
++#endif // CONFIG_CDCACM
++	return false;
++}
++
++// The ESC app enters its bootloader 2 s after its signal stops and the configurator allows two
++// 2 s InitFlash tries, so the outputs are stopped and the lines driven high at the first request.
++bool Esc4way::start_session()
++{
++	if (!_session) {
++		if (armed()) {
++			return false;
++		}
++
++		// only the request that started the session is answered, and only this host's DTR counts
++		tcflush(_fd, TCIFLUSH);
++		_pending_len = 0;
++		_dtr_seen = false;
++		_uart = uart_begin() == 0;
++		_session = true;
++		PX4_INFO("ESC configuration session started%s", _uart ? ", outputs off until reboot" : " without ESC access");
++	}
++
++	return true;
++}
++
++void Esc4way::run()
++{
++	// Requests of an earlier host run are not answered. Bytes that cdcacm_autostart read belong to
++	// the current run, whose host is waiting for their reply.
++	if (_pending_len == 0) {
++		tcflush(_fd, TCIFLUSH);
++	}
++
++	while (!should_exit() && !_reboot) {
++		uint8_t c;
++
++		if (receive(&c, 1)) {
++			if (c == '$') {
++				handle_msp();
++
++			} else if (c == FOURWAY_REQ) {
++				handle_4way();
++			}
++
++		} else if (_served) {
++			// Idle: the ESC pin UART leaves the line receiving after an exchange and drives it high
++			// again (never low) on a read once it has been quiet for a while. Only after a device
++			// command, so the read does not switch an untouched channel to receive.
++			bitbang_uart_read(_esc.channel, &c, 1, 1);
++		}
++
++		if (host_closed() && _session) {
++			PX4_INFO("host closed %s", _device);
++			_reboot = true;
++		}
++	}
++
++	if (_uart) {
++		bitbang_uart_deinit();
++	}
++
++	// Never reboot an armed vehicle (motors on other outputs, e.g. PX4IO or CAN): wait for disarm
++	if (_reboot && armed()) {
++		PX4_WARN("ESC configuration session ended while armed, rebooting after disarm");
++
++		while (armed() && !should_exit()) {
++			px4_usleep(DISARM_POLL_US);
++		}
++	}
++
++	if (_reboot && !armed()) {
++#if defined(CONFIG_BOARDCTL_RESET)
++		PX4_INFO("ESC configuration session ended, rebooting");
++		px4_reboot_request(REBOOT_REQUEST, REBOOT_DELAY_US);
++#else
++		PX4_INFO("ESC configuration session ended, reboot to restore the outputs");
++#endif // CONFIG_BOARDCTL_RESET
++
++	} else if (_session) {
++		PX4_WARN("ESC configuration session stopped, motor outputs stay off until reboot");
++	}
++}
++
++void Esc4way::handle_msp()
++{
++	// 'M' '<' size cmd payload checksum
++	uint8_t *f = _frame;
++
++	if (!receive(f, 4) || f[0] != 'M' || f[1] != '<' || !receive(f + 4, f[2] + 1)) {
++		return;
++	}
++
++	const uint8_t size = f[2];
++	const uint8_t cmd = f[3];
++	uint8_t x = 0;
++
++	for (int i = 2; i < 4 + size; i++) {
++		x ^= f[i];
++	}
++
++	if (x != f[4 + size] || !start_session()) {
++		return;
++	}
++
++	_fourway = cmd == 245;	// MSP_SET_PASSTHROUGH
++
++	if (cmd == 130) {	// MSP_BATTERY_STATE
++		// cells, capacity 0, voltage (0.1 V), drawn mAh 0, current 0, state ok, voltage (0.01 V); all zero
++		// without a battery. The configurators read all 11 bytes without a length check.
++		static uORB::Subscription battery_sub{ORB_ID(battery_status)};
++		battery_status_s b{};
++		battery_sub.copy(&b);
++		const uint16_t cv = b.connected ? (uint16_t)(b.voltage_v * 100.f) : 0;
++		const uint8_t battery[11] {b.connected ? b.cell_count : (uint8_t)0, 0, 0, (uint8_t)(cv > 2550 ? 255 : cv / 10),
++					   0, 0, 0, 0, 0, (uint8_t)cv, (uint8_t)(cv >> 8)
++					  };	// the 0.1 V byte saturates above 25.5 V
++		send_msp(cmd, battery, sizeof(battery));
++		return;
++	}
++
++	for (const auto &r : msp_replies) {
++		if (r.cmd == cmd) {
++			send_msp(cmd, r.data, r.len);
++			return;
++		}
++	}
++
++	send_msp(cmd, zeros, 0, '!');
++}
++
++void Esc4way::send_msp(uint8_t cmd, const uint8_t *payload, uint8_t size, uint8_t direction)
++{
++	uint8_t *r = _reply;
++	r[0] = '$';
++	r[1] = 'M';
++	r[2] = direction;
++	r[3] = size;
++	r[4] = cmd;
++	memcpy(&r[5], payload, size);
++	uint8_t x = 0;
++
++	for (int i = 3; i < 5 + size; i++) {
++		x ^= r[i];
++	}
++
++	r[5 + size] = x;
++	write(_fd, r, 6 + size);
++}
++
++void Esc4way::handle_4way()
++{
++	uint8_t *f = _frame;
++	f[0] = FOURWAY_REQ;
++
++	if (!receive(&f[1], 4) || !receive(&f[5], (f[4] ? f[4] : 256) + 2)) {
++		return;
++	}
++
++	const uint8_t cmd = f[1];
++	const uint16_t addr = (f[2] << 8) | f[3];
++	const size_t n = f[4] ? f[4] : 256;
++	uint8_t *params = &f[5];
++	const uint16_t crc = (params[n] << 8) | params[n + 1];
++
++	if (crc16_signature(0, 5 + n, f) != crc) {
++		send_4way(cmd, addr, nullptr, 0, ACK_I_INVALID_CRC);
++		return;
++	}
++
++	// The configurators send InterfaceExit in their connect recovery before any passthrough and
++	// expect an undisturbed MSP stream: in MSP mode it is ignored. It ends a session that ran a
++	// device command, or one without ESC access, where the outputs may already be stopped.
++	if (cmd == EXIT) {
++		if (_fourway) {
++			send_4way(cmd, addr, nullptr, 0, ACK_OK);
++			_reboot = _served || (_session && !_uart);
++			_fourway = false;
++		}
++
++		return;
++	}
++
++	if (!start_session()) {
++		return;
++	}
++
++	_fourway = true;
++
++	// DeviceReadEEprom/DeviceWriteEEprom are for Atmel ESCs only, answered as invalid like Betaflight
++	// does in SiLabs and ARM mode
++	const bool device_cmd = cmd == DEVICE_RESET || cmd == DEVICE_INIT_FLASH || cmd == DEVICE_PAGE_ERASE
++				|| cmd == DEVICE_READ || cmd == DEVICE_WRITE;
++
++	if (device_cmd && (!_uart || armed())) {
++		send_4way(cmd, addr, nullptr, 0, ACK_D_GENERAL_ERROR);
++		return;
++	}
++
++	_served |= device_cmd;
++	uint8_t ack = ACK_OK;
++
++	switch (cmd) {
++	case TEST_ALIVE:
++		// No exchange on the ESC pin while armed
++		ack = (_esc.info[3] == 0 || (!armed() && _esc.keep_alive())) ? ACK_OK : ACK_D_GENERAL_ERROR;
++		send_4way(cmd, addr, nullptr, 0, ack);
++		break;
++
++	case GET_PROTOCOL_VERSION: {
++			static constexpr uint8_t version = 108;
++			send_4way(cmd, addr, &version, 1, ack);
++			break;
++		}
++
++	case GET_NAME:
++		send_4way(cmd, addr, (const uint8_t *)"PX4", 3, ack);
++		break;
++
++	case GET_IF_VERSION: {
++			static constexpr uint8_t version[] {200, 6};	// Betaflight's interface version 20.0.06
++			send_4way(cmd, addr, version, sizeof(version), ack);
++			break;
++		}
++
++	case SET_MODE:
++		send_4way(cmd, addr, nullptr, 0, (params[0] == MODE_SIL_BLB || params[0] == MODE_ARM_BLB) ? ACK_OK : ACK_I_INVALID_PARAM);
++		break;
++
++	case DEVICE_RESET:
++
++		// The app starts and drops back into the bootloader 2 s after the line goes quiet;
++		// the idle loop keeps the line driven high for that.
++		if (params[0] >= motor_config[6] || esc_output[params[0]] == NO_OUTPUT) {
++			send_4way(cmd, addr, nullptr, 0, ACK_I_INVALID_CHANNEL);
++			break;
++		}
++
++		_esc.channel = esc_output[params[0]];
++		_esc.info[3] = 0;
++		send_4way(cmd, addr, nullptr, 0, _esc.run() ? ACK_OK : ACK_D_GENERAL_ERROR);
++		break;
++
++	case DEVICE_INIT_FLASH:
++		if (params[0] >= motor_config[6] || esc_output[params[0]] == NO_OUTPUT) {
++			memset(_esc.info, 0, sizeof(_esc.info));
++			ack = ACK_I_INVALID_CHANNEL;
++
++		} else {
++			ack = _esc.connect(esc_output[params[0]], SESSION_CONNECT_US) ? ACK_OK : ACK_D_GENERAL_ERROR;
++		}
++
++		send_4way(cmd, 0, _esc.info, sizeof(_esc.info), ack);
++		break;
++
++	case DEVICE_READ: {
++			const size_t len = params[0] ? params[0] : 256;
++
++			if (_esc.read(BL_READ_FLASH, addr, len)) {
++				send_4way(cmd, addr, _esc.buf, len, ack);
++
++			} else {
++				send_4way(cmd, addr, nullptr, 0, ACK_D_GENERAL_ERROR);
++			}
++
++			break;
++		}
++
++	case DEVICE_PAGE_ERASE: {
++			// Page number in the first parameter; EFM8 pages are 512 bytes, ARM ESC pages 1024
++			const uint32_t page_addr = params[0] * (_esc.info[3] == MODE_SIL_BLB ? 512u : 1024u);
++			ack = page_addr > 0xFFFF ? ACK_I_INVALID_PARAM : _esc.erase(page_addr) ? ACK_OK : ACK_D_GENERAL_ERROR;
++			send_4way(cmd, addr, nullptr, 0, ack);
++			break;
++		}
++
++	case DEVICE_WRITE:
++		ack = _esc.write(BL_PROG_FLASH, addr, params, n) ? ACK_OK : ACK_D_GENERAL_ERROR;
++		send_4way(cmd, addr, nullptr, 0, ack);
++		break;
++
++	default:
++		send_4way(cmd, addr, nullptr, 0, ACK_I_INVALID_CMD);
++		break;
++	}
++}
++
++void Esc4way::send_4way(uint8_t cmd, uint16_t addr, const uint8_t *params, size_t n, uint8_t ack)
++{
++	static constexpr uint8_t none = 0;
++
++	if (n == 0) {
++		params = &none;	// a reply carries at least one parameter byte
++		n = 1;
++	}
++
++	uint8_t *r = _reply;
++	r[0] = FOURWAY_REPLY;
++	r[1] = cmd;
++	r[2] = addr >> 8;
++	r[3] = addr & 0xFF;
++	r[4] = n & 0xFF;
++	memcpy(&r[5], params, n);
++	r[5 + n] = ack;
++	const uint16_t crc = crc16_signature(0, 6 + n, r);
++	r[6 + n] = crc >> 8;
++	r[7 + n] = crc & 0xFF;
++	write(_fd, r, 8 + n);
++}
++
++// Appends the CRC in place: frame needs two spare bytes after len
++bool EscBootloader::send(uint8_t *frame, size_t len)
++{
++	const uint16_t crc = bl_crc(frame, len);
++	frame[len] = crc & 0xFF;
++	frame[len + 1] = crc >> 8;
++	return bitbang_uart_write(channel, frame, len + 2) == (int)(len + 2);
++}
++
++// Bootloader reply byte, -1 if none
++int EscBootloader::ack(uint32_t timeout_us)
++{
++	uint8_t a;
++	return bitbang_uart_read(channel, &a, 1, timeout_us) == 1 ? a : -1;
++}
++
++bool EscBootloader::init()
++{
++	// 0xF4 0x7D is the bootloader CRC of "BLHeli"
++	static constexpr uint8_t init[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0D, 'B', 'L', 'H', 'e', 'l', 'i', 0xF4, 0x7D};
++	// '4' '7' '1' pinCode sigHi sigLo bootloader version pages ack
++	uint8_t *r = buf;
++
++	if (bitbang_uart_write(channel, init, sizeof(init)) != (int)sizeof(init)
++	    || bitbang_uart_read(channel, r, 9, BL_ACK_TIMEOUT_US) != 9
++	    || memcmp(r, "471", 3) != 0 || r[8] != BL_ACK_OK) {
++		return false;
++	}
++
++	// Betaflight's device match: SiLabs (BLHeli_S, Bluejay) or ARM (BLHeli_32, AM32: MCU id high byte
++	// 0x01..0x8F, low byte 0x06). Atmel BLHeli and unknown ids are not served by these configurators.
++	const uint16_t sig = (r[4] << 8) | r[5];
++
++	if (sig > 0xE800 && sig < 0xF900) {
++		info[3] = MODE_SIL_BLB;
++
++	} else if (r[4] > 0x00 && r[4] < 0x90 && r[5] == 0x06) {
++		info[3] = MODE_ARM_BLB;
++
++	} else {
++		return false;
++	}
++
++	info[0] = r[5];
++	info[1] = r[4];
++	info[2] = r[3];
++	return true;
++}
++
++// An ESC app drops into its bootloader up to ~3 s after the signal stops; keep probing. Between
++// probes the line is driven high (the AM32 bootloader leaves on a low line), and the 250 ms gap
++// keeps the probes from looking like a signal to the ESC application.
++bool EscBootloader::connect(uint8_t ch, uint32_t timeout_us)
++{
++	channel = ch;
++	const hrt_abstime start = hrt_absolute_time();
++	bool ok;
++
++	while (!(ok = init()) && hrt_elapsed_time(&start) < timeout_us) {
++		bitbang_uart_idle(channel);
++		px4_usleep(250000);
++	}
++
++	if (!ok) {
++		memset(info, 0, sizeof(info));
++	}
++
++	return ok;
++}
++
++bool EscBootloader::set_address(uint16_t addr)
++{
++	uint8_t frame[6] {BL_SET_ADDRESS, 0, (uint8_t)(addr >> 8), (uint8_t)(addr & 0xFF)};
++	return send(frame, 4) && ack(BL_ACK_TIMEOUT_US) == BL_ACK_OK;
++}
++
++// n bytes into buf, followed by the CRC and the ack
++bool EscBootloader::read(uint8_t cmd, uint16_t addr, size_t n)
++{
++	uint8_t frame[4] {cmd, (uint8_t)(n & 0xFF)};
++
++	return set_address(addr) && send(frame, 2)
++	       && bitbang_uart_read(channel, buf, n + 3, BL_READ_TIMEOUT_US) == (int)(n + 3)
++	       && bl_crc(buf, n) == (buf[n] | (buf[n + 1] << 8)) && buf[n + 2] == BL_ACK_OK;
++}
++
++bool EscBootloader::write(uint8_t cmd, uint16_t addr, uint8_t *data, size_t n)
++{
++	uint8_t set_buffer[6] {BL_SET_BUFFER, 0, (uint8_t)(n >> 8), (uint8_t)(n & 0xFF)};
++	uint8_t prog[4] {cmd, 1};
++
++	// SET_BUFFER is only answered to reject it. The payload is acked.
++	return set_address(addr) && send(set_buffer, 4) && ack(BL_NO_ACK_US) < 0
++	       && send(data, n) && ack(BL_ACK_TIMEOUT_US) == BL_ACK_OK
++	       && send(prog, 2) && ack(BL_PROG_TIMEOUT_US) == BL_ACK_OK;
++}
++
++bool EscBootloader::erase(uint16_t addr)
++{
++	uint8_t frame[4] {BL_ERASE_FLASH, 1};
++	return info[3] != 0 && set_address(addr) && send(frame, 2) && ack(BL_PROG_TIMEOUT_US) == BL_ACK_OK;
++}
++
++bool EscBootloader::run()
++{
++	uint8_t frame[4] {BL_RUN, 0};
++	return send(frame, 2);
++}
++
++// The bootloader has no keep alive command: its bad command ack is the sign of life
++bool EscBootloader::keep_alive()
++{
++	uint8_t frame[4] {BL_KEEP_ALIVE, 0};
++	return send(frame, 2) && ack(BL_ACK_TIMEOUT_US) == BL_ACK_BAD_COMMAND;
++}
++
++int Esc4way::run_trampoline(int argc, char *argv[])
++{
++	return ModuleBase::run_trampoline_impl(desc, [](int ac, char *av[]) -> ModuleBase * {
++		return Esc4way::instantiate(ac, av);
++	}, argc, argv);
++}
++
++int Esc4way::task_spawn(int argc, char *argv[])
++{
++	// The ESC pin UART runs the bootloader frames from its interrupt, so this task's priority
++	// only sets how fast requests are answered
++	int task_id = px4_task_spawn_cmd("esc_4way", SCHED_DEFAULT, SCHED_PRIORITY_ACTUATOR_OUTPUTS,
++					 PX4_STACK_ADJUSTED(2048), run_trampoline, (char *const *)argv);
++
++	if (task_id < 0) {
++		return -errno;
++	}
++
++	desc.task_id = task_id;
++	return 0;
++}
++
++Esc4way *Esc4way::instantiate(int argc, char *argv[])
++{
++	const char *device = nullptr;
++	const char *request = "";
++	int myoptind = 1;
++	int ch;
++	const char *myoptarg = nullptr;
++
++	while ((ch = px4_getopt(argc, argv, "d:r:", &myoptind, &myoptarg)) != EOF) {
++		if (ch == 'd') {
++			device = myoptarg;
++
++		} else if (ch == 'r') {
++			request = myoptarg;
++		}
++	}
++
++	uint8_t pending[sizeof(_pending)];
++	size_t pending_len = 0;
++	const size_t hex_len = strlen(request);
++
++	for (size_t i = 0; i < hex_len; i += 2) {
++		if (hex_len % 2 != 0 || hex_len > 2 * sizeof(pending) || !isxdigit(request[i]) || !isxdigit(request[i + 1])) {
++			PX4_ERR("invalid request hex: %s", request);
++			return nullptr;
++		}
++
++		const char byte[3] {request[i], request[i + 1], '\0'};
++		pending[pending_len++] = strtoul(byte, nullptr, 16);
++	}
++
++	if (!device) {
++		print_usage("missing device");
++		return nullptr;
++	}
++
++	if (strlen(device) >= sizeof(_device)) {
++		PX4_ERR("device path too long: %s", device);
++		return nullptr;
++	}
++
++	int fd = open_raw(device);
++
++	if (fd < 0) {
++		PX4_ERR("open %s failed (%d)", device, errno);
++		return nullptr;
++	}
++
++	// The configurators number ESCs like Betaflight's motors: ESC n is the output mapped to Motor n+1,
++	// and the ESC count is the highest mapped motor. Only these outputs are taken over, so an output
++	// with another function keeps its driver and without a mapped motor there is no ESC to reach.
++	uint8_t count = 0;
++	esc_pins = 0;
++	memset(esc_output, NO_OUTPUT, sizeof(esc_output));
++
++	for (int i = 0; i < MOTOR_COUNT; i++) {
++		const int motor = motor_index_of_output(i);
++
++		if (motor >= 0 && motor < MOTOR_COUNT && esc_output[motor] == NO_OUTPUT) {
++			esc_output[motor] = i;
++			esc_pins |= 1u << i;
++
++			if (motor + 1 > count) {
++				count = motor + 1;
++			}
++		}
++	}
++
++	motor_config[6] = count;
++
++	px4_guid_t guid{};
++	board_get_px4_guid(guid);
++	memcpy(uid, guid + PX4_GUID_BYTE_LENGTH - sizeof(uid), sizeof(uid));	// the CPU unique id is at the end
++
++	return new Esc4way(fd, device, pending, pending_len);
++}
++
++int Esc4way::print_usage(const char *reason)
++{
++	if (reason) {
++		PX4_WARN("%s\n", reason);
++	}
++
++	PRINT_MODULE_DESCRIPTION(
++		R"DESCR_STR(
++### Description
++ESC configuration server for the BLHeli/AM32 ESC configurators (am32.ca, esc-configurator.com).
++
++It answers MSP and the 4way interface on a serial device and runs the ESC bootloader protocol
++on the outputs assigned to motors. At the first valid request it stops the dshot and pwm_out drivers; the
++session ends with a reboot when the configurator disconnects, the USB host closes the port or
++the serial device goes away. Requests are ignored while armed.
++
++Started by cdcacm_autostart on the USB port when `SYS_USB_AUTO` is 1 and an ESC configurator
++connects first, or manually on any serial port.
++
++### Examples
++$ esc_4way start -d /dev/ttyACM0
++)DESCR_STR");
++
++	PRINT_MODULE_USAGE_NAME("esc_4way", "driver");
++	PRINT_MODULE_USAGE_COMMAND("start");
++	PRINT_MODULE_USAGE_PARAM_STRING('d', nullptr, "<file:dev>", "Serial device", false);
++	PRINT_MODULE_USAGE_PARAM_STRING('r', nullptr, "<hex>", "Request bytes already read from the device, answered first", true);
++	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
++
++	return 0;
++}
++
++extern "C" __EXPORT int esc_4way_main(int argc, char *argv[])
++{
++	return ModuleBase::main(Esc4way::desc, argc, argv);
++}
+diff --git a/src/drivers/esc_4way/esc_4way.hpp b/src/drivers/esc_4way/esc_4way.hpp
+new file mode 100644
+index 0000000000..02e3de4c6a
+--- /dev/null
++++ b/src/drivers/esc_4way/esc_4way.hpp
+@@ -0,0 +1,124 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++
++/**
++ * @file esc_4way.hpp
++ *
++ * ESC configuration server. Answers the MSP v1 subset the ESC configurators (am32.ca,
++ * esc-configurator.com) use, switches to the 4way interface on MSP_SET_PASSTHROUGH and
++ * runs each 4way device command as a BLHeli/AM32 bootloader exchange on the ESC signal pin.
++ */
++
++#pragma once
++
++#include <drivers/drv_hrt.h>
++#include <px4_platform_common/module.h>
++
++#include <string.h>
++
++/** BLHeli/AM32 bootloader client on one ESC signal pin; the caller owns the ESC pin UART */
++class EscBootloader
++{
++public:
++	uint8_t channel{0};
++	uint8_t info[4] {};	///< sigLo, sigHi, pinCode, interface mode (0: no bootloader connected)
++	uint8_t buf[256 + 3];	///< init reply, or read data followed by its CRC and the ack
++
++	bool connect(uint8_t ch, uint32_t timeout_us);
++	bool read(uint8_t cmd, uint16_t addr, size_t n);
++	bool write(uint8_t cmd, uint16_t addr, uint8_t *data, size_t n);	///< data needs two spare bytes after n
++	bool erase(uint16_t addr);
++	bool run();
++	bool keep_alive();
++
++private:
++	bool send(uint8_t *frame, size_t len);
++	int ack(uint32_t timeout_us);
++	bool init();
++	bool set_address(uint16_t addr);
++};
++
++class Esc4way : public ModuleBase
++{
++public:
++	static Descriptor desc;
++
++	Esc4way(int fd, const char *device, const uint8_t *pending, size_t pending_len) : _fd(fd)
++	{
++		strncpy(_device, device, sizeof(_device) - 1);
++		_pending_len = pending_len < sizeof(_pending) ? pending_len : sizeof(_pending);
++		memcpy(_pending, pending, _pending_len);
++	}
++	~Esc4way() override;
++
++	static int task_spawn(int argc, char *argv[]);
++	static int run_trampoline(int argc, char *argv[]);
++	static Esc4way *instantiate(int argc, char *argv[]);
++	static int custom_command(int argc, char *argv[]) { return print_usage("unknown command"); }
++	static int print_usage(const char *reason = nullptr);
++
++	void run() override;
++
++private:
++	bool receive(uint8_t *buf, size_t len);
++	bool host_closed();
++	void reopen();
++	bool start_session();
++
++	void handle_msp();
++	void send_msp(uint8_t cmd, const uint8_t *payload, uint8_t size, uint8_t direction = '>');
++
++	void handle_4way();
++	void send_4way(uint8_t cmd, uint16_t addr, const uint8_t *params, size_t n, uint8_t ack);
++
++	int _fd{-1};
++	char _device[32] {};		///< serial device path, for a reopen
++
++	bool _session{false};		///< first valid request handled, output drivers possibly stopped
++	bool _uart{false};		///< ESC pin UART owned by this session
++	bool _fourway{false};		///< 4way mode (after MSP_SET_PASSTHROUGH or a 4way request)
++	bool _served{false};		///< at least one device command was run
++	bool _reboot{false};		///< session over: reboot to restore the outputs
++	bool _dtr_seen{false};		///< the host raised DTR, so it drops it when it closes the port
++	hrt_abstime _dtr_low_since{0};	///< when DTR dropped, 0 while it is raised
++
++	uint8_t _pending[80] {};	///< request bytes read by cdcacm_autostart, answered first
++	size_t _pending_len{0};
++	size_t _pending_pos{0};
++
++	EscBootloader _esc;		///< ESC of the last device command
++
++	uint8_t _frame[264];		///< request frame; 4way: '/' cmd addrH addrL n params[256] crc16
++	uint8_t _reply[264];		///< reply frame
++};
+diff --git a/src/drivers/pwm_out/PWMOut.cpp b/src/drivers/pwm_out/PWMOut.cpp
+index 49c0b35032..b24e457350 100644
+--- a/src/drivers/pwm_out/PWMOut.cpp
++++ b/src/drivers/pwm_out/PWMOut.cpp
+@@ -52,6 +52,14 @@ PWMOut::~PWMOut()
+ 	/* make sure servos are off */
+ 	up_pwm_servo_deinit(_pwm_mask);
+ 
++	// release the pins for other users (e.g. the ESC configuration UART); _pwm_mask can lose
++	// channels after init (failed rate group), the claim mask cannot
++	for (unsigned i = 0; i < 32; i++) {
++		if (_pwm_claimed_mask & (1u << i)) {
++			io_timer_unallocate_channel(i);
++		}
++	}
++
+ 	perf_free(_cycle_perf);
+ 	perf_free(_interval_perf);
+ }
+@@ -95,6 +103,7 @@ bool PWMOut::update_pwm_out_state(bool on)
+ 		}
+ 
+ 		_pwm_mask = ret;
++		_pwm_claimed_mask = ret;
+ 
+ 		// set the timer rates
+ 		for (int timer = 0; timer < MAX_IO_TIMERS; ++timer) {
+diff --git a/src/drivers/pwm_out/PWMOut.hpp b/src/drivers/pwm_out/PWMOut.hpp
+index f055f1056d..7f811141c7 100644
+--- a/src/drivers/pwm_out/PWMOut.hpp
++++ b/src/drivers/pwm_out/PWMOut.hpp
+@@ -91,6 +91,7 @@ private:
+ 
+ 	bool		_pwm_on{false};
+ 	uint32_t	_pwm_mask{0};
++	uint32_t	_pwm_claimed_mask{0};	///< channels claimed by up_pwm_servo_init(), released on destruction
+ 	bool		_pwm_initialized{false};
+ 	bool		_first_update_cycle{true};
+ 
+diff --git a/src/drivers/serialpassthrough/CMakeLists.txt b/src/drivers/serialpassthrough/CMakeLists.txt
+index c5ae994d89..57b2086d48 100644
+--- a/src/drivers/serialpassthrough/CMakeLists.txt
++++ b/src/drivers/serialpassthrough/CMakeLists.txt
+@@ -44,4 +44,5 @@ px4_add_module(
+ 
+ if(CONFIG_SERIALPASSTHROUGH_BITBANG)
+ 	target_link_libraries(drivers__serialpassthrough PRIVATE arch_bitbang_uart)
++	add_dependencies(drivers__serialpassthrough output_functions_header)
+ endif()
+diff --git a/src/drivers/serialpassthrough/Kconfig b/src/drivers/serialpassthrough/Kconfig
+index 9b0f99e8e3..d4cc081965 100644
+--- a/src/drivers/serialpassthrough/Kconfig
++++ b/src/drivers/serialpassthrough/Kconfig
+@@ -12,19 +12,8 @@ config SERIALPASSTHROUGH_BITBANG
+ 	bool "Enable bit-bang UART support (ESC channel mode)"
+ 	default n
+ 	depends on PLATFORM_NUTTX
++	select UART_BITBANG
+ 	---help---
+ 		Enable bit-bang UART.
+ 
+-if SERIALPASSTHROUGH_BITBANG
+-
+-config UART_BITBANG_TIMER
+-	int "Timer instance for bit-bang UART"
+-	default 13
+-	range 1 17
+-	---help---
+-		Timer instance to use for bit-bang UART timing mode.
+-		Default TIM13.
+-
+-endif # SERIALPASSTHROUGH_BITBANG
+-
+ endif # DRIVERS_SERIALPASSTHROUGH
+diff --git a/src/drivers/serialpassthrough/serialpassthrough.cpp b/src/drivers/serialpassthrough/serialpassthrough.cpp
+index eb0c4d7a31..b2793198c2 100644
+--- a/src/drivers/serialpassthrough/serialpassthrough.cpp
++++ b/src/drivers/serialpassthrough/serialpassthrough.cpp
+@@ -56,6 +56,13 @@
+ #include <px4_platform_common/posix.h>
+ #include <px4_platform_common/log.h>
+ #include <px4_platform_common/module.h>
++#include <uORB/Subscription.hpp>
++#include <uORB/topics/actuator_armed.h>
++
++#ifdef CONFIG_SERIALPASSTHROUGH_BITBANG
++#include <board_config.h>
++#include <lib/mixer_module/motor_outputs.hpp>
++#endif
+ 
+ #include <string.h>
+ #include <errno.h>
+@@ -114,7 +121,22 @@ void SerialPassthrough::run()
+ #ifdef CONFIG_SERIALPASSTHROUGH_BITBANG
+ 
+ 		// --- Bitbang UART mode (motor signal pin) ---
+-		if (bitbang_uart_init(_baudrate, true /* single_wire */) < 0) {
++		// Only the motor outputs are taken over: every ESC line is held high so that its ESC stays
++		// in the bootloader, and an output with another function keeps its driver
++		uint32_t motor_outputs = 0;
++
++		for (unsigned i = 0; i < DIRECT_PWM_OUTPUT_CHANNELS; i++) {
++			if (motor_index_of_output(i) >= 0) {
++				motor_outputs |= 1u << i;
++			}
++		}
++
++		if (motor_index_of_output(_esc_channel) < 0) {
++			PX4_ERR("output %d is not assigned to a motor", _esc_channel + 1);
++			return;
++		}
++
++		if (bitbang_uart_init(_baudrate, true /* single_wire */, motor_outputs) < 0) {
+ 			PX4_ERR("Failed to init bitbang_uart at %u baud", _baudrate);
+ 			return;
+ 		}
+@@ -139,7 +161,16 @@ void SerialPassthrough::run()
+ 				pthread_mutex_unlock(&_rx_mutex);
+ 			}
+ 
+-			// ESC -> MAVLink: try to read up to 5ms
++			// ESC -> MAVLink: try to read up to 5ms, unless more MAVLink data is
++			// queued (the ESC bootloader aborts a frame on an inter-byte gap)
++			pthread_mutex_lock(&_rx_mutex);
++			const bool rx_pending = _rx_len > 0;
++			pthread_mutex_unlock(&_rx_mutex);
++
++			if (rx_pending) {
++				continue;
++			}
++
+ 			ssize_t nread = bitbang_uart_read((uint8_t)_esc_channel,
+ 							  _ser_read_buf, sizeof(_ser_read_buf),
+ 							  5000 /* us */);
+@@ -267,7 +298,7 @@ int SerialPassthrough::run_trampoline(int argc, char *argv[])
+ }
+ 
+ void SerialPassthrough::pushFromMavlink(const uint8_t *data, size_t len,
+-					uint8_t sysid, uint8_t compid, uint8_t device,
++					uint32_t sysid, uint8_t compid, uint8_t device,
+ 					uint8_t channel)
+ {
+ 	// Store reply metadata
+@@ -296,7 +327,7 @@ void SerialPassthrough::pushFromMavlink(const uint8_t *data, size_t len,
+ }
+ 
+ size_t SerialPassthrough::popToMavlink(uint8_t *buf, size_t max_len,
+-				       uint8_t *out_sysid, uint8_t *out_compid, uint8_t *out_device,
++				       uint32_t *out_sysid, uint8_t *out_compid, uint8_t *out_device,
+ 				       uint8_t channel)
+ {
+ 	pthread_mutex_lock(&_meta_mutex);
+@@ -396,6 +427,23 @@ int SerialPassthrough::startForDevice(uint8_t device_id, uint32_t baudrate)
+ #ifdef CONFIG_SERIALPASSTHROUGH_BITBANG
+ 
+ 	if (esc_channel >= 0) {
++		// Taking over the ESC signal pins stops the motor outputs
++		actuator_armed_s armed{};
++		uORB::Subscription armed_sub{ORB_ID(actuator_armed)};
++		armed_sub.copy(&armed);
++
++		if (armed.armed) {
++			PX4_ERR("serialpassthrough: refusing ESC channel %d while armed", esc_channel);
++			return -1;
++		}
++
++		// Refuse an unassigned output before stopping a running session, so the request
++		// cannot end a working session and then fail on its own
++		if (motor_index_of_output(esc_channel) < 0) {
++			PX4_ERR("serialpassthrough: output %d is not assigned to a motor", esc_channel + 1);
++			return -1;
++		}
++
+ 		// The bitbang UART uses a single shared hardware timer and a single
+ 		// global state struct — only one ESC channel can be active at a time.
+ 		// Stop any existing bitbang instance and wait for it to exit before
+@@ -628,7 +676,15 @@ SerialPassthrough *SerialPassthrough::instantiate(int argc, char *argv[])
+ 	}
+ 
+ 	if (esc_channel >= 0) {
+-		// Bitbang mode: no device path needed
++		// Bitbang mode: no device path needed. ESC bootloaders run at 19200 baud, the fastest rate
++		// the ESC pin UART supports.
++		static constexpr unsigned ESC_UART_MAX_BAUDRATE = 19200;
++
++		if (baudrate > ESC_UART_MAX_BAUDRATE) {
++			PX4_WARN("ESC channel %d: %u baud not supported, using %u", esc_channel, baudrate, ESC_UART_MAX_BAUDRATE);
++			baudrate = ESC_UART_MAX_BAUDRATE;
++		}
++
+ 		return new SerialPassthrough("", baudrate, false, false, esc_channel);
+ 	}
+ 
+diff --git a/src/drivers/serialpassthrough/serialpassthrough.hpp b/src/drivers/serialpassthrough/serialpassthrough.hpp
+index 15af295cc4..bb5920f1d7 100644
+--- a/src/drivers/serialpassthrough/serialpassthrough.hpp
++++ b/src/drivers/serialpassthrough/serialpassthrough.hpp
+@@ -110,7 +110,7 @@ public:
+ 	 * channel: the MAVLink channel index (0-based) this arrived on.
+ 	 */
+ 	void pushFromMavlink(const uint8_t *data, size_t len,
+-			     uint8_t sysid, uint8_t compid, uint8_t device,
++			     uint32_t sysid, uint8_t compid, uint8_t device,
+ 			     uint8_t channel);
+ 
+ 	/**
+@@ -119,7 +119,7 @@ public:
+ 	 * Only returns data if channel matches the channel that sent the request.
+ 	 */
+ 	size_t popToMavlink(uint8_t *buf, size_t max_len,
+-			    uint8_t *out_sysid, uint8_t *out_compid, uint8_t *out_device,
++			    uint32_t *out_sysid, uint8_t *out_compid, uint8_t *out_device,
+ 			    uint8_t channel);
+ 
+ 	bool should_exit() const { return _should_exit.load(); }
+@@ -154,7 +154,7 @@ private:
+ 	pthread_mutex_t _tx_mutex;
+ 
+ 	// Reply metadata (sysid/compid/device/channel of last received message)
+-	uint8_t _target_sysid{0};
++	uint32_t _target_sysid{0};
+ 	uint8_t _target_compid{0};
+ 	uint8_t _device_id{0};
+ 	uint8_t _tx_channel{255}; // MAVLink channel index to reply on (255 = not set)
+diff --git a/src/lib/mixer_module/motor_outputs.hpp b/src/lib/mixer_module/motor_outputs.hpp
+new file mode 100644
+index 0000000000..8915798fbf
+--- /dev/null
++++ b/src/lib/mixer_module/motor_outputs.hpp
+@@ -0,0 +1,75 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++/**
++ * @file motor_outputs.hpp
++ *
++ * Motor assignment of the flight controller's own outputs, for code that takes over the ESC
++ * signal pins and has no MixingOutput. Needs the output_functions_header target.
++ */
++
++#pragma once
++
++#include <mixer_module/output_functions.hpp>
++#include <parameters/param.h>
++#include <px4_platform_common/px4_config.h>
++
++#include <stdio.h>
++
++/**
++ * Motor assigned to an output by its function parameter
++ *
++ * @param output Output channel, starting at 0
++ * @return Motor index, starting at 0, or -1 if the output is not assigned to a motor
++ */
++static inline int motor_index_of_output(unsigned output)
++{
++	// The outputs of a board with an IO processor are the AUX outputs
++#if defined(CONFIG_BOARD_IO)
++	static constexpr char prefix[] = "PWM_AUX";
++#else
++	static constexpr char prefix[] = "PWM_MAIN";
++#endif
++
++	char name[17];
++	snprintf(name, sizeof(name), "%s_FUNC%u", prefix, output + 1);
++	const param_t param = param_find(name);
++	int32_t function = 0;
++
++	if (param == PARAM_INVALID || param_get(param, &function) != 0
++	    || function < (int32_t)OutputFunction::Motor1 || function > (int32_t)OutputFunction::MotorMax) {
++		return -1;
++	}
++
++	return function - (int32_t)OutputFunction::Motor1;
++}
+-- 
+2.43.0
+

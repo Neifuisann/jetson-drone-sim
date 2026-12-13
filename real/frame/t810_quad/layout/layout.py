@@ -205,7 +205,7 @@ MASS = {                                   # g; est. = guess, measure and edit
     'fc_esc_stack': 45,                                  # est.
     'wiring_rx_telem_buck': 80,                          # est.: XT60 leads, RX, SiK radio
     'buck_5v': 15,                                       # est.: lidar 5 V buck
-    'leg_tube': 18.3, 'leg_joint': 11.2 + 8.6 + 1.5, 'leg_foot': 4,  # each; T-joint A+B 11.2 g + 4 x (M3 x 20 + nyloc + 2 washers) + M3 x 25 + nut retaining screw (2026-11-28)
+    'leg_tube': 18.3, 'leg_joint': 19.1 + 8.8 + 3.4, 'leg_foot': 4,  # each; v3 T-joint A+B 19.1 g (2026-12-12) + 4 x (M3 x 22 + nyloc + 2 washers) + 2 x M3 x 30 + nut retaining screws (leg + arm)
     'rods_pod': 80,                                      # est.: flow + belly cam case + its bracket (name kept; no rods since 2026-11-28)
     'clamp_bolts_4': 13.0,                               # per arm: 4 x (M3 x 40 pan 2.55 + nyloc 0.45 + 2 washers 0.24) g
     'jetson': 330, 'ups': 370, 'd430': 100,              # est. split of the user's 800 g

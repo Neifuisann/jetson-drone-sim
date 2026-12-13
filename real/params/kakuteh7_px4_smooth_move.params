@@ -18,8 +18,12 @@
 #   ev_yaw restarted -> yaw_alignment_changed -> hard reset_vel_to_vision in EKF2, injecting finite-difference
 #   pose velocity spikes and 6.6-13.7 deg roll/pitch kicks (10 velocity resets in log67; pure position resets
 #   caused <1.2 deg swing). PB04 optical flow (90% fused) carries velocity cleanly; turn vxy resets dropped 2 -> 0.
+#   2026-12-12: 9 -> 13 for the belly-camera velocity (docs/vio-px4.md "Belly camera velocity"; the velocity is
+#   never VIO's now, and belly_vel.py / pos_supervisor.py avoid both PX4 reset paths that hit log67).
 # - MPC_MAN_Y_MAX 90.0 -> 50.0, MPC_MAN_Y_TAU 0.08 -> 0.20: softens yaw start/stop jerk and keeps SLAM
 #   features alive longer during turns (real yaw authority still needs a real hover/turn check).
+#   2026-12-09: 50 -> 20 (real/params/kakuteh7_px4_yaw20.params, applied + saved): log127 lost VIO for 14.9 s and
+#   7.3 s in full-stick yaw at 50 deg/s. This file follows the FC since 2026-12-11 so preflight.py stops warning.
 # - MPC_JERK_MAX 8.0 -> 3.5, MPC_XY_VEL_P_ACC 2.4 -> 1.8: eliminates stick-edge and braking-onset tilt spikes
 #   even when sliding near obstacles (SITL moving |d(tilt)/dt| p90 dropped 36.7-40.7 -> 21.8-22.4 deg/s in log67
 #   and 56-58 -> 13-23 deg/s across table_low / pillar_slalom / vio_outage).
@@ -27,8 +31,8 @@
 1	1	CP_GUIDE_ANG	0.0	9
 1	1	CP_DIST	0.7	9
 1	1	CP_DELAY	0.25	9
-1	1	EKF2_EV_CTRL	9	6
-1	1	MPC_MAN_Y_MAX	50.0	9
+1	1	EKF2_EV_CTRL	13	6
+1	1	MPC_MAN_Y_MAX	20.0	9
 1	1	MPC_MAN_Y_TAU	0.20	9
 1	1	MPC_JERK_MAX	3.5	9
 1	1	MPC_XY_VEL_P_ACC	1.8	9

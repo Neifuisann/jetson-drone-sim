@@ -253,6 +253,16 @@ reference (`make_frame.py` commands in its usage block). Rate-tune checks fly
 SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=rate_step_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics_rate.txt scripts/sim_batch.sh logs/kakute_sim/t810 sim/kakute_cases_t810.txt 3
 ```
 
+Yaw-spin-in-place A/B (`MPC_XY_I_HDG`, journal 2026-12-11) flies `scripts/kakute_spin_test.py` (Position mode,
+full yaw stick +360 / -360 / +720 deg) on the T810 model. It needs the SITL tree built with
+`real/firmware/px4_kakuteh7/mpc_xy_i_hdg_v1.17.0_sitl.patch`. Use the GPS cases: with flow only, the estimate
+wanders more than the controller does. Score with `scripts/kakute_spin_score.py`:
+
+```bash
+SIM_BATCH_AUTOSTART=4052 SIM_BATCH_MODEL=gz_t810_quad SIM_BATCH_FLIGHT=kakute_spin_test.py SIM_BATCH_TOPICS=$PWD/sim/kakute_logger_topics.txt scripts/sim_batch.sh logs/kakute_sim/spin_gps sim/kakute_cases_spin_gps.txt 3
+python3 -W ignore scripts/kakute_spin_score.py logs/kakute_sim/spin_gps/*.ulg
+```
+
 A/B runs fly `scripts/kakute_hagl_test.py` (Flight 6's kind of flight: 1.0 m, throttle centred,
 ~90 s of stick moves) with the real logger topic list plus ground truth:
 

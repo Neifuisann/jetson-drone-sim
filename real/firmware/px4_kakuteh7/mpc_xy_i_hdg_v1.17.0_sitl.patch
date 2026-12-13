@@ -1,0 +1,95 @@
+diff --git a/src/modules/mc_pos_control/MulticopterPositionControl.cpp b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+index 0501dad..83c0e87 100644
+--- a/src/modules/mc_pos_control/MulticopterPositionControl.cpp
++++ b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+@@ -566,6 +566,19 @@ void MulticopterPositionControl::Run()
+ 				_control.resetIntegralXY();
+ 			}
+ 
++			// MPC_XY_I_HDG: turn the airframe-fixed part of the hover trim with the heading (spin in place)
++			if (_param_mpc_xy_i_hdg.get() > 0.f && PX4_ISFINITE(states.yaw)) {
++				if (PX4_ISFINITE(_int_hdg_prev)) {
++					_control.rotateIntegralXY(wrap_pi(states.yaw - _int_hdg_prev),
++								  math::constrain(_param_mpc_xy_i_hdg.get(), 0.f, 1.f));
++				}
++
++				_int_hdg_prev = states.yaw;
++
++			} else {
++				_int_hdg_prev = NAN;
++			}
++
+ 			_control.setState(states);
+ 
+ 			const hrt_abstime now = hrt_absolute_time();
+diff --git a/src/modules/mc_pos_control/MulticopterPositionControl.hpp b/src/modules/mc_pos_control/MulticopterPositionControl.hpp
+index 5ae1122..e0b2a6b 100644
+--- a/src/modules/mc_pos_control/MulticopterPositionControl.hpp
++++ b/src/modules/mc_pos_control/MulticopterPositionControl.hpp
+@@ -137,6 +137,7 @@ private:
+ 		(ParamFloat<px4::params::MPC_Z_P>)          _param_mpc_z_p,
+ 		(ParamFloat<px4::params::MPC_XY_VEL_P_ACC>) _param_mpc_xy_vel_p_acc,
+ 		(ParamFloat<px4::params::MPC_XY_VEL_I_ACC>) _param_mpc_xy_vel_i_acc,
++		(ParamFloat<px4::params::MPC_XY_I_HDG>) _param_mpc_xy_i_hdg,
+ 		(ParamFloat<px4::params::MPC_XY_VEL_D_ACC>) _param_mpc_xy_vel_d_acc,
+ 		(ParamFloat<px4::params::MPC_Z_VEL_P_ACC>)  _param_mpc_z_vel_p_acc,
+ 		(ParamFloat<px4::params::MPC_Z_VEL_I_ACC>)  _param_mpc_z_vel_i_acc,
+@@ -208,6 +209,8 @@ private:
+ 
+ 	hrt_abstime _last_warn{0}; /**< timer when the last warn message was sent out */
+ 
++	float _int_hdg_prev{NAN}; ///< heading at the last MPC_XY_I_HDG integral turn [rad]
++
+ 	bool _hover_thrust_initialized{false};
+ 
+ 	/** Timeout in us for trajectory data to get considered invalid */
+diff --git a/src/modules/mc_pos_control/PositionControl/PositionControl.hpp b/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
+index fb467f7..165f6b6 100644
+--- a/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
++++ b/src/modules/mc_pos_control/PositionControl/PositionControl.hpp
+@@ -164,6 +164,21 @@ public:
+ 	void resetIntegral() { _vel_int.setZero(); }
+ 	void resetIntegralXY() { _vel_int.xy() = matrix::Vector2f(); }
+ 
++	/**
++	 * Turn a fraction of the horizontal velocity integral with the vehicle heading.
++	 * The integral holds the hover trim in NED. A trim that is fixed to the airframe (attitude-estimate bias,
++	 * tilted motors, an offset board) turns with the heading, so a yaw turn otherwise makes the integral
++	 * re-learn it all the way round and the vehicle wanders. fraction 1: all of it body-fixed; 0: stock.
++	 * @param dyaw heading change since the last call [rad]
++	 */
++	void rotateIntegralXY(float dyaw, float fraction)
++	{
++		const float c = cosf(dyaw), s = sinf(dyaw);
++		const matrix::Vector2f i = _vel_int.xy();
++		const matrix::Vector2f r(c * i(0) - s * i(1), s * i(0) + c * i(1));
++		_vel_int.xy() = r * fraction + i * (1.f - fraction);
++	}
++
+ 	/**
+ 	 * If set, the tilt setpoint is computed by assuming no vertical acceleration
+ 	 */
+diff --git a/src/modules/mc_pos_control/multicopter_position_control_gain_params.c b/src/modules/mc_pos_control/multicopter_position_control_gain_params.c
+index df36d1f..39dc4f9 100644
+--- a/src/modules/mc_pos_control/multicopter_position_control_gain_params.c
++++ b/src/modules/mc_pos_control/multicopter_position_control_gain_params.c
+@@ -135,3 +135,19 @@ PARAM_DEFINE_FLOAT(MPC_Z_VEL_D_ACC, 0.f);
+  * @group Multicopter Position Control
+  */
+ PARAM_DEFINE_FLOAT(MPC_XY_VEL_D_ACC, 0.2f);
++
++/**
++ * Part of the horizontal velocity integral that turns with the heading
++ *
++ * The horizontal velocity integral holds the hover trim. Indoors most of it is fixed to the airframe
++ * (attitude-estimate bias, tilted motors), which turns with the vehicle, so in a yaw turn the stock (0)
++ * integral must re-learn it all the way round and the vehicle wanders. 1 turns all of it with the heading
++ * (spin in place indoors); wind is fixed to the world, so use 0 outdoors in wind.
++ *
++ * @min 0
++ * @max 1
++ * @decimal 2
++ * @increment 0.1
++ * @group Multicopter Position Control
++ */
++PARAM_DEFINE_FLOAT(MPC_XY_I_HDG, 0.f);

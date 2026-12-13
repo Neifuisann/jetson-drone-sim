@@ -17,6 +17,7 @@
 # scripts/sim.sh. Lines starting with # are skipped.
 #
 # Environment overrides (defaults: the x500_full drone and its Position-mode test flight):
+#   SIM_BATCH_BUILD      optional isolated build with its own rootfs (RTH v1.18)
 #   SIM_BATCH_AUTOSTART  airframe number, e.g. 4052 for the Kakute H7 drone (default 4050)
 #   SIM_BATCH_MODEL      Gazebo model, e.g. gz_kakute_quad (default gz_x500_full)
 #   SIM_BATCH_FLIGHT     flight script in scripts/ (default posctl_flight_test.py)
@@ -29,7 +30,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:?usage: $0 <out_dir> <cases_file> [max_parallel]}"
 CASES="${2:?usage: $0 <out_dir> <cases_file> [max_parallel]}"
 MAXPAR="${3:-4}"
-B="$ROOT/PX4-Autopilot/build/px4_sitl_default"
+B="${SIM_BATCH_BUILD:-$ROOT/PX4-Autopilot/build/px4_sitl_default}"
 AUTOSTART="${SIM_BATCH_AUTOSTART:-4050}"
 SIMMODEL="${SIM_BATCH_MODEL:-gz_x500_full}"
 FLIGHT="${SIM_BATCH_FLIGHT:-posctl_flight_test.py}"
@@ -85,7 +86,7 @@ run_case() { # run_case <instance> <name> <world> <params...>
 	) >> "$log" 2>&1 &  # append: the batch notes below go to the same file
 	local px4_pid=$!
 	local p="$B/bin/px4-param"
-	for _ in $(seq 1 180); do "$p" --instance "$i" show -q SIM_VIB_H2 >/dev/null 2>&1 && break; sleep 1; done
+	for _ in $(seq 1 180); do "$p" --instance "$i" show -q SYS_AUTOSTART >/dev/null 2>&1 && break; sleep 1; done
 	sleep 10  # airframe defaults are applied during start-up; set ours after them
 	local kv
 	for kv in NAV_DLL_ACT=0 "$@"; do
@@ -94,7 +95,7 @@ run_case() { # run_case <instance> <name> <world> <params...>
 	for kv in "$@"; do
 		echo "[batch] $kv -> $("$p" --instance "$i" show -q "${kv%%=*}" 2>/dev/null)" >> "$log"
 	done
-	SIM_BATCH_INSTANCE="$i" SIM_BATCH_WORLD="$world" SIM_BATCH_MODEL="$model" \
+	SIM_BATCH_CASE="$name" SIM_BATCH_OUT="$OUT" SIM_BATCH_INSTANCE="$i" SIM_BATCH_WORLD="$world" SIM_BATCH_MODEL="$model" \
 		timeout 2400 python3 "$ROOT/scripts/$FLIGHT" "udpin:0.0.0.0:$((14540 + i))" > "$OUT/$name.flight.log" 2>&1
 	echo "flight exit $?" >> "$OUT/$name.flight.log"
 	sleep 3

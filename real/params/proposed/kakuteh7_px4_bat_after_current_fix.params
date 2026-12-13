@@ -1,0 +1,29 @@
+# PROPOSED, NOT APPLIED. Battery estimate for the 4S Ovonic 5200 mAh pack once the current sensor reads
+# right (bench check in docs/battery-endurance.md passes: <1 A disarmed, within 5 % of a clamp meter).
+# Set BAT1_A_PER_V from that bench check; 19.8 (charger calibration of log94) is the starting value.
+#
+# Why each value (log94, 2026-12-07, 7.3 min hover at 1.2 m, 337 W):
+# - BAT1_V_EMPTY 3.65 / BAT1_V_CHARGED 4.05: PX4 maps cell voltage to % linearly. A straight line through
+#   3.65 V = 0 % and 4.05 V = 100 % matches the rested LiPo curve within ~0.03 between 10 % and 50 %
+#   (3.73 V = 20 %, 3.77 V = 30 %, 3.84 V = 50 %), where the thresholds sit. The flown 3.30 / 4.20 put
+#   a 30 % pack (3.77 V) at 52 %.
+# - BAT1_R_INTERNAL 0.0075 ohm per cell (0.030 ohm pack): the loaded-voltage fit of log94 (rms 0.02 V);
+#   the takeoff and landing steps give 0.021-0.024 ohm pack for the fast part. PX4's own estimate was
+#   0.0153 per cell, double, which made it think the pack was at 68 % at 6.6 min when the model puts it at ~36 %.
+# - BAT1_CAPACITY 4300: the voltage fit gives 4200 mAh, the charger 4500 mAh; the lower middle is the
+#   safe side because PX4 never reports more than 1 - used/capacity.
+# - LOW 0.35 / CRIT 0.22 / EMERG 0.12: voltage dips make PX4 latch about 0.05-0.10 early, so CRIT 0.22
+#   lands at a true ~25-30 %, ~8 min of hover from full. The flown CRIT = EMERG = 0.05 meant no CRITICAL
+#   stage; with the flown estimate reading ~0.10 high, LOW would come at a true ~12 % and Land at ~0 %.
+# V_EMPTY / V_CHARGED / R_INTERNAL need a reboot.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	BAT1_A_PER_V	19.8	9
+1	1	BAT1_R_INTERNAL	0.0075	9
+1	1	BAT1_V_EMPTY	3.65	9
+1	1	BAT1_V_CHARGED	4.05	9
+1	1	BAT1_CAPACITY	4300.0	9
+1	1	BAT_AVRG_CURRENT	23.0	9
+1	1	BAT_LOW_THR	0.35	9
+1	1	BAT_CRIT_THR	0.22	9
+1	1	BAT_EMERGEN_THR	0.12	9

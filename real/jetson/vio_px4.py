@@ -443,6 +443,10 @@ def main():
         t = getattr(px4m, typ, None)
         if t is None:
             continue
+        # versioned topic name from the image px4_msgs (px4_msgs_update.sh; v1.18 VehicleStatus = _v4)
+        ver = int(getattr(t, "MESSAGE_VERSION", 0) or 0)
+        if ver > 0:
+            names = tuple(names) + tuple("%s_v%d" % (n, ver) for n in names[:1] if "%s_v%d" % (n, ver) not in names)
         sub_first(t, tuple("/fmu/out/" + n for n in names), keep(key, fields, tb), qos)
     if a.truth:
         node.create_subscription(Odometry, "/sim/ground_truth/odom", on_truth, 50)

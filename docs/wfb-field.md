@@ -34,7 +34,35 @@ The same by hand, at the desk with the cable in:
    replugged or reset radio back in monitor mode and restarts dead wfb processes. Replugging the
    radio on 2026-11-21 had killed wfb_rx/tx and left the link dead; with the supervisor, the card
    was back 4 s after it reappeared.
-   **Direct 5 GHz Laptop AP & Wi-Fi link** (no wfb radio, updated 2026-12-05): when the laptop's USB RTL8812EU
+   **The Jetson is the Wi-Fi AP** (default since 2026-12-09; replaces the laptop AP below as the first choice):
+   the Jetson's RTL8812EU hosts `DroneJetson5G` (5 GHz ch 149, WPA2, same password as DroneLink5G from
+   `real/wifi.env`), Jetson fixed at `10.43.0.1/24`, NetworkManager shared mode hands out `10.43.0.x`.
+   The network lives on the drone and comes up at every boot with no laptop around, and any laptop or phone can join.
+   - Driver: svpcom/rtl8812eu ships with `CONFIG_AP_MODE = n` (`iw list` showed managed + monitor only). Rebuilt with
+     `CONFIG_AP_MODE = y` in `~/drv/8812eu-ap` on 2026-12-09 (6 min at `nice -n 19 make -j3` beside VIO); the old build
+     stays in `~/drv/8812eu` (back: `sudo SRC=/home/neifui/drv/8812eu bash ~/drone_ws/scripts/install_8812eu.sh`).
+   - Jetson: `sudo bash ~/drone_ws/scripts/wifi_mode.sh ap [--try 900]` (or from the laptop
+     `real/laptop/wifi_ap.sh jetson-ap`). It writes `ap` to `/etc/drone-wifi.mode`; `wifi-watchdog` then checks the AP
+     every 20 s (5 s while down) and reloads the driver after 6 failed starts. `--try SEC` goes back to client
+     Wi-Fi if no station joined within SEC s. `wifi_mode.sh wifi` / `join` / `wfb` turn the AP profile's autoconnect off.
+   - Channel 149 (5745 MHz): non-DFS in VN (5735-5835 MHz, 30 dBm), so no 60 s radar wait. NetworkManager 1.10 +
+     wpa_supplicant 2.6 run the AP at 20 MHz (no HT40/VHT settings there); hostapd would be needed for 80 MHz.
+   - Laptop: `real/laptop/wifi_ap.sh join` (or `auto`: join if in view, else start the laptop AP). With
+     `sudo real/laptop/wifi_ap.sh dual` (2026-12-09) the laptop adds a second client `wlp1s0d` (MT7922: 2 managed
+     interfaces, up to 2 channels) and stays on its internet Wi-Fi at the same time; `drone-wifi-dual.service` re-adds it
+     at boot. The drone profile has `never-default` + `ignore-auto-dns`, so the internet route is kept.
+   - `jetson_link.py` reports it as `wifi_ap` at `10.43.0.1`; `bench_ctl.py` answers `10.43.0.x`.
+   - **Measured 2026-12-09** (desk, ~1 m, laptop on Mikudayo + DroneJetson5G both on ch 149, VIO running): HT20 MCS 15
+     144 Mbit/s both ways, -29 to -39 dBm, ping 0.87 / 1.25 / 10.0 ms (min/avg/max, 600 pings, 0 % loss), ssh copy
+     6.9 MB/s Jetson -> laptop and 11.1 MB/s laptop -> Jetson. Range not walked yet; link-budget estimate 150-250 m line
+     of sight (the laptop's internal antennas are the weak end).
+   - **Two things wreck that latency (avg 33-48 ms, max 165-225 ms), both on the laptop:** (1) mt7921 runtime PM puts the
+     laptop's station in 802.11 power save even with `power_save off`, so the Jetson's AP buffers its frames
+     (`/proc/net/rtl88x2eu/wlan0/all_sta_info`: state 0x4005, sleepq_len 1). `wifi_ap.sh dual-up` (run by
+     `drone-wifi-dual.service` at boot) writes 0 to `/sys/kernel/debug/ieee80211/phy0/mt76/runtime-pm` and `deep-sleep`.
+     (2) An open GNOME Settings Wi-Fi page scans every channel every 15 s for 8 s (`iw event -t`); each scan takes the
+     radio off channel 149. Keep Settings closed while flying.
+   **Direct 5 GHz Laptop AP & Wi-Fi link** (fallback; no wfb radio, updated 2026-12-05): when the laptop's USB RTL8812EU
    radio is out of service, run a direct 1-hop 5 GHz AP (`DroneLink5G`, `10.42.0.1/24` shared DHCP,
    `Power save: off`) on the laptop's built-in MediaTek MT7922 (`wlp1s0`) instead of routing 2 hops through a
    phone hotspot (`Mikudayo` ch 149 had 100-500 ms DTIM/hairpin jitter with `Power save: on`):
@@ -149,7 +177,12 @@ unpacked by hand, no sudo).
   `sudo systemctl disable wfb-link`.
 - `real/jetson/belly_cam.sh` (`belly-cam.service`): camera -> RTP H.264 on UDP `127.0.0.1:5602` (`3000 kbit/s`
   when `wfb-tun` exists, `1200 kbit/s` on Wi-Fi / cable where `bench_ctl.py` `belly_relay()` forwards it to
-  `<client>:5600`).
+  `<client>:5600`). Since 2026-12-12 it also records the camera's own MJPEG frames to
+  `~/drone_ws/data/belly/belly_<stamp>_<n>.mkv`, 60 s per file, newest 30 files kept (`1.5 MB/s` measured at the
+  bench, so `~2.7 GB`), for testing belly-camera optical flow offline. `BELLY_REC=0` turns it off; no recording
+  under 4 GB free. Copy a flight off over the cable before 30 more minutes of camera time:
+  `scp jetson:drone_ws/data/belly/belly_<stamp>_* data_bench/belly/`. Line it up with the FC log by yaw rate;
+  the Jetson clock can be off.
 - `real/jetson/bench_ctl.py` (`bench-ctl.service`, `:8093` `HTTP/1.1` keep-alive + `TCP_NODELAY`): starts VIO
   (`vio_bench.sh --view "--reset-dist 0"`, because vio_view's 30 m reset would cut a long walk), records, writes
   marks, reports `/status` (including `"lidar_maps"`), relays belly + IR video to the active polling client

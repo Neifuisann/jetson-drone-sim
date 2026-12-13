@@ -2,7 +2,8 @@
 
   cd real/frame/t810_quad && systemd-run --user --collect --wait --pipe -p MemoryMax=6G \
       env PYTHONPATH=$HOME/.local/lib/cadq:$HOME/.local/lib/cadpy:. python3 layout/leg_joint_fea.py [--sweep]
-  -> results/leg_joint_fea.json (--sweep: results/leg_joint_sweep.json, one row per wall/boss variant)
+  -> results/leg_joint_fea.json (LJ_MATERIAL=TPU: leg_joint_fea_tpu.json; --sweep: results/leg_joint_sweep.json or
+     $LJ_SWEEP_OUT, one row per variant of $LJ_VARIANTS = ';'-separated JSON dicts of P keys + optional PAD)
 
 Model: P2 tets (gmsh, h 1.0 mm) of half A in its local frame (x along the arm, z up, y away from the
 split face). PETG E 2 GPa, nu 0.38. The tubes are rigid; where the bore touches a tube it is held.
@@ -14,7 +15,12 @@ Load cases (each half takes half of the joint load):
   landing  150 N up at one foot, 250 mm leg at 12 deg splay -> foot 52 mm out: 7.8 N m in the split
            plane + 31 N across the leg (the 147 N along the leg goes into the arm by the butt contact).
            Arm bore held, leg bore loaded linearly along the socket. Transient: keep < ~1/2 of yield.
-  lateral  the foot pushed sideways until the joint slips on the arm (the slip torque caps it).
+  lateral  the foot pushed sideways (out of the split plane) with F_SIDE 40 N (LJ_FSIDE). Until
+           2026-12-11 this was capped at the arm slip torque (~19 N); the arm retaining screw now
+           stops that slip, so the round shells take the whole sideways hit.
+  "shell" stats (2026-12-12, the PETG joints cracked in the round shells): elements above the
+  flange (y > H_FL), outside a 0.3 mm skin on the bores and 1.5 mm outside the washer seats.
+  The "body" stats leave out a 0.8 mm skin, i.e. half of a 1.6 mm shell, so they missed it.
            The leg levers the socket: one half is pushed open at the socket's lower end, the other
            next to the arm. Only the washer seats hold the half (the bolts), conservative.
 """
@@ -28,10 +34,12 @@ sys.path.insert(0, ROOT); sys.path.insert(0, HERE)
 import leg_joint as J
 
 E, NU = 2000.0, 0.38
+E_TPU = 30.0              # MPa, printed TPU 95A (data sheets 25-60): linear scale of the PETG displacements
 H = 1.0
 PRELOAD = 400.0           # N per bolt
 MU = 0.25
 F_FOOT = 150.0            # N, one-leg landing
+F_SIDE = float(os.environ.get('LJ_FSIDE', 40.0))   # N sideways at the foot (out of the split plane)
 LEG_L = 250.0
 SCRATCH = os.environ.get('LJ_TMP', '/tmp')
 
@@ -148,29 +156,40 @@ def evaluate(p, tag='base'):
            ((np.linalg.norm(rel_c - np.outer(d, tl_c), axis=0) > J.TUBE_R + 0.8) | (tl_c < 0))
     ne = m.t.shape[1]
     away = body.copy()                   # also > 1.5 mm outside every washer seat
+    off_wsh = np.ones(cen.shape[1], bool)
     for (bx, bz) in bl:
-        away &= np.hypot(cen[0] - bx, cen[2] - bz) > J.WASHER_R + 1.5
+        off_wsh &= np.hypot(cen[0] - bx, cen[2] - bz) > J.WASHER_R + 1.5
+    away &= off_wsh
+    shell = (cen[1] > p['H_FL'] + 0.05) & off_wsh & (np.hypot(cen[1] + J.GAP, cen[2]) > J.TUBE_R + 0.3) & \
+            ((np.linalg.norm(rel_c - np.outer(d, tl_c), axis=0) > J.TUBE_R + 0.3) | (tl_c < 0))
 
     def summ(vm, syy):
         vme = vm.reshape(ne, -1); sye = syy.reshape(ne, -1)
         vb = vme[body].ravel(); sb = sye[body].ravel()
         emax = vme.max(axis=1)
-        spots = []
-        for i in np.argsort(np.where(body, emax, 0))[::-1]:
-            c = np.round(cen[:, i], 0).astype(int).tolist()
-            if all(np.abs(np.array(c) - np.array(q[0])).max() > 3 for q in spots):
-                spots.append([c, round(float(emax[i]), 1)])
-            if len(spots) == 4:
-                break
+
+        def hot(score, n=4):
+            spots = []
+            for i in np.argsort(score)[::-1]:
+                c = np.round(cen[:, i], 0).astype(int).tolist()
+                if all(np.abs(np.array(c) - np.array(q[0])).max() > 3 for q in spots):
+                    spots.append([c, round(float(emax[i]), 1)])
+                if len(spots) == n:
+                    break
+            return spots
+        spots = hot(np.where(body, emax, 0))
         return dict(vm_p995=round(float(np.percentile(vm, 99.5)), 2), vm_max=round(float(vm.max()), 1),
                     body_vm_p995=round(float(np.percentile(vb, 99.5)), 2), body_vm_p999=round(float(np.percentile(vb, 99.9)), 2),
                     body_layer_tension_p995=round(float(np.percentile(sb, 99.5)), 2), body_hot_xyz=spots,
                     away_vm_p995=round(float(np.percentile(vme[away].ravel(), 99.5)), 2),
                     away_vm_max=round(float(vme[away].max()), 1),
-                    away_layer_tension_p995=round(float(np.percentile(sye[away].ravel(), 99.5)), 2))
+                    away_layer_tension_p995=round(float(np.percentile(sye[away].ravel(), 99.5)), 2),
+                    shell_vm_p995=round(float(np.percentile(vme[shell].ravel(), 99.5)), 2),
+                    shell_layer_tension_p995=round(float(np.percentile(sye[shell].ravel(), 99.5)), 2),
+                    shell_hot_xyz=hot(np.where(shell, emax, 0)))
 
     out = dict(params={k: (list(v) if isinstance(v, tuple) else v) for k, v in p.items()},
-               volume_cm3_half=round(vol / 1000, 3), mass_g_pair=round(2 * vol * J.PETG, 2),
+               volume_cm3_half=round(vol / 1000, 3), mass_g_pair=round(2 * vol * J.DENS, 2),
                tets=int(m.t.shape[1]), dofs=int(N),
                facets=dict(arm=int(len(arm_c)), leg=int(len(leg_c)), washers=[int(len(w)) for w in wsh]))
 
@@ -219,11 +238,18 @@ def evaluate(p, tag='base'):
         u = solve(fl)
         vm, syy = stress(u)
         vmc, syc = stress(u + u_pre)
-        res['sign%+d' % sgn] = dict(alone=summ(vm, syy), with_preload=summ(vmc, syc))
+        # socket tilt: in-plane (e) displacement of the leg bore nodes, fitted linear in t
+        nn = np.unique(m.facets[:, leg_c])
+        ue = u[ib.nodal_dofs[0][nn]] * ev[0] + u[ib.nodal_dofs[2][nn]] * ev[2]
+        b1, b0 = np.polyfit(tpos(m.p[:, nn]), ue, 1)
+        foot = b0 + b1 * (t_top + LEG_L)
+        res['sign%+d' % sgn] = dict(alone=summ(vm, syy), with_preload=summ(vmc, syc),
+                                    socket_tilt_deg=round(float(np.degrees(b1)), 3), foot_moves_mm=round(float(foot), 2),
+                                    foot_moves_mm_TPU=round(float(foot) * E / E_TPU, 1))
     out['landing'] = dict(moment_Nm_per_half=round(M / 1000, 2), shear_N_per_half=round(Fe, 1), **res)
 
-    # ---- lateral, capped by the slip torque
-    F_lat = 1.5 * T_slip * 1000 / LEG_L          # contact on the flanks grips up to ~1.4x the bolt share
+    # ---- lateral: F_SIDE at the foot (was capped by the slip torque, 1.5 * T_slip / LEG_L, before the arm screw)
+    F_lat = F_SIDE
     lever = LEG_L - t_top                       # from the socket top to the foot
     held = dofs_of(np.concatenate(wsh))
     solve = solver(held)
@@ -249,18 +275,26 @@ def main():
         base = dict(J.P)
         variants = [json.loads(v) for v in os.environ['LJ_VARIANTS'].split(';')] if os.environ.get('LJ_VARIANTS') else \
             [dict(), dict(H_FL=0.0), dict(W=1.6), dict(H_FL=4.0), dict(R_FL=14.0), dict(W=1.6, H_FL=4.0)]
+        out_f = os.path.join(RES, os.environ.get('LJ_SWEEP_OUT', 'leg_joint_sweep.json'))
         for i, v in enumerate(variants):
             p = dict(base); p.update(v)
+            J.PAD = p.pop('PAD', J.PAD)          # stop wall under the arm (module-level in leg_joint.py)
             r = evaluate(p, 'v%d' % i)
+            r['pad'] = J.PAD
+            r['mass_g_pair_PETG'] = round(2 * r['volume_cm3_half'] * 1000 * J.PETG, 2)
             r['variant'] = v
             rows.append(r)
-            print('ROW', json.dumps(dict(variant=v, mass=r['mass_g_pair'], pre=r['preload']['body_vm_p995'],
+            print('ROW', json.dumps(dict(variant=v, mass=r['mass_g_pair_PETG'], pre=r['preload']['body_vm_p995'],
                   land=[r['landing'][k]['alone']['body_vm_p995'] for k in ('sign+1', 'sign-1')],
-                  lat=[r['lateral'][k]['body_vm_p995'] for k in ('socket_end', 'by_arm')], grip=r['grip'])), flush=True)
-            json.dump(rows, open(os.path.join(RES, 'leg_joint_sweep.json'), 'w'), indent=1)
+                  tilt=[r['landing'][k]['socket_tilt_deg'] for k in ('sign+1', 'sign-1')],
+                  lat=[r['lateral'][k]['body_vm_p995'] for k in ('socket_end', 'by_arm')],
+                  shell=dict(pre=r['preload']['shell_vm_p995'], land=r['landing']['sign+1']['alone']['shell_vm_p995'],
+                             side=[r['lateral'][k]['shell_vm_p995'] for k in ('socket_end', 'by_arm')],
+                             side_layer=[r['lateral'][k]['shell_layer_tension_p995'] for k in ('socket_end', 'by_arm')]))), flush=True)
+            json.dump(rows, open(out_f, 'w'), indent=1)
     else:
         r = evaluate(dict(J.P))
-        json.dump(r, open(os.path.join(RES, 'leg_joint_fea.json'), 'w'), indent=1)
+        json.dump(r, open(os.path.join(RES, 'leg_joint_fea.json' if J.MATERIAL == 'PETG' else 'leg_joint_fea_tpu.json'), 'w'), indent=1)
         print(json.dumps(r, indent=1))
 
 

@@ -1,0 +1,32 @@
+# px4_msgs matched to the firmware on the FC, as a thin layer on the OpenVINS image (px4_msgs_update.sh
+# builds it; never by hand). Only px4_msgs and the C++ IMU bridge are rebuilt: OpenVINS does not use
+# px4_msgs, and the Python nodes load the message types at run time.
+#   docker build -f Dockerfile.px4msgs --build-arg BASE=drone-ros:vio-base -t drone-ros:vio-msgs-<hash> px4_msgs_fw
+# Build context ~/drone_ws/px4_msgs_fw: src/px4_msgs (the firmware's msg/ + msg/versioned/ + srv/ in the
+# release/1.17 package skeleton), px4_imu_cpp, PX4_MSGS_VERSION.
+ARG BASE=drone-ros:vio-base
+FROM ${BASE}
+SHELL ["/bin/bash", "-c"]
+ARG FW=unknown
+LABEL px4_msgs_fw=${FW}
+
+# An overlay after /ws (the base image's release/1.17 px4_msgs): sourced last, so its types win.
+# ~260 messages, 2 jobs: the 4 GB Nano runs out of memory with more (Dockerfile).
+COPY src /px4msgs_ws/src
+COPY PX4_MSGS_VERSION /px4msgs_ws/PX4_MSGS_VERSION
+RUN source /opt/ros/humble/install/setup.bash && cd /px4msgs_ws \
+ && MAKEFLAGS=-j2 colcon build --parallel-workers 1 \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+ && rm -rf build log src
+
+RUN sed -i 's|^exec "\$@"|source /px4msgs_ws/install/setup.bash\nexec "$@"|' /ros_entrypoint.sh \
+ && echo 'source /px4msgs_ws/install/setup.bash' >> /root/.bashrc
+
+# the C++ IMU bridge links px4_msgs: rebuild it against these
+COPY px4_imu_cpp /tmp/px4_imu_cpp
+RUN source /opt/ros/humble/install/setup.bash && source /ws/install/setup.bash \
+ && source /px4msgs_ws/install/setup.bash \
+ && cmake -S /tmp/px4_imu_cpp -B /tmp/px4_imu_cpp/build -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /tmp/px4_imu_cpp/build -j2 \
+ && install -m 755 /tmp/px4_imu_cpp/build/px4_imu_to_ros /usr/local/bin/px4_imu_to_ros \
+ && rm -rf /tmp/px4_imu_cpp

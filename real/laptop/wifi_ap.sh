@@ -1,6 +1,24 @@
 #!/bin/bash
-# Direct 1-hop 5 GHz Wi-Fi AP on this laptop's built-in radio (wlp1s0, MediaTek MT7922) for flying
-# and bench testing when the USB RTL8812EU wfb-ng ground radio is unavailable:
+# Direct 1-hop 5 GHz Wi-Fi between this laptop (wlp1s0, MediaTek MT7922) and the Jetson, for flying and
+# bench testing when the USB RTL8812EU wfb-ng ground radio is unavailable.
+#
+# Default since 2026-12-09: the JETSON is the access point (DroneJetson5G, Jetson 10.43.0.1, the laptop
+# gets 10.43.0.x by DHCP). The network lives on the drone and comes up at its boot, with or without the
+# laptop; the RTL8812EU has 2 antennas on the drone. The laptop AP below (DroneLink5G) stays as the fallback
+# for a Jetson still in client mode.
+#
+#   real/laptop/wifi_ap.sh auto                             join DroneJetson5G if it is in view, else start the laptop AP
+#   real/laptop/wifi_ap.sh join                             laptop joins the Jetson's AP (autoconnect on, no default route)
+#   real/laptop/wifi_ap.sh leave                            stop joining it, reconnect the previous Wi-Fi (internet)
+#   real/laptop/wifi_ap.sh jetson-ap [--try SEC] [--print]  sync scripts and make the Jetson the AP (one Jetson sudo)
+#   sudo real/laptop/wifi_ap.sh dual                        add a 2nd Wi-Fi client wlp1s0d (now + at every boot), so the
+#                                                           laptop stays on its internet Wi-Fi AND on DroneJetson5G
+#
+#   join: uses wlp1s0d when it exists, else wlp1s0 (which then leaves its internet Wi-Fi). never-default +
+#   ignore-auto-dns, so the internet route is kept; the Jetson has none to give. autoconnect-priority 100 makes
+#   the laptop go back to the drone after any drop.
+#   dual: the MT7922 allows 2 managed interfaces on up to 2 channels (iw list, 2026-12-09). Same channel as the
+#   internet Wi-Fi is best (ch 149 = phone hotspot Mikudayo); on another channel the radio time-shares.
 #
 #   real/laptop/wifi_ap.sh start [--channel 149|165]        start 5 GHz AP DroneLink5G on 10.42.0.1/24 (autoconnect on)
 #   real/laptop/wifi_ap.sh stop                             stop AP (stays off until start), reconnect saved Wi-Fi
@@ -34,6 +52,12 @@ SSID=${AP_SSID:-DroneLink5G}
 CON=${AP_CON:-DroneLink5G}
 CH=${AP_CHANNEL:-}
 CIDR=${AP_CIDR:-10.42.0.1/24}
+JAP=${JETSON_AP_SSID:-DroneJetson5G}   # the Jetson's AP (wifi_mode.sh ap); NM profile of the same name here
+JAP_GW=10.43.0.1
+DUAL_IF=${DUAL_IF:-wlp1s0d}
+DUAL_UNIT=/etc/systemd/system/drone-wifi-dual.service
+JIF=$IF; [ -d "/sys/class/net/$DUAL_IF" ] && JIF=$DUAL_IF   # interface that joins the Jetson's AP
+TRY=""
 # The AP password is never in git: $AP_PSK, else DRONELINK_PSK from real/wifi.env (git-ignored, chmod 600;
 # copy real/wifi.env.example). Only start/daemon/jetson-join need it.
 [ -f "$REPO/real/wifi.env" ] && . "$REPO/real/wifi.env"
@@ -53,7 +77,8 @@ while [ $# -gt 0 ]; do
   --ssid) SSID=$2; CON=$2; shift 2 ;;
   --ip) CIDR=$2; shift 2 ;;
   --print) PRINT_ONLY=1; shift ;;
-  *) echo "unknown option: $1 (usage: $0 start|stop|status|jetson-join|install-autostart|uninstall-autostart)"; exit 1 ;;
+  --try) TRY=$2; shift 2 ;;
+  *) echo "unknown option: $1 (usage: $0 auto|join|leave|jetson-ap|start|stop|status|jetson-join|install-autostart|uninstall-autostart)"; exit 1 ;;
   esac
 done
 
@@ -166,6 +191,48 @@ configure_ap_profile() {
     ipv6.method ignore
 }
 
+jap_connected() {
+  [ "$(nmcli -g GENERAL.CONNECTION dev show "$JIF" 2>/dev/null)" = "$JAP" ] &&
+    ip -4 -o addr show "$JIF" 2>/dev/null | grep -q " 10\.43\.0\."
+}
+
+jap_visible() {
+  nmcli dev wifi rescan ifname "$JIF" >/dev/null 2>&1 || true
+  sleep 2
+  nmcli -t -f SSID dev wifi list ifname "$JIF" 2>/dev/null | grep -Fxq "$JAP"
+}
+
+jap_join() {
+  need_psk
+  cur=$(nmcli -g GENERAL.CONNECTION dev show "$JIF" 2>/dev/null || true)
+  if [ -n "$cur" ] && [ "$cur" != "--" ] && [ "$cur" != "$JAP" ] && [ "$cur" != "$CON" ]; then
+    echo "$cur" > "$PREV_FILE" 2>/dev/null || true
+  fi
+  # our own AP profile must not grab wlp1s0 back
+  set_stop_sentinel
+  nmcli con modify "$CON" connection.autoconnect no 2>/dev/null || true
+  nmcli -t -f NAME con show | grep -Fxq "$JAP" ||
+    nmcli con add type wifi ifname "$JIF" con-name "$JAP" ssid "$JAP" >/dev/null
+  nmcli con modify "$JAP" \
+    connection.interface-name "$JIF" \
+    connection.autoconnect yes \
+    connection.autoconnect-priority 100 \
+    connection.autoconnect-retries 0 \
+    802-11-wireless.ssid "$JAP" \
+    802-11-wireless.mode infrastructure \
+    802-11-wireless.powersave 2 \
+    802-11-wireless-security.key-mgmt wpa-psk \
+    802-11-wireless-security.psk "$PSK" \
+    ipv4.method auto \
+    ipv4.never-default yes \
+    ipv4.ignore-auto-dns yes \
+    ipv6.method ignore
+  nmcli -w 25 con up "$JAP" ifname "$JIF"
+  [ "$(id -u)" = 0 ] && iw dev "$JIF" set power_save off 2>/dev/null || true
+  remember_ip "$JAP_GW"
+  echo "joined $JAP: laptop $(ip -4 -br a show "$JIF" | awk '{print $3}'), Jetson $JAP_GW, $(iw dev "$JIF" link | awk '/freq|signal|tx bitrate/' | tr -s '\t\n' '  ')"
+}
+
 ap_healthy() {
   local gw=${CIDR%/*}
   iw dev "$IF" info 2>/dev/null | grep -q "type AP" &&
@@ -173,6 +240,99 @@ ap_healthy() {
 }
 
 case "$CMD" in
+auto)
+  if jap_connected; then
+    echo "on $JAP already ($(ip -4 -br a show "$JIF" | awk '{print $3}'))"
+  elif jap_visible; then
+    jap_join
+  elif ap_healthy; then
+    echo "laptop AP $CON already up (Jetson AP $JAP not in view)"
+  else
+    echo "Jetson AP $JAP not in view: starting the laptop AP $CON instead"
+    exec "$SELF" start ${CH:+--channel "$CH"}
+  fi
+  ;;
+
+join)
+  [ -d "/sys/class/net/$JIF" ] || { echo "Wi-Fi interface $JIF not found"; exit 1; }
+  nmcli radio wifi on 2>/dev/null || true
+  jap_visible || echo "note: $JAP not in this scan yet, trying anyway"
+  jap_join
+  ;;
+
+leave)
+  nmcli con modify "$JAP" connection.autoconnect no 2>/dev/null || true
+  nmcli con down "$JAP" >/dev/null 2>&1 || true
+  prev=$(cat "$PREV_FILE" 2>/dev/null || true); rm -f "$PREV_FILE" 2>/dev/null || true
+  if [ "$JIF" = "$IF" ]; then   # wlp1s0 left its internet Wi-Fi for the drone: go back
+    if [ -n "$prev" ]; then nmcli -w 15 con up "$prev" ifname "$IF" 2>/dev/null || nmcli -w 15 dev connect "$IF" || true
+    else nmcli -w 15 dev connect "$IF" 2>/dev/null || true; fi
+  fi
+  ip -br a show "$IF" 2>/dev/null || true
+  ;;
+
+dual|dual-up)
+  [ "$(id -u)" = 0 ] || { echo "run with sudo: sudo $0 dual"; exit 1; }
+  if [ ! -d "/sys/class/net/$DUAL_IF" ]; then
+    mac=$(cat "/sys/class/net/$IF/address")
+    # same MAC with the locally administered bit set: unique, and stable across boots
+    dmac=$(printf '%02x' $(( 0x${mac%%:*} | 0x02 ))):${mac#*:}
+    iw dev "$IF" interface add "$DUAL_IF" type managed addr "$dmac"
+    sleep 1
+  fi
+  nmcli dev set "$DUAL_IF" managed yes 2>/dev/null || true
+  iw dev "$DUAL_IF" set power_save off 2>/dev/null || true
+  # mt7921/MT7922 runtime PM makes the firmware put the station in 802.11 power save even with
+  # power_save off: the Jetson's AP then buffers frames for it (sta state 0x4005, sleepq_len 1 in
+  # /proc/net/rtl88x2eu/wlan0/all_sta_info) and ping goes 1 -> 33-48 ms avg, 165-225 ms max (2026-12-09).
+  phy=$(cat "/sys/class/net/$IF/phy80211/name" 2>/dev/null)
+  for f in runtime-pm deep-sleep; do
+    p=/sys/kernel/debug/ieee80211/$phy/mt76/$f
+    [ -w "$p" ] && echo 0 > "$p" && echo "$f off ($p)"
+  done
+  if [ "$CMD" = dual ] && [ ! -f "$DUAL_UNIT" ]; then
+    cat > "$DUAL_UNIT" <<EOF
+[Unit]
+Description=Second Wi-Fi client $DUAL_IF on $IF for the Jetson's AP DroneJetson5G
+BindsTo=sys-subsystem-net-devices-$IF.device
+After=sys-subsystem-net-devices-$IF.device NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SELF dual-up
+
+[Install]
+WantedBy=sys-subsystem-net-devices-$IF.device
+EOF
+    systemctl daemon-reload
+    systemctl enable drone-wifi-dual.service
+    echo "installed $DUAL_UNIT (undo: sudo systemctl disable drone-wifi-dual, then delete that file)"
+  fi
+  ip -br link show "$DUAL_IF"
+  ;;
+
+jetson-ap)
+  # Sync the Wi-Fi scripts and run `wifi_mode.sh ap` on the Jetson (one sudo prompt). Over the USB cable this is
+  # safe; over Wi-Fi pass --try 300 so the Jetson goes back to client mode if nobody joins its AP in 5 min.
+  need_psk
+  if [ "$PRINT_ONLY" = 1 ]; then
+    echo "rsync -a real/jetson/wifi_mode.sh real/jetson/wifi_cap.sh real/jetson/wifi_watchdog.sh jetson:~/drone_ws/scripts/ && ssh -t jetson \"sudo bash ~/drone_ws/scripts/wifi_mode.sh ap '<psk>'${TRY:+ --try $TRY}\""
+    exit 0
+  fi
+  JARGS=$(python3 "$REPO/real/laptop/jetson_link.py" --ssh 2>/dev/null || echo "jetson")
+  read -r -a JA <<< "$JARGS"
+  JH=${JA[${#JA[@]}-1]}
+  JOPTS=("${JA[@]:0:${#JA[@]}-1}")
+  rsync -e "ssh ${JOPTS[*]}" -a "$REPO/real/jetson/wifi_mode.sh" "$REPO/real/jetson/wifi_cap.sh" \
+    "$REPO/real/jetson/wifi_watchdog.sh" "$JH:~/drone_ws/scripts/"
+  stty sane icrnl 2>/dev/null || true
+  echo "Making the Jetson ($JARGS) the $JAP access point — Jetson sudo password required:"
+  T=""; [ "$TRY" -gt 0 ] 2>/dev/null && T="--try $TRY"
+  ssh -t "${JA[@]}" "sudo bash ~/drone_ws/scripts/wifi_mode.sh ap '$PSK' $T"
+  echo "now on the laptop: $0 join"
+  ;;
+
 start)
   [ -d "/sys/class/net/$IF" ] || { echo "Wi-Fi interface $IF not found"; exit 1; }
   clear_stop_sentinel
@@ -326,6 +486,7 @@ status)
   else
     echo "  autostart: not installed (sudo $0 install-autostart)"
   fi
+  jap_connected && echo "  $JIF on the Jetson's AP $JAP: Jetson $JAP_GW, $(iw dev "$JIF" link | awk '/freq|signal|tx bitrate/' | tr -s '\t\n' '  ')"
   st=$(iw dev "$IF" station dump 2>/dev/null || true)
   if [ -n "$st" ]; then
     echo "  stations:"
@@ -369,7 +530,7 @@ jetson-join)
   ;;
 
 *)
-  echo "usage: $0 start|stop [--channel 149|165] | $0 status | $0 jetson-join [--print] | sudo $0 install-autostart|uninstall-autostart"
+  echo "usage: $0 auto | join | leave | sudo $0 dual | jetson-ap [--try SEC] [--print] | start|stop [--channel 149|165] | status | jetson-join [--print] | sudo $0 install-autostart|uninstall-autostart"
   exit 1
   ;;
 esac

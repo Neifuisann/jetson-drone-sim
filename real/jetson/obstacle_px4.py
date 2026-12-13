@@ -35,14 +35,17 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           0.6 s asymmetric hold + fast attack prevents braking-tilt limit cycles when the fixed 2D lidar
           pitches/rolls above an edge like crate_tall (106 -> 801 cm snap). Use --obs-hold 0 --obs-alpha 1
           to bypass filtering.
+--poll-hz 25  vehicle_attitude + vehicle_local_position (50 Hz each) are queued on an unspun node and the
+          newest of each is taken 25 times a second (px4_cdr.PolledSubs) instead of 100 executor wake-ups/s
+          at 1.82 ms CPU each on the Nano (2026-12-12). 0 = per-message callbacks; --sim always uses those.
 Bins: 72 x 5 deg, BODY_FRD, bin 0 centred straight ahead, clockwise positive (PX4 convention). Lidar
 beams: REP 103 (counter-clockwise), turned by --lidar-yaw (the lidar's 0 mark from the nose, CCW, deg);
 beams that come within --floor-margin of the floor after levelling with the FC attitude are dropped (a
 pitched drone's beam meets the floor and would read as a wall). No echo in a lidar bin = clear to 8 m.
 Python 3.6-safe; the depth part is depth_obstacle.Obstacles / parse_image (CDR fast path).
---state-file F  every 0.2 s (5 Hz): the merged bins PX4 gets, which sources were fresh, the sliding-window
-          publish rates, and every 0.5 s an 80 x 60 depth preview (uint8, 2.5 cm steps, 0 = no depth, base64),
-          written atomically for bench_ctl.py /flight -> real/laptop/flight_console.py. vio_bench.sh --px4
+--state-file F  every 0.1 s (10 Hz): the merged bins PX4 gets, which sources were fresh, the sliding-window
+          publish rates, and up to 10 Hz 80 x 60 depth preview (uint8, 2.5 cm steps, 0 = no depth, base64),
+          written atomically to tmpfs for bench_ctl.py /flight -> real/laptop/flight_console.py. vio_bench.sh --px4
           passes /dev/shm/drone_vio/.obstacles.json.
 """
 import argparse
@@ -278,6 +281,8 @@ def main():
     ap.add_argument("--obs-hold", type=float, default=0.6, help="s: hold bin minimum before clearing (>0 active)")
     ap.add_argument("--obs-release", type=float, default=2.5, help="m/s: release speed after --obs-hold expires")
     ap.add_argument("--sim", action="store_true", help="use /clock; depth in metres (32FC1)")
+    ap.add_argument("--poll-hz", type=float, default=25.0,
+                    help="Hz, take attitude / local position from a timer, not per message (0 = off; not in --sim)")
     ap.add_argument("--state-file", default="", help="write a small JSON state for the laptop console")
     a = ap.parse_args()
     if a.lidar_z is None:
@@ -294,13 +299,16 @@ def main():
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import Image, LaserScan
     from px4_msgs.msg import ObstacleDistance, VehicleAttitude, VehicleLocalPosition
-    from px4_cdr import AttitudeParser, LocalPositionParser
+    from px4_cdr import AttitudeParser, LocalPositionParser, PolledSubs
 
     rclpy.init()
     node = rclpy.create_node("obstacle_px4", parameter_overrides=[Parameter("use_sim_time", value=a.sim)])
     qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
     pub = node.create_publisher(ObstacleDistance, "/fmu/in/obstacle_distance", qos)
+    poll = PolledSubs(node) if (a.poll_hz > 0 and not a.sim) else None
+    # the poll rate is the decimation when polling (the newest message per drain)
+    dec_att, dec_lpos = (0.0, 0.0) if poll is not None else (0.04, 0.05)
     att_parser = AttitudeParser(VehicleAttitude)
     lpos_parser = LocalPositionParser(VehicleLocalPosition)
     st = {"roll": 0.0, "pitch": 0.0, "yaw": None, "hagl": 1.0, "lidar": None, "t_lidar": -1e9, "depth": None,
@@ -321,7 +329,7 @@ def main():
     def on_att(raw):
         # Raw CDR + 25 Hz decimation: avoids ~99 Hz full Python deserialization on the Nano
         w_now = time.monotonic()
-        if not (a.sim and st["off_n"] < 100) and w_now - st["t_att_w"] < 0.04:
+        if not (a.sim and st["off_n"] < 100) and w_now - st["t_att_w"] < dec_att:
             return
         st["t_att_w"] = w_now
         ts, _tss, w, x, y, z = att_parser.unpack(raw)
@@ -338,7 +346,7 @@ def main():
 
     def on_lpos(raw):
         w_now = time.monotonic()
-        if w_now - st["t_lpos_w"] < 0.05:
+        if w_now - st["t_lpos_w"] < dec_lpos:
             return
         st["t_lpos_w"] = w_now
         tup = lpos_parser.unpack(raw)
@@ -356,9 +364,25 @@ def main():
     def on_depth(raw):
         st["h_depth_in"].append(time.time())
         t = now_s()
-        if t - st["t_depth"] < 1.0 / a.depth_rate:
+        want_proc = (t - st["t_depth"] >= 1.0 / a.depth_rate)
+        want_prev = bool(a.state_file and t - st["t_prev"] >= 0.10)
+        if not want_proc and not want_prev:
             return
         _stamp, h, w, enc, data = parse_image(raw)
+        if enc == "32FC1":
+            d = data.view(np.float32).reshape(h, w)
+            du = np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0).astype(np.uint16)
+        elif enc == "16UC1":
+            du = data.view(np.uint16).reshape(h, w)
+        else:
+            return
+        if want_prev:
+            st["t_prev"] = t
+            sy, sx = max(1, h // 60), max(1, w // 80)
+            small = np.minimum(du[::sy, ::sx][:60, :80].astype(np.uint32) // 25, 255).astype(np.uint8)
+            st["prev_b64"] = (base64.b64encode(small.tobytes()).decode(), small.shape[1], small.shape[0])
+        if not want_proc:
+            return
         if st.get("ob") is None:
             # --fx is for 640 x 480; other sizes scale it (the sim's 424 x 240 at 87 deg: fx 223)
             fx = a.fx * w / 640.0 if not a.sim else (w / 2.0) / math.tan(math.radians(43.5))
@@ -367,18 +391,6 @@ def main():
                                  floor_margin=a.floor_margin, kth=a.depth_kth, min_pts=a.depth_min_pts,
                                  mount_pitch_deg=a.cam_pitch, cam_dz=a.cam_z)
         ob = st["ob"]
-        if enc == "32FC1":
-            d = data.view(np.float32).reshape(h, w)
-            du = np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0).astype(np.uint16)
-        elif enc == "16UC1":
-            du = data.view(np.uint16).reshape(h, w)
-        else:
-            return
-        if a.state_file and t - st["t_prev"] >= 0.5:
-            st["t_prev"] = t
-            sy, sx = max(1, h // 60), max(1, w // 80)
-            small = np.minimum(du[::sy, ::sx][:60, :80].astype(np.uint32) // 25, 255).astype(np.uint8)
-            st["prev_b64"] = (base64.b64encode(small.tobytes()).decode(), small.shape[1], small.shape[0])
         d2 = ob.distances(du, st["roll"], st["pitch"], st["hagl"])
         raw_bins = rebin_depth(d2, ob.off, ob.inc, ob.n, int(ob.rmax * 100))
         dyaw_deg = 0.0
@@ -421,13 +433,19 @@ def main():
         st["n"] += 1
         st["h_state"].append(time.time())
         st["last_bins"] = msg.distances
-        if a.state_file and (first or w_now - st["t_state"] >= 0.2):
+        if a.state_file and (first or w_now - st["t_state"] >= 0.09):
             st["t_state"] = w_now
             write_state(a.state_file, st, msg.distances, lid is not None, dep is not None)
 
-    node.create_subscription(VehicleAttitude, "/fmu/out/vehicle_attitude", on_att, qos, raw=True)
-    for name in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
-        node.create_subscription(VehicleLocalPosition, name, on_lpos, qos, raw=True)
+    if poll is not None:
+        poll.subscribe(VehicleAttitude, "/fmu/out/vehicle_attitude", on_att, qos, raw=True, keep_all=False)
+        for name in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
+            poll.subscribe(VehicleLocalPosition, name, on_lpos, qos, raw=True, keep_all=False)
+        node.create_timer(1.0 / a.poll_hz, poll.drain)
+    else:
+        node.create_subscription(VehicleAttitude, "/fmu/out/vehicle_attitude", on_att, qos, raw=True)
+        for name in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
+            node.create_subscription(VehicleLocalPosition, name, on_lpos, qos, raw=True)
     if not a.no_lidar:
         node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
     if not a.no_depth:
@@ -449,7 +467,7 @@ def main():
             return
         t = now_s()
         w_now = time.monotonic()
-        if t - st["t_pub"] >= 1.0 or w_now - st["t_state"] < 0.16:
+        if t - st["t_pub"] >= 1.0 or w_now - st["t_state"] < 0.08:
             return
         st["t_state"] = w_now
         write_state(a.state_file, st, st["last_bins"], t - st["t_lidar"] < 0.5, t - st["t_depth"] < 0.5)
@@ -457,12 +475,14 @@ def main():
     from rclpy.clock import Clock, ClockType
     node.create_timer(5.0, report, clock=Clock(clock_type=ClockType.STEADY_TIME))
     if a.state_file:
-        node.create_timer(0.2, on_state_timer, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        node.create_timer(0.1, on_state_timer, clock=Clock(clock_type=ClockType.STEADY_TIME))
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
+        if poll is not None:
+            poll.close()
         node.destroy_node()
 
 

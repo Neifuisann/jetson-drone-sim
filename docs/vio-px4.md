@@ -165,6 +165,11 @@ obstacle_px4.py (independent) ────────────────�
 How `real/jetson/pos_supervisor.py` keeps EKF2 fast and smooth on IMU + PB04 flow + rangefinder while
 correcting drift slowly:
 
+- **FC, VIO and feature topics are polled, not called back** (`--poll-hz 25`, 2026-12-12): they queue on an
+  unspun node (`px4_cdr.PolledSubs`) and are drained 25 times a second and right before each publish tick, each
+  message stamped with its own DDS source time. CPU 55 % -> 24-26 % of a core on the Nano; `--poll-hz 0` restores
+  per-message callbacks, `--sim` always uses them. See [jetson.md](jetson.md#cpu-budget-with-the-flight-stack-running).
+
 - **Single EV publisher, position + yaw only**: never fuses velocity (`velocity = NaN` with
   `VELOCITY_FRAME_BODY_FRD` so PX4's `ev_control.cpp` does not early-return) and never sends VIO height
   (`EKF2_EV_CTRL` omits VPOS; `position[2]` echoes EKF z with variance 100 m^2 because `EKF2.cpp:2282`
@@ -186,6 +191,33 @@ correcting drift slowly:
 - **Hover-hold mode**: when sticks are centred, EKF speed `< 0.10 m/s`, tilt `< 5 deg`, and lidar has a
   rank-3 fix (`>= 28` matched pts for real large halls where median is `42`, inliers `>= 0.60`, held `>= 0.5 s`),
   `pos_std` tightens to `0.20 m` (`yaw_std 0.10 rad`). Moving or tilted immediately returns to `0.35 m` (lidar) / `0.45 m` (VIO).
+- **Landing hold (2026-12-12, after `log145`)**: in Land mode below 0.5 m, or with ground contact / landed below
+  0.5 m after the drone was airborne since arming, the source is `land`. The published position stays where it was
+  when the hold began, with no VIO, lidar or EKF-following holdover, at `pos_std` 0.35 m. EV may lead the EKF by
+  up to 0.6 m at 0.6 m/s, so a sliding EKF is pulled back. Below 0.35 m the belly velocity opens its EKF-disagreement
+  gate to 1.0 m/s (`--belly-ground-gate`). Why: in `log145` a -1.2 m/s2 touchdown bump started the EKF sliding at 0.5 m/s
+  while the drone sat still (belly video 0.01 m). Flow was rejected at 0.20 m and belly velocity was gated below 0.3 m.
+  VIO stayed right, but it was re-anchored onto the EKF and holdover sent the EKF's own position, so EV followed a
+  1.38 m slide. Pending lidar corrections are not paid during the hold: moving the EKF in the last 0.5 m would move
+  the drone off the spot the pilot chose. Open-loop replay of `log145` (FC logged EKF, Jetson bag VIO, belly tracker
+  CSV): belly velocity sent on 17 of 26 ticks after touchdown at -0.12 to 0.00 m/s (old: 0), and the published
+  position held at the latch for 1.6 s until the open-loop EKF ran 0.6 m past it. Not flown.
+- **Parked hold and zero velocity (2026-12-12 evening, after `log146`)**: the landing hold ended at disarm. In `log146`
+  the EKF slid 1.35 m on the floor after touchdown (velocity up to 0.78 m/s from 235.2 s, flow rejected, belly velocity
+  blocked below its 0.12 m floor while the EKF height read 0.05-0.13 m, belly video 0.01 m/s), the hold could only
+  lead it by 0.6 m, and after disarm VIO re-anchored onto the slid EKF. The 16 deg yaw change on the floor was real
+  (flight 2 lidar search agreed with the EKF yaw to 1-2 deg). Now a hold that is on at disarm stays on ("parked")
+  while HAGL < 0.25 m, through the next arming, until airborne; lifting the drone ends it so VIO tracks a carry. After
+  a touchdown and while parked disarmed, the message carries zero horizontal velocity (std 0.03 m/s, vertical
+  variance 100). Checked by stepping `land_state` through land, disarm, re-arm, take-off and a carry; not flown.
+- **Lidar staleness and relock (2026-12-12 evening, `log146-148`)**: a lidar fix arrives 0.24-0.44 s after its scan
+  (167 ms turn + 86-270 ms ICP), so with the 0.5 s limit the source flipped lidar <-> VIO 235 times in 150 s (flight 1),
+  each a re-anchor. `--lidar-stale-s 0.9` (default) keeps a fix usable for 0.9 s, carried with the EKF's motion; a model
+  of flight 1 with real arrival times gives 7.5 switches/min instead of 102 (lidar used on 93 % of ticks, was 74 %).
+  Relock: two consistent candidates must be < 1.5 s apart, but the wide 1.5 m search runs at most every 1.5 s, so in
+  flights 2-3 its 0.83-0.95-inlier candidates never paired. Now the scan after a `relock_wait` is also matched from
+  that candidate's pose moved on by the EKF (`did_search` 3 in the lidar CSV). Offline on the `log147/148` scans and the
+  saved build-1 map: old logic never relocked, new relocked 11.0 s / 8.9 s after arming, both at a 1.9 m offset.
 - **Zero SD writeback stalls**: live state JSONs live in `/dev/shm/drone_vio/` (`tmpfs` RAM) and CSV logs
   write through `AsyncLogWriter` so SD dirty-page writeback never blocks EV or obstacle publishing.
 - **Params file (flown in `log85`, 2026-12-04)**: `real/params/kakuteh7_px4_pos_supervisor.params`
@@ -242,6 +274,80 @@ world-fixed `rank=2` corridor, yaw slips, long blackouts):
   (`-30 deg/s`) optical-flow bias, and `sim/openvins/estimator_config.yaml` drops to `feat <= 4` (or diverges `27.311 m`
   in `s3`) during `360 deg` hover yaw turns; PX4 integrates the biased flow during `--lidar-drop` (`s2`) or `rank=2`
   corridors (`s3`, `s5`). Not yet verified live on the Jetson Nano hardware after merge.
+
+### In-flight lidar map (`--self-map`, 2026-12-11)
+
+With no `--lidar-map`, `pos_supervisor.py` now builds the lidar map in flight (`SelfMap` class, default
+`--self-map 20`). It collects levelled scans while the drone hovers steadily (HAGL `>= 0.5 m`, speed
+`<= 0.30 m/s`, tilt `<= 8 deg`), placed at the EKF pose. After `20 s` of such scans (at least 60 scans; or
+whatever it has at `--self-map-max 60 s`) it builds the grid. The map is drawn in the EKF frame of that moment,
+so the first lock lands where the EKF already is, with no position step. From then on, scans matched with
+rank 3 and `>= 0.75` inliers are added at their fixed pose, and the map is rebuilt every `--self-map-grow 15 s`.
+Without that growth, a map made from one spot matched badly `2-3 m` away. VIO alone flies the first `20 s`.
+The map is saved as `selfmap_<UTC time>.npz` in the `--log` dir; `.vio_px4.json` carries `self_map`
+(state, scans, builds). `--self-map 0` turns it off. With `--no-lidar` (`vio_bench.sh` without `--lidar`)
+nothing changes. `vio_bench.sh --supervisor --lidar` with no map picked now passes `--lidar-mount` and lets it
+build the map.
+
+Why: lidar fixes don't depend on heading (360 deg scan), so they hold position through a yaw turn in place,
+where VIO drops above `~15-20 deg/s` (journal 2026-12-11 "why the drone wanders when it yaws in place").
+
+Offline check, `real/laptop/replay_self_map.py` on `log140` + its Jetson bag `rec_20261211_130008`, open loop
+(the logged EKF does not react). Errors are against the whole-flight lidar SLAM track, which comes from the same
+lidar, so it is a consistency check, not independent truth:
+
+| | Lidar fix error, median / p95 | Published target, median | FC EKF (what flew), median |
+|---|---|---|---|
+| `log140` 360 deg turn (`257-292 s`) | `0.05 / 0.15 m` (212 fixes) | `0.05 m` | `0.26 m` |
+| `82-322 s` (first 4 min) | `0.07-0.13 / 0.18-0.50 m` | `0.12-0.18 m` | `0.13-0.29 m` |
+| `322-562 s` (map grown from its own fixes) | `0.34-0.67 / 0.56-1.00 m` | `0.6-1.0 m` | `0.5-1.0 m` |
+| Without growth, `322-562 s` | `0.66-1.53 m`, mostly `low_rank` / `bad_fix` | | |
+
+The map was ready at FC `103.5 s`, `28 s` after takeoff (65 scans, 782 cells, 0.1 s build). Fix status was `ok` on
+`>= 98 %` of scans for the rest of the flight. The late error is the grown map's own drift (no loop closure, like
+dead-reckoned SLAM); it still tracks the takeoff area better than the EKF did. The build uses `scipy.ndimage` if
+present, else OpenCV (`_Cv2Ndimage`; the Jetson container has `cv2 4.5.0` and no `scipy`), else numpy
+(`_NumpyNdimage`). On the Nano with VIO running, a log140-sized map (555 x 479 cells) took `4.9-5.7 s` with numpy
+and `0.7-1.4 s` with OpenCV (2026-12-12; the first build includes the `cv2` import). The log140 replay through the
+360 deg turn: fixes `0.05 m` median with scipy, `0.07 m` OpenCV, `0.12 m` numpy, all against `0.26 m` for the EKF.
+Synced to the Jetson 2026-12-12; the boot VIO starts without a map (console pick "none"). Not flown yet.
+
+## Belly camera velocity (2026-12-12)
+
+A second velocity source for EKF2 next to the PB04: the belly camera tracks the floor and `pos_supervisor.py` adds
+a body-frame velocity to the `/fmu/in/vehicle_visual_odometry` message it already sends.
+
+- **Chain**: `belly_cam.sh` (decoded picture -> grey 640x360 at 15 fps on the hardware converter -> GDP over TCP
+  127.0.0.1:5612) -> `belly_flow.py` (host Python 3.6, KLT + RANSAC rigid fit against a keyframe, one UDP packet
+  per frame to 127.0.0.1:14670) -> `belly_vel.py` inside `pos_supervisor.py` (FC gyro removes roll/pitch, the
+  rangefinder gives scale, `belly_calib.json` gives lens gain, camera rotation and the 0.22 m camera lever) -> 8 Hz
+  velocity with sigma 0.12 m/s + 10 % of speed. When neither lidar nor VIO gives a position, the message carries
+  the velocity alone (position and attitude NaN).
+- **FC**: `EKF2_EV_CTRL` 9 -> 13 (bit 2, velocity), applied 2026-12-12 15:34 (`real/params/kakuteh7_px4_belly_vel.params`,
+  backup `real/params/fc_backup/kakuteh7_px4_1180_20261212_1534_pre_belly_vel.params`). PB04 flow stays on.
+- **Off switch**: `echo 0 > ~/drone_ws/data/.belly_vel` on the Jetson (live, within 1 s; bench: `cs_ev_vel` went
+  false, EV position kept fusing). Delete the file to turn it on. FC-side: `EKF2_EV_CTRL 9`.
+- **Guards** (`belly_vel.py`): nothing sent below 0.12 m (0.3 m until 2026-12-12, see "Landing" below) or above 3 m rangefinder height, above 25 deg tilt, with
+  < 60 % of frames tracked or < 25 inliers, or when the belly velocity is further from the EKF's than
+  min(0.4 m/s, 2.5 x its sigma), held off 1 s after that. Both PX4 velocity-reset paths that hit log67 are
+  avoided: what is sent always passes PX4's 3 sigma gate (no reject-for-1-s-then-reset), and messages that bring
+  EV yaw back after a gap carry no velocity for 0.3 s (no `yaw_alignment_changed` reset).
+- **Dashboard** (2026-12-12): pre-flight and the live flight console have a "Belly camera flow" row (OFF / waiting
+  for height / sending, tracker fps and inliers, from `/flight`'s `belly_flow` + the supervisor's `belly`); the EKF2
+  row lists it as "belly vel". `EKF2_EV_CTRL` 13 is INFO now, not FAIL, and `kakuteh7_px4_smooth_move.params` has 13,
+  so the console's profile fix no longer puts 9 back.
+- **Calibration**: offline on log142 (`real/laptop/belly_flow_eval.py`, journal 2026-12_kakute-h7-px4). Lens gain
+  1.33 over a 150 deg equidistant model (~113 deg), from gyro-driven image motion. Against the EKF: error median
+  0.042 m/s (PB04 0.067), in turns 0.045 (PB04 0.102). Scale reads 0.90 of the EKF; not settled (no checkerboard yet).
+- **Load** (bench, full flight stack running, VIO still initialising): CPU idle 10 % without the tracker, 6 % at
+  15 fps, 3 % at 30 fps. 6.5 ms per frame alone, 20-35 ms under load (nice 5, OpenVINS first).
+- **Status 2026-12-12**: EKF fuses it on the bench (`cs_ev_vel` true with `cs_opt_flow` true). Props-off hand-move
+  test at ~1 m (15:50, FC on battery, `real/laptop/belly_vel_check.py`): slope vs EKF +1.03 forward / +1.00 right,
+  corr 0.90 / 0.84, extra delay +0.02 / -0.03 s (so `--belly-lat 0.06` stands), error median 0.034 m/s, 2 of 633
+  outputs beyond the 0.4 m/s gate. Directions right; turned ON (flag file removed). Not flown yet.
+  A first try at 15:46 was void: the FC had no power (USB pulled), so no gyro or EKF to compare.
+- Logs: `~/drone_ws/data/vio_px4/belly_vel_<t>.csv` (8 Hz outputs and why), `..._frames.csv` (per frame),
+  `~/drone_ws/data/belly_flow/` (tracker), `/run/lock/belly_flow.json` (tracker fps, inliers, ms).
 
 ## Run it
 

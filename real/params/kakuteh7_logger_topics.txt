@@ -88,3 +88,6 @@ collision_constraints 100 0
 
 # --- 3-motor fault-tolerant landing (2026-12-07) ---
 failure_detector_status 0 0
+
+# --- Bidirectional DShot eRPM + EDT temp (2026-12-09, PX4 v1.18) ---
+esc_status 20 0

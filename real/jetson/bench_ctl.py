@@ -5,7 +5,7 @@ start/stop buttons, marks, and a light VIO + link status that fits through the w
 Runs on the Jetson host as the user (bench-ctl.service from install_wfb.sh, or by hand:
 python3 ~/drone_ws/scripts/bench_ctl.py). Port 8093 (HTTP/1.1 keep-alive + TCP_NODELAY), answers only
 the wfb tunnel (10.5.0.0/24), the USB cable (192.168.55.0/24), the laptop 5 GHz AP (10.42.0.0/24),
-localhost, and the /24 of the Jetson's own Wi-Fi address. Python 3.6, stdlib only.
+the Jetson's own AP DroneJetson5G (10.43.0.0/24, wifi_mode.sh ap), localhost, and the /24 of the Jetson's own Wi-Fi address. Python 3.6, stdlib only.
 
   GET  /status            VIO container, recording, system, radio uplink, camera health, lidar_maps
   GET  /vio?since=T       pose, rates, resets + path points after T (<= 5 Hz; vio_view.py's
@@ -25,13 +25,16 @@ localhost, and the /24 of the Jetson's own Wi-Fi address. Python 3.6, stdlib onl
                           obstacle bins, 80x60 depth preview), each with its age, for flight_console.py
   GET  /checks            Jetson-side pre-flight checks [{name, level ok|warn|fail|info, detail, fix}]
                           (real/laptop/preflight.py adds the laptop, link and FC checks)
-  POST /vio_stop
+  POST /vio_stop          also writes /run/lock/vio_user_stop: vio_autostart.py (vio-autostart.service)
+                          then leaves VIO off until the next /apply or reboot (docs/jetson.md "Boot")
   POST /rec_start         {"max_s": 900, "images": false} -> ros2 bag record into ~/drone_ws/data/rec_<UTC>,
                           until /rec_stop or a safety stop. Bench mode records IMU + IR pair + VIO pose (~9 MB/s).
                           Flight mode defaults to lightweight telemetry + lidar + exposure (~120 KB/s, no raw IR
                           images: 9.5 MB/s IR bags caused 37 s SD flush stalls on log85); pass "images": true for IR.
   POST /mark              {"label": "go"} -> written to <rec>/marks.csv (unix time, label)
   POST /rec_stop
+  POST /shutdown          stop recording & VIO cleanly, sync, poweroff (requires NOPASSWD /sbin/poweroff;
+                          else returns {"ok": false, "needs_sudo": true} so the console runs ssh -t)
   GET  /recs              recordings with sizes
 
 Why the safety stops: an open-ended bag next to live OpenVINS once wrote 5 GB in 10 min and stalled
@@ -45,6 +48,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -57,11 +61,15 @@ from socketserver import ThreadingMixIn
 WS = os.path.expanduser("~/drone_ws")
 DATA = os.path.join(WS, "data")
 SHM_DIR = "/dev/shm/drone_vio"
+USER_STOP = "/run/lock/vio_user_stop"  # tmpfs: a stop holds until /apply or reboot (vio_autostart.py)
+APPLY_MARK = "/run/lock/vio_apply_t"  # touched when an /apply begins: vio_autostart.py waits 30 s after it
+# not /dev/shm: logind (RemoveIPC=yes) deletes a user's /dev/shm files when their last SSH session ends,
+# which restarted a stopped VIO on 2026-12-08
 CONTAINER = "drone-ros-vio"
 VIEW = "http://127.0.0.1:8091"
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
           "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
-ALLOWED = ("10.5.0.", "192.168.55.", "10.42.0.", "127.")
+ALLOWED = ("10.5.0.", "192.168.55.", "10.42.0.", "10.43.0.", "127.")
 WIFI_IF = "wlan0"  # the wfb card; as a Wi-Fi client (wfb-link stopped) it is the fallback link
 WFB_TUN = "/sys/class/net/wfb-tun"
 CLIENT_TTL = 10.0  # stop sending unicast video if no dashboard poll arrives for 10 s
@@ -109,16 +117,27 @@ def video_target():
     return ip, (IR_KBPS if fast else IR_KBPS_WIFI), False
 
 
+def _read_wifi_addr():
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", WIFI_IF], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=3).stdout.split()
+        return out[out.index("inet") + 1].split("/")[0] if "inet" in out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def wifi_addr(force=False, _c={"t": 0.0, "ip": None}):
-    """wlan0's IPv4 when it is a Wi-Fi client (None in wfb monitor mode), re-read every 10 s."""
+    """wlan0's IPv4 when it is a Wi-Fi client/AP (None in wfb monitor mode).
+    Uses background-refreshed cache unless force=True so /flight and /status never block on subprocesses."""
+    if not force:
+        with _STATIC_LOCK:
+            if _STATIC_CACHE["t"] > 0.0:
+                return _STATIC_CACHE["wifi_ip"]
     if force or time.time() - _c["t"] > 10:
         _c["t"] = time.time()
-        try:
-            out = subprocess.run(["ip", "-4", "-o", "addr", "show", WIFI_IF], stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, universal_newlines=True, timeout=3).stdout.split()
-            _c["ip"] = out[out.index("inet") + 1].split("/")[0] if "inet" in out else None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            _c["ip"] = None
+        _c["ip"] = _read_wifi_addr()
+        with _STATIC_LOCK:
+            _STATIC_CACHE["wifi_ip"] = _c["ip"]
     return _c["ip"]
 
 
@@ -135,7 +154,7 @@ def client_ok(ip):
 # every 37.4 s in log85, stalling obstacle_distance for 1-2 s and triggering 11x CollisionPrevention Hold).
 FLIGHT_TOPICS = ["/fmu_imu", "/camera/infra1/exposure", "/ov_msckf/poseimu",
                  "/fmu/out/vehicle_attitude", "/fmu/out/vehicle_local_position_v1",
-                 "/fmu/out/vehicle_odometry", "/fmu/out/vehicle_status_v1",
+                 "/fmu/out/vehicle_odometry", "/fmu/out/vehicle_status_v1", "/fmu/out/vehicle_status_v4",
                  "/fmu/in/vehicle_visual_odometry", "/fmu/in/obstacle_distance", "/scan"]
 FLIGHT_IMAGE_TOPICS = ["/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw"]
 MIN_FREE_GB = 3.0
@@ -156,26 +175,87 @@ def container_running():
     return rc == 0 and out.strip() == "true"
 
 
-_STATIC_CACHE = {"t": 0.0, "usb": "", "img": "", "running": False, "belly": False, "units": {}}
+_STATIC_CACHE = {"t": 0.0, "usb": "", "d430_speed": None, "img": "", "running": False,
+                 "belly": False, "wifi_ip": None, "units": {}}
 _STATIC_LOCK = threading.Lock()
+_STATIC_WAKE = threading.Event()
 
 
-def _invalidate_static():
+def d430_usb_speed():
+    """Negotiated USB speed (Mbit/s int, e.g. 5000 for USB 3 or 480 for USB 2) of the D430 via sysfs."""
+    root = "/sys/bus/usb/devices"
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    for n in names:
+        d = os.path.join(root, n)
+        try:
+            vid = open(os.path.join(d, "idVendor")).read().strip().lower()
+            if vid != "8086":
+                continue
+            pid = open(os.path.join(d, "idProduct")).read().strip().lower()
+            if not (pid.startswith("0ad") or pid.startswith("0b0")):
+                continue
+            spd = open(os.path.join(d, "speed")).read().strip()
+            return int(float(spd))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _invalidate_static(running=None):
     with _STATIC_LOCK:
+        if running is not None:
+            _STATIC_CACHE["running"] = bool(running)
         _STATIC_CACHE["t"] = 0.0
+    _STATIC_WAKE.set()
+
+
+def _refresh_static_once(units=None):
+    """Run slow host subprocess checks without holding _STATIC_LOCK so 5 Hz /flight and 1 Hz /status
+    never stall behind lsusb / docker inspect / systemctl (which blocked /flight 0.8-2.5 s every 10 s)."""
+    wifi = _read_wifi_addr()
+    if units is None:
+        units = ("belly-cam",) if wifi else ("wfb-link", "belly-cam")
+    _, usb = sh(["lsusb"], timeout=5)
+    spd = d430_usb_speed()
+    _, img = sh(["docker", "images", "-q", "drone-ros:vio"], timeout=10)
+    run = container_running()
+    bel = belly_running()
+    um = {u: (sh(["systemctl", "is-active", "-q", u], timeout=5)[0] == 0) for u in units}
+    snap = {"t": time.time(), "usb": usb, "d430_speed": spd, "img": img, "running": run,
+            "belly": bel, "wifi_ip": wifi, "units": um}
+    with _STATIC_LOCK:
+        _STATIC_CACHE.update(snap)
+    return snap
+
+
+def static_refresher():
+    """Background daemon refreshing _STATIC_CACHE every 3 s (or immediately on _STATIC_WAKE)."""
+    while True:
+        try:
+            _refresh_static_once()
+        except Exception as e:  # noqa: BLE001
+            print("static_refresher: %s" % e, flush=True)
+        _STATIC_WAKE.wait(3.0)
+        _STATIC_WAKE.clear()
+
+
+def _static_snapshot():
+    """Non-blocking snapshot for /flight (5 Hz) and /status (1 Hz): zero subprocesses on the hot path."""
+    with _STATIC_LOCK:
+        if _STATIC_CACHE["t"] > 0.0:
+            return dict(_STATIC_CACHE)
+    return _refresh_static_once()
 
 
 def _static_info(units):
     now = time.time()
     with _STATIC_LOCK:
-        if now - _STATIC_CACHE["t"] > 10.0 or set(units) != set(_STATIC_CACHE["units"].keys()):
-            _, usb = sh(["lsusb"], timeout=5)
-            _, img = sh(["docker", "images", "-q", "drone-ros:vio"], timeout=10)
-            run = container_running()
-            bel = belly_running()
-            um = {u: (sh(["systemctl", "is-active", "-q", u], timeout=5)[0] == 0) for u in units}
-            _STATIC_CACHE.update(t=now, usb=usb, img=img, running=run, belly=bel, units=um)
-        return dict(_STATIC_CACHE)
+        if _STATIC_CACHE["t"] > 0.0 and now - _STATIC_CACHE["t"] <= 5.0 and set(units) == set(_STATIC_CACHE["units"].keys()):
+            return dict(_STATIC_CACHE)
+    return _refresh_static_once(units)
 
 
 def dexec(script, stdin_data=None, timeout=20):
@@ -247,7 +327,9 @@ def wfb_uplink():
     return out
 
 
-_LOG = {"ino": None, "off": 0, "pub": None, "init": False, "restarts": 0, "rest": ""}
+_LOG = {"ino": None, "off": 0, "pub": None, "pub_hz": None, "stalls": 0, "usb": None,
+        "usb2_fallback": False, "init": False, "ov_t": None, "lidar_pts": None, "lidar_bad": 0,
+        "restarts": 0, "rest": ""}
 _LOG_LOCK = threading.Lock()
 
 
@@ -260,26 +342,62 @@ def cam_health():
         try:
             st = os.stat(path)
         except OSError:
-            return {"publisher": None, "initialised": False, "restarts_in_log": 0}
+            return {"publisher": None, "pub_hz": None, "stalls": 0, "usb": None,
+                    "usb2_fallback": False, "initialised": False, "ov_alive": False,
+                    "lidar_pts": None, "lidar_bad": 0, "restarts_in_log": 0}
         if st.st_ino != s["ino"] or st.st_size < s["off"]:  # new log (Apply rewrites it)
-            s.update(ino=st.st_ino, off=0, pub=None, init=False, restarts=0, rest="")
+            s.update(ino=st.st_ino, off=0, pub=None, pub_hz=None, stalls=0, usb=None,
+                     usb2_fallback=False, init=False, ov_t=None, lidar_pts=None, lidar_bad=0,
+                     restarts=0, rest="")
+        now = time.time()
         if st.st_size > s["off"]:
+            initial_catchup = (s["off"] == 0)
             with open(path, "rb") as f:
                 f.seek(s["off"])
                 data = f.read(min(st.st_size - s["off"], 4000000))
             s["off"] += len(data)
             lines = (s["rest"] + data.decode("utf-8", "replace")).split("\n")
             s["rest"] = lines.pop()[-2000:]
+            saw_ov = False
             for line in lines:
-                if "published" in line and "Hz" in line:
+                if "lished " in line and "Hz" in line:
                     s["pub"] = line.strip()[-260:]
+                    m = re.search(r"lished\s+([0-9.]+)\s+Hz", line)
+                    if m:
+                        s["pub_hz"] = float(m.group(1))
+                    ms = re.search(r"stalls\s+(\d+)", line)
+                    if ms:
+                        s["stalls"] = int(ms.group(1))
+                elif "ydlidar_s2" in line and "pts/rev" in line:
+                    mp = re.search(r"(\d+)\s+pts/rev,\s+\d+\s+packets,\s+(\d+)\s+bad", line)
+                    if mp:
+                        s["lidar_pts"] = int(mp.group(1))
+                        s["lidar_bad"] = int(mp.group(2))
+                elif "on USB " in line and "RealSense" in line:
+                    mu = re.search(r"on USB ([0-9.]+):", line)
+                    if mu:
+                        s["usb"] = mu.group(1)
+                        if not s["usb"].startswith("2"):
+                            s["usb2_fallback"] = False
+                elif "falling back to passive 15 fps" in line:
+                    s["usb2_fallback"] = True
                 elif "successful initialization" in line or "started from the external state" in line:
                     # the 2nd: OpenVINS with openvins-init-state.patch, started from the FC's state (--px4)
                     s["init"] = True
+                    saw_ov = True
+                elif "[TIME]:" in line or "[ZUPT]:" in line:
+                    saw_ov = True
                 elif "OPENVINS EXITED" in line:
                     s["restarts"] += 1
                     s["init"] = False
-        return {"publisher": s["pub"], "initialised": s["init"], "restarts_in_log": s["restarts"]}
+                    s["ov_t"] = None
+                    saw_ov = False
+            if saw_ov:
+                s["ov_t"] = st.st_mtime if initial_catchup else now
+        ov_alive = bool(s["init"] and s["ov_t"] is not None and (now - s["ov_t"]) < 4.0)
+        return {"publisher": s["pub"], "pub_hz": s["pub_hz"], "stalls": s["stalls"], "usb": s["usb"],
+                "usb2_fallback": s["usb2_fallback"], "initialised": s["init"], "ov_alive": ov_alive,
+                "lidar_pts": s["lidar_pts"], "lidar_bad": s["lidar_bad"], "restarts_in_log": s["restarts"]}
 
 
 class Recorder:
@@ -320,8 +438,15 @@ class Recorder:
             else:
                 self.topics = TOPICS
             self.has_images = any("image_rect_raw" in t for t in self.topics)
-            script = ("echo $$ > /data/.rec_pid; exec timeout -s INT %d ros2 bag record -o /data/%s %s "
-                      "< /dev/null > /data/.rec_log 2>&1") % (self.max_s + 30, self.name, " ".join(self.topics))
+            # Power cuts (no UPS since 2026-12-09): "resilient" = SQLite WAL + synchronous NORMAL, so a cut leaves
+            # a consistent .db3 (the default journal mode can leave it unreadable); a small write cache, so a
+            # cut loses seconds, not the 100 MiB default (minutes of a ~150 KB/s flight bag held in RAM).
+            # The bag's metadata.yaml is only written on a clean stop: repair_cut_recordings() rebuilds it.
+            cache = 20 * 1024 * 1024 if self.has_images else 1024 * 1024
+            script = ("echo $$ > /data/.rec_pid; exec timeout -s INT %d ros2 bag record -o /data/%s "
+                      "--storage-preset-profile resilient --max-cache-size %d %s "
+                      "< /dev/null > /data/.rec_log 2>&1") % (self.max_s + 30, self.name, cache,
+                                                              " ".join(self.topics))
             self.proc = subprocess.Popen(["docker", "exec", CONTAINER, "/ros_entrypoint.sh", "bash", "-c", script],
                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL)
@@ -335,6 +460,9 @@ class Recorder:
             if not self.active():
                 return False, "not recording"
             self.marks.append((time.time(), label))
+            if self.t_writing is not None:
+                threading.Thread(target=self.write_sidecar, args=("unfinished: power cut or crash before Stop",),
+                                 daemon=True).start()
             return True, "%s at %.1f s" % (label, time.time() - self.t0)
 
     def stop(self, reason="button"):
@@ -352,14 +480,22 @@ class Recorder:
                     self.proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+            # .rec_pid is `timeout`, not ros2 bag: if that wrapper or the docker exec died on its own ("recorder
+            # exited by itself"), the bag recorder kept running with no time limit (2026-12-09 test). Stop any
+            # recorder still writing this folder. pkill runs directly under docker exec (no bash -c around it,
+            # whose command line would match the pattern too).
+            pat = "ros2 bag record -o /data/%s " % self.name
+            for sig, wait_s in (("-INT", 15), ("-KILL", 5)):
+                if not self._recorder_alive(pat):
+                    break
+                subprocess.run(["docker", "exec", CONTAINER, "pkill", sig, "-f", pat], timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(wait_s):
+                    time.sleep(1)
+                    if not self._recorder_alive(pat):
+                        break
             dur = time.time() - self.t0
-            marks = "t_unix,label\n" + "".join("%.3f,%s\n" % m for m in self.marks)
-            meta = json.dumps({"name": self.name, "duration_s": round(dur, 1), "stop": reason,
-                               "topics": self.topics, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
-                              indent=1)
-            d = "/data/" + self.name
-            dexec("cp /config/*.yaml %s/ 2>/dev/null; cat > %s/marks.csv" % (d, d), stdin_data=marks)
-            dexec("cat > %s/meta.json" % d, stdin_data=meta)
+            self.write_sidecar(reason, dur)
             self.bytes = du(os.path.join(DATA, self.name))
             self.last = {"name": self.name, "duration_s": round(dur, 1), "bytes": self.bytes, "stop": reason,
                          "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]}
@@ -367,6 +503,40 @@ class Recorder:
                   flush=True)
             self.proc = None
             return True, self.last
+
+    @staticmethod
+    def _recorder_alive(pat):
+        try:
+            return subprocess.run(["docker", "exec", CONTAINER, "pgrep", "-f", pat], timeout=10,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def write_sidecar(self, stop, dur=None):
+        """marks.csv, meta.json and the config yamls into the bag folder. Written once the bag has data (the
+        folder must not exist before ros2 bag record makes it), again on every mark and at Stop, so a recording
+        cut by a power loss still says what it was."""
+        dur = time.time() - self.t0 if dur is None else dur
+        marks = "t_unix,label\n" + "".join("%.3f,%s\n" % m for m in self.marks)
+        meta = json.dumps({"name": self.name, "duration_s": round(dur, 1), "stop": stop, "t_start": self.t0,
+                           "topics": self.topics, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
+                          indent=1)
+        d = "/data/" + self.name
+        # the bag folder is root's (the container makes it): write through the container, but with one plain
+        # docker exec (~0.5 s) and no /ros_entrypoint.sh, which costs ~10 s per call under OpenVINS (2026-12-09:
+        # two of those per write stalled the safety thread 25 s and made a 20 s recording stop at 49 s).
+        # Each file goes to .tmp, is fsync'ed, then renamed, so a cut leaves the old or the new file, never half.
+        files = {d + "/marks.csv": marks, d + "/meta.json": meta}
+        py = ("import json,os,sys,glob,shutil\n"
+              "for p,c in json.load(sys.stdin).items():\n"
+              "    f=open(p+'.tmp','w'); f.write(c); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(p+'.tmp',p)\n"
+              "for y in glob.glob('/config/*.yaml'):\n"
+              "    shutil.copy(y, %r)\n" % d)
+        try:
+            subprocess.run(["docker", "exec", "-i", CONTAINER, "python3", "-c", py], input=json.dumps(files),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+        except subprocess.TimeoutExpired:
+            print("sidecar write timed out for %s" % self.name, flush=True)
 
     def watch(self):
         """Safety stops; also notices a recorder that died by itself."""
@@ -391,6 +561,8 @@ class Recorder:
                         self.t_writing = time.time()
                         self.marks.append((self.t_writing, "writing"))
                         print("recorder writing after %.1f s" % (self.t_writing - self.t0), flush=True)
+                        threading.Thread(target=self.write_sidecar, args=("unfinished: power cut or crash before Stop",),
+                                         daemon=True).start()
                 if int(el) % 3 == 0:
                     self.bytes = du(os.path.join(DATA, self.name))
                 free = shutil.disk_usage(DATA).free / 1e9
@@ -411,6 +583,54 @@ class Recorder:
                     "max_s": self.max_s, "bytes": self.bytes,
                     "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]}
         return {"active": False, "last": self.last}
+
+
+def repair_cut_recordings(rec):
+    """A power cut during a recording leaves rec_<t>/ without metadata.yaml (ros2 bag writes it only on a clean
+    stop), so the laptop's readers refuse the bag. Once the VIO container is up after boot, rebuild it with
+    ros2 bag reindex (which also folds a leftover SQLite WAL back in) and mark meta.json "stop" as a power cut.
+    Runs once per bench_ctl start; skips the active recording and any folder a ros2 bag record still writes.
+    No file-age test: after a cut the Jetson's clock can come up behind the files' times (no RTC battery)."""
+    for _ in range(120):  # up to 1 h for the container (VIO may be off on the bench)
+        if container_running():
+            break
+        time.sleep(30)
+    else:
+        return
+    try:
+        names = sorted(n for n in os.listdir(DATA) if n.startswith("rec_"))
+    except OSError:
+        return
+    for n in names:
+        d = os.path.join(DATA, n)
+        if os.path.isfile(os.path.join(d, "metadata.yaml")):  # done meanwhile (an earlier bench_ctl's repair)
+            continue
+        try:
+            files = os.listdir(d)
+        except OSError:
+            continue
+        if "metadata.yaml" in files or not any(f.endswith(".db3") for f in files):
+            continue
+        if (rec.active() and n == rec.name) or Recorder._recorder_alive("ros2 bag record -o /data/%s " % n):
+            continue
+        # 1) fold the SQLite WAL a cut leaves behind into the .db3 (a plain open + checkpoint), 2) reindex in a
+        # scratch folder holding only the .db3 files: Humble's reindex tries every file in the folder as a bag
+        # and gives up on our yamls ("No storage could be initialized"), 3) move metadata.yaml back.
+        rc, out = dexec("set -e; exec 9>/data/.reindex.lock; flock 9; cd /data/%s; [ -f metadata.yaml ] && exit 0; tmp=/data/.reindex_%s; rm -rf $tmp; mkdir $tmp; "
+                        "for f in *.db3; do python3 -c \"import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                        "c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()\" $f; ln $f $tmp/$f; done; "
+                        "ros2 bag reindex $tmp -s sqlite3; mv $tmp/metadata.yaml .; rm -rf $tmp" % (n, n),
+                        timeout=600)
+        meta = read_json(os.path.join(d, "meta.json")) or {"name": n}
+        meta["stop"] = "power cut or crash (metadata rebuilt by ros2 bag reindex at boot%s)" % (
+            "" if rc == 0 else ", reindex FAILED rc %s" % rc)
+        try:
+            subprocess.run(["docker", "exec", "-i", CONTAINER, "bash", "-c", "cat > /data/%s/meta.json" % n],
+                           input=json.dumps(meta, indent=1), timeout=15, universal_newlines=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            pass
+        print("repaired cut recording %s: reindex rc %s %s" % (n, rc, out.strip()[-200:]), flush=True)
 
 
 class _Dead:
@@ -458,6 +678,11 @@ class Vio:
         else:
             rs += " --no-alternate"
         with self.lock:
+            try:
+                open(APPLY_MARK, "w").close()
+                os.remove(USER_STOP)
+            except OSError:
+                pass
             if container_running():
                 sh(["docker", "stop", "-t", "5", CONTAINER], timeout=30)
             for _ in range(20):
@@ -474,6 +699,12 @@ class Vio:
                     "supervisor": bool(req.get("supervisor", mode == "flight")),
                     "lidar_map": lmap}
             json.dump(args, open(os.path.join(DATA, ".vio_args.json"), "w"))
+            if not req.get("autostart"):
+                # a person's map pick (console / GUI, "none" included) survives reboots: vio_autostart.py
+                # starts the boot VIO with it. Its own /apply (autostart: true) must not overwrite it: on
+                # 2026-12-08 a mapless boot start wrote lidar_map "" here and every later boot kept "" too.
+                with open(os.path.join(DATA, ".lidar_map_pick"), "w") as f:
+                    json.dump({"lidar_map": lmap, "t": time.time()}, f)
             # vio_view's reset at 30 m from the start would cut a 100 m field walk: off here; the
             # 5 m/s speed reset stays (walking is ~1.5 m/s)
             if mode == "flight":
@@ -486,7 +717,7 @@ class Vio:
                        % (calib, rs))
             subprocess.Popen(["setsid", "sh", "-c", cmd], cwd=WS, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            _invalidate_static()
+            _invalidate_static(running=True)
             self.msg = "started: %s" % rs
             print("VIO %s" % cmd, flush=True)
             return True, "VIO starting (%s, %s, %s): hold still" % (mode, rs, calib if mode == "bench" else "drone kalibr")
@@ -494,9 +725,35 @@ class Vio:
     def stop(self, rec):
         if rec.active():
             rec.stop("VIO stopped")
+        open(USER_STOP, "w").close()  # before the stop, so vio_autostart.py never sees a "crash"
         rc, out = sh(["docker", "stop", "-t", "5", CONTAINER], timeout=30)
-        _invalidate_static()
+        _invalidate_static(running=False)
         return rc == 0, out.strip() or "stopped"
+
+    def shutdown(self, rec):
+        """Cleanly stop recording + VIO, sync ext4, and power off when passwordless /sbin/poweroff is configured."""
+        v = state_file(".vio_px4.json")
+        st_fc = ((v or {}).get("fc") or {}).get("status") or {}
+        if v and v.get("age", 99) < 5.0 and st_fc.get("age", 99) < 5.0 and st_fc.get("arming_state") == 2:
+            return {"ok": False, "msg": "FC is ARMED: disarm before shutting down the Jetson"}
+        rc_s, _ = sh(["sudo", "-n", "-l", "/sbin/poweroff"], timeout=5)
+        if rc_s != 0:
+            return {"ok": False, "needs_sudo": True, "msg": "Jetson sudo password required for /sbin/poweroff"}
+        if rec.active():
+            rec.stop("Jetson shutdown")
+        try:
+            open(USER_STOP, "w").close()
+        except OSError:
+            pass
+        if container_running():
+            sh(["docker", "stop", "-t", "5", CONTAINER], timeout=25)
+        _invalidate_static(running=False)
+        sh(["sync"], timeout=10)
+        subprocess.Popen(["setsid", "sh", "-c", "sleep 1; sync; sudo -n /sbin/poweroff"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        print("shutdown requested -> powering off in 1 s", flush=True)
+        return {"ok": True, "msg": "Jetson shutting down (wait ~10 s for LED off before unplugging battery)"}
 
 
 def fetch(url, timeout=1.5):
@@ -710,11 +967,69 @@ def state_file(name):
 
 
 def flight_state():
-    wifi = wifi_addr()
-    units = ("belly-cam",) if wifi else ("wfb-link", "belly-cam")
-    st = _static_info(units)
+    st = _static_snapshot()
+    ch = cam_health()
+    bf = read_json("/run/lock/belly_flow.json")  # belly_flow.py (host): tracker fps / inliers / ms
+    if bf:
+        bf["age"] = round(time.time() - bf.get("t", 0), 2)
     return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
-            "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": st["running"]}
+            "belly_flow": bf,
+            "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": st["running"],
+            "cam": {"pub_hz": ch["pub_hz"], "stalls": ch["stalls"], "usb": ch["usb"],
+                    "usb2_fallback": ch["usb2_fallback"], "initialised": ch["initialised"],
+                    "ov_alive": ch["ov_alive"]}}
+
+
+def eval_vio_check(v, ch):
+    """Evaluate VIO -> FC (pos_supervisor / vio_px4) pre-flight check level and detail string.
+    pos_supervisor intentionally publishes 0 Hz (source='none') while still on the ground in OpenVINS
+    ZUPT (lidar is also disabled < 0.35 m HAGL) or while vio_q < 50; distinguish healthy ground ZUPT
+    from a real camera/OpenVINS/DDS failure."""
+    if v is None or v.get("age", 99) > 2:
+        return "fail", "no state (%s)" % ("missing" if v is None else "%.0f s old" % v["age"])
+    if v.get("waiting_fc"):
+        return "fail", "%.1f Hz, lag %s ms, q %s, session %s; waiting for PX4 vehicle_attitude" % (
+            v.get("rate_hz") or 0, v.get("lag_ms"), v.get("q"), v.get("session"))
+    is_sup = v.get("source") is not None
+    rate = v.get("rate_hz") or 0.0
+    q = v.get("q")
+    src = v.get("source")
+    pub_hz = (ch or {}).get("pub_hz")
+    cam_bad = pub_hz is not None and pub_hz < 5.0
+    ov_alive = bool((ch or {}).get("ov_alive"))
+    fc = v.get("fc") or {}
+    land = fc.get("land") or {}
+    ekf = fc.get("ekf") or {}
+    rng = fc.get("rng") or {}
+    dist_b = rng.get("dist_bottom")
+    on_ground = bool(
+        (land.get("landed") and land.get("age", 99) < 5.0)
+        or (ekf.get("cs_vehicle_at_rest") and ekf.get("age", 99) < 5.0)
+        or (dist_b is not None and math.isfinite(dist_b) and dist_b < 0.35 and rng.get("age", 99) < 5.0)
+    )
+    if is_sup and src == "none" and not cam_bad and ov_alive and on_ground:
+        if (v.get("session") or 0) == 0 and v.get("why") == "no vio":
+            return "ok", "0.0 Hz (still on ground: OpenVINS ZUPT active, poses start on motion; lidar >= 35 cm)"
+        return "warn", "0.0 Hz, q %s %s [none], session %s (standby on ground: waits for q >= 50 or lidar >= 35 cm)" % (
+            q, v.get("why", ""), v.get("session"))
+    lvl = "ok"
+    why = []
+    min_rate = 5.0 if is_sup else 8.0
+    if rate < min_rate:
+        lvl = "fail" if lvl == "fail" or rate < 4 else "warn"
+        why.append("rate %.1f Hz (< %.0f)" % (rate, min_rate))
+        if cam_bad:
+            why.append("D430 camera %.1f Hz" % pub_hz)
+    if v.get("lag_ms") is not None and v["lag_ms"] > 150:
+        lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
+        why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+    if q is None or q < 50:
+        lvl = "warn" if lvl == "ok" else lvl
+        why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
+    src_s = (" [%s%s]" % (src, " hover_hold" if v.get("hover_hold") else "")) if src else ""
+    det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
+        rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
+    return lvl, det
 
 
 def agent_state():
@@ -744,9 +1059,15 @@ def checks():
     wifi = wifi_addr()
     units = ("belly-cam",) if wifi else ("wfb-link", "belly-cam")  # on Wi-Fi wfb-link is stopped on purpose
     st_info = _static_info(units)
-    usb, img = st_info["usb"], st_info["img"]
+    usb, img, spd = st_info["usb"], st_info["img"], st_info.get("d430_speed")
     d4 = [l for l in usb.splitlines() if "8086:0ad" in l or "8086:0b0" in l]
-    add("D430 on USB", "ok" if d4 else "fail", d4[0].split("ID ")[-1] if d4 else "no Intel RealSense on lsusb: replug the D430")
+    if not d4:
+        add("D430 on USB", "fail", "no Intel RealSense on lsusb: replug the D430")
+    elif spd is not None and spd <= 480:
+        add("D430 on USB", "warn", "%s on USB 2 (%dM) — replug USB 3 cable for active dots depth (passive 15 fps fallback)"
+            % (d4[0].split("ID ")[-1], spd))
+    else:
+        add("D430 on USB", "ok", "%s%s" % (d4[0].split("ID ")[-1], (" (USB 3, %dM)" % spd) if spd else ""))
     ttl = [n for n in (os.listdir("/dev/serial/by-id") if os.path.isdir("/dev/serial/by-id") else []) if n.endswith("-port0")]
     add("USB-TTL to FC TEL1 (DDS)", "ok" if len(ttl) == 1 else "fail",
         ttl[0] if len(ttl) == 1 else "found %d -port0 adapters (need exactly 1): %s" % (len(ttl), ", ".join(ttl) or "none"))
@@ -758,23 +1079,33 @@ def checks():
     add("Jetson disk free", "ok" if free >= 8 else ("warn" if free >= MIN_FREE_GB + 1 else "fail"),
         "%.1f GB (recording ~9 MB/s, stops itself at %.0f GB)" % (free, MIN_FREE_GB))
     t = sy["temp_c"] or 0
+    try:
+        # no boot fsck on this L4T (docs/jetson.md "Boot and power loss"): the kernel's own ext4 error counter is
+        # the only sign that a power cut damaged the SD card's file system
+        errs = int(open("/sys/fs/ext4/mmcblk0p1/errors_count").read().strip() or 0)
+        add("SD card file system", "ok" if errs == 0 else "warn",
+            "no ext4 errors since mkfs" if errs == 0 else
+            "%d ext4 errors recorded: copy data/ off, then fsck the card on the laptop" % errs)
+    except (OSError, ValueError):
+        pass
     add("Jetson temperature", "ok" if t < 70 else ("warn" if t < 80 else "fail"), "%.0f C" % t)
     down = [u for u in units if not st_info["units"].get(u, False)]
     add("Jetson services %s" % ", ".join(units), "ok" if not down else "fail",
         "running" if not down else "down: %s" % " ".join(down), None if not down else "jetson_services")
     if wifi:
         ps = wifi_power_save()
-        direct_ap = wifi.startswith("10.42.0.")
+        own_ap = wifi.startswith("10.43.0.")  # the Jetson hosts DroneJetson5G (wifi_mode.sh ap)
+        direct_ap = own_ap or wifi.startswith("10.42.0.")
         if direct_ap and ps != "on":
-            add("Jetson link", "ok", "direct 5 GHz Laptop AP client %s (power_save %s, unicast belly+IR video)" % (
-                wifi, ps or "off"))
+            add("Jetson link", "ok", "%s %s (power_save %s, unicast belly+IR video)" % (
+                "Jetson 5 GHz AP DroneJetson5G at" if own_ap else "direct 5 GHz Laptop AP client", wifi, ps or "off"))
         else:
             why = []
             if not direct_ap:
                 why.append("2-hop Wi-Fi %s: 100-500 ms hotspot jitter" % wifi)
             if ps == "on":
                 why.append("wlan0 power_save ON")
-            add("Jetson link", "warn", "%s — use 5 GHz Hotspot (DroneLink5G) for direct 1-hop flight" % "; ".join(why),
+            add("Jetson link", "warn", "%s — use the Jetson's 5 GHz AP (DroneJetson5G) for direct 1-hop flight" % "; ".join(why),
                 "wifi_ap")
     add("Belly camera encoder", "ok" if st_info["belly"] else "warn", "running" if st_info["belly"] else "not running")
     running = st_info["running"]
@@ -788,34 +1119,30 @@ def checks():
         return out
     add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
                                                                       "on" if args.get("lidar") else "off"))
+    if args.get("supervisor") and args.get("lidar") and not args.get("lidar_map"):
+        # 2026-12-08 19:27 flight: VIO restarted at boot without a map, so position hold rested on VIO alone
+        add("Lidar map", "warn", "none loaded: position hold rests on VIO alone (drops out in fast yaw). "
+            "Pick the map and Start VIO", "start_vio")
     ag = agent_state()
     add("uXRCE-DDS agent session", "ok" if ag["session"] else "fail",
         ("session with the FC, %d recent error lines" % ag["errors"]) if ag["session"] else
         "no session in data/xrce_agent.log: FC powered? UXRCE_DDS_CFG 101 / SER_TEL1_BAUD 921600, TX/RX wiring")
     ch = cam_health()
+    if ch["pub_hz"] is not None:
+        hz = ch["pub_hz"]
+        lvl = "ok" if hz >= 12.0 else ("warn" if hz >= 5.0 else "fail")
+        if ch.get("usb2_fallback") and lvl == "ok":
+            lvl = "warn"
+        usb_s = ("USB %s" % ch["usb"]) if ch.get("usb") else "USB ?"
+        fb_s = " (USB 2 passive fallback: replug USB 3 for dots)" if ch.get("usb2_fallback") else ""
+        add("D430 camera stream", lvl, "%.1f Hz, stalls %d, %s%s" % (hz, ch.get("stalls", 0), usb_s, fb_s))
     add("OpenVINS initialised", "ok" if ch["initialised"] else "warn",
         "yes" if ch["initialised"] else "not yet: hold the drone still on the ground")
     v = state_file(".vio_px4.json")
-    if v is None or v["age"] > 2:
-        add("VIO -> FC (vio_px4)", "fail", "no state (%s)" % ("missing" if v is None else "%.0f s old" % v["age"]))
-    else:
-        lvl = "ok"
-        why = []
-        if v.get("waiting_fc"):
-            lvl, why = "fail", ["waiting for PX4 vehicle_attitude"]
-        min_rate = 5.0 if v.get("source") is not None else 8.0
-        if (v.get("rate_hz") or 0) < min_rate:
-            lvl = "fail" if lvl == "fail" or (v.get("rate_hz") or 0) < 4 else "warn"
-            why.append("rate %.1f Hz (< %.0f)" % (v.get("rate_hz") or 0, min_rate))
-        if v.get("lag_ms") is not None and v["lag_ms"] > 150:
-            lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
-            why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+    vlvl, vdet = eval_vio_check(v, ch)
+    add("VIO -> FC (vio_px4)", vlvl, vdet)
+    if v is not None and v["age"] <= 2:
         q = v.get("q")
-        if q is None or q < 50:
-            lvl = "warn" if lvl == "ok" else lvl
-            why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
-        add("VIO -> FC (vio_px4)", lvl, "%.1f Hz, lag %s ms, q %s, session %s%s" % (
-            v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("session"), ("; " + "; ".join(why)) if why else ""))
         if v.get("ekf_pos") and v.get("vio_pos"):
             d = math.hypot(v["ekf_pos"][0] - v["vio_pos"][0], v["ekf_pos"][1] - v["vio_pos"][1])
             if q is not None and q >= 50:
@@ -841,6 +1168,9 @@ def checks():
         add("Obstacles -> FC", lvl, "%.1f Hz (lidar %s Hz, depth %s Hz), nearest %s" % (
             r, o.get("lidar_hz", "on" if o.get("lidar") else "OFF"), o.get("depth_hz", "on" if o.get("depth") else "OFF"),
             "%d cm" % near if near is not None else "-"))
+    if args.get("lidar") and ch.get("lidar_pts") is not None and ch["lidar_pts"] < 20:
+        add("Lidar scan points", "fail", "%d pts/rev (%d bad packets): UART framing or lidar blocked"
+            % (ch["lidar_pts"], ch.get("lidar_bad", 0)))
     add("Jetson load", "ok" if sy["load"] < 7 else "warn", "%.1f (OpenVINS slows above ~7)" % sy["load"])
     return out
 
@@ -885,9 +1215,11 @@ def make_handler(rec, vio):
             if path == "/status":
                 note_client(ip)
                 vdest, _vkbps, _vwfb = video_target()
-                self.reply({"vio_running": container_running(), "vio_args": read_json(os.path.join(DATA, ".vio_args.json")),
+                st_snap = _static_snapshot()
+                self.reply({"vio_running": st_snap["running"], "vio_args": read_json(os.path.join(DATA, ".vio_args.json")),
                             "rec": rec.status(), "sys": system(), "uplink": wfb_uplink(), "cam": cam_health(),
-                            "belly": belly_running(), "host": socket.gethostname(), "wifi_ip": wifi_addr(),
+                            "belly": st_snap["belly"], "host": socket.gethostname(), "wifi_ip": st_snap["wifi_ip"],
+                            "d430_speed": st_snap.get("d430_speed"),
                             "lidar_maps": lidar_maps(), "video_dest": vdest})
             elif path == "/flight":
                 note_client(ip)
@@ -942,6 +1274,9 @@ def make_handler(rec, vio):
                 ok, msg = rec.mark(str(req.get("label", "mark"))[:40].replace(",", " "))
             elif path == "/rec_stop":
                 ok, msg = rec.stop("button")
+            elif path == "/shutdown":
+                self.reply(vio.shutdown(rec))
+                return
             else:
                 self.reply({"ok": False, "error": "not found"}, code=404)
                 return
@@ -977,7 +1312,9 @@ def main():
     WFB_TUN = a.wfb_tun_path
     os.makedirs(DATA, exist_ok=True)
     rec, vio = Recorder(), Vio()
+    threading.Thread(target=static_refresher, daemon=True).start()
     threading.Thread(target=rec.watch, daemon=True).start()
+    threading.Thread(target=repair_cut_recordings, args=(rec,), daemon=True).start()
     threading.Thread(target=ir_encoder, daemon=True).start()
     threading.Thread(target=belly_relay, daemon=True).start()
     srv = Server(("0.0.0.0", a.port), make_handler(rec, vio))

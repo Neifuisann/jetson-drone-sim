@@ -100,10 +100,19 @@ scripts/vio_px4_test.sh --ev vio --route room --mag-type 6 --ev-ctrl 13 --drift 
     --lidar-map data_bench/sim_lidar/map1_slam.npz
 ```
 
+### No map beforehand (2026-12-11)
+
+`pos_supervisor.py --self-map` (on by default when no `--lidar-map` is given) builds the map in flight from the first
+`20 s` of steady hover and grows it from confident fixes. On `log140` it gave `0.05 m` median fixes through a
+360 deg yaw turn. Details: `docs/vio-px4.md` "In-flight lidar map". `GridMap.build` falls back to OpenCV, then numpy,
+when `scipy` is missing (Jetson: OpenCV, `0.7-1.4 s` per build on the Nano, 2026-12-12).
+
 ## 2. Lidar + depth -> PX4 collision prevention (`real/jetson/obstacle_px4.py`)
 
 - **Lidar**: one horizontal slice, 360 deg, no echo = clear to 8 m. Beams that would meet the floor
   after levelling with the FC attitude are dropped.
+- **FC attitude / height** come from `px4_cdr.PolledSubs` (`--poll-hz 25`, newest message per drain) instead of
+  100 executor wake-ups a second: 30 % -> 22 % of a Nano core, publish rate unchanged at ~8 Hz (2026-12-12).
 - **Depth**: `depth_obstacle.Obstacles` via `raw=True` CDR parsing (`depth_obstacle.parse_image`),
   throttled to `--depth-rate` (`10 Hz`, ~7.5 Hz at 15 fps). Forward cone, 3D band from 0.5 m above the camera
   down to `--floor-margin 0.25 m` above the floor (`0.25 m` default since 2026-12-05; eliminates `6.22 % -> 0.0 %`

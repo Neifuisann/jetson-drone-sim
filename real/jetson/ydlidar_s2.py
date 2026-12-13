@@ -158,6 +158,7 @@ class YdlidarS2(Node):
 
         self.fmt = 0                                  # bytes per sample once known
         self.fmt_seen = [0, 0]
+        self.bad_streak = 0
         self.buf = bytearray()
         self.rev_hz = 0.0
         self.rev_t = None                             # monotonic time of the last revolution start
@@ -238,24 +239,43 @@ class YdlidarS2(Node):
                 del b[:2]
                 continue
             n2, n3 = 10 + 2 * lsn, 10 + 3 * lsn
-            if self.fmt != 3:
-                if len(b) < n2:
+            if self.fmt == 0:
+                # Auto-detect 2-byte vs 3-byte samples: all-zero packets (e.g. LSN=1 rev start)
+                # pass BOTH XOR checksums, so verify the next packet's AA 55 header at n3 vs n2.
+                if len(b) < n3 + 2:
                     return
-                if self._checksum_ok(b, lsn, 2):
+                ok3 = (b[n3:n3 + 2] == b"\xaa\x55") and self._checksum_ok(b, lsn, 3)
+                ok2 = (b[n2:n2 + 2] == b"\xaa\x55") and self._checksum_ok(b, lsn, 2)
+                if ok3 and not ok2:
+                    self._packet(b[:n3], 3, now)
+                    del b[:n3]
+                    continue
+                if ok2 and not ok3:
                     self._packet(b[:n2], 2, now)
                     del b[:n2]
                     continue
-                if self.fmt == 2:
-                    self.n_bad += 1
-                    del b[:2]
+                if ok3:
+                    self._packet(b[:n3], 3, now)
+                    del b[:n3]
                     continue
-            if len(b) < n3:
+                self.n_bad += 1
+                del b[:2]
+                continue
+            n = n3 if self.fmt == 3 else n2
+            if len(b) < n:
                 return
-            if self._checksum_ok(b, lsn, 3):
-                self._packet(b[:n3], 3, now)
-                del b[:n3]
+            if self._checksum_ok(b, lsn, self.fmt):
+                self.bad_streak = 0
+                self._packet(b[:n], self.fmt, now)
+                del b[:n]
             else:
                 self.n_bad += 1
+                self.bad_streak += 1
+                if self.bad_streak >= 60:
+                    self.get_logger().warn("60 bad packets in a row (%d-byte mode): re-detecting sample format" % self.fmt)
+                    self.fmt = 0
+                    self.fmt_seen = [0, 0]
+                    self.bad_streak = 0
                 del b[:2]
 
     def _packet(self, b, per, now):

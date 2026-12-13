@@ -1,0 +1,83 @@
+From 79953ac44c7f35f4909b707842d292b19441af56 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:35:56 +0000
+Subject: [PATCH 08/11] pb04: port to non-template ModuleBase (v1.18 #26476)
+
+---
+ src/drivers/optical_flow/pb04/PB04.cpp | 14 ++++++++------
+ src/drivers/optical_flow/pb04/PB04.hpp |  4 +++-
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/src/drivers/optical_flow/pb04/PB04.cpp b/src/drivers/optical_flow/pb04/PB04.cpp
+index ef2edf721c..4ed8d74327 100644
+--- a/src/drivers/optical_flow/pb04/PB04.cpp
++++ b/src/drivers/optical_flow/pb04/PB04.cpp
+@@ -55,6 +55,8 @@ static constexpr hrt_abstime COMMAND_INTERVAL = 2_s;
+ // The module reports "no return" / out of range as exactly 5000 mm (spec 5.1.1).
+ static constexpr uint16_t NO_RETURN_MM = 5000;
+ 
++ModuleBase::Descriptor PB04::desc{task_spawn, custom_command, print_usage};
++
+ PB04::PB04(const char *port) :
+ 	ModuleParams(nullptr),
+ 	ScheduledWorkItem(MODULE_NAME, px4::serial_port_to_wq(port))
+@@ -150,7 +152,7 @@ void PB04::Run()
+ {
+ 	if (should_exit()) {
+ 		ScheduleClear();
+-		exit_and_cleanup();
++		exit_and_cleanup(desc);
+ 		return;
+ 	}
+ 
+@@ -342,16 +344,16 @@ int PB04::task_spawn(int argc, char *argv[])
+ 		return PX4_ERROR;
+ 	}
+ 
+-	_object.store(instance);
+-	_task_id = task_id_is_work_queue;
++	desc.object.store(instance);
++	desc.task_id = task_id_is_work_queue;
+ 
+ 	if (instance->init() == PX4_OK) {
+ 		return PX4_OK;
+ 	}
+ 
+ 	delete instance;
+-	_object.store(nullptr);
+-	_task_id = -1;
++	desc.object.store(nullptr);
++	desc.task_id = -1;
+ 	return PX4_ERROR;
+ }
+ 
+@@ -393,5 +395,5 @@ $ pb04 status
+ 
+ extern "C" __EXPORT int pb04_main(int argc, char *argv[])
+ {
+-	return PB04::main(argc, argv);
++	return ModuleBase::main(PB04::desc, argc, argv);
+ }
+diff --git a/src/drivers/optical_flow/pb04/PB04.hpp b/src/drivers/optical_flow/pb04/PB04.hpp
+index 0123def9dd..3c3a036ba1 100644
+--- a/src/drivers/optical_flow/pb04/PB04.hpp
++++ b/src/drivers/optical_flow/pb04/PB04.hpp
+@@ -57,12 +57,14 @@
+ 
+ using namespace time_literals;
+ 
+-class PB04 : public ModuleBase<PB04>, public ModuleParams, public px4::ScheduledWorkItem
++class PB04 : public ModuleBase, public ModuleParams, public px4::ScheduledWorkItem
+ {
+ public:
+ 	PB04(const char *port);
+ 	~PB04() override;
+ 
++	static Descriptor desc;
++
+ 	static int task_spawn(int argc, char *argv[]);
+ 	static int custom_command(int argc, char *argv[]);
+ 	static int print_usage(const char *reason = nullptr);
+-- 
+2.43.0
+

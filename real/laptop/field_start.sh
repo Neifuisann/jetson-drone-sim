@@ -10,7 +10,9 @@
 #      still be booting. Cable first, then radio, then Wi-Fi.
 #   3. Jetson clock: the Nano has no working RTC or internet and boots up to a day behind
 #      (19 h on 2026-11-21, 16.6 h on 2026-12-03); recording and log names use it. If it is > 2 s off,
-#      sets it from the laptop (Jetson sudo password). Skipped while VIO runs: a clock jump resets OpenVINS.
+#      sets it from the laptop (Jetson sudo password). A clock jump resets OpenVINS, so while VIO runs (it starts
+#      at boot, vio-autostart.service) it is stopped and started again with the same settings around the
+#      clock change, only when the FC reports disarmed; otherwise the clock is left alone with a warning.
 #      Over the radio the offset error is half the ssh round trip (~tens of ms), well under the 2 s limit.
 #   4. Jetson services wfb-link / belly-cam / bench-ctl (enabled at boot, install_wfb.sh): starts any
 #      that are down (same sudo prompt as the clock, asked once). With wfb-link down only the cable works.
@@ -37,12 +39,15 @@ RADIO_CARD=$(for i in /sys/class/net/*; do case "$(basename "$(readlink "$i/devi
 if [ -n "$SUP" ] && ps -p "$SUP" >/dev/null 2>&1; then
   ok "laptop wfb link supervisor running (pid $SUP)"
 elif [ -z "$RADIO_CARD" ]; then
-  if iw dev wlp1s0 info 2>/dev/null | grep -q "type AP" && ip -4 -o addr show wlp1s0 2>/dev/null | grep -qw "10.42.0.1"; then
+  # Jetson's own AP DroneJetson5G first (wifi_mode.sh ap, since 2026-12-09), the laptop AP DroneLink5G if not in view
+  if ip -4 -o addr 2>/dev/null | grep -q "wlp1s0.* 10\.43\.0\."; then   # wlp1s0 or the 2nd client wlp1s0d
+    ok "no wfb radio plugged in: on the Jetson's 5 GHz AP DroneJetson5G (Jetson 10.43.0.1)"
+  elif iw dev wlp1s0 info 2>/dev/null | grep -q "type AP" && ip -4 -o addr show wlp1s0 2>/dev/null | grep -qw "10.42.0.1"; then
     ok "no wfb radio plugged in: 5 GHz Laptop AP DroneLink5G running (10.42.0.1/24)"
-  elif "$REPO/real/laptop/wifi_ap.sh" start >/dev/null 2>&1 || sudo "$REPO/real/laptop/wifi_ap.sh" start; then
-    ok "no wfb radio plugged in: started 5 GHz Laptop AP DroneLink5G (10.42.0.1/24)"
+  elif msg=$("$REPO/real/laptop/wifi_ap.sh" auto 2>&1) || msg=$(sudo "$REPO/real/laptop/wifi_ap.sh" start 2>&1); then
+    ok "no wfb radio plugged in: $(echo "$msg" | tail -1)"
   else
-    bad "could not start 5 GHz Laptop AP DroneLink5G: falling back to cable or client Wi-Fi"
+    bad "no 5 GHz link (Jetson AP not in view, laptop AP failed): falling back to cable or client Wi-Fi"
   fi
 else
   echo "  ..  laptop radio: sudo password for this laptop:"
@@ -80,8 +85,20 @@ OFF=$(awk -v a="$t0" -v b="$t1" -v j="$jt" 'BEGIN { printf "%.3f", (a + b) / 2 -
 VIO=$("${SSH[@]}" 'docker inspect -f "{{.State.Running}}" drone-ros-vio 2>/dev/null')
 DOWN=$("${SSH[@]}" "for u in $UNITS; do systemctl is-active -q \$u || printf '%s ' \$u; done")
 FIXCLOCK=0
+REVIO=0
 if awk -v o="$OFF" 'BEGIN { exit !(o > 2 || o < -2) }'; then
-  if [ "$VIO" = true ]; then bad "Jetson clock is ${OFF} s off, not set: VIO is running (a clock jump resets it)"
+  if [ "$VIO" = true ]; then
+    # VIO starts at boot by itself (vio-autostart.service, harden_boot.sh), so it usually runs before the
+    # clock is set. Stop it, set the clock, start it again with the same settings, but only when the FC
+    # reports disarmed (vehicle_status < 3 s old): a clock jump resets OpenVINS, a restart re-initialises it.
+    ARM=$("${SSH[@]}" "python3 -c \"import json,urllib.request as u
+try:
+    f=json.loads(u.urlopen('http://127.0.0.1:8093/flight',timeout=5).read().decode())
+    s=((f.get('vio_px4') or {}).get('fc') or {}).get('status') or {}
+    print(s.get('arming_state') if s and s.get('age',99)<3 else 'unknown')
+except Exception: print('unknown')\"" 2>/dev/null)
+    if [ "$ARM" = 1 ]; then FIXCLOCK=1; REVIO=1
+    else bad "Jetson clock is ${OFF} s off, not set: VIO is running and the FC is not reported disarmed (arming_state ${ARM:-?}). Power the FC and run this again, or Stop VIO first"; fi
   else FIXCLOCK=1; fi
 else
   ok "Jetson clock within ${OFF} s of the laptop"
@@ -89,11 +106,23 @@ fi
 if [ "$FIXCLOCK" = 1 ] || [ -n "$DOWN" ]; then
   [ "$FIXCLOCK" = 1 ] && echo "  ..  Jetson clock is ${OFF} s off the laptop: setting it"
   [ -n "$DOWN" ] && echo "  ..  starting on the Jetson: $DOWN"
+  if [ "$REVIO" = 1 ]; then
+    echo "  ..  FC disarmed: stopping VIO for the clock change, it starts again right after"
+    "${SSH[@]}" "python3 -c \"import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8093/vio_stop', b'{}'), timeout=40).read()\"" >/dev/null 2>&1 || bad "could not stop VIO"
+  fi
   echo "  ..  Jetson sudo password:"
   # the offset is applied to the Jetson's own clock after the password, so typing time does not count
   ssh -t "${JARGS[@]}" "sudo -v || exit 1
     if [ $FIXCLOCK = 1 ]; then sudo date -u -s @\$(awk -v t=\$(date +%s.%N) -v o=$OFF 'BEGIN { printf \"%.3f\", t + o }') >/dev/null && echo 'clock set'; fi
     [ -n '$DOWN' ] && sudo systemctl start $DOWN; true" || fail "Jetson sudo step failed"
+  if [ "$REVIO" = 1 ]; then
+    # same settings as before (bench_ctl.py's data/.vio_args.json); /apply also clears the stop flag
+    if "${SSH[@]}" "python3 -c \"import os,urllib.request as u
+d=open(os.path.expanduser('~/drone_ws/data/.vio_args.json'),'rb').read()
+print(u.urlopen(u.Request('http://127.0.0.1:8093/apply', d, {'Content-Type': 'application/json'}), timeout=60).read().decode())\""; then
+      ok "VIO started again with the same settings: keep the drone still"
+    else bad "VIO did not start again: Start VIO in the window"; fi
+  fi
   DOWN=$("${SSH[@]}" "for u in $UNITS; do systemctl is-active -q \$u || printf '%s ' \$u; done")
 fi
 [ -z "$DOWN" ] && ok "Jetson: $UNITS running" || fail "Jetson services still down: $DOWN (ssh $JA journalctl -u wfb-link -n 20)"

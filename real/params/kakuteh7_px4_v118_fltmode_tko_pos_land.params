@@ -1,0 +1,26 @@
+# Auto takeoff / landing, part B: flight-mode switch SB (RC ch6, RC_MAP_FLTMODE 6) = Takeoff / Position / Land
+# ONLY on firmware with real/firmware/px4_kakuteh7/auto_takeoff_nogps_v1.18.0.patch. Without GPS, stock
+# v1.18 flies to the EKF local origin (and an absolute MIS_TAKEOFF_ALT) if Takeoff is selected in the air,
+# and Hold after a finished takeoff needs a global position, so it failsafes into Land (SITL, 2026-12-08).
+# Land is fine either way.
+# 2026-12-08, PX4 v1.18 names. NOT APPLIED.
+#
+#   SB up   (2000 us, FLTMODE5/6) = Takeoff (10): climbs MIS_TAKEOFF_ALT 1.0 m, then Hold by itself
+#   SB mid  (1503 us, FLTMODE3/4) = Position (2): normal flying, centre throttle = hold height
+#   SB down (~999 us, FLTMODE1/2) = Land (11): 0.30 m/s to the floor, disarms itself
+# PWM direction measured on the bench 2026-12-08 (v1.18 thread): SB up = 2000 us. The first version of
+# this file assumed up = 999 us (from the 2026-12-07 fltmode file) and put Land on SB up.
+#
+# Replaces Altitude / Land / Position (2026-12-07). Order is the order of a flight, so no switch move
+# passes through an unexpected mode. Altitude is no longer on the switch: PX4 still falls back to it
+# by itself if flow/VIO position is lost.
+# Arm in Position (SB mid, throttle low, stick gesture), then flick SB up within COM_DISARM_PRFLT 10 s.
+# v1.18 also lets you arm with SB already up: the drone then takes off right after spool-up (0.5 s).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	COM_FLTMODE1	11	6
+1	1	COM_FLTMODE2	11	6
+1	1	COM_FLTMODE3	2	6
+1	1	COM_FLTMODE4	2	6
+1	1	COM_FLTMODE5	10	6
+1	1	COM_FLTMODE6	10	6

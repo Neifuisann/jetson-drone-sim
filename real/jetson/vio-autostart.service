@@ -1,0 +1,17 @@
+# VIO at boot + restart on failure (real/jetson/vio_autostart.py), installed by harden_boot.sh.
+# Turn off without sudo: touch ~/drone_ws/NO_AUTOSTART (or Stop VIO in the GUI: holds until Start or reboot).
+[Unit]
+Description=Start VIO at boot through bench_ctl.py and restart it on failure (vio_autostart.py)
+After=docker.service bench-ctl.service
+Wants=bench-ctl.service
+
+[Service]
+User=neifui
+ExecStart=/usr/bin/python3 -u /home/neifui/drone_ws/scripts/vio_autostart.py
+Restart=always
+RestartSec=10
+# only the watcher: the VIO container belongs to bench_ctl.py / docker and outlives a restart of this
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

@@ -15,6 +15,9 @@
 #   - Connected to a fallback network (e.g. Mikudayo / lab Wi-Fi) while `drone-ros-vio` is NOT running:
 #     if DroneLink5G appears in scan, automatically switch onto DroneLink5G!
 #   - Disconnected with 0 APs in scan for STUCK checks (~2 min): reload 8812eu / re-authorize USB.
+#   - AP mode (/etc/drone-wifi.mode = ap, wifi_mode.sh ap, since 2026-12-09): the Jetson hosts DroneJetson5G.
+#     No scans, no roaming: every 20 s check the AP is up and bring it back if not (5 s while down);
+#     after 6 failed tries in a row (~1 min) reload the driver.
 # Logs to the journal: journalctl -u wifi-watchdog
 DIR=$(cd "$(dirname "$0")" && pwd)
 FAST_PERIOD=${FAST_PERIOD:-5}
@@ -22,6 +25,8 @@ PERIOD=${PERIOD:-20}
 STUCK=${STUCK:-24}           # 24 x 5 s = 2 min of empty scans before reloading driver
 PREF_SSID=${PREF_SSID:-DroneLink5G}
 USBID=0bda:a81a
+AP_CON=${AP_CON:-DroneJetson5G}
+MODE_FILE=/etc/drone-wifi.mode
 log() { echo "$*"; }
 
 nic() {
@@ -40,7 +45,7 @@ reload() { log "reloading 8812eu ($1)"; modprobe -r 8812eu; sleep 2; modprobe 88
 vio_running() { [ "$(docker inspect -f '{{.State.Running}}' drone-ros-vio 2>/dev/null)" = true ]; }
 have_pref_profile() { nmcli -t -f NAME con show 2>/dev/null | grep -Fxq "$PREF_SSID"; }
 
-empty=0; missing=0; down=0
+empty=0; missing=0; down=0; ap_fail=0
 next_sleep=3
 while true; do
   sleep "$next_sleep"
@@ -72,6 +77,25 @@ while true; do
   # Wi-Fi rate cap (wifi_cap.sh): applies only on 480M USB 2, auto-skipped/removed on 5000M USB 3
   CAP_BIN="/usr/local/sbin/wifi_cap.sh"; [ -x "$DIR/wifi_cap.sh" ] && CAP_BIN="$DIR/wifi_cap.sh"
   [ -x "$CAP_BIN" ] && "$CAP_BIN" ensure "$IF" | sed 's/^/cap: /'
+  if [ "$(cat "$MODE_FILE" 2>/dev/null)" = ap ]; then
+    code=$(nmcli -g GENERAL.STATE dev show "$IF" 2>/dev/null | cut -d' ' -f1)
+    [ "$code" = 10 ] && { log "$IF unmanaged in AP mode: handing it to NetworkManager"; nmcli dev set "$IF" managed yes; }
+    if [ "$code" = 100 ] && [ "$(nmcli -g GENERAL.CONNECTION dev show "$IF" 2>/dev/null)" = "$AP_CON" ] &&
+       iw dev "$IF" info 2>/dev/null | grep -q "type AP"; then
+      ap_fail=0; next_sleep=$PERIOD; continue
+    fi
+    case "$code" in 40|50|60|70|80|90|110) continue ;; esac
+    ap_fail=$((ap_fail + 1))
+    log "$IF AP $AP_CON not up (state $code, try $ap_fail): starting it"
+    nmcli radio wifi on 2>/dev/null || true
+    if nmcli -w 20 con up "$AP_CON" ifname "$IF" >/dev/null 2>&1; then
+      iw dev "$IF" set power_save off 2>/dev/null || true
+      log "$IF AP $AP_CON up ($(ip -4 -br a show "$IF" | awk '{print $3}'))"; ap_fail=0
+    elif [ "$ap_fail" -ge 6 ]; then
+      reload "AP $AP_CON would not start"; ap_fail=0
+    fi
+    continue
+  fi
   # NetworkManager device state: 10 unmanaged, 20 unavailable, 30 disconnected, 40-90 activating,
   # 100 connected, 110 deactivating, 120 failed
   code=$(nmcli -g GENERAL.STATE dev show "$IF" 2>/dev/null | cut -d' ' -f1)

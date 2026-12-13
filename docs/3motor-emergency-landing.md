@@ -2,7 +2,17 @@
 
 Low-altitude (`1.05–4.0 m` AGL) fault-tolerant relaxed-hover emergency landing for the `3.087 kg` Tarot T810 quadcopter on Holybro Kakute H7 v1.5 (`DSHOT_BIDIR_EN=0`, no ESC eRPM telemetry required).
 
-## Current state (2026-12-07)
+## Status (2026-12-11): turned off, `FT_3MOT_EN 0`
+
+`real/params/kakuteh7_px4_3motor_off.params`. In its 3 real activations (`log128`, `log131`, `log134`, all motor 2
+at `1.1-1.5 m`, firmware of 2026-12-08) the detector was right every time (`60-90 ms`, `0` false detections) but
+no landing was controlled: a `3.0 m/s` fall, a climb to `1.65 m` then a `4.5 m/s` fall after a pilot kill, and a
+roll-over. SITL had predicted `0.7-0.95 m/s`. The firmware still contains the code; `FT_3MOT_EN 1` + save +
+reboot turns it back on. The uncommitted allocator change in `~/src/px4_v118_test` (`mixThreeMotor()`) has never
+flown. Evidence: journal `2026-12_kakute-h7-px4.md`, "2026-12-11". The rest of this page describes the
+system as built on 2026-12-07.
+
+## State as built (2026-12-07)
 
 - **Firmware on FC**: `real/firmware/px4_kakuteh7/px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4` (`.bin` `1,623,256 B`, `88.46%` of `1,792 KB` flash, `80,680 B` under the `1,703,936 B` ArduPilot bootloader cap; SHA-256 `c6b326e034c94c9c24de8bc5967d93d22680aabedcb4530ef5eed225c18d8852`).
 - **Patches**:

@@ -366,3 +366,82 @@ class ImuPacker(object):
         self._st_3d.pack_into(self._buf, self._o_gyro, gx, gy, gz)
         self._st_3d.pack_into(self._buf, self._o_acc, ax, ay, az)
         return bytes(self._buf)
+
+
+class PolledSubs(object):
+    """Receive high-rate topics without one rclpy executor wake-up per message.
+
+    Why (measured on the Nano 2026-12-12, VIO stack running, load 6.8-8.5): rclpy's Python executor costs
+    1.82 ms CPU per delivered message before the callback does anything, even with raw=True and an early
+    return. vehicle_attitude + vehicle_local_position (50 Hz each) cost 17.2 % of a core that way; the same
+    two topics drained by one 25 Hz timer cost 6.9 % (10 Hz: 3.4 %) with no message lost (1464 vs 1417 in
+    15 s). pos_supervisor.py and obstacle_px4.py each took both topics, plus status, RC, VIO and feature
+    topics, through the executor.
+
+    How: the subscriptions live on a second node that is never added to an executor, so DDS queues the
+    messages (KEEP_LAST, depth >= `depth`) and nothing wakes Python. drain(), called from one timer on the
+    spun node, takes everything queued on every subscription and calls the callbacks in source-time order.
+    While a callback runs, now() gives that message's DDS source timestamp: the writer's send time (the
+    uXRCE-DDS agent or another node on this Jetson, same CLOCK_REALTIME as ROS time without /clock), so
+    the times callbacks stamp on data stay per-message instead of all reading the drain time. CycloneDDS
+    on Humble leaves received_timestamp at 0, hence the source time. Not for --sim (/clock time).
+    """
+
+    def __init__(self, node, depth=10):
+        import threading
+        import rclpy
+        self._threading = threading
+        self._rx = rclpy.create_node(node.get_name() + "_rx")
+        self._depth = int(depth)
+        self._subs = []
+        self._t = None
+        self._tid = None
+        self.n_msgs = 0
+
+    def _qos(self, qos, keep_all):
+        from rclpy.qos import HistoryPolicy, QoSProfile
+        if isinstance(qos, int):
+            qos = QoSProfile(depth=qos)
+        depth = max(int(qos.depth), self._depth) if keep_all else 1
+        return QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=depth, reliability=qos.reliability,
+                          durability=qos.durability)
+
+    def subscribe(self, msg_type, topic, cb, qos, raw=False, keep_all=True):
+        """keep_all=False keeps only the newest message per drain (callbacks that decimate anyway)."""
+        sub = self._rx.create_subscription(msg_type, topic, lambda _m: None, self._qos(qos, keep_all), raw=raw)
+        self._subs.append((sub, cb))
+        return sub
+
+    def destroy(self, sub):
+        self._subs = [sc for sc in self._subs if sc[0] is not sub]
+        self._rx.destroy_subscription(sub)
+
+    def now(self):
+        """Source time (s) of the message being dispatched on this thread, else None."""
+        if self._t is not None and self._tid == self._threading.get_ident():
+            return self._t
+        return None
+
+    def drain(self):
+        got = []
+        for k, (sub, cb) in enumerate(list(self._subs)):
+            for _ in range(4 * self._depth):
+                with sub.handle:
+                    r = sub.handle.take_message(sub.msg_type, sub.raw)
+                if r is None:
+                    break
+                ts = r[1].get("source_timestamp", 0) if isinstance(r[1], dict) else 0
+                got.append((ts, k, len(got), cb, r[0]))
+        got.sort(key=lambda g: (g[0], g[1], g[2]))
+        self._tid = self._threading.get_ident()
+        try:
+            for ts, _k, _i, cb, m in got:
+                self._t = ts * 1e-9 if ts > 0 else None
+                cb(m)
+        finally:
+            self._t = None
+        self.n_msgs += len(got)
+        return len(got)
+
+    def close(self):
+        self._rx.destroy_node()

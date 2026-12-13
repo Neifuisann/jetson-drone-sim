@@ -1,0 +1,164 @@
+From 0706de91d001a2993ca5c66e5aea0be83431da5b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:30:05 +0000
+Subject: [PATCH 07/11] flow_fc_gyro_delay
+
+(cherry picked from commit 124f922629af6b0eefde44faf702c6aa4500ddbd)
+---
+ src/modules/sensors/sensor_params_flow.yaml   | 19 ++++++
+ .../VehicleOpticalFlow.cpp                    | 65 ++++++++++++++++++-
+ .../VehicleOpticalFlow.hpp                    |  7 +-
+ 3 files changed, 86 insertions(+), 5 deletions(-)
+
+diff --git a/src/modules/sensors/sensor_params_flow.yaml b/src/modules/sensors/sensor_params_flow.yaml
+index e9ebbbf141..c4bebbde99 100644
+--- a/src/modules/sensors/sensor_params_flow.yaml
++++ b/src/modules/sensors/sensor_params_flow.yaml
+@@ -83,3 +83,22 @@ parameters:
+       min: 0.5
+       max: 1.5
+       decimal: 2
++    SENS_FLOW_GDLY:
++      description:
++        short: 'Optical flow rotation compensation: delay of the FC gyro window'
++        long: |-
++          -1: stock. Use the gyro integral the flow sensor sends (delta_angle); if it sends none, integrate
++          the FC's selected gyro (sensor_gyro) over the flow's integration window ending at the message's
++          timestamp_sample, i.e. centred half a window before it.
++
++          >= 0: always integrate the FC gyro, over a window as long as the flow sample's integration time
++          centred this many milliseconds before timestamp_sample, and ignore any sensor gyro. Use it when
++          the image lags the message's arrival (MTF-01P: ~30 ms). Set it to the lag of pixel_flow behind
++          the FC gyro (real/laptop/px4_flow_timing.py).
++      type: float
++      default: -1.0
++      min: -1
++      max: 100
++      unit: ms
++      decimal: 1
++      increment: 1
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+index f7d573d927..3b0da57bfb 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.cpp
+@@ -103,7 +103,9 @@ void VehicleOpticalFlow::Run()
+ 
+ 	UpdateDistanceSensor();
+ 
+-	if (!_delta_angle_available) {
++	const bool fc_gyro_delayed = (_param_sens_flow_gdly.get() >= 0.f);
++
++	if (!_delta_angle_available || fc_gyro_delayed) {
+ 		UpdateSensorGyro();
+ 	}
+ 
+@@ -125,8 +127,30 @@ void VehicleOpticalFlow::Run()
+ 		const hrt_abstime timestamp_newest = sensor_optical_flow.timestamp;
+ 
+ 		// delta angle
+-		//  - from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
+-		if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
++		//  - SENS_FLOW_GDLY >= 0: FC gyro over the flow window moved back by that delay (the image lags arrival)
++		//  - else from sensor_optical_flow if available, otherwise use synchronized sensor_gyro if available
++		Vector3f fc_delta_angle;
++		const float span_s = sensor_optical_flow.integration_timespan_us * 1e-6f;
++		const hrt_abstime delay_us = (hrt_abstime)(_param_sens_flow_gdly.get() * 1000.f);
++		const hrt_abstime half_us = sensor_optical_flow.integration_timespan_us / 2;
++
++		if (fc_gyro_delayed) {
++			// Never fall through to the synchronized path below: it erases the buffered samples it
++			// uses, so the next delayed window would find them gone and stay on the stock timing.
++			if ((sensor_optical_flow.timestamp_sample > delay_us + half_us + 1)
++			    && IntegrateFcGyro(sensor_optical_flow.timestamp_sample - delay_us - half_us,
++					       math::min(sensor_optical_flow.timestamp_sample - delay_us + half_us, sensor_optical_flow.timestamp_sample),
++					       span_s, fc_delta_angle)) {
++				_delta_angle += fc_delta_angle;
++
++			} else {
++				// window not covered (start-up, gyro gap): no gyro for this sample, EKF2 uses its own
++				_delta_angle.setAll(NAN);
++			}
++
++			_delta_angle_available = false;
++
++		} else if (sensor_optical_flow.delta_angle_available && Vector2f(sensor_optical_flow.delta_angle).isAllFinite()) {
+ 			// passthrough integrated gyro if available
+ 			Vector3f delta_angle(sensor_optical_flow.delta_angle);
+ 
+@@ -467,6 +491,41 @@ void VehicleOpticalFlow::UpdateSensorGyro()
+ 	}
+ }
+ 
++bool VehicleOpticalFlow::IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, Vector3f &delta_angle)
++{
++	// Integrate the buffered FC gyro over [t0, t1]. Each sample holds its rate over (time - dt, time];
++	// partly covered samples count by their overlap. Nothing is removed from the buffer: flow windows
++	// may overlap (the Gazebo flow sensor sends 40 ms windows every 20 ms). The result is scaled to
++	// the flow's integration time, so a missing sample still gives the mean rate times the flow's dt.
++	delta_angle.zero();
++	float covered_s = 0.f;
++
++	for (uint8_t i = 0; i < _gyro_buffer.get_length(); i++) {
++		const gyroSample &g = _gyro_buffer[i];
++
++		if ((g.time_us == 0) || !(g.dt > 0.f) || (g.dt > 0.1f)) {
++			continue;
++		}
++
++		const hrt_abstime s0 = g.time_us - math::min((hrt_abstime)(g.dt * 1e6f), g.time_us);
++		const hrt_abstime a = math::max(s0, t0);
++		const hrt_abstime b = math::min(g.time_us, t1);
++
++		if (b > a) {
++			const float w = (b - a) * 1e-6f;
++			delta_angle += g.data * w;
++			covered_s += w;
++		}
++	}
++
++	if ((covered_s < span_s * 0.5f) || !delta_angle.isAllFinite()) {
++		return false;
++	}
++
++	delta_angle *= span_s / covered_s;
++	return true;
++}
++
+ void VehicleOpticalFlow::ClearAccumulatedData()
+ {
+ 	// clear accumulated data
+diff --git a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+index dd3022c709..3af5f46dbd 100644
+--- a/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
++++ b/src/modules/sensors/vehicle_optical_flow/VehicleOpticalFlow.hpp
+@@ -80,6 +80,7 @@ protected:
+ private:
+ 	void ClearAccumulatedData();
+ 	void UpdateSensorGyro();
++	bool IntegrateFcGyro(hrt_abstime t0, hrt_abstime t1, float span_s, matrix::Vector3f &delta_angle);
+ 
+ 	void Run() override;
+ 
+@@ -135,7 +136,8 @@ private:
+ 		float data{};
+ 	};
+ 
+-	RingBuffer<gyroSample, 32> _gyro_buffer{};
++	// 128: SENS_FLOW_GDLY needs window + delay (~50 ms) of FC gyro; 32 samples are only 40 ms at 800 Hz
++	RingBuffer<gyroSample, 128> _gyro_buffer{};
+ 	RingBuffer<rangeSample, 5> _range_buffer{};
+ 
+ 	DEFINE_PARAMETERS(
+@@ -144,7 +146,8 @@ private:
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXHGT>) _param_sens_flow_maxhgt,
+ 		(ParamFloat<px4::params::SENS_FLOW_MAXR>) _param_sens_flow_maxr,
+ 		(ParamFloat<px4::params::SENS_FLOW_RATE>) _param_sens_flow_rate,
+-		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale
++		(ParamFloat<px4::params::SENS_FLOW_SCALE>) _param_sens_flow_scale,
++		(ParamFloat<px4::params::SENS_FLOW_GDLY>) _param_sens_flow_gdly
+ 	)
+ };
+ }; // namespace sensors
+-- 
+2.43.0
+

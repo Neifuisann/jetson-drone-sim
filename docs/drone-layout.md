@@ -80,7 +80,7 @@ Print (PETG, 0.2 mm layers). Files in `out/layout/print/`, already in print orie
 | `gps_pedestal.stl` | 1 | 6 g | base on the bed, no supports, same settings (struts 2.6-3 mm). The ledge ring bridges 13 mm between strut tops |
 | `ups_frame.stl` | 1 | 9 g | flat |
 | `fc_mount.stl` | 1 | 10.5 g | flat top face on the bed (keels grow up), no supports, solid or 5 walls + 50 %. Ream the 4 lip holes with a 4.0 mm bit if a grommet will not go in. Fixed 2026-11-30: the two rail keels ran through the middle wall's flange and held the wall 4 mm off the plate; they now stop for 11 mm where the wall crosses. On a base printed before then, cut the two rail keels flush with the plate underside over the middle 12 mm |
-| `leg_joint_A.stl` + `leg_joint_B.stl` (2026-11-27, replaces `leg_joint_splay12` + your chuT cap) | 4 + 4 | 5.5 g each, 11.0 g per leg (old 26.8) | split face on the bed, no supports, solid (6 walls, 100 %), PETG. A and B are mirror images: one A + one B per leg. Two halves split in the vertical plane through the arm; they clamp the arm AND the leg tube with the same 4 x M3 x 20 bolts (OD 7 washer both sides + nyloc). Same fit as your arm clamps: Ø16.0 bores, 0.7 mm gap between the halves when bolted (0.4-1.0 with the ±0.15 printer error). Leg splays 12 deg towards the motor; its top end butts on the arm tube. Since 2026-11-28 A has a screw-head seat and B an M3 nut trap for the leg retaining screw (A 5.6 g, B 5.6 g). See "Leg T-joint" below |
+| `leg_joint_A.stl` + `leg_joint_B.stl` (v3 2026-12-12; 2026-11-27 version in git) | 4 + 4 | 9.5 + 9.6 g, 19.1 g per leg | split face on the bed, no supports, solid (6 walls, 100 %), PETG (or nylon / PC; not TPU, see "v3" below). One A + one B per leg. Two halves split in the vertical plane through the arm; they clamp the arm AND the leg tube with the same 4 x M3 x 22 bolts (OD 7 washer both sides + nyloc). A has screw-head seats and B M3 nut traps for two M3 x 30 retaining screws, one across the leg and one across the arm. See "Leg T-joint" below |
 
 Overhangs were checked by script: the largest unsupported patch per part is a 15-20 mm bridge or
 the groove arch your own leg clamp already has.
@@ -180,6 +180,60 @@ dust: drill wet or with a mask). The trap opens on B's outside face, so the nut 
 Push the M3 x 25 through from A and tighten only until snug: it is a stop, not a clamp, and squeezing
 it crushes the tube. The nut cannot turn in its trap. The bosses add 0.2 g per pair (11.2 g per leg).
 Picture: `results/leg_joint_pin_print.png`.
+
+### v3: thick shells + arm screw (2026-12-12, current print files)
+
+The 2026-11-28 PETG joints broke in most drops over ~0.5 m, into 2-4 pieces through the thin
+round shells, with some cracks from a shell into a bolt boss (user, 2026-12-12). v3 is
+`leg_joint.py` as it is now (the 2026-11-28 files are in git). Picture: `results/leg_joint_v3.png`
+(`layout/leg_joint_render.py`).
+
+| Item | 2026-11-28 | v3 |
+|---|---|---|
+| Mass per leg (A + B), PETG | 11.2 g | 19.1 g (9.5 + 9.6); limit < 20 g |
+| Shell over the tubes | 1.6 mm | 3.5 mm |
+| Flange on the split face | 6 mm thick, reaches 14 mm from the tube axes, inside corners R 5 | 7 mm, 15 mm, R 6 |
+| Bolt bosses | 6 mm per half, M3 x 20 | 7 mm, flush with the flange, **M3 x 22** + 2 x OD 7 washers + nyloc (grip 14.7 mm); bolts 13.5 mm from the tube axes (was 12) so the washers clear the thicker shells by 1.2 mm |
+| Retaining screws | 1 x M3 x 25 across the leg | 2 x **M3 x 30** socket head: across the leg (10.1 mm below its top end, as before) **and across the arm** (on the arm axis 6.5 mm inboard of the leg crossing, 4.8 mm from the sleeve's inboard end). Head on A, plain nut in B's trap, tip 4.7 mm past B's face |
+| Leg top end | butts on the arm tube | unchanged |
+| Arm sleeve | x -13 to +15 mm from the leg crossing | -13 to +18 mm: at +15 the leg's flange stuck out ~3 mm past the round shell and the arm channel notched it (a step at the motor end of both halves, user 2026-12-12). The inboard end must stay at -13 = the inboard top bolt pad's edge (-12 left a 1 mm ledge); `leg_joint.py` now asserts no bolt pad sticks out past either end |
+| Print size per half | 34.4 x 50.1 x 9.3 mm | 35.9 x 51.8 x 11.6 (A) / 12.9 (B) mm |
+
+FEA (PETG; 99.5th percentile von Mises; "shell" = the round shells above the flange; 40 N pushes
+the foot sideways, out of the split plane):
+
+| Case | 2026-11-28 | v3 |
+|---|---|---|
+| 40 N sideways, shell over the arm/leg junction | 61 MPa, 20 across the layers | 23 MPa, 7.4 across the layers |
+| 150 N up on one foot, shell / rest of the body | 23 / 23 MPa | 12 / 12 MPa |
+| Bolt preload 4 x 400 N, shell / body | 10 / 23 MPa | 11 / 20 MPa |
+| Socket tilt at 150 N | 1.26 deg | 0.64 deg |
+
+The old shell numbers match the breaks: 20 MPa pulling the layers apart is about what PETG layers
+hold. The earlier FEA missed this. Its stats left out a 0.8 mm skin on the bores (half of a
+1.6 mm shell), and it capped the sideways load at the force that makes the joint slip round the
+arm (~19 N at the foot). The arm screw stops that slip, so v3 is sized for the sideways hit.
+Bosses must be flush with the flange: in the sweep, bosses 1 mm proud of the flange doubled the
+preload stress at the boss-to-shell corner, where some of the cracks started. Sweeps:
+`results/leg_joint_sweep_20261211.json` (flange), `_20261212.json` / `_20261212b.json` /
+`_20261212c.json` (shells). 4.0 mm shells: 19.8 g for ~10 % less stress, not worth it.
+
+Why not TPU 95A: FEA of this joint with TPU's stiffness (~30 MPa against PETG's 2000) tilts the
+socket ~65x more. The foot swings ~25 mm under the drone's own weight, and a 150 N landing is far
+past where the model holds. The 400 N bolt preload (29 MPa) also crushes TPU, so the clamp
+loosens. The joint would be a hinge. A TPU wall between the tubes would not cushion anything
+either: the leg is held by the clamp and the screw, so it cannot move into the wall. The cushion
+belongs at the foot (the EVA pads). If PETG still cracks, print the same files in nylon (PA) or
+PC. Both are tougher than PETG and nearly as stiff.
+
+Fitting: as before, plus the arm screw.
+1. Set the joint at its final place on the arm (s 140 mm).
+2. Tighten the 4 clamp bolts the usual way (snug, then ~1/4 turn), with the nuts out of B's traps.
+   Over-tightening loads the boss-to-shell corners.
+3. Drill both tubes through A's 3.4 mm screw holes with a 3.2 mm drill (tape where the drill
+   exits, drill wet or with a mask).
+4. Fit the nuts, push both M3 x 30 through from A, and tighten only snug: they are stops, not
+   clamps.
 
 `build_layout.py` and the viewer still draw the older `leg_joint_splay12` (the layout files were being
 edited in another session); `leg_joint.py` checked the new joints against every `asm_*.stl`: no overlap.

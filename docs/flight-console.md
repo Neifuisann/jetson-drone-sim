@@ -13,6 +13,52 @@ obstacles + depth, and logging. Built 2026-12-03 after the log67 crash (journal
 | Motor test, props OFF | console button, or `python3 real/laptop/preflight.py motortest` |
 | Newest FC log over USB | console button, or `python3 real/laptop/preflight.py fclog [--id N]` -> `data_bench/fclog/` |
 
+## Screen (DJI-style, 2026-12-12)
+
+The left of the window is one painted stage, the right a side panel (checks, status details, buttons, log).
+
+- **Main view** (biggest area): belly camera by default. The other three views sit as tiles in the bottom
+  dock: map, left IR, obstacles (polar bins + D430 depth). Click a tile, or press `1` belly, `2` map,
+  `3` IR, `4` obstacles, to make it the main view. The main view's corner shows its fps and
+  "stalls / 10 s" (pauses > 0.3 s between frames).
+- **Top bar**: `DISARMED` / `ARMED` / `IN FLIGHT`, flight mode, pre-flight verdict (click = checks tab), and
+  on the right battery, link + RTT, video fps (belly / IR), VIO source + quality + rate, RC, `REC`, Jetson temp.
+- **Warnings** (centre top of the main view): `NO BATTERY`, `BATTERY LOW` (< 3.70 V/cell), `RC LOST`,
+  `VIO OFF`, `VIO LOST`, `NO OBSTACLE DATA`, `NO FC TELEMETRY`, `BELLY VIDEO LOST`, `JETSON NOT REACHABLE`,
+  Jetson >= 75 C. Red when it matters for flying (armed), orange otherwise.
+- **Attitude ball** (bottom dock): heading-up, horizon from roll / pitch, compass ring, obstacles closer than
+  4 m as arcs (red < CP_DIST + 0.2 m, orange < 1.5 m), home direction `H` with a dashed line, heading on top.
+- **Flight numbers**: `D` distance to home (m), `H` height over home (m, EKF), `H.S` / `V.S` (m/s),
+  `AGL` PB04 (cm), nearest obstacle (cm and bearing), and what EKF2 fuses.
+
+**Home point.** The EKF position (NED) when the FC arms = the take-off spot, spoken "Home point recorded"
+and written to `console.jsonl` (`"home"`). Before arming it follows the drone on the ground (hollow `H`);
+after landing it stays until the next arming. **Touchdown freeze** (2026-12-12): from touchdown (Land mode with
+the rangefinder under 0.30 m, or the FC's ground contact / landed, after the drone was airborne) until it climbs
+over 0.50 m again, the drone's map position, `D` and the track stop where it touched down, and `console.jsonl`
+gets a `"touchdown"` record with the distance to home. Why: in `log145` the EKF slid 1.38 m on the floor after
+touchdown (belly video 0.01 m), so `D` read 1.78 m where 0.74 m was the EKF's touchdown value. Started while already armed: the EKF origin. **Set home here**
+moves it to the drone's position now. The map draws the home `H`, the dashed return line from the drone to
+it with its length, the EKF track (blue) and the VIO / lidar reference (grey). PX4 has no home of its own
+here (`home_position_invalid`: no GPS), so this is the console's, not the FC's: RTL does not use it.
+
+**Video path.** `FrameSource` decodes in its own thread, builds the image there and keeps only the newest
+frame; the stage repaints once per new frame (8 ms median, 11 ms p95 for the whole 1920 x 1150 window,
+offscreen test 2026-12-12). The old console queued every decoded frame to the GUI thread, which also
+re-laid out the window at 10 Hz from the status labels and resized check-table rows: frames piled up and
+played in bursts. Status labels now update at 4 Hz, live check rows at 2 Hz.
+`bench_gui.video_pipe` dropped the RTP jitterbuffer (`JETSON_VIDEO_JITTER_MS=0`, set 60 for the old one):
+with `drop-on-latency` it threw away packets arriving > 60 ms behind their RTP time, each break lasting
+until the next I-frame (IR: 1 s). Bursty-sender test (15 fps, 120-260 ms holds every 0.5-1.1 s, 20 s each):
+60 ms buffer 13.8 fps shown, longest gap 0.77 s; none 14.9 fps, longest gap 0.33 s. `avdec_h264
+output-corrupt=false` skips patched frames (short freeze instead of grey smear).
+
+**Depth was slow on the Jetson, not here** (2026-12-12, flight mode, dots on): `rs_ir_pub` published depth
+at 15.0 Hz, `obstacle_px4` received 4.5 Hz (`depth_in_hz`), later 0 Hz, and the preview changed 4.5 times/s.
+Cause: the kernel UDP receive buffer cap (212992 B) was smaller than one 614 KB depth frame. Fixed the same
+day (docs/jetson.md "Software", `net.core.rmem_max` 8388608): depth in 15.0 Hz, processed 7.5 Hz
+(`--depth-rate 10`), obstacles to PX4 8.5-9.0 Hz (was 6.0-7.5; lidar is 6.0 Hz).
+
 ## Order
 
 The field has no cables: the Jetson is reached over the wfb-ng radio (10.5.0.2), or over Wi-Fi as the
@@ -30,7 +76,7 @@ and the FC only through the Jetson's uXRCE-DDS link (TEL1). What needs the FC's 
 1. Opening `flight_console.py` automatically starts `DroneLink5G` (`real/laptop/wifi_ap.sh start` in the background) whenever the wfb-ng supervisor (`/run/wfb-gs/supervisor.pid`) is off and `DroneLink5G` is not already active on `wlp1s0` (you can also click **5 GHz Hotspot** or **Start radio link** manually). Click **Run checks**: link, Jetson (clock and scripts), FC USB parameter snapshot.
 2. Pick **Map** (`hall_flight_map_20261205_r11.npz` selected automatically when present in `~/drone_ws/data`, or `none`) next to `lidar` / `dots` / `sup`, and click **Start VIO (flight)** (`vio_bench.sh --px4 --lidar --supervisor [--lidar-map <map>]`). Keep the drone still until OpenVINS is initialised. Battery (`V`, `V/cell`, `A`, `%`), FC state / RC (`DISARMED`/`ARMED`, mode, PB04 height in `cm`, EKF2 `flow` / `EV pos` / `EV yaw`, supervisor source `lidar` / `lidar_r2` / `vio` / `holdover` / `hover_hold`, RC link), VIO -> FC, EKF, and Obstacles auto-update live at **5 Hz (`0.20 s`)** — and refresh the live rows in the check table in-place without resetting static USB parameter check rows.
 3. **Start flight log** (bag on the Jetson, 600 s cap), fly, **Stop flight log**.
-4. Back at the bench: **Copy rec (cable)**, **FC log (USB)**. The console log is already on the laptop.
+4. Back at the bench: **Copy rec (cable)**, **FC log (USB)**, and **Shutdown Jetson** (refuses while FC is armed; stops recording + VIO cleanly, syncs ext4, and powers off — 1-click if `NOPASSWD: /sbin/poweroff` is in `/etc/sudoers.d/`, else opens a terminal for Jetson sudo over the active link). The console log is already on the laptop.
 
 Nothing arms the FC. FC parameters change only through **Fix** on the profile line, after a
 confirmation and a full dump to `real/params/fc_backup/`.
@@ -51,7 +97,8 @@ confirmation and a full dump to `real/params/fc_backup/`.
 | FC | battery | < 3.85 V/cell WARN, < 3.7 FAIL, no voltage FAIL | |
 | FC | level, rangefinder 12-35 cm, flow quality, EKF2 flags, RC link, kill switch (`RC_MAP_KILL_SW`) | | |
 | FC | `SENS_FLOW_ROT 0`, `EKF2_BARO_CTRL 1`, `EKF2_EV_QMIN 50`, `UXRCE_DDS_CFG 101`, `SER_TEL1_BAUD 921600`, `UXRCE_DDS_PTCFG 1`, `CBRK_USB_CHK`, `COM_MOT_TEST_EN` | different | each one cost a flight or a day before (preflight.py header) |
-| FC | `EKF2_EV_CTRL` with the velocity bit (4) | FAIL | log67 crash trigger |
+| FC | `EKF2_EV_CTRL` with the velocity bit (4) | INFO (FAIL only if the EKF fuses EV velocity and the supervisor sends no belly velocity) | since 2026-12-12 the EV velocity is the belly camera's, guarded against the log67 resets (docs/vio-px4.md) |
+| FC | Belly camera flow | OK sending / waiting for 0.3 m, INFO off, WARN tracker down or disagreeing | docs/vio-px4.md "Belly camera velocity" |
 | FC | profile `real/params/kakuteh7_px4_smooth_move.params` | any value differs (WARN, Fix applies it) | log67 fixes, SITL-tested; applied 2026-12-03 18:42, not flown |
 | FC | motor test | never / failed / > 12 h old | |
 | FC over DDS (field) | link | no `vehicle_status` for > 3 s while VIO runs | the agent session or the FC is down |
@@ -87,13 +134,7 @@ includes `"lidar_maps"` (`*.npz` in `~/drone_ws/data`); `/apply` takes `"mode": 
 2.0 s sliding-window rate/lag counters, and full 5 Hz `"fc"` DDS telemetry in both `pos_supervisor.py`
 and `vio_px4.py`; moving these off `/data/` plus async CSV logging in `pos_supervisor.py` eliminated the
 57 synchronous SD writeback stalls of up to 2.05 s seen in `rec_20261204_131232` / `log85` even when
-`+IR` bag recording is on); `GET /checks` caches static subprocess checks (`lsusb`, `docker images`,
-`systemctl`) for 10 s and reads at most 16 KB of `xrce_agent.log` (down from 2 MB). On the laptop,
-`bench_gui.py` `Link` reuses thread-local persistent `HTTP/1.1` Keep-Alive connections (`TCP_NODELAY`),
-`FlightPoller` polls `/flight` at 5 Hz (`0.20 s`), `/ir.jpg` fallback runs on a dedicated `IrPoller`
-thread suppressed whenever UDP `:5601` frames arrived within 2.5 s, and `Video` decodes RTP H.264 on
-UDP `:5600` (Belly) and `:5601` (IR) with `rtpjitterbuffer latency=30 drop-on-latency=true` (`sync=false`)
-and live `fps` readout across radio, Wi-Fi, and cable. **Sync Jetson scripts** runs `real/jetson/sync.sh`
+`+IR` bag recording is on); `GET /checks` reads background-refreshed static subprocess checks (`lsusb`, D430 USB speed, `docker images`, `systemctl`) plus `D430 camera stream` rate/stalls, and reads at most 16 KB of `xrce_agent.log` (down from 2 MB); `GET /flight` and `GET /status` use non-blocking cache snapshots (~5-10 ms on localhost, zero subprocesses on the hot path). On the laptop, `preflight.py` warns if `gnome-control-center` is open on Wi-Fi (1-click `close_settings` fix), `bench_gui.py` `Link` reuses thread-local persistent `HTTP/1.1` Keep-Alive connections (`TCP_NODELAY`), `FlightPoller` polls `/flight` at 5 Hz (`0.20 s`), `/ir.jpg` fallback runs on a dedicated `IrPoller` thread suppressed whenever UDP `:5601` frames arrived within 2.5 s, and `FrameSource` decodes RTP H.264 on UDP `:5600` (Belly, `1200 kbit/s` on Wi-Fi) and `:5601` (IR) without a jitterbuffer (`sync=false`, see "Video path" above) with live `fps` and stall readout across radio, Wi-Fi, and cable. **Sync Jetson scripts** runs `real/jetson/sync.sh`
 and restarts bench_ctl by its systemd MainPID (a `pgrep -f bench_ctl.py` also matches the VIO container's
 `docker run` and stopped a running VIO).
 
@@ -112,4 +153,7 @@ live IR (`:5601`) video while an active console client is polling (`< 10 s` time
 - PX4 pre-arm reasons come as MAVLink events, which this tool does not decode: the line says FAIL and
   the other FAIL lines (RC, battery, ...) usually name the reason; QGC lists all.
 - Measured on the Nano (2026-12-03, drone on the desk): obstacles reach PX4 at 6.6-9.3 Hz (depth in
-  6-15 Hz, processed 1.5-8.7 Hz with OpenVINS at load 4-7), not the 11-12 Hz of the laptop SITL.
+  6-15 Hz, processed 1.5-8.7 Hz with OpenVINS at load 4-7), not the 11-12 Hz of the laptop SITL. The
+  varying depth-in rate was most likely the UDP buffer overflow fixed 2026-12-12.
+- New screen not yet used on the real link: the bursty test was offline (`video_ab`), the render test used the
+  live Jetson state with local test video.

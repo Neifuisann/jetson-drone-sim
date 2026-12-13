@@ -1,0 +1,16 @@
+# PX4 v1.18 on the Kakute H7, 2026-12-08: first-boot settings (docs/px4-v1.18-migration.md 4.2, 4.3)
+# SDLOG_PROFILE 0: v1.18 adds logger_topics.txt to the profile set; 0 = file topics only (SD card bandwidth)
+# FD_ACT_EN 0 / COM_ARM_CHK_ESCS 0 / FD_ALT_LOSS 0: ESC-based failure checks off (no ESC current sensing; 3-motor spin descent)
+# PWM_MAIN_TIM0/1 -7: BDShot300 on TIM3 (outputs 1-2) and TIM2 (outputs 3-4); TIM2 param (outputs 5-6) stays -4
+# DSHOT_BIDIR_EDT 1: Extended DShot Telemetry (Bluejay temperature, voltage)
+1	1	SDLOG_PROFILE	0	6
+1	1	FD_ACT_EN	0	6
+1	1	COM_ARM_CHK_ESCS	0	6
+1	1	FD_ALT_LOSS	0.0	9
+1	1	PWM_MAIN_TIM0	-7	6
+1	1	PWM_MAIN_TIM1	-7	6
+1	1	DSHOT_BIDIR_EDT	1	6
+1	1	DSHOT_MOT_POL1	14	6
+1	1	DSHOT_MOT_POL2	14	6
+1	1	DSHOT_MOT_POL3	14	6
+1	1	DSHOT_MOT_POL4	14	6

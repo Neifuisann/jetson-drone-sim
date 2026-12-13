@@ -49,14 +49,27 @@ IR_PORT = int(os.environ.get("JETSON_IR_PORT", "5601"))
 WFB_LOG = "/run/wfb-gs"
 
 
-def video_pipe(port):
-    """H.264 RTP on a UDP port -> BGR frames (30 ms jitterbuffer, zero-queue appsink).
+VIDEO_JITTER_MS = int(os.environ.get("JETSON_VIDEO_JITTER_MS", "0"))
+
+
+def video_pipe(port, jitter_ms=None):
+    """H.264 RTP on a UDP port -> BGR frames, zero-queue appsink.
     5600: belly camera (wfb_rx or bench_ctl Wi-Fi/cable relay).
-    5601: left IR from the Jetson's hardware encoder (bench_ctl.py ir_encoder)."""
-    return ('udpsrc port=%d buffer-size=262144 '
+    5601: left IR from the Jetson's hardware encoder (bench_ctl.py ir_encoder).
+    No jitterbuffer by default (JETSON_VIDEO_JITTER_MS=0). The old one (60 ms, drop-on-latency) threw away
+    every packet that came more than 60 ms behind its RTP time, and both streams come in bursts: the IR
+    stream's RTP times are a perfect 15 fps count (rawvideoparse) while ir_tap.py sends whenever the
+    loaded Nano lets it, and 802.11 retries hold packets back. Each thrown-away packet broke the picture
+    until the next I-frame (IR: 1 s). wfb_rx and the Wi-Fi relay both deliver in order, so nothing needs
+    reordering. Bursty test on 2026-12-12 (docs/flight-console.md): see the "Video" section.
+    output-corrupt=false: a frame the decoder had to patch is skipped (short freeze) instead of shown
+    as grey smear."""
+    jitter_ms = VIDEO_JITTER_MS if jitter_ms is None else jitter_ms
+    jb = ("rtpjitterbuffer latency=%d drop-on-latency=true ! " % jitter_ms) if jitter_ms > 0 else ""
+    return ('udpsrc port=%d buffer-size=1048576 '
             'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
-            '! rtpjitterbuffer latency=30 drop-on-latency=true ! rtph264depay ! h264parse ! avdec_h264 '
-            '! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false' % port)
+            '! %srtph264depay ! h264parse ! avdec_h264 output-corrupt=false '
+            '! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false' % (port, jb))
 PRESETS = [("Auto", 0, 160), ("Dim room", 8000, 160), ("Daylight indoor", 3000, 160), ("Outdoor shade", 1000, 64),
            ("Outdoor sun", 300, 32)]
 STILL_S = 3.0        # hold still at "Stop at start"

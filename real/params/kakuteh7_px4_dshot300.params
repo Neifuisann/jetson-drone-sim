@@ -1,0 +1,9 @@
+# 2026-12-09: Revert TIM3/TIM2 from BDShot300 (-7) + EDT back to unidirectional DShot300 (-4)
+# for A/B isolation after 3 consecutive Motor 2 dropouts under v1.18 BDShot300 (log128, log131, log134)
+# vs 2/2 clean 6-7 min flights under unidirectional DShot300 (log94, log95).
+# Disables ESC-RPM dynamic notch (bit 0) and keeps FFT dynamic notch (bit 1 -> IMU_GYRO_DNF_EN = 2).
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261209_2047_pre_dshot300.params
+1	1	PWM_MAIN_TIM0	-4	6
+1	1	PWM_MAIN_TIM1	-4	6
+1	1	DSHOT_BIDIR_EDT	0	6
+1	1	IMU_GYRO_DNF_EN	2	6

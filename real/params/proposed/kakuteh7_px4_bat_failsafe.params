@@ -1,0 +1,6 @@
+# SUPERSEDED 2026-12-07 - holds no parameters, safe to delete.
+# Use kakuteh7_px4_bat_interim_no_current.params (until the CUR pin is fixed) or
+# kakuteh7_px4_bat_after_current_fix.params, and docs/battery-endurance.md.
+# Why: thresholds alone are not enough. V_EMPTY 3.30 / V_CHARGED 4.20 and the online
+# R_INTERNAL (0.0153 ohm/cell, ~2x the fitted 0.0075) make `remaining` read ~0.10 high,
+# so CRIT 0.15 from the earlier version of this file would still land at a true ~5 %.

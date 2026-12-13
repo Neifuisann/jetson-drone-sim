@@ -1,0 +1,46 @@
+diff --git a/boards/holybro/kakuteh7/init/rc.board_extras b/boards/holybro/kakuteh7/init/rc.board_extras
+index 3629cd2..e29a5b5 100644
+--- a/boards/holybro/kakuteh7/init/rc.board_extras
++++ b/boards/holybro/kakuteh7/init/rc.board_extras
+@@ -9,4 +9,7 @@ then
+ fi
+ 
+ # DShot telemetry is always on UART7
+-dshot telemetry -d /dev/ttyS5
++# Not started on our drone (2026-12-08): the Bluejay ESCs have no serial telemetry wire. With it running,
++# dshot marks every ESC offline (it wants both BDShot and serial online) and drops the BDShot EDT
++# temperature/voltage from esc_status. ESC telemetry comes from bidirectional DShot (PWM_MAIN_TIMx -7).
++# dshot telemetry -d /dev/ttyS5
+diff --git a/boards/holybro/kakuteh7/init/rc.board_sensors b/boards/holybro/kakuteh7/init/rc.board_sensors
+index e29ef95..4739307 100644
+--- a/boards/holybro/kakuteh7/init/rc.board_sensors
++++ b/boards/holybro/kakuteh7/init/rc.board_sensors
+@@ -16,7 +16,14 @@ fi
+ # Remounted 2026-11-28: chip up, Y arrow forward, X arrow to the right -> -R 2 (YAW_90).
+ # (2026-11-25 mount was X arrow left, Y arrow back -> -R 6.) CAL_ACC1_ROT can't hold this:
+ # accel calibration resets an external sensor's ROT to 0.
+-bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++# v1.18 (NuttX 12.12): at boot the accel, the first device probed on I2C1, failed its chip-id probe
++# ("bmi088_i2c: no instance started") while i2cdetect still showed 0x19 and a later manual start
++# worked (2026-12-08). Retry once after 20 ms.
++if ! bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++then
++	usleep 20000
++	bmi088_i2c -A -X -b 1 -a 0x19 -R 2 start
++fi
+ bmi088_i2c -G -X -b 1 -a 0x69 -R 2 start
+ 
+ if ! bmp280 -X start
+diff --git a/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp b/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
+index a09b28c..c969bdd 100644
+--- a/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
++++ b/src/modules/mc_att_control/AttitudeControl/AttitudeControlTest.cpp
+@@ -477,6 +477,8 @@ TEST_F(AttitudeControlFeedforwardTest, InvalidFirstSetpointIsRejected)
+ 	EXPECT_TRUE(_attitude_control.setAttitudeSetpoint(q_d, 0.f, kDt));
+ 	EXPECT_TRUE(_attitude_control.getReferenceAttitude().isAllFinite());
+ 	EXPECT_NEAR(_attitude_control.update(q_d).norm(), 0.f, 1e-5f);
++}
++
+ TEST(AttitudeControlTest, ReducedPrimaryAxisTiltedSpin)
+ {
+ 	AttitudeControl attitude_control;

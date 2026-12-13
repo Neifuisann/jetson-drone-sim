@@ -7,8 +7,11 @@
 # Source: svpcom/rtl8812eu (the wfb-ng driver; it is a full Realtek driver, managed mode included).
 # No internet on the Jetson: from the laptop clone
 #   cd ~/rtl8812eu && git archive --prefix=8812eu/ HEAD | ssh jetson 'cd ~/drv && tar x'
-# then build as a normal user (~10 min on the Nano):
-#   cd ~/drv/8812eu && make -j4 ARCH=arm64 KSRC=/lib/modules/$(uname -r)/build
+# then turn AP mode on (svpcom ships CONFIG_AP_MODE = n; wifi_mode.sh ap needs it, since 2026-12-09)
+# and build as a normal user (~10 min on the Nano; ~25 min niced at -j3 with VIO running):
+#   cd ~/drv/8812eu && sed -i 's/^CONFIG_AP_MODE = n/CONFIG_AP_MODE = y/' Makefile
+#   make -j4 ARCH=arm64 KSRC=/lib/modules/$(uname -r)/build
+# SRC=<dir> picks another build tree (the AP build of 2026-12-09 is in ~/drv/8812eu-ap).
 set -e
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 SRC=${SRC:-/home/neifui/drv/8812eu}

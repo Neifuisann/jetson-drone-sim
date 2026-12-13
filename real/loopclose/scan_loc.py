@@ -97,6 +97,105 @@ def level_scan(ranges, a0, da, roll, pitch, mount, rmin=0.15, rmax=11.5, height=
 # ---------------------------------------------------------------- map
 
 
+class _NumpyNdimage(object):
+    """The two scipy.ndimage calls GridMap.build needs, in numpy, for a computer without scipy (the Jetson).
+    distance_transform_edt: exact Euclidean distance + nearest occupied cell, but only out to cap_cells
+    (default 20 cells = 1.0 m at 5 cm); further cells get distance 1e3 cells and their own index. ICP gates at
+    0.5 m and the search scores with sigma 0.15 m, so nothing reads past ~0.6 m. Found by propagating the
+    nearest-occupied index one cell per pass (8 neighbours), keeping the closer source: ~20 vectorised passes.
+    uniform_filter (mode constant): box sum from an integral image."""
+
+    def __init__(self, cap_cells=20):
+        self.cap = int(cap_cells)
+
+    def distance_transform_edt(self, free, return_indices=True):
+        ny, nx = free.shape
+        occ = ~free
+        yy, xx = np.mgrid[0:ny, 0:nx]
+        src_y = np.where(occ, yy, -1).astype(np.int32)
+        src_x = np.where(occ, xx, -1).astype(np.int32)
+        d2 = np.where(occ, 0.0, np.inf)
+        for _ in range(self.cap):
+            changed = False
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    # candidate source = the neighbour's source
+                    sy = np.full((ny, nx), -1, np.int32)
+                    sx = np.full((ny, nx), -1, np.int32)
+                    ys0, ys1 = max(0, -dy), ny - max(0, dy)
+                    xs0, xs1 = max(0, -dx), nx - max(0, dx)
+                    sy[ys0:ys1, xs0:xs1] = src_y[ys0 + dy:ys1 + dy, xs0 + dx:xs1 + dx]
+                    sx[ys0:ys1, xs0:xs1] = src_x[ys0 + dy:ys1 + dy, xs0 + dx:xs1 + dx]
+                    ok = sy >= 0
+                    cand = np.where(ok, (yy - sy) ** 2 + (xx - sx) ** 2, np.inf)
+                    better = cand < d2
+                    if better.any():
+                        changed = True
+                        d2 = np.where(better, cand, d2)
+                        src_y = np.where(better, sy, src_y)
+                        src_x = np.where(better, sx, src_x)
+            if not changed:
+                break
+        far = ~np.isfinite(d2)
+        d = np.sqrt(np.where(far, 1e6, d2))
+        src_y = np.where(far, yy, src_y)
+        src_x = np.where(far, xx, src_x)
+        return d, (src_y, src_x)
+
+    @staticmethod
+    def uniform_filter(f, size, mode="constant"):
+        """Mean over a size x size box, zeros outside (scipy's mode='constant', size odd)."""
+        r = size // 2
+        ny, nx = f.shape
+        S = np.zeros((ny + 1, nx + 1), np.float64)
+        S[1:, 1:] = np.cumsum(np.cumsum(f, 0), 1)
+        y0 = np.clip(np.arange(ny) - r, 0, ny)
+        y1 = np.clip(np.arange(ny) + r + 1, 0, ny)
+        x0 = np.clip(np.arange(nx) - r, 0, nx)
+        x1 = np.clip(np.arange(nx) + r + 1, 0, nx)
+        tot = S[y1][:, x1] - S[y0][:, x1] - S[y1][:, x0] + S[y0][:, x0]
+        return tot / float(size * size)
+
+
+class _Cv2Ndimage(object):
+    """scipy.ndimage stand-in on OpenCV, for the Jetson container (Python 3.6, cv2 4.5.0, no scipy).
+    2026-12-12: _NumpyNdimage took 4.9-5.7 s per map build on the Nano with VIO running (log140 scans, 555 x 479
+    cells), and --self-map rebuilds every 15 s; this takes ~0.1 s. distanceTransformWithLabels has no precise mode
+    with labels, so the nearest occupied cell comes from the 5x5 mask and the distance is then recomputed exactly
+    to that cell. uniform_filter is cv2.boxFilter."""
+
+    def __init__(self):
+        import cv2
+        self.cv2 = cv2
+
+    def distance_transform_edt(self, free, return_indices=True):
+        cv2 = self.cv2
+        ny, nx = free.shape
+        _, lab = cv2.distanceTransformWithLabels(free.astype(np.uint8), cv2.DIST_L2, 5,
+                                                 labelType=cv2.DIST_LABEL_PIXEL)
+        occ = ~free
+        if not occ.any():
+            yy, xx = np.mgrid[0:ny, 0:nx]
+            return np.full((ny, nx), 1e3), (yy, xx)
+        # DIST_LABEL_PIXEL numbers every zero (occupied) pixel 1.. in row-major order
+        oy, ox = np.nonzero(occ)
+        ly = np.zeros(lab.max() + 1, np.int64)
+        lx = np.zeros(lab.max() + 1, np.int64)
+        ly[lab[oy, ox]] = oy
+        lx[lab[oy, ox]] = ox
+        src_y, src_x = ly[lab], lx[lab]
+        yy, xx = np.mgrid[0:ny, 0:nx]
+        d = np.sqrt((yy - src_y) ** 2 + (xx - src_x) ** 2)
+        return d, (src_y, src_x)
+
+    def uniform_filter(self, f, size, mode="constant"):
+        """Mean over a size x size box, zeros outside (= scipy mode='constant'; matches it to 1e-15)."""
+        return self.cv2.boxFilter(np.asarray(f, np.float64), -1, (size, size), normalize=True,
+                                  borderType=self.cv2.BORDER_CONSTANT)
+
+
 class GridMap:
     def __init__(self, origin, res, occ, dist, near, normal, linear, cellpt=None):
         self.origin, self.res = np.asarray(origin, float), float(res)
@@ -107,7 +206,13 @@ class GridMap:
 
     @staticmethod
     def build(points, res=0.05, min_hits=2, pad=2.0, normal_r=0.2):
-        from scipy import ndimage
+        try:
+            from scipy import ndimage
+        except ImportError:  # the Jetson container has no scipy: OpenCV (4.5 there), else numpy (--self-map)
+            try:
+                ndimage = _Cv2Ndimage()
+            except ImportError:
+                ndimage = _NumpyNdimage()
         lo = points.min(0) - pad
         hi = points.max(0) + pad
         nx, ny = int(math.ceil((hi[0] - lo[0]) / res)), int(math.ceil((hi[1] - lo[1]) / res))

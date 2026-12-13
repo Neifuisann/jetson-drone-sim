@@ -2,7 +2,9 @@
 """Which link reaches the Jetson from this laptop, in order of preference:
   1. cable    USB gadget 192.168.55.1 (when 192.168.55.x exists here: fastest, used on the bench / copies)
   2. radio    wfb-ng tunnel 10.5.0.2 (when /sys/class/net/wfb-gs exists)
-  3. wifi_ap  direct 1-hop 5 GHz Laptop AP 10.42.0.x (DroneLink5G on wlp1s0, real/laptop/wifi_ap.sh)
+  3. wifi_ap  direct 1-hop 5 GHz Wi-Fi: the Jetson's own AP DroneJetson5G (Jetson fixed 10.43.0.1, laptop
+              10.43.0.x, default since 2026-12-09, wifi_mode.sh ap) or the fallback laptop AP DroneLink5G
+              (10.42.0.x on wlp1s0); both via real/laptop/wifi_ap.sh
   4. wifi     client Wi-Fi fallback (cached ~/.cache/bench-field/jetson_wifi or JETSON_WIFI=<ip>)
 
 Shared by bench_gui.py, flight_console.py, preflight.py, wifi_ap.sh and field_start.sh:
@@ -31,6 +33,7 @@ import time
 PORT = 8093
 RADIO, CABLE = "10.5.0.2", "192.168.55.1"
 AP_PREFIX = "10.42.0."
+JAP_PREFIX, JAP_GW = "10.43.0.", "10.43.0.1"   # the Jetson's own AP (wifi_mode.sh ap)
 CACHE = os.path.expanduser("~/.cache/bench-field/jetson_wifi")
 LEASE_DIR = "/var/lib/NetworkManager"
 USER = "neifui"
@@ -97,6 +100,14 @@ def ap_local_if():
         if ip.startswith(AP_PREFIX) and _is_wifi_if(ifname):
             return ifname, ip
     return None, None
+
+
+def jetson_ap_if():
+    """Laptop Wi-Fi interface holding 10.43.0.x as a client of the Jetson's AP, else None."""
+    for ifname, ip in _local_if_addrs():
+        if ip.startswith(JAP_PREFIX) and ip != JAP_GW and _is_wifi_if(ifname):
+            return ifname
+    return None
 
 
 def ap_client_ip(lease_dir=LEASE_DIR, arp_path="/proc/net/arp"):
@@ -178,13 +189,15 @@ def hosts():
         out.append(("radio", RADIO))
     ap_if, _gw = ap_local_if()
     ap_ip = ap_client_ip() if ap_if else None
+    if jetson_ap_if():
+        ap_ip = JAP_GW
     if ap_ip:
         out.append(("wifi_ap", ap_ip))
     w = wifi_ip()
     if w and w != ap_ip:
         # While wlp1s0 is in isolated 10.42.0.1/24 AP mode, skip stale hotspot IPs from another subnet.
         same_sub = any(a.rsplit(".", 1)[0] == w.rsplit(".", 1)[0] for a in addrs)
-        if os.environ.get("JETSON_WIFI") or same_sub or (not ap_if and not w.startswith(AP_PREFIX)):
+        if os.environ.get("JETSON_WIFI") or same_sub or (not ap_if and not w.startswith((AP_PREFIX, JAP_PREFIX))):
             out.append(("wifi", w))
     return out
 
@@ -217,7 +230,7 @@ def ssh_link_name(args):
         return "cable"
     if args[-1].endswith(RADIO):
         return "radio"
-    if ("@" + AP_PREFIX) in args[-1]:
+    if ("@" + AP_PREFIX) in args[-1] or args[-1].endswith("@" + JAP_GW):
         return "wifi_ap"
     return "wifi"
 

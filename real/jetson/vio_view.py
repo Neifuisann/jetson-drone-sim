@@ -5,7 +5,8 @@ Started by vio_bench.sh inside the drone-ros-vio container. Listens on 127.0.0.1
 laptop:  ssh -N -L 8091:localhost:8091 jetson-wifi   then open http://localhost:8091
 
   left   /ov_msckf/trackhist: both IR images with OpenVINS's feature tracks (MJPEG, ~7 fps);
-         before OpenVINS publishes it, the raw left IR image
+         before OpenVINS publishes it, the raw left IR image. One-frame grabs (bench_ctl.py /ir.jpg)
+         get the raw left IR image: tracks only for a stream held open > 4 s (WATCH_S)
   right  top-down path from /ov_msckf/poseimu (VIO world frame: z up, x = heading at start),
          height plot, position/speed, camera and VIO update rates
 
@@ -29,6 +30,8 @@ import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
+
+from depth_obstacle import parse_image  # CDR fast path: no Python Image object for 1.8 MB frames
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Bench VIO</title>
@@ -114,6 +117,9 @@ class State:
         self.jpeg = None
         self.jpeg_seq = 0
         self.jpeg_src = None
+        self.raw = None          # newest serialized frame waiting to be encoded: (bytes, src, time)
+        self.raw_seq = 0
+        self.t_enc = 0.0
         self.path = deque(maxlen=20000)  # (t, x, y, z)
         self.pos = self.vel = None
         self.yaw = 0.0
@@ -128,10 +134,20 @@ class State:
         self.t_img = 0.0
         self.viewers = 0         # active /stream.mjpg clients (lazy trackhist subscription)
         self.t_viewer = 0.0      # last time an HTTP client wanted a JPEG frame
+        self.streams = {}        # open /stream.mjpg clients: id -> connect time
+        self.t_watch = 0.0       # last time a client had been streaming for > WATCH_S
         self.fast = 0            # consecutive poses above the reset speed
         self.resets = 0
         self.reset_reason = ""
         self.t_reset = 0.0
+
+
+# A client counts as watching (and gets OpenVINS's track image) once its stream has stayed open this long.
+# bench_ctl.py's /ir.jpg opens the stream for one frame a second (bench_gui.py's fallback when no H.264 video
+# arrives) and so gets the plain left IR image, like the H.264 video it stands in for: keeping /trackhist
+# subscribed for it cost OpenVINS the 15 Hz track drawing and this node ~10-20 % of a core taking 1.8 MB frames
+# (2026-12-12).
+WATCH_S = 4.0
 
 
 def reset_openvins(st, reason):
@@ -162,29 +178,18 @@ def make_node(st, fps, reset_speed, reset_dist):
         return st.viewers > 0 or (t - st.t_viewer < 5.0)
 
     def encode(raw, src):
-        # Images arrive still serialized (raw=True): turning a 1.8 MB trackhist into a Python
-        # message costs ~a full Nano core at 15 Hz, so only the frames shown get deserialized,
-        # and nothing is decoded/encoded at all when no browser or console is viewing.
+        # Images arrive still serialized (raw=True) and are only parked here: the HTTP thread encodes
+        # one when a client takes a frame (jpeg_for_client). Nothing is decoded/encoded at all when no
+        # browser or console is viewing. bench_ctl.py's /ir.jpg grabs one frame a second off the stream,
+        # which kept a viewer "active" and had this encode 7 fps it never read (2026-12-12).
         now = time.time()
         if not viewer_active(now):
             return
         if src == "raw" and (st.jpeg_src == "tracks" and now - st.t_img < 2):
             return  # trackhist is flowing: don't overwrite it with the raw image
-        if now - st.t_img < 1.0 / fps:
-            return
-        msg = deserialize_message(raw, Image)
-        ch = 3 if msg.encoding in ("bgr8", "rgb8") else 1
-        img = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width, ch) if ch == 3 \
-            else np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width)
-        if msg.encoding == "rgb8":
-            img = img[:, :, ::-1]
-        if src == "raw":  # dark IR: stretch for display only
-            img = cv2.equalizeHist(img)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        if ok:
-            with st.lock:
-                st.jpeg, st.jpeg_src, st.t_img = buf.tobytes(), src, now
-                st.jpeg_seq += 1
+        with st.lock:
+            st.raw = (raw, src, now)
+            st.raw_seq += 1
 
     # Only ~15 Hz topics: rclpy's Python executor costs ~1.6 ms per message on the Nano, so the
     # 190 Hz /ov_msckf/odomimu plus the 200 Hz /fmu_imu kept a whole core busy (2026-11-17).
@@ -218,9 +223,9 @@ def make_node(st, fps, reset_speed, reset_dist):
         now = time.time()
         if now - st.t_ir >= 1.0:  # exposure check for bench_gui.py: one subsampled frame per second
             st.t_ir = now
-            msg = deserialize_message(m, Image)
-            if msg.encoding in ("mono8", "8UC1"):
-                g = np.frombuffer(bytes(msg.data), np.uint8).reshape(msg.height, msg.width)[::4, ::4]
+            _t, h, w, enc, data = parse_image(m)
+            if enc in ("mono8", "8UC1"):
+                g = data.reshape(h, w)[::4, ::4]
                 ir = {"mean": round(float(g.mean()), 1), "sat": round(100.0 * float((g >= 250).mean()), 2),
                       "dark": round(100.0 * float((g <= 10).mean()), 1)}
                 with st.lock:
@@ -232,7 +237,11 @@ def make_node(st, fps, reset_speed, reset_dist):
     sub_state = {"tracks": None}
 
     def sync_track_sub():
-        want = viewer_active()
+        now = time.time()
+        with st.lock:
+            if any(now - t0 > WATCH_S for t0 in st.streams.values()):
+                st.t_watch = now
+            want = now - st.t_watch < 5.0
         if want and sub_state["tracks"] is None:
             sub_state["tracks"] = node.create_subscription(
                 Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
@@ -246,7 +255,34 @@ def make_node(st, fps, reset_speed, reset_dist):
     return node
 
 
-def make_handler(st):
+def jpeg_for_client(st, fps):
+    """Newest JPEG for an HTTP client, encoding the parked frame first if it is new and the last encode is
+    older than 1/fps. Encodes are shared between clients (one per parked frame at most)."""
+    now = time.time()
+    with st.lock:
+        item, seq = st.raw, st.raw_seq
+        due = item is not None and seq != st.jpeg_seq and now - st.t_enc >= 1.0 / fps
+        if due:
+            st.t_enc = now  # claim it: a second client does not encode the same frame
+    if due:
+        raw, src, t_rx = item
+        _t, h, w, enc, data = parse_image(raw)
+        ch = 3 if enc in ("bgr8", "rgb8") else 1
+        img = data.reshape(h, w, ch) if ch == 3 else data.reshape(h, w)
+        if enc == "rgb8":
+            img = img[:, :, ::-1]
+        if src == "raw":  # dark IR: stretch for display only
+            img = cv2.equalizeHist(img)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if ok:
+            with st.lock:
+                st.jpeg, st.jpeg_src, st.t_img = buf.tobytes(), src, t_rx
+                st.jpeg_seq = seq
+    with st.lock:
+        return st.jpeg, st.jpeg_seq
+
+
+def make_handler(st, fps):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -292,14 +328,16 @@ def make_handler(st):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 seq = -1
+                sid = object()
                 with st.lock:
                     st.viewers += 1
                     st.t_viewer = time.time()
+                    st.streams[sid] = st.t_viewer
                 try:
                     while True:
                         with st.lock:
                             st.t_viewer = time.time()
-                            jpg, s2 = st.jpeg, st.jpeg_seq
+                        jpg, s2 = jpeg_for_client(st, fps)
                         if jpg is None or s2 == seq:
                             time.sleep(0.03)
                             continue
@@ -312,6 +350,7 @@ def make_handler(st):
                     with st.lock:
                         st.viewers = max(0, st.viewers - 1)
                         st.t_viewer = time.time()
+                        st.streams.pop(sid, None)
             else:
                 self.send_error(404)
     return H
@@ -334,7 +373,7 @@ def main():
     rclpy.init()
     st = State()
     node = make_node(st, a.fps, a.reset_speed, a.reset_dist)
-    srv = Server(("127.0.0.1", a.port), make_handler(st))
+    srv = Server(("127.0.0.1", a.port), make_handler(st, a.fps))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print("vio_view on http://127.0.0.1:%d (ssh -N -L %d:localhost:%d jetson-wifi)" % (a.port, a.port, a.port), flush=True)
     try:

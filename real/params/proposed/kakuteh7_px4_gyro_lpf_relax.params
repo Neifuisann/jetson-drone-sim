@@ -1,0 +1,29 @@
+# Onboard parameters for Vehicle 1
+#
+# Holybro Kakute H7 + T810 - relax the gyro low-pass filters (proposed 2026-12-07, OPTIONAL, low gain)
+#
+# Why: the gyro is quiet now, so the 40 / 20 Hz filters cost phase without buying much.
+# Evidence (airborne windows log94 215-635 s, log95 135-495 s):
+# - ICM-42688P gyro_vibration_metric median 0.017-0.021 rad/s (max 0.059), 0 clips.
+# - vehicle_angular_velocity content above 15 Hz: 0.22-0.39 deg/s rms. Motor command content above
+#   10 Hz: 0.0038-0.0040 rms (out of 1.0). No 3-8 Hz stutter: 0.010-0.018 rad/s vs 0.075-0.081 in log77.
+# - sensor_gyro_fft peaks: 105 Hz (1P) and 195-215 Hz (2P), tracked by the FFT dynamic notch
+#   (IMU_GYRO_DNF_EN 2, 3 harmonics). Raising the LPF does not open a path for these.
+# - Loop model (plant K 84-118 rad/s2 per unit torque, delay 35-40 ms fitted from the logs; the same
+#   model puts log77's P 0.18 / 50 ms loop at 5.0 Hz with 1.4 dB gain margin, matching its 5.0-5.3 Hz
+#   stutter): pitch gain margin 4.9 -> 5.3 dB, phase margin 66.6 -> 69.6 deg.
+#   Small: this file buys margin, it does not make the drone visibly sharper.
+#
+# Changes:
+# - IMU_GYRO_CUTOFF  40 -> 60 Hz  (~2 ms less lag)
+# - IMU_DGYRO_CUTOFF 20 -> 30 Hz  (D term acts sooner)
+# Rate P/I/D unchanged on purpose (see README.md, item 2).
+#
+# Validate: 60 s hover in Position + 3 roll and 3 pitch stick doublets in Altitude. Pass if motor
+# command rms above 10 Hz stays < 0.008 (2x today), 3-8 Hz rate band < 0.025 rad/s, motors not
+# warmer by hand after landing. Score with real/laptop/px4_rate_track.py against log95.
+# Revert: IMU_GYRO_CUTOFF 40, IMU_DGYRO_CUTOFF 20.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	IMU_GYRO_CUTOFF	60	9
+1	1	IMU_DGYRO_CUTOFF	30	9

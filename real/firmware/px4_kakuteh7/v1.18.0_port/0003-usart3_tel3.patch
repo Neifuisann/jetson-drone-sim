@@ -1,0 +1,46 @@
+From 7bcb5229707cc2cec3cc17620157d421fb067b90 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 18:30:04 +0000
+Subject: [PATCH 03/11] usart3_tel3
+
+(cherry picked from commit 11d5ed951c481dadabbbca9e02688374da0e0f09)
+---
+ boards/holybro/kakuteh7/default.px4board           | 1 +
+ boards/holybro/kakuteh7/nuttx-config/nsh/defconfig | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/boards/holybro/kakuteh7/default.px4board b/boards/holybro/kakuteh7/default.px4board
+index 3c82e39f5d..f0572f8682 100644
+--- a/boards/holybro/kakuteh7/default.px4board
++++ b/boards/holybro/kakuteh7/default.px4board
+@@ -3,6 +3,7 @@ CONFIG_BOARD_ARCHITECTURE="cortex-m7"
+ CONFIG_BOARD_SERIAL_GPS1="/dev/ttyS3"
+ CONFIG_BOARD_SERIAL_TEL1="/dev/ttyS0"
+ CONFIG_BOARD_SERIAL_TEL2="/dev/ttyS1"
++CONFIG_BOARD_SERIAL_TEL3="/dev/ttyS2"
+ CONFIG_BOARD_SERIAL_RC="/dev/ttyS4"
+ CONFIG_DRIVERS_ADC_BOARD_ADC=y
+ CONFIG_COMMON_BAROMETERS=y
+diff --git a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+index 977b053f2d..73e073e306 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
++++ b/boards/holybro/kakuteh7/nuttx-config/nsh/defconfig
+@@ -5,6 +5,7 @@
+ # You can then do "make savedefconfig" to generate a new defconfig file that includes your
+ # modifications.
+ #
++# CONFIG_DEV_CONSOLE is not set
+ # CONFIG_DISABLE_ENVIRON is not set
+ # CONFIG_DISABLE_PSEUDOFS_OPERATIONS is not set
+ # CONFIG_DISABLE_PTHREAD is not set
+@@ -238,7 +239,6 @@ CONFIG_USART2_RXDMA=y
+ CONFIG_USART2_TXBUFSIZE=2500
+ CONFIG_USART3_BAUD=57600
+ CONFIG_USART3_RXBUFSIZE=600
+-CONFIG_USART3_SERIAL_CONSOLE=y
+ CONFIG_USART3_TXBUFSIZE=1500
+ CONFIG_USART6_BAUD=57600
+ CONFIG_USART6_RXBUFSIZE=600
+-- 
+2.43.0
+

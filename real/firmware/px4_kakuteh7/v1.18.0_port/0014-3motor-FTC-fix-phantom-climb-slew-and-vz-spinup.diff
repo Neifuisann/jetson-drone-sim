@@ -1,0 +1,234 @@
+diff --git a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
+index 1326dc0..1b6c6c7 100644
+--- a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
++++ b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.cpp
+@@ -54,7 +54,7 @@ ControlAllocationSequentialDesaturation::allocate()
+ 	const bool yaw_disabled = (_mix.col(ControlAxis::YAW).norm_squared() < 1e-6f);
+ 
+ 	if (_had_actuator_failure && yaw_disabled) {
+-		mixAirmodeRP();
++		mixThreeMotor();
+ 		return;
+ 	}
+ 
+@@ -127,6 +127,101 @@ float ControlAllocationSequentialDesaturation::computeDesaturationGain(const Act
+ 	return k_min + k_max;
+ }
+ 
++void
++ControlAllocationSequentialDesaturation::mixThreeMotor()
++{
++	// Identify the 3-motor quad structure from the normalized pseudoinverse:
++	// - 2 diagonal pair motors carrying collective thrust (|_mix(i, THRUST_Z)| >= 0.2)
++	// - 1 opposite motor carrying dead-axis roll/pitch torque only (|_mix(i, THRUST_Z)| < 0.2)
++	int pair_idx[2] {-1, -1};
++	int pair_count = 0;
++	int opp_idx = -1;
++	int opp_count = 0;
++
++	for (int i = 0; i < _num_actuators; i++) {
++		_actuator_sp(i) = _actuator_trim(i) +
++				  _mix(i, ControlAxis::ROLL) * (_control_sp(ControlAxis::ROLL) - _control_trim(ControlAxis::ROLL)) +
++				  _mix(i, ControlAxis::PITCH) * (_control_sp(ControlAxis::PITCH) - _control_trim(ControlAxis::PITCH)) +
++				  _mix(i, ControlAxis::THRUST_X) * (_control_sp(ControlAxis::THRUST_X) - _control_trim(ControlAxis::THRUST_X)) +
++				  _mix(i, ControlAxis::THRUST_Y) * (_control_sp(ControlAxis::THRUST_Y) - _control_trim(ControlAxis::THRUST_Y)) +
++				  _mix(i, ControlAxis::THRUST_Z) * (_control_sp(ControlAxis::THRUST_Z) - _control_trim(ControlAxis::THRUST_Z));
++
++		if (fabsf(_mix(i, ControlAxis::THRUST_Z)) >= 0.1f) {
++			if (pair_count < 2) {
++				pair_idx[pair_count] = i;
++			}
++
++			++pair_count;
++
++		} else if (fabsf(_mix(i, ControlAxis::ROLL)) > 1e-3f || fabsf(_mix(i, ControlAxis::PITCH)) > 1e-3f) {
++			opp_idx = i;
++			++opp_count;
++		}
++	}
++
++	if (pair_count != 2 || opp_count != 1) {
++		mixAirmodeRP();
++		return;
++	}
++
++	const int p1 = pair_idx[0];
++	const int p2 = pair_idx[1];
++
++	// 1. Remove phantom thrust shift when the opposite motor clips at its bound.
++	// In 3-motor pseudoinverse allocation, u_opp + u_p1 + u_p2 = -4 * thrust_z.
++	// If u_opp < min (impossible negative torque toward the failed arm), clipping u_opp to min
++	// without adjusting u_p1/u_p2 leaves +|u_opp - min| of unwanted upward thrust on the pair.
++	if (_actuator_sp(opp_idx) < _actuator_min(opp_idx)) {
++		const float delta = _actuator_sp(opp_idx) - _actuator_min(opp_idx);
++		_actuator_sp(opp_idx) = _actuator_min(opp_idx);
++		_actuator_sp(p1) += 0.5f * delta;
++		_actuator_sp(p2) += 0.5f * delta;
++
++	} else if (_actuator_sp(opp_idx) > _actuator_max(opp_idx)) {
++		const float delta = _actuator_sp(opp_idx) - _actuator_max(opp_idx);
++		_actuator_sp(opp_idx) = _actuator_max(opp_idx);
++		_actuator_sp(p1) += 0.5f * delta;
++		_actuator_sp(p2) += 0.5f * delta;
++	}
++
++	// 2. Preserve collective thrust on the healthy diagonal pair (p1, p2) while bounding
++	// differential torque into the feasible range (preventing one saturated rotor from
++	// dragging the other rotor down to zero thrust).
++	const float min1 = _actuator_min(p1);
++	const float max1 = _actuator_max(p1);
++	const float min2 = _actuator_min(p2);
++	const float max2 = _actuator_max(p2);
++
++	const float t_pair = 0.5f * (_actuator_sp(p1) + _actuator_sp(p2));
++	const float diff = 0.5f * (_actuator_sp(p1) - _actuator_sp(p2));
++
++	float t_c = math::constrain(t_pair, 0.5f * (min1 + min2), 0.5f * (max1 + max2));
++
++	// Near full-throttle braking on symmetric bounds, trade at most 15% collective thrust
++	// so differential roll/pitch authority does not completely vanish at T_pair = 1.0.
++	if (fabsf(min1 - min2) < 1e-4f && fabsf(max1 - max2) < 1e-4f) {
++		const float max_hi_sacrifice = 0.15f * (max1 - min1);
++		const float upper_need = math::min(fabsf(diff), max_hi_sacrifice);
++
++		if (t_c + upper_need > max1) {
++			t_c = math::max(min1, max1 - upper_need);
++		}
++	}
++
++	float diff_lo = fmaxf(min1 - t_c, t_c - max2);
++	float diff_hi = fminf(max1 - t_c, t_c - min2);
++
++	if (diff_lo > diff_hi) {
++		const float mid = 0.5f * (diff_lo + diff_hi);
++		diff_lo = mid;
++		diff_hi = mid;
++	}
++
++	const float diff_c = math::constrain(diff, diff_lo, diff_hi);
++	_actuator_sp(p1) = math::constrain(t_c + diff_c, min1, max1);
++	_actuator_sp(p2) = math::constrain(t_c - diff_c, min2, max2);
++}
++
+ void
+ ControlAllocationSequentialDesaturation::mixAirmodeRP()
+ {
+diff --git a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.hpp b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.hpp
+index dfa69d9..d425868 100644
+--- a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.hpp
++++ b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturation.hpp
+@@ -89,6 +89,15 @@ private:
+ 	 */
+ 	float computeDesaturationGain(const ActuatorVector &desaturation_vector, const ActuatorVector &actuator_sp);
+ 
++	/**
++	 * Mix roll, pitch and thrust for a 3-motor quadcopter (one failed rotor, yaw released).
++	 *
++	 * Eliminates phantom collective thrust when the opposite rotor saturates below minimum
++	 * (impossible dead-axis torque), and bounds differential torque on the surviving diagonal
++	 * pair without collapsing collective braking thrust.
++	 */
++	void mixThreeMotor();
++
+ 	/**
+ 	 * Mix roll, pitch, yaw, thrust and set the actuator setpoint.
+ 	 *
+diff --git a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
+index d3720b9..b19daf0 100644
+--- a/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
++++ b/src/lib/control_allocation/control_allocation/ControlAllocationSequentialDesaturationTest.cpp
+@@ -625,4 +625,35 @@ TEST(ControlAllocationSequentialDesaturationThreeMotorTest, ThreeMotorYawRelease
+ 		EXPECT_GE(out6(i), amin(i));
+ 		EXPECT_LE(out6(i), amax(i));
+ 	}
++
++	// 6. Regression (log131): impossible negative opposite-motor demand must NOT inject phantom
++	//    upward thrust onto the surviving pair at low descent thrust (THRUST_Z = -0.12).
++	amin.setZero();
++	amax.setAll(1.f);
++	alloc.setActuatorMin(amin);
++	alloc.setActuatorMax(amax);
++	sp(ControlAllocation::ControlAxis::ROLL) = -3.25f;
++	sp(ControlAllocation::ControlAxis::PITCH) = 3.25f;
++	sp(ControlAllocation::ControlAxis::YAW) = 0.f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.12f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out_log131 = alloc.getActuatorSetpoint();
++	EXPECT_FLOAT_EQ(out_log131(0), 0.f);
++	EXPECT_FLOAT_EQ(out_log131(1), 0.f);
++	EXPECT_NEAR(out_log131(2) + out_log131(3), 4.f * 0.12f, 1e-4f);
++
++	// 7. Regression (log128): large differential torque saturating one surviving rotor must NOT
++	//    collapse collective braking thrust on the other surviving rotor.
++	sp(ControlAllocation::ControlAxis::ROLL) = -6.50f;
++	sp(ControlAllocation::ControlAxis::PITCH) = -6.50f;
++	sp(ControlAllocation::ControlAxis::THRUST_Z) = -0.45f;
++	alloc.setControlSetpoint(sp);
++	alloc.allocate();
++	const ActuatorVector out_log128 = alloc.getActuatorSetpoint();
++	EXPECT_FLOAT_EQ(out_log128(0), 0.f);
++	EXPECT_FLOAT_EQ(out_log128(1), 0.f);
++	EXPECT_NEAR(out_log128(3), 1.0f, 1e-4f);
++	EXPECT_GE(out_log128(2), 0.69f);
++	EXPECT_GE(out_log128(2) + out_log128(3), 1.69f);
+ }
+diff --git a/src/modules/control_allocator/ControlAllocator.cpp b/src/modules/control_allocator/ControlAllocator.cpp
+index 41ef788..3acea47 100644
+--- a/src/modules/control_allocator/ControlAllocator.cpp
++++ b/src/modules/control_allocator/ControlAllocator.cpp
+@@ -550,9 +550,13 @@ ControlAllocator::update_effectiveness_matrix_if_needed(EffectivenessUpdateReaso
+ 						minimum[selected_matrix](actuator_idx_matrix[selected_matrix]) = 0.f;
+ 					}
+ 
+-					const bool bypass_motor_slew = (_handled_motor_failure_bitmask != 0 && _param_ft_3mot_en.get() > 0);
++					// Use a fast-but-safe emergency slew (25 ms full-scale) on surviving motors in 3-motor FTC
++					// instead of 0.0 s (an instant 0.37->1.00 DShot step desynced M3 in real flight log128).
++					// The failed motor itself is still zeroed with 0.0 s slew below.
++					const bool emerg_3mot = (_handled_motor_failure_bitmask != 0 && _param_ft_3mot_en.get() > 0);
+ 					slew_rate[selected_matrix](actuator_idx_matrix[selected_matrix]) =
+-						bypass_motor_slew ? 0.f : _params.slew_rate_motors[actuator_type_idx];
++						emerg_3mot ? math::min(_params.slew_rate_motors[actuator_type_idx], 0.025f)
++						: _params.slew_rate_motors[actuator_type_idx];
+ 
+ 				} else if ((ActuatorType)actuator_type == ActuatorType::SERVOS) {
+ 					if (actuator_type_idx >= MAX_NUM_SERVOS) {
+diff --git a/src/modules/mc_att_control/mc_att_control_main.cpp b/src/modules/mc_att_control/mc_att_control_main.cpp
+index de5ae9f..1bd1aec 100644
+--- a/src/modules/mc_att_control/mc_att_control_main.cpp
++++ b/src/modules/mc_att_control/mc_att_control_main.cpp
+@@ -408,8 +408,19 @@ MulticopterAttitudeControl::Run()
+ 
+ 				rates_sp = _attitude_control.updateReducedPrimaryAxis(q, n_B, Vector3f(v_ang.xyz), _param_ft_3mot_att_p.get());
+ 				const float body_tilt_deg = math::degrees(acosf(math::constrain(q.dcm_z()(2), -1.f, 1.f)));
+-				const float spinup_thr = (abs_wz < 6.0f && body_tilt_deg > 18.0f) ? -0.52f
+-							 : ((abs_wz < 5.0f) ? -0.45f : 0.f);
++
++				// Taper initial spin-up thrust boost smoothly to zero if climbing (vz < 0 in NED)
++				// so high-T/W airframes do not rocket upward during 3-motor emergency landing (log131).
++				float climb_fade = 1.f;
++				vehicle_local_position_s v_lpos{};
++
++				if (_vehicle_local_position_sub.copy(&v_lpos) && v_lpos.v_z_valid && PX4_ISFINITE(v_lpos.vz)) {
++					climb_fade = math::constrain((v_lpos.vz + 0.35f) / 0.45f, 0.f, 1.f);
++				}
++
++				const float spinup_base = (abs_wz < 5.0f && body_tilt_deg > 18.0f) ? -0.45f
++							  : ((abs_wz < 4.5f) ? -0.42f : 0.f);
++				const float spinup_thr = spinup_base * climb_fade;
+ 				thrust_sp_out(2) = math::constrain(math::min(_thrust_setpoint_body(2) / math::max(cos_t, 0.7f), spinup_thr), -1.f, 0.f);
+ 
+ 			} else {
+diff --git a/src/modules/mc_pos_control/MulticopterPositionControl.cpp b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+index 2058069..b91850c 100644
+--- a/src/modules/mc_pos_control/MulticopterPositionControl.cpp
++++ b/src/modules/mc_pos_control/MulticopterPositionControl.cpp
+@@ -617,7 +617,7 @@ void MulticopterPositionControl::Run()
+ 				if (!_ft_3mot_active_prev) {
+ 					const float hth_base = PX4_ISFINITE(_hover_thrust_last_valid)
+ 							       ? _hover_thrust_last_valid : _param_mpc_thr_hover.get();
+-					_control.setHoverThrust(math::constrain(hth_base * 1.05f, 0.42f, 0.60f));
++					_control.setHoverThrust(math::constrain(hth_base * 1.05f, 0.32f, 0.60f));
+ 					_control.resetIntegralXY();
+ 					_ft_3mot_vel_xy_lpf.setCutoffFreq(1.7f);
+ 

@@ -42,6 +42,9 @@ D430 IR pair+depth 640x480 @ 30 fps alt, USB 3 ---------rs_ir_pub.py-------> /ca
   starve the nodes (it once sent the pose to kilometres).
 - `vio_view.py` restarts OpenVINS when the pose moves > 5 m/s for 0.5 s or gets > 30 m away; hold the
   bench still and it re-initialises.
+- `vio_view.py` shows OpenVINS's track image only to a stream held open > 4 s (a browser on :8091); one-frame grabs
+  (`bench_ctl.py /ir.jpg`) get the plain left IR image, and JPEGs are encoded only when a client takes one
+  (2026-12-12: 36-40 % -> 17-27 % of a Nano core, and OpenVINS no longer draws track images nobody watches).
 
 ## Run it live
 

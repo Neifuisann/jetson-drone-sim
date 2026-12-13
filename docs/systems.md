@@ -21,7 +21,12 @@ The simulator (PX4 v1.17.0 SITL) models the PX4 drone's sensors: [sim.md](sim.md
   the user a one-line command to run (over `ssh -t` for the Jetson) and wait.
 - **Jetson over the USB cable**: `ssh jetson` = 192.168.55.1 (laptop side `enx7e76ff4e7d42`,
   192.168.55.100). Fast (~36 MB/s): use it for copying recordings.
-- **Jetson over Wi-Fi**: works only when the laptop is on the same network (lab `B4-520 5G`, or the
+- **Jetson's own Wi-Fi AP** (default since 2026-12-09, [wfb-field.md](wfb-field.md)): the Jetson hosts
+  `DroneJetson5G` (5 GHz ch 149) at the fixed address **10.43.0.1**; the laptop joins with
+  `real/laptop/wifi_ap.sh join` (gets 10.43.0.x, keeps no default route there, so no internet on Wi-Fi
+  while joined: `wifi_ap.sh leave` gives it back). Then `ssh -o HostName=10.43.0.1 -o HostKeyAlias=192.168.55.1 jetson`.
+  Back to client mode: `ssh -t jetson "sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi"`.
+- **Jetson over Wi-Fi as a client** (before 2026-12-09): works only when the laptop is on the same network (lab `B4-520 5G`, or the
   user's phone hotspot `Mikudayo`, 5 GHz). The Jetson's Wi-Fi IP changes per network; ask it over
   the cable (`ssh jetson ip -4 -o addr show wlan0`) and cache it in `~/.cache/bench-vio/wifi_ip`.
   Then: `ssh -o HostName=<ip> -o HostKeyAlias=neifui-desktop.local jetson-wifi`.

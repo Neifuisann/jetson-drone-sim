@@ -57,7 +57,9 @@ walls, single-frame 20-34 cm speckles that made PX4 brake backwards in log67); w
     writes on fw 5.17.0.10 had 0 dot leaks, 0 stuck alternations, 0 frame drops; frames during the
     write stay clean for VIO, and ToneMapper cancels the exposure/gain step from frame metadata).
   - The depth stream is required (it is what the mode is for); the IR stamps and the time shift are
-    unchanged (clean frames, mid-exposure).
+    unchanged (clean frames, mid-exposure). If the D430 enumerates on USB 2 (480M, e.g. after a
+    SuperSpeed drop), _open() falls back automatically to passive 15 fps (18.4 MB/s) instead of
+    stalling the shared hub at 30 fps (36.9 MB/s), and restores 30 fps --alternate if USB 3 returns.
   - Opt-in --stereo-sgbm (OFF by default): passive SGBM fallback (Half_3WAY_ZM15_g8_sp245 via
     depth_obstacle.passive_stereo_depth) computed on raw pre-ToneMapper IR when rs.stream.depth
     is unavailable; default live flight remains D430 hardware ASIC rs.stream.depth (~80-81% fill,
@@ -431,6 +433,8 @@ class Camera:
 
     def __init__(self, a):
         self.a = a
+        self.want_alternate = bool(a.alternate)
+        self.want_fps = int(a.fps)
         self.serial = None
         self.pipe = None
         self.ctx = None
@@ -561,8 +565,26 @@ class Camera:
                 print("RealSense did not come back after the hardware reset", flush=True)
                 return False
         usb = dev.get_info(rs.camera_info.usb_type_descriptor)
-        self._configure(dev)
         a = self.a
+        usb2_fb = False
+        with self.lock:
+            if usb.startswith("2") and self.want_alternate and self.want_fps > 15:
+                # 640x480 @ 30 fps IR pair + depth (36.9 MB/s) saturates the Nano's shared 480M USB 2
+                # hub next to belly-cam + Wi-Fi (0.1 Hz, 75+ stalls on 2026-12-09). Drop to passive 15 fps
+                # (18.4 MB/s) automatically so VIO stays at 15 Hz; restore 30 fps if USB 3 comes back.
+                a.alternate = False
+                a.fps = 15
+                usb2_fb = True
+            else:
+                a.alternate = self.want_alternate
+                a.fps = self.want_fps
+            if a.exposure <= 0 and not self.camera_ae() and self.ae is None:
+                self.ae = AutoExposure(a, self.depth_sensor, self.lock)
+            self._configure_locked(dev)
+        if usb2_fb:
+            print("WARNING: D430 on USB %s cannot carry %d fps --alternate on the shared 480M hub -> "
+                  "falling back to passive 15 fps (replug USB 3 cable for dots)" % (usb, self.want_fps),
+                  flush=True)
         cfg = rs.config()
         cfg.enable_device(self.serial)
         cfg.enable_stream(rs.stream.infrared, 1, a.width, a.height, rs.format.y8, a.fps)
@@ -714,6 +736,8 @@ def main():
     ap.add_argument("--stall", type=float, default=1.0,
                     help="s without a frameset before the camera is reopened (then reset)")
     ap.add_argument("--no-reset", action="store_true", help="skip the hardware reset at start")
+    ap.add_argument("--ready-file", help="write this file once the camera delivers frames (vio_bench.sh starts "
+                    "OpenVINS on it instead of a fixed wait)")
     ap.add_argument("--write-calib", help="write OpenVINS kalibr_imucam_chain.yaml here and exit")
     ap.add_argument("--imu-rot", default="fwd", choices=sorted(ROTATIONS) + sorted(ROTATIONS_FLU),
                     help="where the FC's forward arrow points, seen from behind the camera, or 'bench' = "
@@ -761,6 +785,12 @@ def main():
     if not cam.open(reset=not a.no_reset) and not cam.recover(lambda: False):
         sys.exit("RealSense would not start")
     intr = cam.intr
+    if a.ready_file and not a.write_calib:
+        try:
+            with open(a.ready_file, "w") as f:
+                f.write("%.3f\n" % time.time())
+        except OSError as e:
+            print("could not write --ready-file %s: %s" % (a.ready_file, e), flush=True)
 
     if a.write_calib:
         R = ROTATIONS_FLU[a.imu_rot] if a.imu_rot in ROTATIONS_FLU else frd_to_flu(ROTATIONS[a.imu_rot])

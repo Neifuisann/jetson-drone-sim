@@ -1,0 +1,3 @@
+# MicoAir H743 V3DUAL PX4 1.18: baro broken 2026-12-11, height from rangefinder only
+1	1	SYS_HAS_BARO	0	6
+1	1	EKF2_BARO_CTRL	0	6

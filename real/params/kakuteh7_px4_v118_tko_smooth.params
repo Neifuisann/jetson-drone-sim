@@ -1,0 +1,30 @@
+# Takeoff mode: one steady climb instead of "jump, then hesitate" (PX4 v1.18 names). 2026-12-12.
+# Holybro Kakute H7 + T810 (3.087 kg), no GPS. Docs: docs/auto-takeoff-land.md section 8.
+# APPLIED 2026-12-12 19:52 (backup fc_backup/kakuteh7_px4_1180_20261212_1952_pre_tko_smooth.params), not flown yet.
+#
+# Apply (back up first):
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1180_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_smooth.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_smooth.params
+#
+# Why (log128/131/134, Takeoff mode; SITL sim/kakute_cases_tko.txt, scripts/kakute_tko_score.py):
+# - Below MPC_LAND_ALT1 (10 m) PX4 plans the climb with a jerk-limited stop at the take-off height. Its
+#   "fastest speed that can still stop" is, for a short distance d, about MPC_JERK_AUTO / (2 x accel) x d:
+#   with jerk 2 and accel 2 that is 0.5 m/s per metre left. The climb peaks right after liftoff, then
+#   creeps into hover. Real: peak 0.34-0.38 m/s, slows by 0.22-0.28 m/s, last 70->95 % of height 1.6-2.8 s.
+# - MPC_JERK_AUTO 2 -> 8: the climb keeps its speed until close to the top and brakes in ~0.7 s.
+#   Alone (TKO_SPEED 1.5) it peaks at 0.79 m/s and drops 0.77 m/s: a bigger jump. So also:
+# - MPC_TKO_SPEED 1.5 -> 0.7: caps the take-off climb at 0.7 m/s and its acceleration at
+#   0.7 / MPC_TKO_RAMP_T 0.5 = 1.4 m/s^2. Same as MPC_Z_VEL_MAX_UP 0.7, so the Position-mode stick climb
+#   (limited by MPC_TKO_SPEED below MPC_LAND_ALT2 5 m) is unchanged.
+# - SITL, 3 runs each (gz_t810_loaded_quad, FC gains): as flown, 90 % height 4.3-7.2 s after liftoff, peak
+#   0.27-0.28 m/s, dip 0.12-0.14, tail 2.2-3.9 s. This file: 2.1-2.2 s, peak 0.56-0.58 m/s, dip 0.00-0.01,
+#   tail 0.60-0.72 s, overshoot 0.03 m, liftoff 1.5 s after the switch (3.0 s as flown).
+#   Land is unchanged (0.30-0.36 m/s down, floor 4.7-5.0 s after the switch).
+# - MPC_JERK_AUTO also shapes Hold and Land moves (auto modes only; Position mode uses MPC_JERK_MAX with
+#   MPC_POS_MODE 4). Gentler option if 0.57 m/s feels fast: MPC_TKO_SPEED 0.5 (peak 0.47 m/s, no dip,
+#   liftoff 2.6 s) - but that also caps the Position-mode stick climb at 0.5 m/s below 5 m.
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_JERK_AUTO	8.0	9
+1	1	MPC_TKO_SPEED	0.7	9

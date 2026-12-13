@@ -1,0 +1,15 @@
+# Turn the 3-motor FTC off (2026-12-11, docs/3motor-emergency-landing.md "Status").
+# Why: in its 3 real activations (log128, log131, log134, all motor 2 at 1.1-1.5 m) the detector was right
+# every time but the controller never landed: 3.0 m/s fall, climb + 4.5 m/s fall after a pilot kill, roll-over.
+# A false detection would stop two motors = certain crash, for no proven gain at our hover height.
+# FT_3MOT_EN 0 = stock PX4 behaviour (no detection, no spin descent, no pre-touchdown cut); the firmware and the
+# other FT_3MOT_* values stay, so turning it back on is FT_3MOT_EN 1 + save + reboot.
+# Kept on purpose: CA_R0..3_SLEW 0.08 and EKF2_OF_TERR 0 (flown that way in log94/95/127).
+#
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1180_<YYYYMMDD_HHMM>_pre_3mot_off.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_3motor_off.params
+#   python3 real/laptop/px4_params.py shell "param save"
+#   python3 real/laptop/px4_params.py reboot
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	FT_3MOT_EN	0	6
