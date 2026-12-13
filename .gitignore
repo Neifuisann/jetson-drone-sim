@@ -1,4 +1,4 @@
-# Upstream source trees: cloned at pinned versions, see "Fresh clone" in README.md
+# Upstream source trees: cloned at pinned versions, see "Fresh clone" in docs/sim.md
 /PX4-Autopilot/
 /Micro-XRCE-DDS-Agent/
 /ros2_ws/src/px4_msgs/

@@ -17,6 +17,8 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | PX4 drone: vibration, notch filters, baro, re-tune | [px4-drone.md](px4-drone.md) |
 | ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
 | Kakute H7 FC: firmware, flashing, param backup, load / BEC check (skill `ap-fc-flash`) | [kakute-h7.md](kakute-h7.md) |
+| PX4 v1.18.0 on the Kakute (flashed 2026-12-08): port notes, flash budget, param changes, test steps | [px4-v1.18-migration.md](px4-v1.18-migration.md) |
+| Battery: endurance, low-battery thresholds, current sensor | [battery-endurance.md](battery-endurance.md) |
 | Kakute H7 on PX4: where it is limited (height hold, vibration, SD CPU), what to change, sim results | [kakute-h7-improvements.md](kakute-h7-improvements.md) |
 | 3-motor emergency spinning landing (sensorless fault detector, low-spin FTC, proactive ground cut; **off since 2026-12-11**) | [3motor-emergency-landing.md](3motor-emergency-landing.md) |
 | VIO + flow + depth for position hold on that drone (Jetson -> FC) | [vio-flow-fusion.md](vio-flow-fusion.md) |
@@ -33,6 +35,8 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Pi camera stream | [../real/camera/README.md](../real/camera/README.md) |
 | Hand reading/drafting to Gemini (`scripts/gemini.sh`), GPU jobs on Colab | [gemini-colab.md](gemini-colab.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |
+| Whole project in Vietnamese (snapshot of 2026-12-07, FC lines updated 2026-12-13) | [HUONG_DAN_DU_AN_JETSON_DRONE.md](HUONG_DAN_DU_AN_JETSON_DRONE.md) |
+| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md) |
 | Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
 | ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |
@@ -41,6 +45,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Kakute H7 PX4 flights 1-6 analysed, sim tests of the fixes (Nov 26) | [journal/2026-11_kakute-h7-px4.md](journal/2026-11_kakute-h7-px4.md) |
 | Kakute H7 PB04 BAMU / fw 1.1.6, BMI088, TEL1 DDS, in-flight checks (Dec 1-4) | [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-px4.md) |
 | VIO -> PX4, D430 ToneMapper, Kakute IMU, real airborne lidar ICP & supervisor (Dec 2-5) | [journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) |
+| Return home + precision landing: belly take-off vs landing, nested pad, offline RTH regression (Dec 13) | [journal/2026-12_rth.md](journal/2026-12_rth.md) |
 | Jetson as Wi-Fi AP (DroneJetson5G), laptop dual Wi-Fi, latency causes (Dec 9) | [journal/2026-12_wifi-link.md](journal/2026-12_wifi-link.md) |
 | T810 plate measurement from photos, placement sweep, FEA, generated clamp on Kaggle, payload layout (Nov 26-27) | [journal/2026-11_t810-quad-frame.md](journal/2026-11_t810-quad-frame.md) |
 

@@ -3,28 +3,17 @@
 Snapshot from Claude Code's notes. Facts drift: verify a file, flag or parameter still exists
 before relying on it, and prefer the topic docs in `docs/` when they disagree.
 
-## Flight controller in use: Kakute H7 (since 2026-11-23) — docs/kakute-h7.md, skill .claude/skills/ap-fc-flash
+## Flight controller in use: Kakute H7 (since 2026-11-23) — docs/kakute-h7.md, real/firmware/px4_kakuteh7/README.md
 
-- Holybro Kakute H7 v1.5, second-hand (seller said unstable under load). ArduCopter 4.7.3
-  `d9c5097c` + `flow_mav_average_qualmin.patch`, built in the worktree `~/src/ardupilot-473`,
-  apj in `real/firmware/ardupilot_kakuteh7/`. Param backups in `real/params/fc_backup/`
-  (`real/params/ap_param_backup.py`).
-- CPU load fine (16 % idle, 20 % stressed). BEC not measured (no 5 V sense): needs battery +
-  meter test, props off.
-- Wiring (2026-11-23 evening): ELRS receiver (CRSF) on SERIAL4 (PROTOCOL 23), MTF-01P flow on
-  SERIAL6 (PROTOCOL 2), compass on I2C. FLOW_ORIENT_YAW 0 confirmed by tilt test.
-- Switches: SB = ch6 flight mode (up Stabilize, mid AltHold, down Loiter); SD = ch8 motor e-stop.
-- ESCs BLHeli_S on DShot300 (MOT_PWM_TYPE 5).
-- Indoor safety file `real/params/kakuteh7_safety_indoor.param`: alt fence (user asked 0.9 m after
-  1.8 m failed to fire), LOIT_SPEED_MS 1, ATC_ANGLE_MAX 20, action Land. **The fence did not
-  fire at 2.29 m** because EKF height is baro (EK3_SRC1_POSZ 1); the fix needs EK3_SRC1_POSZ 2
-  (+ RNGFND1_GNDCLR ~0.25). Ask before changing.
-- Logging: lean bitmask applied (`real/params/kakuteh7_log_tune1.param`, 43 kB/s disarmed, 0 drops).
-  SD card is slow (~81 kB/s); spare 4 GB card reformatted FAT32 "APLOG". Flight logs in
-  `~/Documents/log_bay/kakute_20261123*/`. Check EKF altitude ~0 before arming (disarmed loop
-  stalls once corrupted it to +8 m).
-- Next planned: hover log -> notch filter -> autotune.
-- FLOW_QUAL_MIN 15 set; not flown with it yet.
+Updated 2026-12-13; the rest of this file is still the 2026-11-24 snapshot.
+- Holybro Kakute H7 v1.5 on the T810 quad. ArduCopter 4.7.3 until 2026-11-25, PX4 v1.17.0 until 2026-12-08,
+  **PX4 v1.18.0 + our port patches since 2026-12-08** (ArduPilot bootloader kept). USB
+  `usb-Holybro_PX4_KakuteH7_0-if00`. Params: small files in `real/params/kakuteh7_px4_*.params`, applied with
+  `real/laptop/px4_params.py`; backups in `real/params/fc_backup/`.
+- Ports: PB04 flow + rangefinder on USART6 (own `pb04` driver), ELRS on UART4, GPS on TEL3, uXRCE-DDS to the
+  Jetson on TEL1 (921600, USB-TTL). Bluejay 0.21.0 ESCs on one-way DShot300; 3-motor FTC off (`FT_3MOT_EN 0`).
+- The Jetson feeds VIO / lidar / belly-camera velocity into EKF2 as external vision (`vio_bench.sh --to-fc`,
+  docs/vio-px4.md) and obstacles for collision prevention (docs/lidar-loc.md).
 
 ## VIO + flow + depth on the drone — docs/vio-flow-fusion.md
 
@@ -57,8 +46,9 @@ before relying on it, and prefer the topic docs in `docs/` when they disagree.
 - D430: USB 2, 640x480 @ 15 fps, auto exposure (own controller in `rs_ir_pub.py`), mid-exposure
   stamps. The D430 IR has no IR-cut filter. USB 2 bus shared with the Wi-Fi radio + FC; it fails
   between ~37 and ~43 MB/s total.
-- Wi-Fi radio RTL8812EU runs **wfb-ng from boot** (`wfb-link.service`), so the Jetson has no Wi-Fi
-  client unless switched (`sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi`). Tunnel IP 10.5.0.2.
+- Wi-Fi radio RTL8812EU: since 2026-12-09 the Jetson's own 5 GHz AP `DroneJetson5G` at 10.43.0.1 by default;
+  wfb-ng (tunnel IP 10.5.0.2) only after `sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb` (it ran from boot
+  2026-11-21 to 2026-12-09).
   Belly camera service and `bench-ctl` (:8093) also start at boot (docs/wfb-field.md).
 - Lidar YDLIDAR S2 Pro on `/dev/ttyTHS1` (comes up 7-bit: `stty -F /dev/ttyTHS1 115200 cs8 raw`),
   node `real/jetson/ydlidar_s2.py` (docs/lidar.md).

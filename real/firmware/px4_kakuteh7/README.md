@@ -1,6 +1,34 @@
-# PX4 v1.17.0 for the Kakute H7 v1.5 (on the board since 2026-11-25)
+# PX4 for the Kakute H7 v1.5 (v1.18.0 on the board since 2026-12-08; v1.17.0 from 2026-11-25)
 
 The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our changes.
+
+## On the FC now: PX4 v1.18.0 port (since 2026-12-08)
+
+- **Image flashed 2026-12-12** (first flown in log142 the same day):
+  `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %),
+  built with gcc 10 in the scratch tree `~/src/px4_v118_test` (stock `v1.18.0` `935addf1d6`). `ver all` still shows
+  the 2026-12-08 17:43 build time (incremental build); `MPC_XY_I_HDG` existing is the check (docs/kakute-h7.md "Yaw in place").
+  Before it, from 2026-12-08: `px4_v1.18.0_kakuteh7_port12_local_tko_gcc10_20261208.px4` (`ver_sw 0cda9a8`).
+- **What the image holds, in order** (name parts in brackets):
+  - `v1.18.0_port/0001-0012` (`port12`), apply with `git am`: the v1.17 patches below ported to v1.18
+    (board trim, BMI088 I2C, ceiling, DDS filtered IMU, `range_max_invalid`, `usart3_tel3`, `pb04_bamu_driver` with
+    the PB04 device IDs moved to `0xF3`/`0xF4`, `usart1_dma`, `ekf2_of_terr`, `flow_fc_gyro_delay`), the 3-motor FTC
+    (0009-0010), `SYSTEMCMDS_BL_UPDATE` removed so the ArduPilot bootloader stays (0011), and PX4 main's `esc_4way` ESC
+    passthrough (0012, host tool `v1.18.0_port/esc_4way.py`).
+  - `v1.18.0_port/0013` (`local`, `git apply`): BMI088 start retried once at boot, serial DShot telemetry (`/dev/ttyS5`) not started, a unit-test fix.
+  - `auto_takeoff_nogps_v1.18.0.patch` (`tko`): Takeoff and Hold without GPS (docs/auto-takeoff-land.md).
+  - `v1.18.0_port/0014` (`3motfix`): 3-motor allocator change (`mixThreeMotor()`), runs only with `FT_3MOT_EN 1`.
+  - `v1.18.0_port/0015` (`bdshotfd`): eRPM motor-failure fast path, runs only with `FT_3MOT_EN 1` and BDShot.
+  - `mpc_xy_i_hdg_v1.18.0.patch` (`ihdg`): param `MPC_XY_I_HDG` (below).
+  - `v1.18.0_port/kakuteh7_v1.18.0_full_3motor_port.patch`: one diff of 0001-0011 against stock v1.18.0 (71 files).
+- **Settings on it**: `FT_3MOT_EN 0` since 2026-12-11 (`real/params/kakuteh7_px4_3motor_off.params`,
+  docs/3motor-emergency-landing.md), one-way DShot300 (`PWM_MAIN_TIM0/1 -4`) since 2026-12-09 20:49
+  (docs/kakute-h7.md "ESCs"), `MPC_XY_I_HDG 1`.
+- Plan, port notes, flash budget and v1.18 param changes: `docs/px4-v1.18-migration.md`. After every flash, run
+  `real/jetson/px4_msgs_update.sh ~/src/px4_v118_test` so the Jetson's px4_msgs match (docs/jetson.md).
+- The SITL tree stays on v1.17.0 (`mpc_xy_i_hdg_v1.17.0_sitl.patch` is the same `MPC_XY_I_HDG` change for it).
+
+## PX4 v1.17.0 patches (on the FC 2026-11-25 to 2026-12-08)
 
 - `kakuteh7_v1.17.0_d6f12ad.patch`: the 12 changed files against stock PX4 `v1.17.0` (`d6f12ad`).
   Board config trimmed to fit the ArduPilot bootloader's 1,703,936 B cap, external BMI088 on I2C1
@@ -80,7 +108,7 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
 - `tree_wip_backup_20261201.patch`: the `PX4-Autopilot/` working changes (sim, of_terr, gyro delay,
   MicoAir) saved before the clean build; already restored, kept as a second copy.
 
-**On the FC since 2026-12-07 17:44: full Kakute H7 stack + 3-motor emergency landing (`FT_3MOT_EN=1`)**
+**On the FC from 2026-12-07 17:44 to the v1.18 flash on 2026-12-08 (the rollback image): full Kakute H7 stack + 3-motor emergency landing (`FT_3MOT_EN=1`)**
 (image `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4`, `Verify 100.0%`, `25.8 s`).
 Pre-flash backup: `real/params/fc_backup/kakuteh7_px4_1170_20261207_1743.params` (`924/924` params).
 Params applied after flash: `real/params/kakuteh7_px4_3motor_land.params` (`FT_3MOT_EN=1`, `EKF2_OF_TERR=0`,
@@ -103,7 +131,7 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
 ```
 
 - `mpc_xy_i_hdg_v1.18.0.patch` (2026-12-11, on top of the v1.18 port tree `~/src/px4_v118_test`; **flashed
-  2026-12-12**, `MPC_XY_I_HDG 1`; `mpc_xy_i_hdg_v1.17.0_sitl.patch` is the same change for the v1.17 SITL tree): new param `MPC_XY_I_HDG`
+  2026-12-12**, `MPC_XY_I_HDG 1`, flown from log142; `mpc_xy_i_hdg_v1.17.0_sitl.patch` is the same change for the v1.17 SITL tree): new param `MPC_XY_I_HDG`
   (0..1, default 0 = stock). The horizontal velocity integral (the hover trim) turns with the heading by this
   fraction, so a trim fixed to the airframe doesn't have to be re-learned in a yaw turn. SITL with GPS, 1 deg trim,
   60-90 deg/s: wander during the turn `0.23-0.26 -> 0.12-0.13 m`. Use 1 indoors, 0 in wind. Image

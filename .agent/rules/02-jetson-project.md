@@ -1,6 +1,7 @@
 # Jetson drone project: map, rules, commands
 
-Repo: `~/Desktop/jetson` (laptop). Exported 2026-11-24 from CLAUDE.md + Claude Code's notes.
+Repo: `~/Desktop/jetson` (laptop). Exported 2026-11-24 from CLAUDE.md + Claude Code's notes; hardware table
+updated 2026-12-13.
 The repo's own docs are the source of truth; this file tells you where to look and what bites.
 
 ## Read first
@@ -16,9 +17,9 @@ The repo's own docs are the source of truth; this file tells you where to look a
 | Name | What | Firmware / OS | Reach |
 |---|---|---|---|
 | laptop | this machine | Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic, Docker, PX4 v1.17.0 SITL | local |
-| Jetson | original Jetson Nano 4 GB, A02 carrier | L4T R32.7.1 / Ubuntu 18.04, **Python 3.6**, ROS 2 Humble **only in Docker** | `ssh jetson` (USB cable, 192.168.55.1); wfb tunnel 10.5.0.2 |
+| Jetson | original Jetson Nano 4 GB, A02 carrier | L4T R32.7.1 / Ubuntu 18.04, **Python 3.6**, ROS 2 Humble **only in Docker** | `ssh jetson` (USB cable, 192.168.55.1); its own Wi-Fi AP `DroneJetson5G` at 10.43.0.1 (default since 2026-12-09); wfb tunnel 10.5.0.2 in wfb mode |
 | bench | Jetson + D430 + Omnibus F4 Pro FC on a board (not a drone) | ArduPilot 4.8.0 | FC on the Jetson's USB |
-| Kakute H7 | Holybro Kakute H7 v1.5, **FC in use since 2026-11-23** | ArduCopter 4.7.3 + our flow-averaging patch | laptop USB `usb-ArduPilot_KakuteH7_*`; `docs/kakute-h7.md` |
+| Kakute H7 | Holybro Kakute H7 v1.5, **FC in use since 2026-11-23** | PX4 v1.18.0 + our patches since 2026-12-08 (PX4 v1.17.0 from 2026-11-25, ArduCopter 4.7.3 before) | USB `usb-Holybro_PX4_KakuteH7_0-if00`; `docs/kakute-h7.md`, `real/firmware/px4_kakuteh7/README.md` |
 | ArduPilot drone (old FC) | MicoAir743v2 + MTF-01P flow/rangefinder | ArduCopter 4.8.0 patched, no baro | laptop USB `usb-ArduPilot_MicoAir743v2_*` |
 | PX4 drone | MicoAir H743 V3DUAL | custom PX4 1.18 beta (not on laptop) | logs only: `~/Documents/log_bay` |
 | Pi | Raspberry Pi 5 + Camera Module 3 | Debian 13 | `ssh duonganthinh@10.42.0.27` (Ethernet), no sudo |

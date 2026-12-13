@@ -1,7 +1,9 @@
 # Auto takeoff and landing (one-switch, DJI-style)
 
-Status 2026-12-08: firmware `px4_v1.18.0_kakuteh7_port12_local_tko_gcc10_20261208.px4` (with the patch) flashed,
-both param files applied (backup `fc_backup/kakuteh7_px4_1180_20261208_1753_pre_tko.params`); bench B2-B5 in progress, not flown.
+Status 2026-12-12: the patch is in every v1.18 image since `px4_v1.18.0_kakuteh7_port12_local_tko_gcc10_20261208.px4`
+(flashed 2026-12-08; on the FC now: `..._tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4`), both param files applied
+(backup `fc_backup/kakuteh7_px4_1180_20261208_1753_pre_tko.params`). Takeoff mode flown in log128/131/134 (section 7)
+and, with the smooth-climb params, in log146/147/148 (section 8): the climb passes, tilt 6.9-9.0 deg does not.
 Targets the PX4 v1.18.0 Kakute H7 port flashed on 2026-12-08 (v1.18 parameter names).
 
 Files (project files `auto_takeoff_land/`, copies on the laptop):
@@ -151,7 +153,7 @@ last 0.2 m. The pilot reads that as "jump, then hesitate". The stick take-off in
 0.10-0.24 m/s. DJI's auto take-off ends in a hover at about 1.2 m (DJI Mini 2 manual and Onboard SDK guide);
 its climb speed is not published. Keep 1.0 m here: the lidar map needs a hover at or below 1.1 m.
 
-## 8. Smooth climb: `kakuteh7_px4_v118_tko_smooth.params` (applied 2026-12-12 19:52, not flown)
+## 8. Smooth climb: `kakuteh7_px4_v118_tko_smooth.params` (applied 2026-12-12 19:52, flown in log146-148)
 
 Applied over USB and read back (`MPC_JERK_AUTO` 8.0, `MPC_TKO_SPEED` 0.7); backup
 `real/params/fc_backup/kakuteh7_px4_1180_20261212_1952_pre_tko_smooth.params`. To undo: set both back to 2.0 / 1.5.
