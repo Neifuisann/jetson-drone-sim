@@ -238,6 +238,7 @@ def write_state(path, st, bins, lidar_ok, depth_ok):
          "depth_hz": round(len(st["h_depth"]) / win, 1)}
     if st["prev_b64"] is not None:
         o["depth_img"], o["depth_w"], o["depth_h"] = st["prev_b64"]
+        o["depth_stamp"] = st["depth_stamp"]  # original frame time, even if a preview is reused
     try:
         d = os.path.dirname(path)
         if d:
@@ -378,6 +379,7 @@ def main():
             return
         if want_prev:
             st["t_prev"] = t
+            st["depth_stamp"] = _stamp
             sy, sx = max(1, h // 60), max(1, w // 80)
             small = np.minimum(du[::sy, ::sx][:60, :80].astype(np.uint32) // 25, 255).astype(np.uint8)
             st["prev_b64"] = (base64.b64encode(small.tobytes()).decode(), small.shape[1], small.shape[0])

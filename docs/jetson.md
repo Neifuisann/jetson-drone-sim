@@ -215,6 +215,32 @@ median and p95 wall times in ms every 5 s. Service includes tone mapping and pub
 excluding queue wait. Passive depth publishes in that worker, active depth on the capture
 thread. These are elapsed times for completed items, so check the overrun counter too.
 No Nano 30 Hz measurement yet.
+
+For a fixed-target check with the updated scripts, let the disarmed stack
+initialise with lidar and obstacles enabled. On the Nano host run the following
+while it is already running. The example expects a target at 2.0 m filling
+columns 30–49 and rows 36–47 in the 80×60 depth preview. Adjust these to
+the measured target. Keep the same scene, distance, light and rectangle in
+both modes and repeat each twice.
+
+```bash
+docker exec drone-ros-vio bash -c 'source /opt/ros/humble/setup.bash && python3 /scripts/vio_depth_check.py --seconds 60 --roi 30 36 50 48 --target-m 2.0 --tolerance-m 0.15'
+```
+
+The monitor reads the existing obstacle preview and small ROS messages.
+It opens no camera and sends no flight commands. It counts each preview
+stamp once. A 25 mm depth bin is represented by its midpoint. Zero bins and
+clipped bins are excluded from target matches. A complete image with the
+wrong distance can have 0% holes and 0% matches. Check target_pct_p05,
+frames_without_target and the preview silence together. Preview age includes
+the JSON writer and reader intervals. The IR proxy counts exposure messages
+sent after the stereo image writes. Pose age includes clock conversion and
+scheduling. Lidar age includes scan acquisition. None measures FC receipt.
+Exit 2 indicates incomplete stream evidence or invalid arguments. Exit 0
+does not certify performance. Check state_errors and the sample counts.
+Use a separate motion run for pose rate and latency. A moving target outside
+the rectangle invalidates the fixed-distance coverage comparison.
+
 See the [timing and comparison plan](journal/2026-12_sensor-fusion.md#2026-12-13---d430-rate-fc-sample-time-and-continuous-xy-during-losses).
 
 ## FC link

@@ -25,7 +25,7 @@ rsync -e "ssh $SO" -a /usr/lib/python3/dist-packages/serial "$J":~/drone_ws/pyli
 if [ -f PX4-Autopilot/Tools/px_uploader.py ]; then rsync -e "ssh $SO" -a PX4-Autopilot/Tools/px_uploader.py "$J":~/drone_ws/firmware/; fi
 rsync -e "ssh $SO" -a real/jetson/wfb_drone.sh real/jetson/belly_cam.sh real/jetson/bench_ctl.py real/jetson/ir_tap.py real/jetson/install_wfb.sh "$J":~/drone_ws/scripts/
 # boot without the UPS (docs/jetson.md "Boot and power loss"): harden_boot.sh installs the unit
-rsync -e "ssh $SO" -a real/jetson/vio_autostart.py real/jetson/vio_start_timing.py real/jetson/vio_cpu.py real/jetson/vio-autostart.service real/jetson/harden_boot.sh "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/vio_autostart.py real/jetson/vio_start_timing.py real/jetson/vio_cpu.py real/jetson/vio_depth_check.py real/jetson/vio-autostart.service real/jetson/harden_boot.sh "$J":~/drone_ws/scripts/
 rsync -e "ssh $SO" -a real/jetson/vio_bench.sh real/jetson/replay_jetson.sh "$J":~/drone_ws/
 # RL policy in shadow mode (docs/rl-policy.md): the numpy forward pass, the shadow node and the
 # exported weights (copy the chosen run's policy.npz to real/jetson/rl_policy.npz first; git-ignored)
