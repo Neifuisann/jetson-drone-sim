@@ -17,6 +17,7 @@ __pycache__/
 *.pyc
 *.ulg
 data_bench/
+/log_bay/
 
 # ArduPilot binaries and flash dumps (rebuild from the patch, see real/firmware/ardupilot_micoair743v2/README.md)
 real/firmware/ardupilot_micoair743v2/*.apj

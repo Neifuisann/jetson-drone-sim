@@ -5,6 +5,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Task | Read |
 |---|---|
 | Which machine/FC is which, addresses, sudo, networks, where data lives | [systems.md](systems.md) |
+| Get the git-ignored recordings and flight ulogs on another machine (cloud): GitHub release `data-bench` | [cloud-data.md](cloud-data.md) |
 | Run, record, replay or tune VIO on the bench | [bench-vio.md](bench-vio.md) |
 | Calibrate camera-IMU (Kalibr, time shift), score VIO against a target | [calibration.md](calibration.md) |
 | Jetson software, Docker images, Wi-Fi, RealSense on USB 2 | [jetson.md](jetson.md) |
