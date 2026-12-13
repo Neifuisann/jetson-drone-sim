@@ -21,6 +21,8 @@ T_cam_imu taken from --imu-rot (camera-from-IMU rotation, see vio_bench.sh).
 Projector off: its dot pattern moves with the camera, so KLT would track dots instead of the
 scene. Firmware 5.17 refuses exposure/gain writes while emitter_on_off is on, so that goes off first.
 
+--profile-ir: log queue wait, tone mapping and publish times to explain IR worker overruns.
+--no-alternate --fps 30 --half-depth: USB 3 bench trial, skip every other passive depth copy.
 --alternate (default when depth is on, USB 3 since 2026-12-03; --no-alternate for passive 15 fps):
 the camera runs 30 fps with the projector on every other frame (emitter_on_off). Clean frames ->
 the IR pair at 15 Hz (what OpenVINS had before), dotted frames -> depth at 15 Hz. Why: passive
@@ -568,7 +570,7 @@ class Camera:
         a = self.a
         usb2_fb = False
         with self.lock:
-            if usb.startswith("2") and self.want_alternate and self.want_fps > 15:
+            if usb.startswith("2") and (self.want_alternate or a.half_depth) and self.want_fps > 15:
                 # 640x480 @ 30 fps IR pair + depth (36.9 MB/s) saturates the Nano's shared 480M USB 2
                 # hub next to belly-cam + Wi-Fi (0.1 Hz, 75+ stalls on 2026-12-09). Drop to passive 15 fps
                 # (18.4 MB/s) automatically so VIO stays at 15 Hz; restore 30 fps if USB 3 comes back.
@@ -582,8 +584,8 @@ class Camera:
                 self.ae = AutoExposure(a, self.depth_sensor, self.lock)
             self._configure_locked(dev)
         if usb2_fb:
-            print("WARNING: D430 on USB %s cannot carry %d fps --alternate on the shared 480M hub -> "
-                  "falling back to passive 15 fps (replug USB 3 cable for dots)" % (usb, self.want_fps),
+            print("WARNING: D430 on USB %s cannot carry %d fps IR + depth on the shared 480M hub -> "
+                  "falling back to passive 15 fps (replug USB 3 cable for full rate)" % (usb, self.want_fps),
                   flush=True)
         cfg = rs.config()
         cfg.enable_device(self.serial)
@@ -690,6 +692,9 @@ def main():
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--fps", type=int, default=15,
                     help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (docs/jetson.md)")
+    ap.add_argument("--profile-ir", action="store_true", help="report IR worker stage timings every 5 seconds")
+    ap.add_argument("--half-depth", action="store_true",
+                    help="30 Hz passive IR trial, copy depth on alternate frames only (15 Hz on USB 3)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
                     help="IR pair only (default also publishes depth; implies --no-alternate)")
     ap.add_argument("--stereo-sgbm", action="store_true",
@@ -765,6 +770,8 @@ def main():
         a.ae_exp_knee = min(a.ae_exp_knee, a.alt_exp_max)
         a.ae_exp_max = min(a.ae_exp_max, a.alt_exp_max)
 
+    if a.half_depth and (a.alternate or a.fps != 30 or not a.depth or a.stereo_sgbm):
+        ap.error("--half-depth requires --no-alternate --fps 30 with ASIC depth")
     passive_stereo_depth = None
     if a.stereo_sgbm:
         import os as _os
@@ -861,11 +868,12 @@ def main():
     alt = {"fill": {0: None, 1: None}, "nfill": {0: 0, 1: 0}, "inv": False, "flips": 0, "nd": 0, "nc": 0,
            "same": 0, "last_m": None, "parity": False, "ns": 0}
     last_clean_t = 0.0
+    last_depth_fn = None
 
     # Decouple clean-IR tone-mapping + ROS publishing onto a 1-slot worker thread so 30 fps
     # wait_for_frames() never misses the next 33.3 ms dotted depth frame while ToneMapper runs.
     ir_cond = threading.Condition()
-    ir_q = {"item": None, "stop": False, "overrun": 0,
+    ir_q = {"profile": [], "item": None, "stop": False, "overrun": 0,
             "n_pub": 0, "n_depth_w": 0, "exp_sum": 0.0, "gain_sum": 0.0, "mean_sum": 0.0, "last_t": 0.0}
 
     def ir_worker():
@@ -876,6 +884,8 @@ def main():
                 if ir_q["stop"]:
                     return
                 item, ir_q["item"] = ir_q["item"], None
+                if a.profile_ir:
+                    queued, start = ir_q["queued"], time.monotonic()
             if not rclpy.ok():
                 return
             img1_c, img2_c, t_c, exp_c, gain_c, mean_c, lut_c, d_arr_c, t_d_c = item
@@ -885,6 +895,8 @@ def main():
                     m2_arr = tone.process(img2_c, lut_c) if tone is not None else ToneMapper.apply(img2_c, lut_c)
                 else:
                     m1_arr, m2_arr = img1_c, img2_c
+                if a.profile_ir:
+                    mapped = time.monotonic()
                 pubs[0].publish(msg_arr(m1_arr, t_c, "camera_infra1_optical_frame", "mono8", 1))
                 pubs[1].publish(msg_arr(m2_arr, t_c, "camera_infra2_optical_frame", "mono8", 1))
                 em = Vector3Stamped()
@@ -902,6 +914,9 @@ def main():
                     pub_d.publish(msg_arr(d_arr_c, t_d_c, "camera_infra1_optical_frame", "16UC1", 2))
                     nd_inc = 1
                 with ir_cond:
+                    if a.profile_ir:
+                        end = time.monotonic()
+                        ir_q["profile"].append((start-queued, mapped-start, end-mapped, end-start))
                     ir_q["n_pub"] += 1
                     ir_q["n_depth_w"] += nd_inc
                     ir_q["exp_sum"] += exp_c
@@ -1043,9 +1058,12 @@ def main():
             img1 = np.array(f1.get_data(), copy=True)
             img2 = np.array(f2.get_data(), copy=True)
             d_arr, t_d = None, t
-            if pub_d is not None and not a.alternate and not a.stereo_sgbm:
+            if (pub_d is not None and not a.alternate and not a.stereo_sgbm
+                    and (not a.half_depth or a.fps <= 15 or last_depth_fn is None
+                         or fn1 <= last_depth_fn or fn1 - last_depth_fn >= 2)):
                 fd = fs.get_depth_frame()
                 if fd:  # depth is in the left IR camera's frame (D4xx), 1 mm per unit, same exposure
+                    last_depth_fn = fn1
                     d_arr = np.array(fd.get_data(), copy=True)
                     t_d = fd.get_timestamp() * 1e-3 - half if gt else t
             p50_roi, sat_roi, mean = roi_stats(img1, cam.roi)
@@ -1057,7 +1075,13 @@ def main():
             with ir_cond:
                 if ir_q["item"] is not None:
                     ir_q["overrun"] += 1
+                    # If only the depth-bearing frames lose the worker race, keep the
+                    # pending depth with its original stamp for one frame period.
+                    if a.half_depth and d_arr is None and 0 < t - ir_q["item"][-1] < 0.05:
+                        d_arr, t_d = ir_q["item"][-2:]
                 ir_q["item"] = (img1, img2, t, exp_us, gain, mean, lut, d_arr, t_d)
+                if a.profile_ir:
+                    ir_q["queued"] = time.monotonic()
                 ir_cond.notify()
             if now - t_print >= 5:
                 with ir_cond:
@@ -1066,6 +1090,7 @@ def main():
                     exp_sum = ir_q["exp_sum"]
                     gain_sum = ir_q["gain_sum"]
                     mean_sum = ir_q["mean_sum"]
+                    profile, ir_q["profile"] = ir_q["profile"], []
                     overrun = ir_q["overrun"]
                     t_last_ir = ir_q["last_t"] or t
                     ir_q["n_pub"] = ir_q["n_depth_w"] = 0
@@ -1077,6 +1102,11 @@ def main():
                         alt["nc"], alt["nd"], alt["ns"], "%.0f" % f0 if f0 is not None else "-",
                         "%.0f" % f1_ if f1_ is not None else "-", ", labels flipped" if alt["inv"] else "")
                     alt["nc"] = alt["nd"] = alt["ns"] = 0
+                if profile:
+                    med, p95 = np.percentile(np.asarray(profile) * 1000, (50, 95), axis=0)
+                    print("IR worker wall ms p50/p95: " + ", ".join(
+                        "%s %.1f/%.1f" % (label, m, p)
+                        for label, m, p in zip(("queue", "tone", "publish", "service"), med, p95)), flush=True)
                 npub = max(n_pub, 1)
                 print("published %.1f Hz (depth %.1f), exp %.0f us gain %.0f grey %.0f%s, stamp lag %.1f ms, "
                       "dropped %d, overrun %d, split %d, stalls %d, reopens %d, restarts %d, settings fixed %d" % (

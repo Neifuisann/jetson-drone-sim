@@ -1142,3 +1142,106 @@ Bench, flight mode (`--px4 --lidar --supervisor`, dots on, no map), Jetson load 
   `depth_in_hz` 15.0, `depth_hz` 7.5 (`--depth-rate 10`), obstacles 8.5-9.0 Hz (was 6.0-7.5), RcvbufErrors +0 in 20 s.
 - Not checked yet: whether OpenVINS' own 15 drops/s were costing it anything (reliable IR = retransmits).
   VIO quality after the restart was 42 ("feat 6"), the same dim bench scene as before (grey 46 at 14 ms / gain 248).
+
+## 2026-12-13 - D430 rate, FC sample time and continuous XY during losses
+
+Laptop only. The Jetson link was unavailable. No FC parameters, clocks or flight defaults changed.
+The latest full-stack CPU sample is the disarmed 60 s run on 2026-12-12 in [jetson.md](../jetson.md).
+It measured 82 % of one CPU core for rs_ir_pub, 35 % for OpenVINS and about 290 % total out of 400 %.
+This doesn't measure GPU load or moving-scene headroom.
+
+### Timing in log145 and log146-148
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 real/laptop/vio_timing.py data_bench/flight_20261212_{1831,2000}
+```
+
+Both bags start airborne. Read the recorded messages and accepted scan CSVs only. These bags
+cannot test a fresh OpenVINS start, a taped loop or 30 Hz IR. Age is bag time minus header time
+or PX4 timestamp_sample. Rates use the first and last recorded message on each topic.
+
+| Stream | rec_20261212_113120 rate, median / p95 age | rec_20261212_130020 rate, median / p95 age |
+|---|---|---|
+| Exposure message for published clean IR | 11.86 Hz, 126 / 219 ms | 12.43 Hz, 109 / 207 ms |
+| OpenVINS pose | 11.49 Hz, 195 / 342 ms | 12.02 Hz, 167 / 342 ms |
+| S2 Pro | 6.06 Hz, 166 / 180 ms | 6.06 Hz, 166 / 179 ms |
+| FC local position | 49.95 Hz, 1.27 / 9.34 ms | 49.73 Hz, 1.13 / 10.15 ms |
+| FC odometry | 98.84 Hz, -4.93 / 3.82 ms | 98.41 Hz, -5.09 / 4.01 ms |
+| FC attitude | 49.95 Hz, 1.17 / 9.27 ms | 49.73 Hz, 1.01 / 10.08 ms |
+
+PX4 [uXRCE-DDS synchronises clocks](https://docs.px4.io/main/en/ros2/user_guide).
+Negative ages show residual timing uncertainty. Bag delivery includes recorder scheduling.
+The 166 ms includes the turn before publishing. Subtracting 166 ms again would double count it.
+The S2 Pro has no FC clock. ydlidar_s2 stamps the first packet on the Jetson after publishing
+the previous scan. The clockwise measurements are then binned counterclockwise, time_increment 0 s.
+
+Compared accepted rank-3 map yaw transformed to NED with interpolated FC attitude at the scan
+header and at header + half the measured scan_time. For turns above 8 deg/s, median absolute
+disagreement grew from 2.86 to 4.52 deg (15 scans, log145) and 1.07 to 1.98 deg (122 scans,
+log146-148). Gate selection, heading bias, variable serial latency and map error confound this.
+Keep the header. To calibrate deskew, log raw packet angles and reception times before binning,
+then check both turn directions against gyro and a fixed scene on a separate recording.
+
+### Camera decision
+
+The full log142 session (including ground time) in
+`data_bench/flight_20261212_jetson/vio_live.log` ended at 541 IR worker queue overruns
+versus 3 camera frame-counter drops and 0 stalls. In 231 complete 5 s reports with numeric
+depth fill and lag, the median fill was 74 % on clean frames and 86 % on dotted frames
+(12 percentage points median paired gain, 0 label flips). This compares interleaved frames,
+not two separate camera runs. The overruns count queued images replaced before processing.
+They point to publisher throughput and scheduling as the first place to look.
+
+At 20 deg/s and 186 px focal length after downsampling, centre motion is about 4.3 px per frame
+at 15 Hz and 2.2 px at 30 Hz. Blur stays about 0.91 px at 14 ms exposure. The 30 Hz budget
+is 33.3 ms per frame. Earlier Nano measurements were 32 ms per frame moving and 36 ms p90
+(real/openvins_bench/estimator_config.yaml). The flight bags already show missing clean frames
+and lag before VIO. First profile the publisher during motion. Increasing the frame rate alone
+cannot recover features that leave the view, or create texture. Keep alternating for flight.
+The 2026-12-03 desk probe gave about 60 % depth fill passive versus 76-81 % active. That is
+scene specific. The horizontal lidar can miss objects below its scan plane.
+
+For a disarmed A/B run, use the same lighting and yaw motion, belly tracking, viewer, lidar, depth
+consumer and logging. Repeat each mode at least twice. Compare actual clean IR and pose Hz, p95
+age, queue overruns, feature losses, reacquisition time, depth holes on blank surfaces, and
+obstacle delivery rate. Do not infer a 30 Hz result from the camera configuration. A useful
+change must sustain the requested rate and improve tracking beyond repeat spread without
+worsening latency or depth coverage. A 60 Hz alternating input would need about 73.7 MB/s
+of raw IR pair plus depth, twice the current traffic. Profile support and load remain untested.
+
+### Shadow filter and recorded simulation
+
+```bash
+python3 -m unittest real.laptop.test_xy_fusion
+source /opt/ros/jazzy/setup.bash
+cd data_bench/sim_lidar
+python3 ../../real/loopclose/scan_loc.py loc room2.npz map1_slam.npz --emulate-real --drift-scale 0.03 --drift-yaw 2 --drift-rw 0.06 --csv /tmp/room.csv
+python3 ../../real/laptop/xy_replay.py /tmp/room.csv
+```
+
+Two deterministic repeats gave identical scores. room2 starts still for 2 s and covers 77 m.
+The metric is time-matched XY error against simulator truth, not end-to-start displacement.
+The original FC track stays fixed. Both paths see the same 5 Hz drifted VIO and rank-3 matches
+in arrival order with 180 ms and 300 ms delays. The CSV has no heading or match confidence,
+so yaw is fixed at 0 deg and matches use 90 % inliers and 60 points. Outages remove inputs
+after matching from 40 to 60 s. Restarted VIO gets a 5 m origin shift. Existing supervisor
+gates still decide which fixes and increments enter the shadow. This isolates XY continuity.
+It does not test a fresh map search, heading recovery, true loop closure or how PX4 responds.
+
+| Missing input | Selected target with common limits, median / p95 | Continuous XY with common limits, median / p95 | Ticks missing of 1,214, supervisor / shadow |
+|---|---|---|---|
+| None | 0.193 / 0.381 m | 0.191 / 0.378 m | 0 / 0 |
+| VIO | 0.193 / 0.381 m | 0.191 / 0.381 m | 0 / 0 |
+| Lidar | 0.244 / 0.438 m | 0.208 / 0.373 m | 0 / 0 |
+| Both | 0.217 / 0.395 m | 0.216 / 0.385 m | 174 / 182 |
+
+Common limits are 0.25 m lead and 0.08-0.36 m/s slew applied identically offline. Compare
+only ticks present on both sides. The actual supervisor including its transition logic gave
+0.197 / 0.377 m with both inputs and 0.246 / 0.451 m through lidar loss. Without output
+limits the two raw targets gave 0.058 / 0.139 m and 0.060 / 0.135 m with both inputs.
+The lead limit matters because this is open loop. Keep it unchanged. Both-input loss leaves
+18.2 s without a shadow estimate versus 17.4 s for the supervisor. The shadow expires 2.5 s
+from the last measurement, while the supervisor starts holdover after freshness runs out.
+The real test still needed is a repeated, marked return with a separately surveyed reference
+and deliberately interrupted sensor streams in replay. Score false locks as well as recovery time.

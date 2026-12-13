@@ -87,6 +87,10 @@
 #             Opt-outs: passive 15 fps (USB 2 / A/B): --rs "--exposure 0 --no-alternate" (gain 16 ->
 #             exp 12 ms -> gain 248 -> exp 16 ms); IR only: --rs "--no-depth"; raw linear Y8: add
 #             "--no-tone-map"; fixed exposure: --rs "--exposure 8000 --gain 160".
+# --profile-ir  Log IR worker queue, tone-map and publish wall times every 5 s.
+# --clean30   Disarmed USB 3 benchmark only. Passive 30 Hz IR, passive depth at most 15 Hz,
+#             OpenVINS track_frequency 32 Hz (16 Hz would discard half). Replaces --rs.
+# --fusion-shadow  With --px4 --supervisor, log continuous XY next to the existing EV output.
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
 #             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
 # --lidar     also run the YDLIDAR S2 Pro node (ydlidar_s2.py, /scan, ~6 Hz, docs/lidar.md) in this
@@ -124,6 +128,9 @@ LIDAR_MAP=
 LIDAR_MOUNT="0 0 0.23"
 LIDAR_MOUNT_SET=0
 SUPERVISOR=0
+SHADOW=
+CLEAN30=0
+PROFILE_IR=0
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -143,9 +150,19 @@ while [ $# -gt 0 ]; do
 	--lidar-map) LIDAR_MAP=$2; shift 2 ;;
 	--lidar-mount) LIDAR_MOUNT=$2; LIDAR_MOUNT_SET=1; shift 2 ;;
 	--supervisor) SUPERVISOR=1; shift ;;
+	--fusion-shadow) SHADOW=--fusion-shadow; shift ;;
+	--clean30) CLEAN30=1; shift ;;
+	--profile-ir) PROFILE_IR=1; shift ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
+if [ -n "$SHADOW" ] && [ "$PX4:$SUPERVISOR:$REC" != "1:1:0" ]; then
+	echo "--fusion-shadow requires --px4 --supervisor without --record"; exit 1
+fi
+if [ "$CLEAN30" = 1 ]; then
+	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth"
+fi
+if [ "$PROFILE_IR" = 1 ]; then RS_ARGS="$RS_ARGS --profile-ir"; fi
 if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
 	# T810 layout (docs/drone-layout.md): S2 Pro axis 10 mm behind plate centre, scan plane +74.5 mm vs FC IMU ~+4.5 mm
 	LIDAR_MOUNT="-0.01 0 0.07"
@@ -239,7 +256,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
-	-e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
+	-e CLEAN30="$CLEAN30" -e SHADOW="$SHADOW" -e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
 	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
 # The FC link (uXRCE agent / MAVLink) starts first, then the camera: the agent needs ~1 s for its
@@ -319,7 +336,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		else
 			SUP_MAP="--no-lidar"
 		fi
-		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		python3 /scripts/pos_supervisor.py $SUP_MAP $SHADOW --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
@@ -362,6 +379,9 @@ fi
 # With --px4, also point OpenVINS at imu_kakute_20261204.yaml (245 Hz, BMI088 acc_rw 0.00025, gravity 9.81).
 OVCFG=/config/estimator_config_run.yaml
 cp /config/estimator_config.yaml "$OVCFG"
+if [ "$CLEAN30" = 1 ]; then
+	sed -i "s/^track_frequency:.*/track_frequency: 32.0/" "$OVCFG"
+fi
 case " $RS_ARGS " in
 *" --no-tone-map "*) ;;
 *) sed -i "s/^histogram_method: \"CLAHE\"/histogram_method: \"NONE\"/" "$OVCFG" ;;

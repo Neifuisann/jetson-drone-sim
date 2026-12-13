@@ -203,6 +203,20 @@ over the Jetson's Wi-Fi AP), % of one core over 60 s with `/proc/<pid>/stat`; th
 - The console's IR picture without H.264 video (`bench_gui.py` -> `bench_ctl.py /ir.jpg`, 1 Hz) is the plain left
   IR image; OpenVINS draws its 1.8 MB track images only while a browser keeps `vio_view`'s stream open > 4 s.
 
+### Disarmed 30 Hz trial (2026-12-13, laptop code only)
+
+The flight default remains 15 Hz clean IR plus 15 Hz active depth. After syncing, add
+`--clean30` to a disarmed `vio_bench.sh` run for 30 Hz passive IR, at most 15 Hz passive ASIC
+depth and a 32 Hz OpenVINS tracking limit in the runtime YAML. This overrides `--rs`, caps
+exposure at 14 ms and falls back to passive 15 Hz on USB 2. Use only one camera owner.
+With the stack initialised, run `python3 ~/drone_ws/scripts/vio_cpu.py --seconds 60` on the
+Jetson host to measure CPU over the next minute. Add `--profile-ir` to both runs to log
+median and p95 wall times in ms every 5 s. Service includes tone mapping and publishing,
+excluding queue wait. Passive depth publishes in that worker, active depth on the capture
+thread. These are elapsed times for completed items, so check the overrun counter too.
+No Nano 30 Hz measurement yet.
+See the [timing and comparison plan](journal/2026-12_sensor-fusion.md#2026-12-13---d430-rate-fc-sample-time-and-continuous-xy-during-losses).
+
 ## FC link
 
 - Bench: `fc_mavlink_imu.py` (stdlib only; pymavlink needs Python >= 3.8) plays GCS over USB MAVLink,

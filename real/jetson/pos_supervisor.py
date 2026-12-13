@@ -71,6 +71,7 @@ Why each default is what it is:
                      touchdown and while parked disarmed the message also carries zero horizontal velocity (0.03 m/s). log146 (2026-12-12 evening):
                      the hold ended at disarm, the EKF had slid 1.35 m at up to 0.78 m/s (belly 0.01 m/s) and VIO
                      re-anchored onto it, so the self-built lidar map never matched in flights 2-3.
+  --fusion-shadow   With --log, compare a continuous XY estimate using FC sample time. CSV only.
   --lidar-stale-s 0.9 s  A lidar fix stays usable this long, carried forward with the EKF's motion. Fixes arrive
                      0.24-0.44 s after their scan (167 ms turn + 86-270 ms ICP); with 0.5 s, log146 flipped lidar <-> VIO
                      235 times in 150 s. A relock candidate also seeds the next scan's ICP (did_search 3 in the lidar
@@ -1834,7 +1835,10 @@ def main():
     ap.add_argument("--belly-gate", type=float, default=0.4, help="m/s, max |belly - EKF| velocity sent")
     ap.add_argument("--belly-ground-gate", type=float, default=1.0,
                     help="m/s, the same gate while landing below 0.35 m (log145: there the EKF drifts, not the camera)")
+    ap.add_argument("--fusion-shadow", action="store_true", help="log experimental XY fusion without sending it to PX4")
     a = ap.parse_args()
+    if a.fusion_shadow and not a.log:
+        ap.error("--fusion-shadow needs --log DIR")
 
     import rclpy
     from rclpy.clock import Clock, ClockType
@@ -1887,6 +1891,7 @@ def main():
             a.lidar_map, gmap.nx, gmap.ny, int(gmap.occ.sum()), r_max_scan,
             map_init[0], map_init[1], math.degrees(map_init[2])), flush=True)
 
+    shadow = shadow_log = None
     log_f = None
     lidar_log = None
     scan_log = None
@@ -1895,6 +1900,10 @@ def main():
         ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         lpath = os.path.join(a.log, "pos_supervisor_%s.csv" % ts_tag)
         log_f = AsyncLogWriter(lpath, PositionSupervisor.LOG_HEADER)
+        if a.fusion_shadow:
+            from xy_fusion import ShadowXY
+            shadow = ShadowXY(a.stale_s, a.lidar_stale_s, a.holdover_s)
+            shadow_log = AsyncLogWriter(os.path.join(a.log, "xy_shadow_%s.csv" % ts_tag), shadow.HEADER)
         print("pos_supervisor: logging %s (async)" % lpath, flush=True)
         if gmap is not None or self_map is not None:
             lidar_lpath = os.path.join(a.log, "pos_lidar_%s.csv" % ts_tag)
@@ -2143,6 +2152,11 @@ def main():
         with lock:
             if belly is not None:
                 belly.on_lpos(n, vx, vy, vz, dist_bottom, dist_bottom_valid)
+            if shadow is not None:
+                if xy_valid and st["ts_ok"] and st["off_us"] is not None:
+                    shadow.position(n, (tss - st["off_us"]) * 1e-6, x, y, (xy_rst, hdg_rst))
+                else:
+                    shadow.reset()
             sup.on_ekf_lpos(
                 n, x, y, z, vx, vy, vz,
                 hagl=dist_bottom, hagl_valid=dist_bottom_valid, xy_valid=xy_valid,
@@ -2219,6 +2233,8 @@ def main():
         p, o = m.pose.pose.position, m.pose.pose.orientation
         with lock:
             sup.on_vio_pose(stamp, (p.x, p.y, p.z), (o.x, o.y, o.z, o.w), list(m.pose.covariance), n)
+            if shadow is not None:
+                shadow.on_vio(n, stamp, sup)
 
     def on_scan(m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
@@ -2393,6 +2409,8 @@ def main():
                 else:
                     status = sup.on_lidar_fix(t_scan, None, 0, 0.0, 0, now=now_s())
                 m2e = sup.map_to_ekf
+                if shadow is not None and status in ("init", "ok", "relock"):
+                    shadow.lidar(now_s(), sup.lidar_fix)
                 st["icp_ms"].append(dt_ms)
             if status == "relock_wait" and fix is not None:
                 relock_hint = (np.array(fix["pose"], dtype=float), np.array(prior_ekf, dtype=float), w_now)
@@ -2537,6 +2555,10 @@ def main():
             if belly is not None:
                 belly.ground = hold and low_h
             out = sup.step(n)
+            if shadow is not None:
+                if hold:
+                    shadow.reset()
+                shadow_log.write(shadow.row(n))
             bv = belly.velocity(n) if belly is not None else None
             if zero_v and out is not None:
                 # on the floor: the drone is not moving (horizontal only; vertical left to the rangefinder)
@@ -2828,6 +2850,8 @@ def main():
         node.destroy_node()
         if log_f is not None:
             log_f.close()
+        if shadow_log is not None:
+            shadow_log.close()
         if lidar_log is not None:
             lidar_log.close()
         if scan_log is not None:

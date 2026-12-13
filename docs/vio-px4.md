@@ -275,6 +275,26 @@ world-fixed `rank=2` corridor, yaw slips, long blackouts):
   in `s3`) during `360 deg` hover yaw turns; PX4 integrates the biased flow during `--lidar-drop` (`s2`) or `rank=2`
   corridors (`s3`, `s5`). Not yet verified live on the Jetson Nano hardware after merge.
 
+### Continuous XY comparison (2026-12-13, offline only)
+
+After sync, add `--fusion-shadow` to `vio_bench.sh --px4 --supervisor --lidar` for a disarmed
+comparison. It writes `data/vio_px4/xy_shadow_<UTC>.csv` at 10 Hz. PX4 continues receiving
+the existing supervisor output. The new estimate has no publisher and does not change yaw,
+height, map building, velocity or the two-scan relock gate.
+
+`xy_fusion.py` interpolates local position using FC timestamp_sample in ROS time. It tracks
+one XY offset from the FC. Healthy VIO increments correct relative motion. Each accepted lidar
+fix updates that offset once at the scan stamp, undoing any newer VIO increments for comparison.
+A corridor only corrects across its walls. VIO restart discards the previous increment and keeps
+the map correction. The estimate expires after 2.5 s without either input. Landing hold, an FC
+position or heading reset, or a gap over 150 ms in FC samples clears the history. Rows report
+the latest FC sample plus the offset, sample ages and cumulative counts. Missing XY is NaN.
+The existing matcher still uses the supervisor's DDS source-time history and one pose per scan.
+The shadow cannot recover an incorrect map or identify a loop on its own.
+
+[Two room2 replays](journal/2026-12_sensor-fusion.md#2026-12-13---d430-rate-fc-sample-time-and-continuous-xy-during-losses)
+showed the largest gain during lidar loss. No change to flight defaults.
+
 ### In-flight lidar map (`--self-map`, 2026-12-11)
 
 With no `--lidar-map`, `pos_supervisor.py` now builds the lidar map in flight (`SelfMap` class, default
