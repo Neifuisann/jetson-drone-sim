@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-flight checks for the Kakute H7 drone (PX4 v1.17 + Jetson VIO over uXRCE-DDS), with fixes.
+"""Pre-flight checks for the Kakute H7 drone (PX4 v1.18 + Jetson VIO over uXRCE-DDS; v1.17 also handled), with fixes.
 Engine of real/laptop/flight_console.py; also a terminal tool:
 
   python3 real/laptop/preflight.py                 all checks, one line each (exit 1 if any FAIL)

@@ -1,6 +1,19 @@
 # PX4 v1.18.0 migration plan (Kakute H7 + T810)
 
-Status 2026-12-08: **plan only, nothing flashed, no FC parameter changed.** The FC still runs
+Status 2026-12-13: **done, the FC runs v1.18.0.** Flashed 2026-12-08 17:43 (`..._port12_local_tko_gcc10_20261208.px4`),
+then 2026-12-12 `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, gcc 10;
+image contents: `real/firmware/px4_kakuteh7/README.md`). Flown from 2026-12-08 (log127) to log148 (2026-12-12).
+Where the steps of section 5 ended up:
+- 5.3 / 5.5: the first v1.18 flights ran BDShot300 + EDT with `FT_3MOT_EN 1`; motor 2 stopped 3 times in ~7.3 min
+  airborne (log128, log131, log134), and the FTC landed none of them. Since 2026-12-09 20:49 one-way DShot300
+  (`PWM_MAIN_TIM0/1 -4`), 0 stops in log139/log140; `FT_3MOT_EN 0` since 2026-12-11 (docs/3motor-emergency-landing.md).
+- 5.4 (BDShot + RPM notch) is on hold until BDShot runs clean on the bench (docs/kakute-h7.md "ESCs").
+- 4.4: the Jetson's px4_msgs now come from the flashed tree (`real/jetson/px4_msgs_update.sh`, docs/jetson.md).
+- 5.1 (unit tests, SITL on v1.18) is still open: the SITL tree is v1.17.0.
+
+The rest of this page is the plan as written on 2026-12-08, before the flash.
+
+Plan status 2026-12-08: plan only, nothing flashed, no FC parameter changed. The FC then ran
 `px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4` (`.bin` 1,623,256 B).
 
 All our patches were replayed onto stock PX4 `v1.18.0` (commit `935addf1d6`, tagged 2026-11-24) in a
@@ -40,7 +53,7 @@ full patch does not contain), then `git cherry-pick` onto `v1.18.0`.
 | `ekf2_of_terr` | clean | - |
 | `flow_fc_gyro_delay` | params file conflicted | `sensor_params_flow.c` is gone upstream (all params are `module.yaml` now): `SENS_FLOW_GDLY` moved to `sensor_params_flow.yaml`. Not needed in flight (README); kept for parity. |
 | 3-motor FTC | 21 files conflicted, resolved by hand | See 2.1. |
-| `mpc_xy_i_hdg` (2026-12-11, written for v1.18 directly) | new | Param in `multicopter_position_control_gain_params.yaml`; built on the `bdshotfd` tree, flashed 2026-12-12 with `MPC_XY_I_HDG 1` (not flown). |
+| `mpc_xy_i_hdg` (2026-12-11, written for v1.18 directly) | new | Param in `multicopter_position_control_gain_params.yaml`; built on the `bdshotfd` tree, flashed 2026-12-12 with `MPC_XY_I_HDG 1`, flown from log142 (2026-12-12). |
 | sim (`gz_bridge`, `OpticalFlowSensor`, MicoAir BMI088 1 MHz) | 3 files / 6 hunks conflict, `parameters.c` -> yaml | **Not ported.** Needed before the SITL step (4.2): ~20 `SIM_VIB_*`, `SIM_BARO_DRF_*`, `SIM_OF_*`, `SIM_GZ_FAIL_*` params to yaml; upstream moved gz baro/IMU to the `PX4Barometer/PX4Accelerometer` classes and fills `esc_status.actuator_function` and temperature. Estimate 1-2 h. |
 
 ### 2.1 3-motor FTC: what changed in the port (review these before any flight)
@@ -150,6 +163,9 @@ Capture rotates through the 2 channels of each timer, so each motor's eRPM updat
   (`sync.sh --build`, up to 1 h on the Nano), add `vehicle_status_v4` to the topic-name tuples in
   `pos_supervisor.py` (~line 2226), `vio_px4.py` (~line 433) and `bench_ctl.py` (line 138), then check the
   `fcs` status / failsafe / ekf fields read sane values on the bench.
+  **Done instead (2026-12-08):** `real/jetson/px4_msgs_update.sh` builds the flashed tree's own messages into
+  `drone-ros:vio` (docs/jetson.md). `pos_supervisor.py` and `vio_px4.py` add the `_v<MESSAGE_VERSION>` suffix from
+  those messages (`vehicle_status_v4` on v1.18), and `bench_ctl.py` FLIGHT_TOPICS records `vehicle_status_v4`.
 - Laptop: `scripts/offboard_*_test.py` and the sim use `vehicle_status_v1` / `vehicle_local_position_v1`
   with v1.17 SITL; they only need changes when the sim moves to v1.18.
 
@@ -204,9 +220,7 @@ check `SENS_IMU_MODE 1`, accel 6953225 / gyro 2490402, `FT_3MOT_EN 1`. v1.17 ign
 ## 6. Open items
 
 - Sim patch port (section 2, last row) blocks SITL validation of the FTC port.
-- Jetson px4_msgs release/1.18 + `vehicle_status_v4` names (4.4).
 - Unit tests not run (5.1 step 2).
-- Re-add an eRPM motor-failure fast path once BDShot works (in `escCheck`, guarded by `FT_3MOT_EN`).
+- eRPM motor-failure fast path: written as `v1.18.0_port/0015` (in `FailureDetector`, not `escCheck`) and in the
+  flashed image, but it runs only with BDShot and `FT_3MOT_EN 1`, so it has not run in flight.
 - `LNDMC_TRIG_TIME`: decide accept 1.0 s or patch.
-- Update `docs/kakute-h7.md`, `real/firmware/px4_kakuteh7/README.md` and the 3-motor doc only after
-  the v1.18 image has flown.

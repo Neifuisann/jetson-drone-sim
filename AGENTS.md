@@ -2,14 +2,16 @@
 
 Quadcopter companion-computer stack. A Jetson Nano with a RealSense D430 runs OpenVINS
 (visual-inertial odometry) from the D430 IR pair plus a flight-controller IMU. It's developed in a
-PX4 + Gazebo simulator on this laptop and on a real test bench. The user is the only developer,
+PX4 + Gazebo simulator on this laptop and on a real test bench, and flies on a Tarot T810 quad with a
+Kakute H7 FC (PX4 v1.18.0 + our patches). The user is the only developer,
 writes short, terse messages, and does the hands-on work: carrying the bench, plugging cables,
 sudo.
 
 ## Start here
 
-1. Read [docs/systems.md](docs/systems.md) before touching hardware. There are two MicoAir FCs on
-   different firmware, a bench FC, a Jetson reachable two ways, and a Pi.
+1. Read [docs/systems.md](docs/systems.md) before touching hardware. There is the Kakute H7 FC in use,
+   two older MicoAir FCs on different firmware, a bench FC, a Jetson reachable several ways (cable,
+   its own Wi-Fi AP, wfb-ng), and a Pi.
 2. Find the topic doc for the task in [docs/README.md](docs/README.md). Read
    [docs/gotchas.md](docs/gotchas.md) before running anything on the Jetson.
 3. Topic docs describe the current state. `docs/journal/` keeps the evidence; don't read it unless you need why.
@@ -60,8 +62,8 @@ Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.
 - Never record without a fixed duration while live OpenVINS runs (it stalls the Jetson). Only one
   process can use the D430 at a time.
 - Anything that has to survive the USB cable being pulled must be detached on the Jetson
-  (`(setsid sh -c "..." </dev/null >/dev/null 2>&1 &)`) and reached over the Jetson's Wi-Fi IP, not
-  `neifui-desktop.local`.
+  (`(setsid sh -c "..." </dev/null >/dev/null 2>&1 &)`) and reached over the Jetson's Wi-Fi IP (10.43.0.1 on
+  its own AP), not `neifui-desktop.local`.
 - Copy large recordings over the cable (`scp -r jetson:drone_ws/data/rec_<t> data_bench/`). Wi-Fi is capped.
 - Before scoring a replay, check the recording: it must start still. For a loop, the first and last
   views must match. Run each config at least twice; ignore differences smaller than the run-to-run spread.

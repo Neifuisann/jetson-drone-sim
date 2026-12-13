@@ -1,9 +1,12 @@
 # Kakute H7 v1.5 FC
 
 Holybro Kakute H7 v1.5, bought second-hand. The seller reported "instability under load". Since
-2026-11-23 it is the FC in use. **Switched to PX4 v1.17.0 on 2026-11-25** (USB
+2026-11-23 it is the FC in use. **Switched to PX4 v1.17.0 on 2026-11-25, to PX4 v1.18.0 on 2026-12-08** (USB
 `/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00`; bootloader remains ArduPilot's
 `usb-ArduPilot_KakuteH7-BL_3A001D000251333338333038-if00`, board ID 1048, 1,703,936 B app cap).
+The image on the FC now and what it contains: [../real/firmware/px4_kakuteh7/README.md](../real/firmware/px4_kakuteh7/README.md);
+the move to v1.18 and its param changes: [px4-v1.18-migration.md](px4-v1.18-migration.md). The v1.17.0 section below is the
+bring-up of 2026-11-25.
 
 ## PX4 v1.17.0 (on the board since 2026-11-25)
 
@@ -50,7 +53,9 @@ motor-1 stop (likely desync, `docs/journal/2026-12_sensor-fusion.md` 2026-12-03)
 | Temperature protection | Disabled | a power cut in the air is a crash; ~4.5 A per motor in hover |
 | Brake on stop | off | |
 
-**How to flash or change them (PX4 has no ESC passthrough):** back up the PX4 params
+**How to flash or change them (stock PX4 v1.17 has no ESC passthrough; the v1.18 image carries PX4 main's `esc_4way`
+server, patch `v1.18.0_port/0012`, host tool `v1.18.0_port/esc_4way.py`, written for AM32 settings and not tried on
+these Bluejay ESCs, so the ArduPilot round trip below is still the tested way):** back up the PX4 params
 (`real/laptop/px4_params.py dump`), `px4_params.py shell "reboot -b"` and at once
 `~/src/ardupilot-473/Tools/scripts/uploader.py --port '/dev/serial/by-id/usb-*' build/KakuteH7/bin/arducopter.apj`
 (ArduCopter 4.7.3; the bootloader stays). After the first boot the USB did not enumerate until the cable
@@ -639,7 +644,9 @@ near 0; if not, power-cycle.
 ## Yaw in place (2026-12-11)
 
 The drone wanders in a yaw turn for two reasons: a hover trim fixed to the airframe that PX4 holds in a world-frame
-integrator, and VIO dropping above `~15-20 deg/s`. Both fixes are on the drone since 2026-12-12, not flown yet:
+integrator, and VIO dropping above `~15-20 deg/s`. Both fixes are on the drone since 2026-12-12 and first flew in log142
+the same day (spins at 18-20 deg/s; in-flight lidar map mostly failed above ~1.2 m in that room; journal
+`2026-12_kakute-h7-px4.md` "log142"):
 - Firmware param `MPC_XY_I_HDG` (`real/firmware/px4_kakuteh7/mpc_xy_i_hdg_v1.18.0.patch`). SITL halves the wander at
   `60-90 deg/s`. Flashed 2026-12-12 (`..._bdshotfd_ihdg_gcc10_20261211.px4`, verify 100 %, 25.9 s; `reboot -b` first,
   the uploader alone timed out). All 988 params kept; `MPC_XY_I_HDG 1` set from `real/params/kakuteh7_px4_xy_i_hdg.params`,
@@ -650,6 +657,6 @@ integrator, and VIO dropping above `~15-20 deg/s`. Both fixes are on the drone s
   (and BDShot for the detector), and `FT_3MOT_EN` is 0. Set `MPC_XY_I_HDG 0` outdoors in wind.
 - `pos_supervisor.py --self-map`: the lidar map is built in flight when none is picked (`docs/vio-px4.md`).
 
-Keep `MPC_MAN_Y_MAX 20` until both have flown. `MPC_YAWRAUTO_MAX` is `60 deg/s`, so offboard / RL yaw can out-spin
+Keep `MPC_MAN_Y_MAX 20`; raise it only once the 20 deg/s spins hold with both (journal 2026-12-11). `MPC_YAWRAUTO_MAX` is `60 deg/s`, so offboard / RL yaw can out-spin
 VIO.
 

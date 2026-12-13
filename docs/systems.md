@@ -1,6 +1,6 @@
 # Systems: what each machine is, how to reach it, what runs where
 
-Six pieces of hardware show up in this project. Check which one you are talking to before
+Seven pieces of hardware show up in this project. Check which one you are talking to before
 changing anything: two of them are MicoAir flight controllers on different firmware, plus a Kakute H7.
 
 | Name in these docs | Hardware | Firmware / OS | Reach it |
@@ -9,11 +9,12 @@ changing anything: two of them are MicoAir flight controllers on different firmw
 | **Jetson** | original Jetson Nano 4 GB (Maxwell), A02 carrier | L4T R32.7.1 / Ubuntu 18.04, Python 3.6; ROS 2 Humble **only in Docker** | `ssh jetson` (USB cable) or Wi-Fi, below |
 | **bench** | Jetson + RealSense D430 on top + Omnibus F4 Pro FC on USB, two bucks on a board. Not a drone | FC: ArduPilot 4.8.0 (MPU6000) | FC = `/dev/serial/by-id/usb-ArduPilot_omnibusf4pro_*` on the Jetson |
 | **ArduPilot drone** | MicoAir743v2 + MicoAir MTF-01P (flow + rangefinder) on UART1 | ArduCopter 4.8.0 at `2959cdfa` + our patch, no baro | USB `/dev/serial/by-id/usb-ArduPilot_MicoAir743v2_*` on the laptop; [ardupilot-drone.md](ardupilot-drone.md) |
-| **Kakute H7** | Holybro Kakute H7 v1.5 (second-hand), FC in use since 2026-11-23, flow on UART4 | ArduCopter 4.7.3 `d9c5097c` + flow averaging patch | USB `/dev/serial/by-id/usb-ArduPilot_KakuteH7_*` on the laptop; [kakute-h7.md](kakute-h7.md) |
+| **Kakute H7** | Holybro Kakute H7 v1.5 (second-hand) on the T810 quad, FC in use since 2026-11-23; PB04 flow + rangefinder on USART6, ELRS on UART4, GPS on TEL3, uXRCE-DDS to the Jetson on TEL1 | PX4 v1.18.0 + our port patches since 2026-12-08 (PX4 v1.17.0 from 2026-11-25, ArduCopter 4.7.3 before); ArduPilot bootloader kept | USB `/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00` (laptop or Jetson); [kakute-h7.md](kakute-h7.md), [../real/firmware/px4_kakuteh7/README.md](../real/firmware/px4_kakuteh7/README.md) |
 | **PX4 drone** | MicoAir H743 V3DUAL (BMI088 + ICM-42688-P), dual GPS, flow + rangefinder | custom PX4 1.18 beta, branch `v3b-handoff` (not public, not on the laptop) | logs only: `~/Documents/log_bay`; [px4-drone.md](px4-drone.md) |
 | **Pi** | Raspberry Pi 5 + Camera Module 3 on the drone | Debian 13 | `ssh duonganthinh@10.42.0.27` (Ethernet cable); [../real/camera/README.md](../real/camera/README.md) |
 
-The simulator (PX4 v1.17.0 SITL) models the PX4 drone's sensors: [sim.md](sim.md).
+The simulator (PX4 v1.17.0 SITL) models the PX4 drone's and the Kakute drone's sensors: [sim.md](sim.md).
+The Kakute's own firmware is v1.18.0; the SITL tree has not moved to v1.18 ([px4-v1.18-migration.md](px4-v1.18-migration.md)).
 
 ## Access and permissions
 
@@ -38,9 +39,10 @@ The simulator (PX4 v1.17.0 SITL) models the PX4 drone's sensors: [sim.md](sim.md
   `nameserver 8.8.8.8` (needs sudo on both, not persistent). Or put the Jetson on Wi-Fi.
 - **Pi**: Ethernet cable 10.42.0.27 (Wi-Fi 192.168.0.27 is weak). No passwordless sudo.
 - **Laptop Docker**: user is in the `docker` group. Image `kalibr` (Kalibr, ROS Noetic) is built here.
-- **Jetson over wfb-ng** (since 2026-11-21, [wfb-field.md](wfb-field.md)): the Jetson's RTL8812EU runs
-  wfb-ng from boot (`wfb-link.service`), so it has **no Wi-Fi client** unless switched back
-  (`sudo bash ~/drone_ws/scripts/wifi_mode.sh wifi`). Laptop end: `sudo real/laptop/wfb_gs.sh start`, then the
+- **Jetson over wfb-ng** (since 2026-11-21, [wfb-field.md](wfb-field.md)): the Jetson's RTL8812EU is the
+  same radio as its Wi-Fi AP, so wfb-ng runs only after a switch to wfb mode
+  (`ssh -t jetson "sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb"`, which also enables `wfb-link.service`; from
+  2026-11-21 to 2026-12-09 it ran from boot). Laptop end: `sudo real/laptop/wfb_gs.sh start`, then the
   tunnel reaches the Jetson at 10.5.0.2: `ssh -o HostName=10.5.0.2 -o HostKeyAlias=neifui-desktop.local jetson`.
 - **Laptop radios**: `wlp1s0` (built-in Wi-Fi) and a USB RTL8812EU (`wlxfc23cd178638`), the wfb-ng ground radio.
 
