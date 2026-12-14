@@ -11,6 +11,8 @@ Files (project files `auto_takeoff_land/`, copies on the laptop):
 | `real/params/kakuteh7_px4_v118_tko_land.params` | Part A: 4 params, safe on any v1.18 build |
 | `real/params/kakuteh7_px4_v118_fltmode_tko_pos_land.params` | Part B: switch SB up/mid/down = Takeoff / Position / Land (`COM_FLTMODE1-6` 11 11 2 2 10 10: SB up is 2000 us on this radio). Only with the patch below |
 | `real/firmware/px4_kakuteh7/auto_takeoff_nogps_v1.18.0.patch` | 35 lines in 3 files: Takeoff and Hold without GPS |
+| `real/firmware/px4_kakuteh7/tko_xy_lock_v1.18.0.patch` + `real/params/kakuteh7_px4_v118_tko_xy_lock.params` | 2026-12-14, built, not flashed: level take-off (`MPC_TKO_XY_LOCK`), section 9 |
+| `scripts/kakute_tko_sih.py`, `scripts/kakute_tko_sih_batch.sh`, `scripts/kakute_sih_regress_score.py` | SIH SITL with the FC's gains and noisy vision; take-off and regression profiles (section 9) |
 | `sitl_tko_nogps_test.py` (project files) | SIH SITL test: no GPS, vision position from ground truth |
 
 ## 1. How it flies after Part A + B
@@ -191,3 +193,43 @@ at `MPC_JERK_AUTO`, so the horizontal acceleration feedforward swung 1.37-1.74 m
 attitude setpoint +/-5-8 deg at ~1.7 Hz while the position error stayed < 0.03 m. The sim's clean GPS velocity
 does not show it. Options: `MPC_JERK_AUTO` ~4 (some crawl back), or a firmware change that keeps a lower horizontal
 jerk in the take-off climb (needs a flash). `MPC_ACC_HOR` is not an option: Position-mode sticks use it.
+
+## 9. Level take-off: `MPC_TKO_XY_LOCK` (firmware patch, 2026-12-14, built, not flashed)
+
+Patch `real/firmware/px4_kakuteh7/tko_xy_lock_v1.18.0.patch` (on top of the flashed `ihdg` tree), param file
+`real/params/kakuteh7_px4_v118_tko_xy_lock.params`. `MPC_TKO_XY_LOCK 1`: below 1 m above lift-off the horizontal
+trajectory stays at the lift-off point with zero velocity and acceleration, so only the position/velocity PID
+(`MPC_XY_P` 0.8, `MPC_XY_VEL_P_ACC` 1.8) corrects drift. Stock (0) re-seeds the trajectory's horizontal velocity
+from the EKF every cycle and pulls back at `MPC_JERK_AUTO`: a jerk-limited, time-optimal loop around the ~0.2 s
+actuation lag, so the acceleration setpoint swings about jerk x lag (~1.5 m/s^2 at jerk 8) whatever the noise.
+
+Sim: PX4 SIH (no Gazebo) with the FC's gains, T810 mass/inertia (`sim/airframes/10090_sih_t810_kakute`), no GPS,
+vision position + velocity at 15 Hz with noise (`scripts/kakute_tko_sih.py`, batch `scripts/kakute_tko_sih_batch.sh`,
+score `scripts/kakute_tko_score.py`). Vision velocity noise 0.04-0.10 m/s gave the same tilt, and the sim reads
+~1.3x the real tilt but the same jerk 8 / jerk 2 ratio (~2). Take-offs from a level rest, `MPC_TKO_SPEED` 0.7,
+tilt counted from the switch to 3 s into Hold:
+
+| Case | Runs | Tilt | Tilt setpoint | Horizontal accel setpoint | Liftoff to 90 % |
+|---|---|---|---|---|---|
+| jerk 8 stock (flown now; real 6.9-9.0 deg) | 4 | 8.3-11.2 deg | 9.6-13.5 deg | 1.60-2.09 m/s^2 | 1.6-2.6 s |
+| jerk 4 stock | 3 | 4.3-5.8 deg | 5.4-6.7 deg | 0.82-1.13 m/s^2 | 2.1-2.7 s |
+| jerk 2 stock (real 3.5-4.3 deg) | 4 | 3.5-4.3 deg | 4.0-4.9 deg | 0.73-0.93 m/s^2 | 2.6-2.9 s |
+| jerk 8, lower XY jerk 0.5 in the climb (tried, dropped) | 4 | 2.8-5.2 deg | 3.2-6.3 deg | 0.26-0.81 m/s^2 | 1.6-1.8 s |
+| **jerk 8 + `MPC_TKO_XY_LOCK 1`** | 6 | **1.7-2.8 deg** | 2.3-4.1 deg | 0.11-0.37 m/s^2 | 1.9-2.6 s |
+| jerk 4 + `MPC_TKO_XY_LOCK 1` | 2 | 2.2 deg | 3.0 deg | 0.15-0.16 m/s^2 | 2.4-2.8 s |
+
+The lower-XY-jerk variant let the trajectory drift with the drone (0.3 m in one climb) and then snapped back at
+jerk 8 when Hold took over (10-14 deg), so it was dropped. With the lock, one later take-off drifted 0.3 m in the
+climb and tilted 7.6 deg at the hand-over to Hold; the climb itself stays < 4 deg.
+
+Regression (`--profile regress`, `scripts/kakute_sih_regress_score.py`, jerk 8, 3 runs stock, 4 with the lock):
+Takeoff -> Hold -> Position stick pulses -> Takeoff selected in the air (goes to Hold) -> Land and disarm; Takeoff ->
+Return (refused without a global position in both, as on the real drone) -> Land; Takeoff -> vision off 8 s
+(failsafe Descend, then Land and disarm in both). Same mode changes, landings and disarms; Position, Hold and Land
+peaks the same within run-to-run spread. At jerk 8 the switch into Land gives a ~1 s jolt of 9-12 deg in the sim
+(both builds; jerk 4: 5-7 deg, jerk 2: 3-5 deg), then a level descent. Builds: SITL and `holybro_kakuteh7_default`
+(gcc 13.2, 1,609,244 B).
+
+Flash and check (F7): build the `ihdg` tree + this patch, flash (README in `real/firmware/px4_kakuteh7/`), back up,
+apply the param file, 3 take-offs from the taped mark, `python3 scripts/kakute_tko_score.py LOG.ulg`.
+Pass: tilt < 4 deg, tsp < 4 deg, asp < 0.5 m/s^2, 70->95 % < 1.0 s. Undo without a reflash: `MPC_TKO_XY_LOCK 0`.

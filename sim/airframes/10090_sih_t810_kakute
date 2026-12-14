@@ -1,0 +1,137 @@
+#!/bin/sh
+#
+# @name Kakute H7 T810 (loaded) in SIH, no Gazebo
+#
+# @type Quadrotor
+#
+# Why (2026-12-14): the take-off tilt (docs/auto-takeoff-land.md section 8) comes from EKF velocity noise,
+# which the Gazebo runs with clean sim GPS do not have. SIH needs no Gazebo, so it builds and runs on a
+# cloud machine, and scripts/kakute_tko_sih.py feeds it vision position + velocity (like the Jetson's
+# /fmu/in/vehicle_visual_odometry) from ground truth with noise and lag.
+#
+# Body: t810_loaded_frame (sim/models, 3.087 kg, CAD inertia, arm 0.198 m in x and y, hover 0.44,
+# motor lag 35-45 ms). SIH thrust is linear in the motor command: 4 x SIH_T_MAX x 0.44 = 3.087 x 9.81
+# -> SIH_T_MAX 17.2 N. Yaw torque 0.024 N m per N of thrust (the Gazebo model) -> SIH_Q_MAX 0.41 N m.
+# Controller and estimator params: the FC backup of 2026-12-12 19:52
+# (real/params/fc_backup/kakuteh7_px4_1180_20261212_1952_pre_tko_smooth.params), flow off (SIH has none:
+# the vision velocity stands in for flow + belly camera), no GPS, no compass, rangefinder height.
+# Install: copy into <px4 build>/etc/init.d-posix/airframes/ (kakute_tko_sih.py does it), SYS_AUTOSTART 10090.
+
+. ${R}etc/init.d/rc.mc_defaults
+
+PX4_SIMULATOR=${PX4_SIMULATOR:=sihsim}
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=quadx}
+
+param set-default SENS_EN_GPSSIM 0
+param set-default SENS_EN_BAROSIM 1
+param set-default SENS_EN_MAGSIM 0
+
+param set-default CA_ROTOR_COUNT 4
+param set-default CA_ROTOR0_PX 1
+param set-default CA_ROTOR0_PY 1
+param set-default CA_ROTOR1_PX -1
+param set-default CA_ROTOR1_PY -1
+param set-default CA_ROTOR2_PX 1
+param set-default CA_ROTOR2_PY -1
+param set-default CA_ROTOR2_KM -0.05
+param set-default CA_ROTOR3_PX -1
+param set-default CA_ROTOR3_PY 1
+param set-default CA_ROTOR3_KM -0.05
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104
+
+param set SIH_VEHICLE_TYPE 0
+param set-default SIH_MASS 3.087
+param set-default SIH_IXX 0.037
+param set-default SIH_IYY 0.0328
+param set-default SIH_IZZ 0.0551
+param set-default SIH_T_MAX 17.2
+param set-default SIH_Q_MAX 0.41
+param set-default SIH_L_ROLL 0.198
+param set-default SIH_L_PITCH 0.198
+param set-default SIH_T_TAU 0.04
+param set-default SIH_DISTSNSR_MIN 0.02
+param set-default SIH_DISTSNSR_MAX 5.0
+
+# Sensors and estimator, as on the FC (no GPS, no mag, vision pos + vel + yaw, rangefinder height)
+param set-default SYS_HAS_GPS 0
+param set-default SYS_HAS_MAG 0
+param set-default EKF2_MAG_TYPE 5
+param set-default EKF2_GPS_CTRL 0
+param set-default EKF2_OF_CTRL 0
+param set-default EKF2_EV_CTRL 13
+param set-default EKF2_EV_DELAY 0
+param set-default EKF2_EVP_NOISE 0.15
+param set-default EKF2_EVV_NOISE 0.10
+param set-default EKF2_EVA_NOISE 0.05
+param set-default EKF2_EV_QMIN 50
+param set-default EKF2_HGT_REF 2
+param set-default EKF2_RNG_CTRL 2
+param set-default EKF2_RNG_NOISE 0.15
+param set-default EKF2_BARO_CTRL 1
+param set-default COM_ARM_WO_GPS 1
+param set-default NAV_DLL_ACT 0
+param set-default NAV_RCL_ACT 0
+param set-default COM_RCL_EXCEPT 4
+param set-default COM_DISARM_PRFLT 10
+param set-default CBRK_SUPPLY_CHK 894281
+
+# Flight controller (FC 2026-12-12 19:52, before the tko_smooth file)
+param set-default COM_SPOOLUP_TIME 0.5
+param set-default MIS_TAKEOFF_ALT 1.0
+param set-default NAV_MC_ALT_RAD 0.2
+param set-default MC_ROLLRATE_P 0.14
+param set-default MC_ROLLRATE_I 0.24
+param set-default MC_ROLLRATE_D 0.0036
+param set-default MC_PITCHRATE_P 0.14
+param set-default MC_PITCHRATE_I 0.24
+param set-default MC_PITCHRATE_D 0.0036
+param set-default MC_YAWRATE_P 0.30
+param set-default MC_YAWRATE_I 0.15
+param set-default MC_ROLL_P 6
+param set-default MC_PITCH_P 6
+param set-default MC_YAW_P 2.8
+param set-default IMU_GYRO_CUTOFF 40
+param set-default IMU_DGYRO_CUTOFF 20
+param set-default MPC_ACC_DOWN_MAX 2
+param set-default MPC_ACC_HOR 1.5
+param set-default MPC_ACC_HOR_MAX 2.5
+param set-default MPC_ACC_UP_MAX 2
+param set-default MPC_HOLD_MAX_XY 0.8
+param set-default MPC_HOLD_MAX_Z 0.6
+param set-default MPC_JERK_MAX 3.5
+param set-default MPC_LAND_SPEED 0.3
+param set-default MPC_LAND_CRWL 0.28
+param set-default MPC_LAND_RADIUS -1
+param set-default MPC_POS_MODE 4
+param set-default MPC_THR_HOVER 0.44
+param set-default MPC_THR_MIN 0.12
+param set-default MPC_TILTMAX_AIR 15
+param set-default MPC_TILTMAX_LND 10
+param set-default MPC_MAN_TILT_MAX 15
+param set-default MPC_XY_ERR_MAX 2
+param set-default MPC_XY_I_HDG 1
+param set-default MPC_XY_P 0.8
+param set-default MPC_XY_TRAJ_P 0.5
+param set-default MPC_XY_VEL_D_ACC 0.12
+param set-default MPC_XY_VEL_I_ACC 0.4
+param set-default MPC_XY_VEL_MAX 1
+param set-default MPC_XY_VEL_P_ACC 1.8
+param set-default MPC_XY_CRUISE 1
+param set-default MPC_Z_ERR_MAX 1
+param set-default MPC_Z_P 1.5
+param set-default MPC_Z_VEL_I_ACC 3
+param set-default MPC_Z_VEL_MAX_DN 0.6
+param set-default MPC_Z_VEL_MAX_UP 0.7
+param set-default MPC_Z_VEL_P_ACC 4
+param set-default MPC_Z_V_AUTO_DN 0.6
+param set-default MPC_Z_V_AUTO_UP 0.7
+param set-default MPC_TKO_RAMP_T 0.5
+param set-default MPC_JERK_AUTO 8
+param set-default MPC_TKO_SPEED 0.7
+param set-default LNDMC_Z_VEL_MAX 0.15
+param set-default GF_MAX_VER_DIST 0
+# Log from boot to shutdown (both take-offs of a run in one file).
+param set-default SDLOG_MODE 2

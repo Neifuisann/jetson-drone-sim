@@ -1271,3 +1271,23 @@ lidar, belly CSVs, bag `rec_20261212_130020`, belly video). Arms 20:00:27, 20:03
   zero horizontal EV velocity after touchdown and while parked; `--lidar-stale-s 0.9`; relock hint (next scan seeded
   from the relock candidate). Offline: relock old never / new 11.0 s and 8.9 s after arming (1.9 m offset both);
   switching model 102 -> 7.5 per min. land_state stepped through land/disarm/re-arm/take-off/carry.
+
+## 2026-12-14: take-off tilt in SIH SITL and the `MPC_TKO_XY_LOCK` patch (cloud machine, not flown)
+
+- Goal: level take-off at MPC_JERK_AUTO 8 (log146-148 tilted 6.9-9.0 deg). PX4 v1.18.0 + port 0001-0015 +
+  auto_takeoff_nogps + ihdg rebuilt in a cloud VM (Python 3.12 venv for empy 3.3.4), SIH quad with the FC's gains and
+  T810 numbers (`sim/airframes/10090_sih_t810_kakute`), vision pos+vel injected over MAVLink ODOMETRY at 15 Hz from
+  the sim truth plus noise (`scripts/kakute_tko_sih.py`).
+- Noise sweep (2 take-offs each): vision velocity 0.10+0.04, 0.06+0.02, 0.04+0.01 m/s all gave jerk 8 tilt 9.9-12.0
+  deg and jerk 2 4.4-5.8 deg; zero noise (j8n0) 9.6-10.3 deg. So the wobble is a limit cycle of the jerk-limited
+  re-seed loop around the actuation lag, not noise. Sim/real tilt ~1.3x; jerk 8/jerk 2 ratio ~2 in both.
+- Tried a separate horizontal jerk for the climb (0.5 and 1.0 m/s^3): climb level-ish (2.8-5.2 deg first take-offs) but the
+  trajectory drifted with the drone and snapped back at Hold (10-14 deg on second take-offs). Dropped.
+- `MPC_TKO_XY_LOCK` (trajectory held at the lift-off point, PID only): 1.7-2.8 deg, 90 % height 1.9-2.6 s, accel
+  setpoint 0.11-0.37 m/s^2 (stock jerk 8: 8.3-11.2 deg, 1.6-2.6 s, 1.60-2.09). Regression profile 4 vs 3 runs: no
+  difference in Hold, Position, Land, Return (refused, no GPS), vision-loss failsafe. Table: docs/auto-takeoff-land.md
+  section 9. Patch `real/firmware/px4_kakuteh7/tko_xy_lock_v1.18.0.patch`, KakuteH7 build 1,609,244 B (gcc 13.2).
+- SIH artefact: after a landing the SIH can leave the airframe resting tilted 2-18 deg, which disturbs the next
+  take-off; the scorer's `gnd` column shows it, and `--takeoffs 1` avoids it.
+- Seen on the way: at jerk 8 the switch into Land jolts 9-12 deg for ~1 s in the sim (both builds), jerk 4 5-7 deg.
+

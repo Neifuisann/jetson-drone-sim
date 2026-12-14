@@ -1,0 +1,27 @@
+# Takeoff mode without the tilt wobble (PX4 v1.18 + tko_xy_lock_v1.18.0.patch). 2026-12-14. NOT APPLIED.
+# Holybro Kakute H7 + T810 (3.087 kg), no GPS. Docs: docs/auto-takeoff-land.md section 9.
+# Needs the firmware with real/firmware/px4_kakuteh7/tko_xy_lock_v1.18.0.patch: on an image without it the
+# param does not exist and `apply` reports it missing. Keeps kakuteh7_px4_v118_tko_smooth.params
+# (MPC_JERK_AUTO 8, MPC_TKO_SPEED 0.7) as it is.
+#
+# Apply (back up first):
+#   python3 real/laptop/px4_params.py dump real/params/fc_backup/kakuteh7_px4_1180_<YYYYMMDD_HHMM>.params
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_xy_lock.params --dry-run
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_v118_tko_xy_lock.params
+# Undo: MPC_TKO_XY_LOCK 0 (stock behaviour, no reflash).
+#
+# Why (log146/147/148, tilt 6.9-9.0 deg at take-off with MPC_JERK_AUTO 8):
+# - Below 1 m above lift-off, stock v1.18 copies the EKF's horizontal velocity into the trajectory every cycle
+#   and steers back to the lift-off point at MPC_JERK_AUTO. That jerk-limited, time-optimal loop around the
+#   ~0.2 s actuation lag swings the horizontal acceleration setpoint ~1.5 m/s^2 at < 3 cm position error.
+# - MPC_TKO_XY_LOCK 1 keeps the trajectory at the lift-off point with zero velocity and acceleration, so only the
+#   position/velocity PID corrects drift, in proportion to the error.
+# - SIH SITL (scripts/kakute_tko_sih.py, sim/airframes/10090_sih_t810_kakute, vision noise 0.06 + 0.02 m/s), take-offs
+#   from a level rest, scored to 3 s into Hold: jerk 8 stock tilt 8.3-11.2 deg (4 runs), jerk 8 + this 1.7-2.8 deg
+#   (6 runs; one later take-off that drifted 0.3 m in the climb tilted 7.6 deg at the hand-over to Hold), jerk 2
+#   stock 3.5-4.3 deg; liftoff to 90 % height 1.9-2.6 s with this vs 1.6-2.6 s jerk 8 stock and 2.6-2.9 s jerk 2.
+#   Hold, Position, Land, Return refused without GPS -> Land, and the vision-loss failsafe behave the same
+#   (scripts/kakute_sih_regress_score.py, 4 runs with, 3 without).
+#
+# Vehicle-Id Component-Id Name Value Type
+1	1	MPC_TKO_XY_LOCK	1	6
