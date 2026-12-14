@@ -88,8 +88,11 @@
 #             exp 12 ms -> gain 248 -> exp 16 ms); IR only: --rs "--no-depth"; raw linear Y8: add
 #             "--no-tone-map"; fixed exposure: --rs "--exposure 8000 --gain 160".
 # --profile-ir  Log IR worker queue, tone-map and publish wall times every 5 s.
+# --warm-map-backend  Load the self-map numerical backend at supervisor startup.
+#                     Use with --px4 --supervisor --lidar and no saved map for timing comparisons.
 # --clean30   Disarmed USB 3 benchmark only. Passive 30 Hz IR, passive depth at most 15 Hz,
 #             OpenVINS track_frequency 32 Hz (16 Hz would discard half). Replaces --rs.
+# --clean30-lut-only  Same benchmark with post-LUT CLAHE disabled. Keeps the exposure-normalising LUT.
 # --fusion-shadow  With --px4 --supervisor, log continuous XY next to the existing EV output.
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
 #             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
@@ -130,7 +133,9 @@ LIDAR_MOUNT_SET=0
 SUPERVISOR=0
 SHADOW=
 CLEAN30=0
+CLEAN30_TONE=
 PROFILE_IR=0
+WARM_MAP=
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -152,15 +157,20 @@ while [ $# -gt 0 ]; do
 	--supervisor) SUPERVISOR=1; shift ;;
 	--fusion-shadow) SHADOW=--fusion-shadow; shift ;;
 	--clean30) CLEAN30=1; shift ;;
+	--clean30-lut-only) CLEAN30=1; CLEAN30_TONE=" --tm-clahe 0"; shift ;;
 	--profile-ir) PROFILE_IR=1; shift ;;
+	--warm-map-backend) WARM_MAP=--warm-map-backend; shift ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
 if [ -n "$SHADOW" ] && [ "$PX4:$SUPERVISOR:$REC" != "1:1:0" ]; then
 	echo "--fusion-shadow requires --px4 --supervisor without --record"; exit 1
 fi
+if [ -n "$WARM_MAP" ] && [ "$PX4:$SUPERVISOR:$LIDAR:$REC:$LIDAR_MAP" != "1:1:1:0:" ]; then
+	echo "--warm-map-backend requires --px4 --supervisor --lidar without --lidar-map or --record"; exit 1
+fi
 if [ "$CLEAN30" = 1 ]; then
-	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth"
+	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth$CLEAN30_TONE"
 fi
 if [ "$PROFILE_IR" = 1 ]; then RS_ARGS="$RS_ARGS --profile-ir"; fi
 if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
@@ -256,6 +266,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
+	-e WARM_MAP="$WARM_MAP" \
 	-e CLEAN30="$CLEAN30" -e SHADOW="$SHADOW" -e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
 	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
@@ -306,6 +317,11 @@ CAM_READY=/dev/shm/drone_vio/.camera_ready
 mkdir -p /dev/shm/drone_vio; rm -f $CAM_READY
 python3 /scripts/rs_ir_pub.py $RS_RESET --ready-file $CAM_READY $RS_ARGS &
 RS_PID=$!
+# A private directory in this disposable container, not the host-shared /dev/shm.
+if [ "$REC" -eq 0 ]; then
+	VIO_RESET_FIFO=$(mktemp -d)/reset
+	export VIO_RESET_FIFO
+fi
 python3 /scripts/vio_view.py $VIEW_ARGS &
 SCAN_TOPIC=
 FC_TOPICS=
@@ -336,7 +352,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		else
 			SUP_MAP="--no-lidar"
 		fi
-		python3 /scripts/pos_supervisor.py $SUP_MAP $SHADOW --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		python3 /scripts/pos_supervisor.py $SUP_MAP $SHADOW $WARM_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
@@ -397,19 +413,20 @@ fi
 if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
 	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG"
 fi
-# in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
-# re-initialises once the bench is held still.
+# vio_view.py requests a reset on divergence. vio_watchdog.py owns one child,
+# gives it 3 s after SIGINT and reaps it before this loop can launch another.
 # publish_*_tf:=false: stops 245 Hz x 3 unused /tf broadcasts in ROS2Visualizer::visualize_odometry.
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
 while true; do
 	# the binary itself, not "ros2 run": the Python launcher costs ~1.5 s per start on the Nano and its
 	# exit handler crashes on Python 3.6 (signal.valid_signals) every time OpenVINS is restarted
-	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 /ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
+	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python3 /scripts/vio_watchdog.py \
+		/ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 \
 		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
-		-p max_camera_queue:=2 $INIT_ARGS || true
+		-p max_camera_queue:=2 $INIT_ARGS
 	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again
 	kill -0 $RS_PID 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
 	echo "OPENVINS EXITED - restarting (hold the bench still)"

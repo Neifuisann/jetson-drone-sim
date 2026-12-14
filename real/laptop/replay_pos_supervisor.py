@@ -4,7 +4,8 @@
 Feeds real vehicle_attitude, vehicle_local_position, manual_control_setpoint, vehicle_visual_odometry
 (VIO), and optionally 360-deg obstacle_distance scans (as 2D lidar scan-to-map against a GridMap
 built from the initial still scans) into PositionSupervisor, and compares what it would have published
-versus the raw VIO logged on the FC.
+versus the EV messages logged on the FC. The RAW VIO label refers to vehicle_visual_odometry,
+which may already contain supervised output, including velocity-only rows.
 
 Usage:
   python3 real/laptop/replay_pos_supervisor.py data_bench/fclog/log79_*.ulg data_bench/fclog/log80_*.ulg
@@ -23,7 +24,6 @@ import os
 import sys
 
 import numpy as np
-from pyulog import ULog
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "real", "jetson"))
@@ -31,6 +31,12 @@ sys.path.insert(0, os.path.join(ROOT, "real", "loopclose"))
 
 from pos_supervisor import PositionSupervisor, rpy_from_q_wxyz, wrap_pi  # noqa: E402
 from scan_loc import GridMap, icp, rot2, search  # noqa: E402
+
+
+def _read_ulog(path):
+    # Only file replay requires pyulog; score helpers work on NumPy arrays.
+    from pyulog import ULog
+    return ULog(path)
 
 
 def get_ds(u, name):
@@ -53,7 +59,7 @@ def obs_bins_to_pts(row_cm, rmin=0.20, rmax=7.80):
 
 def build_map_from_ulog(path, map_window_s=15.0):
     """Build a GridMap in FLU/NWU from the first map_window_s seconds of obstacle_distance scans."""
-    u = ULog(path)
+    u = _read_ulog(path)
     obs = get_ds(u, "obstacle_distance")
     lp = get_ds(u, "vehicle_local_position")
     att = get_ds(u, "vehicle_attitude")
@@ -83,8 +89,53 @@ def build_map_from_ulog(path, map_window_s=15.0):
     return GridMap.build(np.concatenate(pts, 0), res=0.05, min_hits=2)
 
 
+def raw_vio_stats(vo, lp):
+    """Score logged EV only. A missing XY row breaks continuity; never diff a compacted track."""
+    stats = dict(raw_n=0, raw_xy=0, raw_q50=0, raw_pairs=0, raw_innov_n=0,
+                 raw_max_step=math.nan, raw_max_spd=math.nan, raw_max_innov_q50=math.nan)
+    if vo is None or not len(vo["timestamp"]):
+        return stats
+
+    # Keep microseconds for the continuity cutoff and avoid unsigned subtraction.
+    t = np.asarray(vo["timestamp"], dtype=float)
+    xy = np.column_stack([vo["position[0]"], vo["position[1]"]])
+    valid = np.isfinite(xy).all(axis=1)
+    q50 = valid & (vo["quality"] >= 50)
+    stats.update(raw_n=len(t), raw_xy=int(valid.sum()), raw_q50=int(q50.sum()))
+
+    # Match the published-step window below. Quality gates innovation, not motion.
+    dt = np.diff(t)
+    pairs = valid[:-1] & valid[1:] & (dt > 0) & (dt <= 350000)
+    if pairs.any():
+        delta = xy[1:][pairs] - xy[:-1][pairs]
+        step = np.hypot(delta[:, 0], delta[:, 1])
+        speed = step / np.maximum(dt[pairs] * 1e-6, 1e-3)
+        stats.update(raw_pairs=len(step), raw_max_step=float(step.max()), raw_max_spd=float(speed.max()))
+
+    # Keep the original next-local-position match; reject a missing reference, don't fill it.
+    if q50.any() and lp is not None and len(lp["timestamp"]):
+        il = np.searchsorted(lp["timestamp"], t[q50]).clip(0, len(lp["timestamp"]) - 1)
+        diff = xy[q50] - np.column_stack([lp["x"][il], lp["y"][il]])
+        innov = np.hypot(diff[:, 0], diff[:, 1])
+        innov = innov[np.isfinite(innov)]
+        if len(innov):
+            stats.update(raw_innov_n=len(innov), raw_max_innov_q50=float(innov.max()))
+    return stats
+
+
+def format_raw_vio(r):
+    def metric(value, fmt):
+        return fmt % value if math.isfinite(value) else "n/a"
+
+    return ("RAW VIO: n=%d, finite_xy=%d (q>=50: %d), pairs(0<dt<=350ms)=%d, "
+            "max_step=%s, max_spd=%s, max_innov(q>=50,n=%d)=%s" % (
+                r["raw_n"], r["raw_xy"], r["raw_q50"], r["raw_pairs"],
+                metric(r["raw_max_step"], "%.3fm"), metric(r["raw_max_spd"], "%.2fm/s"),
+                r["raw_innov_n"], metric(r["raw_max_innov_q50"], "%.3fm")))
+
+
 def replay_ulog(path, gmap=None, mode="vio", rate_hz=8.0, v_nudge=0.05, csv_path=None):
-    u = ULog(path)
+    u = _read_ulog(path)
     att = get_ds(u, "vehicle_attitude")
     lp = get_ds(u, "vehicle_local_position")
     vo = get_ds(u, "vehicle_visual_odometry")
@@ -190,18 +241,6 @@ def replay_ulog(path, gmap=None, mode="vio", rate_hz=8.0, v_nudge=0.05, csv_path
     if log_f is not None:
         log_f.close()
 
-    # Raw VIO stats
-    t_vo = vo["timestamp"] * 1e-6
-    vo_xy = np.column_stack([vo["position[0]"], vo["position[1]"]])
-    vo_dxy = np.hypot(np.diff(vo_xy[:, 0]), np.diff(vo_xy[:, 1]))
-    vo_dt = np.maximum(np.diff(t_vo), 1e-3)
-    vo_spd = vo_dxy / vo_dt
-    t_lp = lp["timestamp"] * 1e-6
-    il_vo = np.clip(np.searchsorted(t_lp, t_vo), 0, len(t_lp) - 1)
-    raw_innov = np.hypot(vo_xy[:, 0] - lp["x"][il_vo], vo_xy[:, 1] - lp["y"][il_vo])
-    raw_q50 = vo["quality"] >= 50
-    raw_innov_q50 = raw_innov[raw_q50] if np.any(raw_q50) else np.array([0.0])
-
     # Published stats: compute step relative to (EKF + prev_offset), i.e., innovation delta / dt
     n_pub = len(pub_rows)
     n_lidar = sum(1 for r in pub_rows if r["source"] == "lidar")
@@ -234,11 +273,7 @@ def replay_ulog(path, gmap=None, mode="vio", rate_hz=8.0, v_nudge=0.05, csv_path
         "file": os.path.basename(path),
         "mode": mode,
         "dur_s": t_end - t_start,
-        "raw_n": len(t_vo),
-        "raw_q50": int(raw_q50.sum()),
-        "raw_max_step": float(vo_dxy.max()) if len(vo_dxy) else 0.0,
-        "raw_max_spd": float(vo_spd.max()) if len(vo_spd) else 0.0,
-        "raw_max_innov_q50": float(raw_innov_q50.max()),
+        **raw_vio_stats(vo, lp),
         "pub_n": n_pub,
         "pub_lidar": n_lidar,
         "pub_vio": n_vio,
@@ -284,9 +319,7 @@ def main():
                 csv_p = os.path.join(a.csv_dir, "%s_%s.csv" % (os.path.splitext(os.path.basename(path))[0], m))
             r = replay_ulog(path, gmap=gmap if m == "lidar_vio" else None, mode=m,
                             rate_hz=a.rate, v_nudge=a.v_nudge, csv_path=csv_p)
-            print("[%s | %s] dur=%.1fs | RAW VIO: n=%d (q>=50: %d), max_step=%.3fm, max_spd=%.2fm/s, max_innov(q>=50)=%.3fm" % (
-                r["file"], r["mode"], r["dur_s"], r["raw_n"], r["raw_q50"],
-                r["raw_max_step"], r["raw_max_spd"], r["raw_max_innov_q50"]))
+            print("[%s | %s] dur=%.1fs | %s" % (r["file"], r["mode"], r["dur_s"], format_raw_vio(r)))
             print("  SUPERVISOR: pub=%d (lidar=%d, vio=%d, hover=%d), reanchors=%d, reset_cnt=%d | "
                   "max_innov=%.3fm, max_rel_step=%.4fm (%.3fm/s), max_abs_step=%.3fm" % (
                       r["pub_n"], r["pub_lidar"], r["pub_vio"], r["pub_hover"], r["reanchors"], r["pub_max_rst"],

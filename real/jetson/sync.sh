@@ -13,7 +13,7 @@ rsync -e "ssh $SO" -a --delete --exclude build --exclude .git Micro-XRCE-DDS-Age
 rsync -e "ssh $SO" -a real/jetson/Dockerfile real/jetson/run.sh real/jetson/setup_lidar_pins.sh "$J":~/drone_ws/
 ssh $SO "$J" 'mkdir -p ~/drone_ws/scripts'
 rsync -e "ssh $SO" -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_view.py "$J":~/drone_ws/scripts/
-rsync -e "ssh $SO" -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/rs_alt_ae_probe.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/rs_alt_ae_probe.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_watchdog.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py "$J":~/drone_ws/scripts/
 # PX4 (Kakute) side, docs/vio-px4.md + docs/lidar-loc.md; scan_loc.py is the lidar map library (numpy only on the Jetson)
 rsync -e "ssh $SO" -a real/jetson/belly_flow.py real/jetson/belly_vel.py real/jetson/belly_calib.json "$J":~/drone_ws/scripts/
 rsync -e "ssh $SO" -a real/jetson/px4_cdr.py real/jetson/vio_px4.py real/jetson/pos_supervisor.py real/jetson/xy_fusion.py real/jetson/obstacle_px4.py real/jetson/lidar_loc.py real/loopclose/scan_loc.py "$J":~/drone_ws/scripts/
@@ -25,7 +25,7 @@ rsync -e "ssh $SO" -a /usr/lib/python3/dist-packages/serial "$J":~/drone_ws/pyli
 if [ -f PX4-Autopilot/Tools/px_uploader.py ]; then rsync -e "ssh $SO" -a PX4-Autopilot/Tools/px_uploader.py "$J":~/drone_ws/firmware/; fi
 rsync -e "ssh $SO" -a real/jetson/wfb_drone.sh real/jetson/belly_cam.sh real/jetson/bench_ctl.py real/jetson/ir_tap.py real/jetson/install_wfb.sh "$J":~/drone_ws/scripts/
 # boot without the UPS (docs/jetson.md "Boot and power loss"): harden_boot.sh installs the unit
-rsync -e "ssh $SO" -a real/jetson/vio_autostart.py real/jetson/vio_start_timing.py real/jetson/vio_cpu.py real/jetson/vio-autostart.service real/jetson/harden_boot.sh "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/vio_autostart.py real/jetson/vio_start_timing.py real/jetson/vio_cpu.py real/jetson/vio_depth_check.py real/jetson/vio-autostart.service real/jetson/harden_boot.sh "$J":~/drone_ws/scripts/
 rsync -e "ssh $SO" -a real/jetson/vio_bench.sh real/jetson/replay_jetson.sh "$J":~/drone_ws/
 # RL policy in shadow mode (docs/rl-policy.md): the numpy forward pass, the shadow node and the
 # exported weights (copy the chosen run's policy.npz to real/jetson/rl_policy.npz first; git-ignored)

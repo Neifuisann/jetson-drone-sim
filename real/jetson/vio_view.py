@@ -12,13 +12,13 @@ laptop:  ssh -N -L 8091:localhost:8091 jetson-wifi   then open http://localhost:
 
 Divergence watchdog: OpenVINS never recovers once it has lost track (it then integrates the IMU
 alone and runs away at tens of m/s). If the pose moves faster than --reset-speed for half a second,
-or ends up more than --reset-dist from the start, this kills the OpenVINS node; vio_bench.sh
+or ends up more than --reset-dist from the start, this asks the launcher to reset OpenVINS; vio_bench.sh
 starts it again, and it re-initialises as soon as the bench is held still.
 """
 import argparse
 import json
+import os
 import socketserver
-import subprocess
 import threading
 import time
 from collections import deque
@@ -31,6 +31,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 
+from vio_watchdog import request_reset
 from depth_obstacle import parse_image  # CDR fast path: no Python Image object for 1.8 MB frames
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -151,23 +152,15 @@ WATCH_S = 4.0
 
 
 def reset_openvins(st, reason):
-    """Kill the OpenVINS node (vio_bench.sh's loop restarts it). Caller holds st.lock."""
+    """Ask the current OpenVINS owner for a reset. Caller holds st.lock."""
+    if not request_reset(os.environ.get("VIO_RESET_FIFO")):
+        return
     st.resets += 1
     st.reset_reason = reason
     st.t_reset = time.time()
     st.pos = st.vel = st.t_pose = None
     st.fast = 0
     print("VIO RESET %d: %s" % (st.resets, reason), flush=True)
-
-    # anchored to the executable path: vio_bench.sh's own `bash -c '...'` command line contains
-    # the word run_subscribe_msckf too, and killing that shell would stop the whole container
-    pat = "^[^ ]*/run_subscribe_msckf( |$)"
-
-    def kill():
-        subprocess.call(["pkill", "-INT", "-f", pat])
-        time.sleep(3)  # it does not always exit on SIGINT
-        subprocess.call(["pkill", "-KILL", "-f", pat])
-    threading.Thread(target=kill, daemon=True).start()
 
 
 def make_node(st, fps, reset_speed, reset_dist):
