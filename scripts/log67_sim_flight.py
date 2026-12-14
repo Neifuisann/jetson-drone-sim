@@ -39,6 +39,7 @@ class Log67Flight:
         self.pitch = 0.0
         self.armed = False
         self.t_last_stick = 0.0
+        self.t_last_heartbeat = 0.0
         self.boot_s = None
 
     def pump(self, seconds=0.0):
@@ -49,6 +50,11 @@ class Log67Flight:
         end = self.boot_s + seconds
         while True:
             now = time.time()
+            if now - self.t_last_heartbeat >= 1.0:
+                self.m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS,
+                                          mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                                          0, 0, mavutil.mavlink.MAV_STATE_ACTIVE)
+                self.t_last_heartbeat = now
             if now - self.t_last_stick > 0.04:
                 x, y, z, r = self.sticks
                 self.m.mav.manual_control_send(self.m.target_system, x, y, z, r, 0)

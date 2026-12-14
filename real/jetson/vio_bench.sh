@@ -88,8 +88,11 @@
 #             exp 12 ms -> gain 248 -> exp 16 ms); IR only: --rs "--no-depth"; raw linear Y8: add
 #             "--no-tone-map"; fixed exposure: --rs "--exposure 8000 --gain 160".
 # --profile-ir  Log IR worker queue, tone-map and publish wall times every 5 s.
+# --warm-map-backend  Load the self-map numerical backend at supervisor startup.
+#                     Use with --px4 --supervisor --lidar and no saved map for timing comparisons.
 # --clean30   Disarmed USB 3 benchmark only. Passive 30 Hz IR, passive depth at most 15 Hz,
 #             OpenVINS track_frequency 32 Hz (16 Hz would discard half). Replaces --rs.
+# --clean30-lut-only  Same benchmark with post-LUT CLAHE disabled. Keeps the exposure-normalising LUT.
 # --fusion-shadow  With --px4 --supervisor, log continuous XY next to the existing EV output.
 # --view "..." extra vio_view.py options. bench_ctl.py (field walks, docs/wfb-field.md) passes
 #             "--reset-dist 0": the default restarts OpenVINS 30 m from the start.
@@ -130,7 +133,9 @@ LIDAR_MOUNT_SET=0
 SUPERVISOR=0
 SHADOW=
 CLEAN30=0
+CLEAN30_TONE=
 PROFILE_IR=0
+WARM_MAP=
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -152,15 +157,20 @@ while [ $# -gt 0 ]; do
 	--supervisor) SUPERVISOR=1; shift ;;
 	--fusion-shadow) SHADOW=--fusion-shadow; shift ;;
 	--clean30) CLEAN30=1; shift ;;
+	--clean30-lut-only) CLEAN30=1; CLEAN30_TONE=" --tm-clahe 0"; shift ;;
 	--profile-ir) PROFILE_IR=1; shift ;;
+	--warm-map-backend) WARM_MAP=--warm-map-backend; shift ;;
 	*) echo "unknown option $1"; exit 1 ;;
 	esac
 done
 if [ -n "$SHADOW" ] && [ "$PX4:$SUPERVISOR:$REC" != "1:1:0" ]; then
 	echo "--fusion-shadow requires --px4 --supervisor without --record"; exit 1
 fi
+if [ -n "$WARM_MAP" ] && [ "$PX4:$SUPERVISOR:$LIDAR:$REC:$LIDAR_MAP" != "1:1:1:0:" ]; then
+	echo "--warm-map-backend requires --px4 --supervisor --lidar without --lidar-map or --record"; exit 1
+fi
 if [ "$CLEAN30" = 1 ]; then
-	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth"
+	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth$CLEAN30_TONE"
 fi
 if [ "$PROFILE_IR" = 1 ]; then RS_ARGS="$RS_ARGS --profile-ir"; fi
 if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
@@ -256,6 +266,7 @@ exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
+	-e WARM_MAP="$WARM_MAP" \
 	-e CLEAN30="$CLEAN30" -e SHADOW="$SHADOW" -e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
 	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
@@ -341,7 +352,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		else
 			SUP_MAP="--no-lidar"
 		fi
-		python3 /scripts/pos_supervisor.py $SUP_MAP $SHADOW --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		python3 /scripts/pos_supervisor.py $SUP_MAP $SHADOW $WARM_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then

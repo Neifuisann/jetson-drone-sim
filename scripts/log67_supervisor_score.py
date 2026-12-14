@@ -1,6 +1,7 @@
 """Compare supervisor choices to received XY samples for one --supervisor SITL run.
 
 python3 scripts/log67_supervisor_score.py logs/log67_sim_TAG.ulg
+python3 scripts/log67_supervisor_score.py --boot-window START_S END_S bench.ulg
 Use a unique tag. Flight phase times in the paired flight log are rounded to 0.1 s.
 A quality percentage alone excludes missing messages and includes holdover.
 """
@@ -30,7 +31,7 @@ def worst_gap(stamps, starts, ends):
     """Longest gap inside a single flight, with no ground time between flights."""
     intervals = []
     for left, right in zip(starts, ends):
-        times = np.r_[left, stamps[(stamps > left) & (stamps < right)], right]
+        times = np.r_[left, np.sort(stamps[(stamps > left) & (stamps < right)]), right]
         i = np.argmax(np.diff(times))
         intervals.append((times[i + 1] - times[i], times[i], times[i + 1]))
     if not intervals:
@@ -38,23 +39,43 @@ def worst_gap(stamps, starts, ends):
     return max(intervals)
 
 
-def airborne_report(path):
-    """Physical or simulated ULog. Include takeoff and landing, exclude ground time."""
-    u = ULog(str(path), message_name_filter_list=[
-        "vehicle_land_detected", "vehicle_visual_odometry", "obstacle_distance"])
-    land = u.get_dataset("vehicle_land_detected").data
-    t = land["timestamp"] * 1e-6
-    edges = np.diff(np.r_[0, land["landed"] == 0, 0])
-    starts, ends = t[edges[:-1] == 1], t[edges[1:] == -1]
-    vo = u.get_dataset("vehicle_visual_odometry").data
+def receipt_metrics(vo, obs, starts, ends):
+    """Use FC timestamps and count finite horizontal velocity during the longest XY gap."""
     ev = vo["timestamp"] * 1e-6
     xy = np.isfinite(vo["position[0]"]) & np.isfinite(vo["position[1]"])
-    obs = u.get_dataset("obstacle_distance").data["timestamp"] * 1e-6
+    vxy = np.isfinite(vo["velocity[0]"]) & np.isfinite(vo["velocity[1]"])
     gap, left, right = worst_gap(ev[xy], starts, ends)
-    other = np.count_nonzero((ev > left) & (ev < right))
-    print(f"{path.name} max airborne XY gap {gap:.3f}s ({left:.3f} to {right:.3f}s boot), "
+    no_xy = (ev > left) & (ev < right) & ~xy
+    other = np.count_nonzero(no_xy)
+    velocity_only = np.count_nonzero(no_xy & vxy)
+    return (gap, left, right, other, velocity_only, worst_gap(obs, starts, ends)[0])
+
+
+def receipt_report(path, window=None):
+    """Score an explicit bench window, or all airborne intervals of a physical or simulated ULog."""
+    if window is None:
+        u = ULog(str(path), message_name_filter_list=[
+            "vehicle_visual_odometry", "obstacle_distance", "vehicle_land_detected"])
+        land = u.get_dataset("vehicle_land_detected").data
+        t = land["timestamp"] * 1e-6
+        edges = np.diff(np.r_[0, land["landed"] == 0, 0])
+        starts, ends = t[edges[:-1] == 1], t[edges[1:] == -1]
+        label = "airborne"
+    else:
+        # pyulog derives last_timestamp from the loaded topics. Keep other topics so
+        # a silence on both scored streams at the end still falls within the log.
+        u = ULog(str(path))
+        start, end = window
+        if not (u.start_timestamp * 1e-6 <= start < end <= u.last_timestamp * 1e-6):
+            raise ValueError("boot window must lie inside the ULog timestamps")
+        starts, ends = [start], [end]
+        label = "window"
+    vo = u.get_dataset("vehicle_visual_odometry").data
+    obs = u.get_dataset("obstacle_distance").data["timestamp"] * 1e-6
+    gap, left, right, other, velocity_only, obstacle_gap = receipt_metrics(vo, obs, starts, ends)
+    print(f"{path.name} max {label} XY gap {gap:.3f}s ({left:.3f} to {right:.3f}s boot), "
           f"{other} EV messages without XY during gap, "
-          f"max obstacle message gap {worst_gap(obs, starts, ends)[0]:.3f}s")
+          f"{velocity_only} with finite XY velocity, max obstacle message gap {obstacle_gap:.3f}s")
 
 
 def report(path):
@@ -84,11 +105,14 @@ def report(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--airborne", action="store_true", help="ULog only, include takeoff and landing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--airborne", action="store_true", help="ULog only, include takeoff and landing")
+    mode.add_argument("--boot-window", type=float, nargs=2, metavar=("START_S", "END_S"),
+                      help="ULog only, score a window in seconds on the FC boot clock")
     parser.add_argument("logs", nargs="+", type=Path)
     args = parser.parse_args()
     for log in args.logs:
-        if args.airborne:
-            airborne_report(log)
+        if args.airborne or args.boot_window is not None:
+            receipt_report(log, args.boot_window)
         else:
             report(log)

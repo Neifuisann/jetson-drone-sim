@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only, fixed-duration ROS 2 bench check. Run inside the existing VIO container.
 
-python3 /scripts/vio_depth_check.py --seconds 60 --roi 30 36 50 48 --target-m 2
+python3 /scripts/vio_depth_check.py --stationary --seconds 60 --roi 30 36 50 48 --target-m 2
 Use a stationary measured target filling that rectangle of the 80x60 depth preview.
 The IR proxy is exposure telemetry published after both image writes. Preview
 coverage measures the obstacle consumer's sampled pixels, not dense depth or FC
@@ -115,6 +115,8 @@ def measure(node, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=60)
+    parser.add_argument("--stationary", action="store_true",
+                        help="allow a fixed-target test without pose samples while OpenVINS is still")
     parser.add_argument("--roi", nargs=4, type=int, required=True)
     parser.add_argument("--target-m", type=float, required=True)
     parser.add_argument("--tolerance-m", type=float, default=0.15)
@@ -131,8 +133,10 @@ def main():
     node = rclpy.create_node("vio_depth_check", enable_rosout=False)
     try:
         report = measure(node, args)
+        report["stationary"] = args.stationary
         print(json.dumps(report, indent=2, allow_nan=False))
-        if report["seconds"] < args.seconds or any(s["samples"] < 2 for s in report["streams"].values()):
+        required = (stream for name, stream in report["streams"].items() if not args.stationary or name != "pose")
+        if report["seconds"] < args.seconds or any(stream["samples"] < 2 for stream in required):
             return 2
     finally:
         node.destroy_node()

@@ -1886,6 +1886,8 @@ def main():
                     help="publish FC state on demand for OpenVINS mid-air restart (e.g. /ov_msckf/init_state)")
     ap.add_argument("--state-file", default="", help="JSON state file (compatible with vio_px4 / flight_console)")
     ap.add_argument("--log", default="", help="directory for CSV log")
+    ap.add_argument("--warm-map-backend", action="store_true",
+                    help="load the self-map numerical backend before starting ROS callbacks")
     ap.add_argument("--scan-snap-s", type=float, default=-1.0,
                     help="s, opt-in scan snapshot JSONL period (>0 enables pos_scans_*.jsonl; -1 disables)")
     ap.add_argument("--legacy-att-sub", action="store_true",
@@ -1906,6 +1908,9 @@ def main():
     a = ap.parse_args()
     if a.fusion_shadow and not a.log:
         ap.error("--fusion-shadow needs --log DIR")
+    collecting_map = not a.lidar_map and not a.no_lidar and a.self_map > 0
+    if a.warm_map_backend and not collecting_map:
+        ap.error("--warm-map-backend requires self-mapping without a saved lidar map")
 
     import rclpy
     from rclpy.clock import Clock, ClockType
@@ -1942,7 +1947,12 @@ def main():
     r_max_scan = 11.5
     if not a.no_lidar and (a.lidar_map or a.self_map > 0):
         from scan_loc import GridMap, icp, level_scan, map_rmax, search
-    if not a.lidar_map and not a.no_lidar and a.self_map > 0:
+    if collecting_map:
+        if a.warm_map_backend:
+            start = time.monotonic()
+            GridMap.ndimage_backend()
+            print("pos_supervisor: self-map backend loaded in %.0f ms" % (1000 * (time.monotonic() - start)),
+                  flush=True)
         self_map = SelfMap(seconds=a.self_map, max_seconds=max(a.self_map_max, a.self_map), grow_s=a.self_map_grow)
         print("pos_supervisor: no lidar map: building one in flight from %.0f s of steady hover (--self-map)"
               % a.self_map, flush=True)
