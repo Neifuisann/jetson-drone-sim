@@ -614,6 +614,37 @@ class TestBenchCtlProxy(unittest.TestCase):
             bc.DATA = old_data
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_autostart_resolve_lidar_map_auto_and_none(self):
+        import bench_ctl as bc
+        td = tempfile.mkdtemp(prefix="lmap_resolve_")
+        try:
+            with open(os.path.join(td, "hall.npz"), "wb") as fp:
+                fp.write(b"0" * 32)
+            # Headless boot (vio_autostart.py sends lidar_map="" + autostart=True) without pick -> auto
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "", "autostart": True}, data_dir=td), ("auto", None))
+            # Headless boot with pick="auto" -> auto (not silently downgraded to none!)
+            with open(os.path.join(td, ".lidar_map_pick"), "w") as fp:
+                json.dump({"lidar_map": "auto", "t": time.time()}, fp)
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "", "autostart": True}, data_dir=td), ("auto", None))
+            # Headless boot with pick="none" -> honors explicit user opt-out
+            with open(os.path.join(td, ".lidar_map_pick"), "w") as fp:
+                json.dump({"lidar_map": "none", "t": time.time()}, fp)
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "", "autostart": True}, data_dir=td), ("none", None))
+            # Headless boot with deleted .npz in pick -> falls back cleanly to auto
+            with open(os.path.join(td, ".lidar_map_pick"), "w") as fp:
+                json.dump({"lidar_map": "deleted_room.npz", "t": time.time()}, fp)
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "", "autostart": True}, data_dir=td), ("auto", None))
+            # Explicit file, auto, none, legacy empty, and path-traversal rejection
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "hall.npz", "autostart": True}, data_dir=td), ("hall.npz", None))
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": ""}, data_dir=td), ("auto", None))
+            self.assertEqual(bc.resolve_lidar_map({}, data_dir=td), ("auto", None))
+            self.assertEqual(bc.resolve_lidar_map({"lidar_map": "none"}, data_dir=td), ("none", None))
+            val, err = bc.resolve_lidar_map({"lidar_map": "../etc/passwd"}, data_dir=td)
+            self.assertIsNone(val)
+            self.assertIn("bad lidar_map", err)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 class TestAutoMapOffGil(unittest.TestCase):
     def test_auto_map_match_reject_extend_and_jitter(self):
@@ -821,6 +852,26 @@ try:
     g_disk = GridMap.load(pa)
     assert int(g_disk.occ.sum()) == int(g_ext.occ.sum())
     assert not any(".tmp_" in fn for fn in os.listdir(td))
+
+    # Sanity check: 1,000 zero-novel scans in an already-mapped room must keep _ext_pts at 0 (bounded RAM)
+    # and 250 low-novelty scans must never exceed max_ext_scans!
+    L_zero = raycast_segments(segs_a, (0.0, 0.0, 0.0), rng=np.random.default_rng(77))
+    for i in range(1000):
+        trig0 = am.record_fix(50.0 + 0.1 * i, L_zero, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                              "ok", 3, 0.96, 0.1, 1.0, g_ext)
+        assert not trig0
+    assert len(am._ext_pts) == 0 and am._ext_scans == 0, f"zero-novel bloat: {len(am._ext_pts)}"
+
+    am_cap = ps.AutoMap(mode="auto", map_dir=td, extend_period_s=5.0, extend_min_scans=15,
+                        extend_min_novel_pts=9999, max_ext_scans=60)
+    am_cap.status = "matched"
+    am_cap.active_map_path = pa
+    L_stray = np.vstack([L_zero, np.array([[9.5, 9.5]], dtype=np.float32)])
+    for i in range(250):
+        am_cap.record_fix(100.0 + 0.1 * i, L_stray, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                          "ok", 3, 0.95, 0.1, 1.0, g_ext)
+    assert len(am_cap._ext_pts) <= 60 and am_cap._ext_scans == len(am_cap._ext_pts)
+    assert am_cap._ext_novel_pts == sum(am_cap._ext_novel_counts)
 
     # Sanity check: outrageous outlier points (+500 m) MUST fail extend without corrupting pa on disk!
     st_before = os.stat(pa)

@@ -665,6 +665,35 @@ def read_json(path):
         return None
 
 
+def resolve_lidar_map(req, data_dir=None):
+    """Resolve requested lidar_map to ('auto' | 'none' | '<existing>.npz', None) or (None, err_msg).
+
+    vio_autostart.py sends {"lidar_map": "", "autostart": True} on boot whenever .lidar_map_pick is missing
+    or holds a non-file token such as "auto" or "none". Consult .lidar_map_pick in that case so headless boot
+    preserves explicit "none" opt-out and defaults to "auto" (Auto-Map) otherwise. Legacy non-autostart
+    callers omitting lidar_map or sending "" also get "auto"; explicit "none" disables saved-map search.
+    """
+    ddir = DATA if data_dir is None else data_dir
+    raw_lmap = req.get("lidar_map", "auto")
+    lmap = str("auto" if raw_lmap is None else raw_lmap).strip()
+    if lmap == "":
+        if req.get("autostart"):
+            pick_path = os.path.join(ddir, ".lidar_map_pick")
+            try:
+                with open(pick_path) as pf:
+                    picked = str((json.load(pf) or {}).get("lidar_map") or "").strip().lower()
+                if picked == "none":
+                    return "none", None
+            except (OSError, ValueError):
+                pass
+        return "auto", None
+    if lmap.lower() in ("auto", "none"):
+        return lmap.lower(), None
+    if os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(ddir, lmap)):
+        return None, "bad lidar_map: %s" % lmap
+    return lmap, None
+
+
 class Vio:
     def __init__(self):
         self.lock = threading.Lock()
@@ -681,6 +710,9 @@ class Vio:
         mode = req.get("mode", "bench")
         if mode not in ("bench", "flight"):
             return False, "bad mode"
+        lmap, lerr = resolve_lidar_map(req)
+        if lerr is not None:
+            return False, lerr
         depth = bool(req.get("depth", True))
         alt = bool(req.get("alternate", True)) and depth
         rs = "--exposure %d --gain %d" % (exp, gain) if exp else "--exposure 0"
@@ -702,14 +734,6 @@ class Vio:
                 if not container_running():
                     break
                 time.sleep(0.5)
-            raw_lmap = req.get("lidar_map", "auto")
-            lmap = str("auto" if raw_lmap is None else raw_lmap).strip()
-            if lmap == "":
-                lmap = "none"
-            elif lmap.lower() in ("auto", "none"):
-                lmap = lmap.lower()
-            elif os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(DATA, lmap)):
-                return False, "bad lidar_map: %s" % lmap
             args = {"exposure": exp, "gain": gain, "calib": calib, "rs": rs, "t": time.time(), "mode": mode,
                     "lidar": bool(req.get("lidar", True)), "alternate": alt,
                     "supervisor": bool(req.get("supervisor", mode == "flight")),

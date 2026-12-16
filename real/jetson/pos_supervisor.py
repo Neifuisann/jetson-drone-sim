@@ -466,6 +466,8 @@ def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save
     if orig_occ > 0:
         if occ_new < int(0.95 * orig_occ):
             return {"ok": False, "reason": "occ_shrunk_%d_vs_%d" % (occ_new, orig_occ)}
+        if occ_new <= orig_occ:
+            return {"ok": False, "reason": "no_new_occ_%d_vs_%d" % (occ_new, orig_occ)}
         if occ_new > orig_occ + max(6000, 4 * orig_occ):
             return {"ok": False, "reason": "occ_exploded_%d_vs_%d" % (occ_new, orig_occ)}
 
@@ -919,7 +921,8 @@ class AutoMap(object):
 
     def __init__(self, mode="auto", map_dir="", manual_path="", max_candidates=8,
                  probe_scans=4, probe_dt=0.4, min_inl=0.78, min_pts=24, max_res_m=0.06, min_agree=3,
-                 extend_period_s=15.0, extend_min_scans=15, extend_min_novel_pts=80, max_search_attempts=2):
+                 extend_period_s=15.0, extend_min_scans=15, extend_min_novel_pts=80, max_search_attempts=2,
+                 max_ext_scans=120):
         self.mode = str(mode)
         self.map_dir = str(map_dir or "")
         self.max_candidates = int(max_candidates)
@@ -933,6 +936,7 @@ class AutoMap(object):
         self.extend_min_scans = int(extend_min_scans)
         self.extend_min_novel_pts = int(extend_min_novel_pts)
         self.max_search_attempts = int(max_search_attempts)
+        self.max_ext_scans = int(max(extend_min_scans, max_ext_scans))
 
         self.candidates = discover_candidate_maps(self.map_dir, max_candidates=self.max_candidates) \
             if self.mode == "auto" else []
@@ -955,6 +959,7 @@ class AutoMap(object):
         # Online map extension state (only active in mode == "auto" once matched or freshly built)
         self._ext_pts = []
         self._ext_poses = []
+        self._ext_novel_counts = []
         self._ext_scans = 0
         self._ext_novel_pts = 0
         self._last_extend_t = None
@@ -1113,13 +1118,27 @@ class AutoMap(object):
         W[:, 1] = s * L[:, 0] + c * L[:, 1] + float(pose_map[1])
         ok, d, _, _, _ = gmap.lookup(W.astype(np.float64))
         novel = int(np.sum((~ok) | (d > 0.15)))
+        if novel <= 0:
+            return False
+        t_f = float(t)
         self._ext_pts.append(W)
-        self._ext_poses.append((float(t), float(pose_map[0]), float(pose_map[1]), float(pose_map[2])))
-        self._ext_scans += 1
+        self._ext_poses.append((t_f, float(pose_map[0]), float(pose_map[1]), float(pose_map[2])))
+        self._ext_novel_counts.append(novel)
         self._ext_novel_pts += novel
+        # Bound RAM & pipe payload on 4 GB Jetson Nano: evict stale novel scans and cap total buffered scans
+        max_age_s = max(2.0 * self.extend_period_s, 30.0)
+        while self._ext_poses and (t_f - self._ext_poses[0][0]) > max_age_s:
+            self._ext_pts.pop(0)
+            self._ext_poses.pop(0)
+            self._ext_novel_pts -= self._ext_novel_counts.pop(0)
+        while len(self._ext_pts) > self.max_ext_scans:
+            self._ext_pts.pop(0)
+            self._ext_poses.pop(0)
+            self._ext_novel_pts -= self._ext_novel_counts.pop(0)
+        self._ext_scans = len(self._ext_pts)
         if self._last_extend_t is None:
-            self._last_extend_t = float(t)
-        due_time = (float(t) - self._last_extend_t) >= self.extend_period_s
+            self._last_extend_t = t_f
+        due_time = (t_f - self._last_extend_t) >= self.extend_period_s
         enough_novel = self._ext_novel_pts >= self.extend_min_novel_pts
         return bool(due_time and self._ext_scans >= self.extend_min_scans and enough_novel)
 
@@ -1161,11 +1180,13 @@ class AutoMap(object):
         except Exception as e:  # noqa: BLE001
             self.status = prev_status
             self.info = "update error: %r" % e
-            self._ext_pts, self._ext_poses, self._ext_scans, self._ext_novel_pts = [], [], 0, 0
+            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+            self._ext_scans, self._ext_novel_pts = 0, 0
             self._last_extend_t = float(t)
             return False, None, repr(e)
 
-        self._ext_pts, self._ext_poses, self._ext_scans, self._ext_novel_pts = [], [], 0, 0
+        self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+        self._ext_scans, self._ext_novel_pts = 0, 0
         self._last_extend_t = float(t)
         self.status = prev_status
         if res_obj.get("ok") and g_new is not None:
