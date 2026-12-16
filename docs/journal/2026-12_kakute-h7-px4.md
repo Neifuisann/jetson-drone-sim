@@ -1330,3 +1330,18 @@ Only 3 ULogs were airborne; the other 8 (`log139`, `log144-149`, `sess228`) were
   (combined ULog + `console.jsonl` health report with `--json`). Verified against `log0`, `sess229`, `log13`, and `log149`.
 - **Not verified yet**: flashing/flying `uxrce_esc_status_v1.18.0.patch`, applying `kakuteh7_px4_v118_dec15_opt.params` to the
   real FC, clamp-meter measurement of `BAT1_A_PER_V`, and real-hardware testing of the Jetson/console changes.
+- **2026-12-16 12:00 bench follow-up (patched AM32 ESCs + two bench fixes)**:
+  - `@am32-patcher` traced the fake `ESC_V` (`16.0-17.25 -> 19.75-21.00 V`) and standstill `ESC_I` (`78-102 A`) further to
+    upstream AM32 commit `1922093` deleting `PA6_NTC_ONLY` without adding `NO_VOLTAGE_SENSE`/`NO_CURRENT_SENSE` (MicoAir
+    70A has no per-ESC `PA3` divider or `PA6` shunt; shared analog shunt is `10.2 mV/A`). After flashing the patched AM32
+    v2.22 firmware on all 4 ESCs, live props-off bench test verified `1-2 C` p2p temp jitter, `0.00 V`, `0.0 A`, `30-45 C`,
+    and `3385-3600 rpm` (`+-3.1 %`) across all 4 motors.
+  - **Fix 1 (`real/laptop/preflight.py` `motor_test`)**: previously failed `M1 3600 rpm (-4.52 A, 45C) BAD` and
+    `M2 3471 rpm (-0.39 A, 39C) BAD` because `delta_a >= 0.05` was still required alongside BDShot eRPM despite shared
+    Jetson rail swings and 3x-low `BAT1_A_PER_V`. Now gates pass on `ok_ack and rpm_ok` (`>= 500 rpm`, `+-25 %`) when all
+    4 ESCs report eRPM (keeping `delta_a >= 0.08 A` fallback for non-BDShot ESCs) and drains stale MAVLink packets before
+    each baseline.
+  - **Fix 2 (`real/jetson/bench_ctl.py` `belly_mkv_health` + `docs/flight-console.md`)**: jumping the Jetson clock forward
+    7 days (`Dec 9 -> Dec 16`) stalled `belly-cam.service`'s `gst-launch-1.0` (`belly_20261216_115013_0000.mkv` stuck at
+    `0 B`) while `systemctl` stayed `active (running)`. Added `belly_mkv_health()` to `bench_ctl.py` checks (`WARN` if
+    newest `.mkv` is `0 B` for `>= 5 s` or unchanged for `>= 10 s`).

@@ -979,15 +979,67 @@ FIXES = {
 
 
 # ---------------------------------------------------------------- motor test
+def evaluate_motor_test_results(res, accepted_val=0):
+    """Evaluate per-motor results from motor_test().
+    When BDShot eRPM is present on all motors, gate pass on ok_ack + healthy symmetric RPM (>= 500, within
+    +-25% of median) without failing on unloaded current delta_a (which swings negative on a shared Jetson
+    battery rail or uncalibrated BAT1_A_PER_V — seen 2026-12-16 on patched AM32 ESCs: M1 3600 rpm -4.52 A).
+    When eRPM is absent (non-BDShot ESCs), fall back to requiring delta_a >= 0.08 A."""
+    rpm_vals = [r["rpm"] for r in res if r.get("rpm") is not None]
+    has_rpm = len(rpm_vals) == len(res) and len(res) > 0
+    med_all = sorted(rpm_vals)[len(rpm_vals) // 2] if has_rpm else 0
+    for r in res:
+        ok_ack = bool(r.get("ok_ack")) if "ok_ack" in r else (
+            bool(r.get("ack")) and all(a == accepted_val for a in r["ack"]))
+        if has_rpm:
+            rpm_ok = r["rpm"] >= 500 and abs(r["rpm"] - med_all) <= max(250, 0.25 * med_all)
+            r["rpm_ok"] = rpm_ok
+            r["pass"] = bool(ok_ack and rpm_ok)
+        else:
+            d = r.get("delta_a")
+            d_ok = (d is not None and math.isfinite(d) and d >= 0.08)
+            r["pass"] = bool(ok_ack and d_ok)
+        r.pop("ok_ack", None)
+
+    passed = all(r["pass"] for r in res)
+
+    def _tag(r):
+        if r["pass"]:
+            return ""
+        if not r.get("ack"):
+            return " BAD(no ack)"
+        if any(a != accepted_val for a in r["ack"]):
+            return " BAD(ack=%s)" % r["ack"][0]
+        if has_rpm and not r.get("rpm_ok", True):
+            return " BAD(rpm)"
+        return " BAD"
+
+    def _fmt(r):
+        d = r.get("delta_a")
+        d_s = ("%+.2f A" % d) if (d is not None and math.isfinite(d)) else "? A"
+        if r.get("rpm") is not None:
+            t_s = (", %.0fC" % r["temp_c"]) if r.get("temp_c") is not None else ""
+            return "M%d %d rpm (%s%s)%s" % (r["motor"], r["rpm"], d_s, t_s, _tag(r))
+        return "M%d %s%s" % (r["motor"], d_s, _tag(r))
+
+    summary = ", ".join(_fmt(r) for r in res)
+    return passed, summary
+
+
 def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
-    """Props OFF. Spins motor 1..4 one at a time with MAV_CMD_ACTUATOR_TEST and measures the battery current
-    rise. A dead ESC channel, open phase or stalled motor draws ~nothing (log67 motor 1: 0.67 A total at
-    full command). Pass: every motor adds >= 0.08 A over the 1 s idle baseline before it."""
+    """Props OFF. Spins motor 1..4 one at a time with MAV_CMD_ACTUATOR_TEST and measures eRPM (BDShot)
+    and battery current rise. When all 4 ESCs report eRPM, pass requires accepted ACK + symmetric RPM
+    (>= 500, +-25%); otherwise falls back to >= 0.08 A current rise over the 1 s idle baseline."""
     L = fc.mavutil.mavlink
     if fc.m.armed:
         return {"pass": False, "summary": "FC armed"}
     fc.request_rates()
     res = []
+
+    def _drain():
+        # Flush buffered MAVLink packets so previous motor/Jetson spikes do not bias the 1 s baseline
+        while fc.m.recv_match(blocking=False) is not None:
+            pass
 
     def current(secs_):
         vals = []
@@ -999,6 +1051,7 @@ def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
         return sorted(vals)[len(vals) // 2] if vals else float("nan")
 
     for i in range(4):
+        _drain()
         base = current(1.0)
         say("motor %d" % (i + 1))
         acks = []
@@ -1033,45 +1086,18 @@ def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
         d = on - base
         rpm_med = int(sorted(rpms)[len(rpms) // 2]) if rpms else None
         ok_ack = bool(acks) and all(a == L.MAV_RESULT_ACCEPTED for a in acks)
-        res.append({"motor": i + 1, "base_a": round(base, 3), "on_a": round(on, 3), "delta_a": round(d, 3),
-                    "rpm": rpm_med, "temp_c": temp_c, "ack": acks[:3], "ok_ack": ok_ack,
-                    "pass": ok_ack and d >= 0.08})
+        res.append({"motor": i + 1,
+                    "base_a": round(base, 3) if math.isfinite(base) else None,
+                    "on_a": round(on, 3) if math.isfinite(on) else None,
+                    "delta_a": round(d, 3) if math.isfinite(d) else float("nan"),
+                    "rpm": rpm_med, "temp_c": temp_c, "ack": acks[:3], "ok_ack": ok_ack})
         time.sleep(0.8)
 
-    # When BDShot RPM telemetry is present, require healthy RPM (>= 500) and +-25% symmetry across all 4 motors
-    rpm_vals = [r["rpm"] for r in res if r["rpm"] is not None]
-    has_rpm = len(rpm_vals) == 4
-    med_all = sorted(rpm_vals)[2] if has_rpm else 0
-    for r in res:
-        if has_rpm:
-            rpm_ok = r["rpm"] >= 500 and abs(r["rpm"] - med_all) <= max(250, 0.25 * med_all)
-            r["rpm_ok"] = rpm_ok
-            r["pass"] = r["ok_ack"] and rpm_ok and r["delta_a"] >= 0.05
-        r.pop("ok_ack", None)
-
-    passed = all(r["pass"] for r in res)
-
-    def _tag(r):
-        if r["pass"]:
-            return ""
-        if not r["ack"]:
-            return " BAD(no ack)"
-        if any(a != L.MAV_RESULT_ACCEPTED for a in r["ack"]):
-            return " BAD(ack=%s)" % r["ack"][0]
-        if has_rpm and not r.get("rpm_ok", True):
-            return " BAD(rpm)"
-        return " BAD"
-
-    def _fmt(r):
-        if r["rpm"] is not None:
-            t_s = (", %.0fC" % r["temp_c"]) if r["temp_c"] is not None else ""
-            return "M%d %d rpm (%+.2f A%s)%s" % (r["motor"], r["rpm"], r["delta_a"], t_s, _tag(r))
-        return "M%d %+.2f A%s" % (r["motor"], r["delta_a"], _tag(r))
-
-    summary = ", ".join(_fmt(r) for r in res)
+    passed, summary = evaluate_motor_test_results(res, accepted_val=L.MAV_RESULT_ACCEPTED)
     out = {"t": time.time(), "pass": passed, "summary": summary, "value": value, "motors": res}
     os.makedirs(log_dir, exist_ok=True)
-    json.dump(out, open(os.path.join(log_dir, "motor_test_%s.json" % time.strftime("%H%M%S")), "w"), indent=1)
+    with open(os.path.join(log_dir, "motor_test_%s.json" % time.strftime("%H%M%S")), "w") as fp:
+        json.dump(out, fp, indent=1)
     return out
 
 

@@ -200,13 +200,16 @@ def d430_usb_speed():
     for n in names:
         d = os.path.join(root, n)
         try:
-            vid = open(os.path.join(d, "idVendor")).read().strip().lower()
+            with open(os.path.join(d, "idVendor")) as fp:
+                vid = fp.read().strip().lower()
             if vid != "8086":
                 continue
-            pid = open(os.path.join(d, "idProduct")).read().strip().lower()
+            with open(os.path.join(d, "idProduct")) as fp:
+                pid = fp.read().strip().lower()
             if not (pid.startswith("0ad") or pid.startswith("0b0")):
                 continue
-            spd = open(os.path.join(d, "speed")).read().strip()
+            with open(os.path.join(d, "speed")) as fp:
+                spd = fp.read().strip()
             return int(float(spd))
         except (OSError, ValueError):
             continue
@@ -656,7 +659,8 @@ class _Dead:
 
 def read_json(path):
     try:
-        return json.load(open(path))
+        with open(path) as fp:
+            return json.load(fp)
     except (OSError, ValueError):
         return None
 
@@ -956,6 +960,39 @@ def belly_running():
     return rc == 0
 
 
+def belly_mkv_health(belly_dir=None, now=None, zero_age_s=5.0, stale_s=10.0):
+    """Detect stalled belly-cam.service gst-launch-1.0 after a large clock jump (2026-12-16: jumping
+    Jetson clock +7 days left belly_*.mkv stuck at 0 B while systemctl still showed active/running).
+    Returns (level, detail)."""
+    d = belly_dir if belly_dir is not None else os.path.join(DATA, "belly")
+    if not os.path.isdir(d):
+        return "ok", "running"
+    newest = None
+    try:
+        for fn in os.listdir(d):
+            if not (fn.startswith("belly_") and fn.endswith(".mkv")):
+                continue
+            p = os.path.join(d, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if newest is None or st.st_mtime > newest[1]:
+                newest = (fn, st.st_mtime, st.st_size)
+    except OSError:
+        return "ok", "running"
+    if newest is None:
+        return "ok", "running"
+    fn, mt, sz = newest
+    t_now = time.time() if now is None else float(now)
+    age = t_now - mt
+    if sz == 0 and age >= zero_age_s:
+        return "warn", "stalled: %s stuck at 0 B for %.0f s (clock jump? restart belly-cam)" % (fn, age)
+    if age >= stale_s:
+        return "warn", "stalled: %s unchanged for %.0f s (clock jump? restart belly-cam)" % (fn, age)
+    return "ok", "running (%s, %.1f MB)" % (fn, sz / 1e6)
+
+
 def wifi_power_save():
     rc, out = sh(["iw", "dev", WIFI_IF, "get", "power_save"], timeout=3)
     if rc != 0:
@@ -1143,7 +1180,11 @@ def checks():
                 why.append("wlan0 power_save ON")
             add("Jetson link", "warn", "%s — use the Jetson's 5 GHz AP (DroneJetson5G) for direct 1-hop flight" % "; ".join(why),
                 "wifi_ap")
-    add("Belly camera encoder", "ok" if st_info["belly"] else "warn", "running" if st_info["belly"] else "not running")
+    if st_info["belly"]:
+        blvl, bdet = belly_mkv_health()
+        add("Belly camera encoder", blvl, bdet, "jetson_services" if blvl != "ok" else None)
+    else:
+        add("Belly camera encoder", "warn", "not running", "jetson_services")
     running = st_info["running"]
     args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
     flight = running and args.get("mode") == "flight"

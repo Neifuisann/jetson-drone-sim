@@ -77,8 +77,12 @@ and the FC only through the Jetson's uXRCE-DDS link (TEL1). What needs the FC's 
 **Bench (FC USB-C into the laptop), once a day and after any change or crash:**
 1. Battery in, transmitter on. **Run checks.** Over USB this also reads the parameters and saves the
    parameter lines to `data_bench/flight_sessions/last_fc_usb.json`, which the field checks repeat.
-2. **Motor test (props OFF)**: each motor alone at 15 % for 2 s; it must add >= 0.08 A to the battery
-   current. log67's motor 1 drew ~0 A at full command.
+2. **Motor test (props OFF)**: each motor alone at 15 % for 2 s. On BDShot ESCs (all 4 motors reporting eRPM), pass
+   requires accepted ACK + symmetric eRPM (`>= 500 rpm`, within `+-25 %` of median); unloaded `delta_a` is logged for
+   reference only because Jetson Nano rail load swings (`2-6 A`) and uncalibrated `BAT1_A_PER_V` can make props-off
+   `delta_a` negative (seen 2026-12-16: `M1 3600 rpm -4.52 A`, all 4 motors `3385-3600 rpm` `+-3.1 %`). On non-BDShot
+   ESCs (no eRPM), pass falls back to `>= 0.08 A` current rise (`log67` motor 1 drew ~0 A at full command).
+   Stale MAVLink packets are drained before each 1 s baseline.
 3. **Apply profile** (Fix) if you want it; parameters can only change here.
 
 **Field (no cables, drone on the ground):**
@@ -168,5 +172,11 @@ live IR (`:5601`) video while an active console client is polling (`< 10 s` time
 - Measured on the Nano (2026-12-03, drone on the desk): obstacles reach PX4 at 6.6-9.3 Hz (depth in
   6-15 Hz, processed 1.5-8.7 Hz with OpenVINS at load 4-7), not the 11-12 Hz of the laptop SITL. The
   varying depth-in rate was most likely the UDP buffer overflow fixed 2026-12-12.
+- **Clock-jump gotcha (`belly-cam.service`, 2026-12-16)**: jumping the Jetson wall clock forward by days (e.g.
+  `Dec 9 -> Dec 16` after an offline boot) can stall `belly-cam.service`'s `gst-launch-1.0` child (leaving the
+  newest `~/drone_ws/data/belly/belly_*.mkv` stuck at `0 B`) while `systemctl` still reports `active (running)`.
+  `bench_ctl.py` (`belly_mkv_health`) now checks the newest `.mkv` and raises a `WARN` if it stays at `0 B` for
+  `>= 5 s` or stops growing for `>= 10 s`; restarting `belly-cam.service` (or killing its `gst-launch-1.0` child)
+  recovers the stream immediately.
 - New screen not yet used on the real link: the bursty test was offline (`video_ab`), the render test used the
   live Jetson state with local test video.

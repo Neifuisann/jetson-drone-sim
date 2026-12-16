@@ -349,6 +349,16 @@ class TestPositionSupervisorAndLandAndEsc(unittest.TestCase):
         self.assertEqual(r_dr["max_c"], 111.0)
         self.assertGreater(r_dr["edt_v_ratio"], 1.35)
 
+        # v1.18 layout (12 ESCs), patched AM32 F4A_4IN1_F421 (NO_VOLTAGE_SENSE -> esc_voltage=0.00 V,
+        # clean 30-45 C temps from 2026-12-16 bench verification): MUST NOT flag edt_suspect!
+        m18_patched = mk_esc_msg(12, [45.0, 39.0, 30.0, 42.0], [0.0, 0.0, 0.0, 0.0],
+                                 rpms=[3600, 3471, 3385, 3442])
+        r_pat = ps.parse_esc_status(m18_patched, bat_v=16.50)
+        self.assertFalse(r_pat["edt_suspect"])
+        self.assertEqual(r_pat["warn"], "ok")
+        self.assertEqual(r_pat["max_c"], 45.0)
+        self.assertEqual(r_pat["volts_v"], [None, None, None, None])
+
 
 class TestBellyVel(unittest.TestCase):
     def _make_calib(self, td):
@@ -531,6 +541,45 @@ class TestBenchCtlProxy(unittest.TestCase):
             bc.DATA = old_data
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_belly_mkv_health_clock_jump_stall_detection(self):
+        import bench_ctl as bc
+        td = tempfile.mkdtemp(prefix="belly_mkv_test_")
+        try:
+            now = time.time()
+            # 1) Empty dir -> ok
+            lvl, _ = bc.belly_mkv_health(td, now=now)
+            self.assertEqual(lvl, "ok")
+
+            # 2) Growing non-zero mkv -> ok
+            p_ok = os.path.join(td, "belly_20261216_120000_0000.mkv")
+            with open(p_ok, "wb") as fp:
+                fp.write(b"x" * 65536)
+            os.utime(p_ok, (now - 1.0, now - 1.0))
+            lvl, det = bc.belly_mkv_health(td, now=now)
+            self.assertEqual(lvl, "ok")
+            self.assertIn("belly_20261216_120000_0000.mkv", det)
+
+            # 3) Stuck at 0 B for >= 5 s (2026-12-16 +7-day clock jump stall) -> warn
+            p_zero = os.path.join(td, "belly_20261216_120100_0000.mkv")
+            with open(p_zero, "wb") as fp:
+                pass
+            os.utime(p_zero, (now - 8.0, now - 8.0))
+            # Make sure p_zero is newer than p_ok
+            os.utime(p_ok, (now - 20.0, now - 20.0))
+            lvl, det = bc.belly_mkv_health(td, now=now)
+            self.assertEqual(lvl, "warn")
+            self.assertIn("0 B", det)
+
+            # 4) Non-zero file unchanged for >= 10 s -> warn
+            with open(p_zero, "wb") as fp:
+                fp.write(b"x" * 1024)
+            os.utime(p_zero, (now - 15.0, now - 15.0))
+            lvl, det = bc.belly_mkv_health(td, now=now)
+            self.assertEqual(lvl, "warn")
+            self.assertIn("unchanged", det)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 class TestPreflightAndFlightConsole(unittest.TestCase):
     def test_preflight_remote_id_esc_and_offboard_checks(self):
@@ -584,6 +633,49 @@ class TestPreflightAndFlightConsole(unittest.TestCase):
         self.assertEqual(rows["FC failsafe flags"]["level"], "ok")
         self.assertEqual(rows["ESCs (DDS)"]["level"], "ok")
         self.assertIn("Offboard / Autonomy", rows)
+
+    def test_motor_test_bdshot_rpm_and_current_fallback(self):
+        import preflight as pf
+        # 1) Exact 2026-12-16 real bench case: patched AM32 BDShot300 ESCs with negative Jetson-rail delta_a
+        res_real = [
+            {"motor": 1, "delta_a": -4.52, "rpm": 3600, "temp_c": 45.0, "ack": [0, 0], "ok_ack": True},
+            {"motor": 2, "delta_a": -0.39, "rpm": 3471, "temp_c": 39.0, "ack": [0, 0], "ok_ack": True},
+            {"motor": 3, "delta_a": 0.12, "rpm": 3385, "temp_c": 30.0, "ack": [0, 0], "ok_ack": True},
+            {"motor": 4, "delta_a": 0.21, "rpm": 3442, "temp_c": 42.0, "ack": [0, 0], "ok_ack": True},
+        ]
+        passed, summary = pf.evaluate_motor_test_results(res_real)
+        self.assertTrue(passed, "BDShot symmetric RPM test should pass despite negative delta_a: %s" % summary)
+        self.assertNotIn("BAD", summary)
+        self.assertIn("3600 rpm", summary)
+        self.assertIn("-4.52 A", summary)
+
+        # 2) Dead/slow motor on BDShot must still FAIL with BAD(rpm)
+        res_bad_rpm = [
+            {"motor": 1, "delta_a": 0.15, "rpm": 3500, "temp_c": 40.0, "ack": [0], "ok_ack": True},
+            {"motor": 2, "delta_a": 0.15, "rpm": 0, "temp_c": 40.0, "ack": [0], "ok_ack": True},
+            {"motor": 3, "delta_a": 0.15, "rpm": 3450, "temp_c": 40.0, "ack": [0], "ok_ack": True},
+            {"motor": 4, "delta_a": 0.15, "rpm": 3480, "temp_c": 40.0, "ack": [0], "ok_ack": True},
+        ]
+        passed_b, summary_b = pf.evaluate_motor_test_results(res_bad_rpm)
+        self.assertFalse(passed_b)
+        self.assertIn("BAD(rpm)", summary_b)
+
+        # 3) Non-BDShot fallback (no RPM) requires delta_a >= 0.08 A
+        res_no_rpm_ok = [
+            {"motor": i + 1, "delta_a": 0.12, "rpm": None, "temp_c": None, "ack": [0], "ok_ack": True}
+            for i in range(4)
+        ]
+        self.assertTrue(pf.evaluate_motor_test_results(res_no_rpm_ok)[0])
+
+        res_no_rpm_bad = [
+            {"motor": 1, "delta_a": 0.02, "rpm": None, "temp_c": None, "ack": [0], "ok_ack": True},
+            {"motor": 2, "delta_a": 0.12, "rpm": None, "temp_c": None, "ack": [0], "ok_ack": True},
+            {"motor": 3, "delta_a": 0.12, "rpm": None, "temp_c": None, "ack": [0], "ok_ack": True},
+            {"motor": 4, "delta_a": 0.12, "rpm": None, "temp_c": None, "ack": [0], "ok_ack": True},
+        ]
+        passed_nr, summary_nr = pf.evaluate_motor_test_results(res_no_rpm_bad)
+        self.assertFalse(passed_nr)
+        self.assertIn("M1 +0.02 A BAD", summary_nr)
 
     def test_flight_console_headless_qt_render(self):
         env = os.environ.copy()
