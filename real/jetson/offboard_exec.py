@@ -552,7 +552,7 @@ class OffboardExecutive(object):
         self._rc_rate_exceeded = False
         self._bat = {"t": -1e9, "connected": False, "voltage_v": NAN, "current_a": NAN,
                      "remaining": NAN, "cell_count": 0, "warning": 0, "v_cell": None, "v_cell_ema": None}
-        self._esc = {"t": -1e9, "temps_c": [], "max_c": None}
+        self._esc = {"t": -1e9, "temps_c": [], "max_c": None, "edt_suspect": False}
         self._vio = {"t": -1e9, "quality": 0, "lag_ms": 999.0, "source": "none"}
         self._obs = {"t": -1e9, "bins": None}
         self._mapped = None
@@ -755,15 +755,40 @@ class OffboardExecutive(object):
             "v_cell_ema": v_ema,
         }
 
-    def update_esc(self, t, temps_c):
-        """Ingest per-motor ESC temperatures (deg C from /fmu/out/esc_status). Never uses ESC EDT voltage."""
+    def update_esc(self, t, temps_c, edt_suspect=False):
+        """Ingest per-motor ESC temperatures (deg C from /fmu/out/esc_status).
+
+        Never uses ESC EDT voltage. When edt_suspect=True (AM32 v2.22 floating ADC drift flagged
+        by pos_supervisor.py), thermal readings are still recorded for telemetry visibility but
+        ignored by the opt-in thermal gate so drifted sensors never false-block or false-RTH.
+        """
         t = float(t)
         valid = [float(c) for c in (temps_c or ()) if _finite(c) and -40.0 < float(c) < 250.0]
         self._esc = {
             "t": t,
             "temps_c": valid,
             "max_c": max(valid) if valid else None,
+            "edt_suspect": bool(edt_suspect),
         }
+
+    def _supervisor_ok(self, t):
+        """Return True iff pos_supervisor pose source is fresh and healthy.
+
+        In pos_supervisor.py, source='lidar' means active rank-3 lidar ICP lock while quality
+        ('q') tracks OpenVINS feature count (0 in --no-vio, <50 on 11-25% of Dec 14-15 flights
+        while lidar+EKF stayed solid). Treat fresh source='lidar' with lag_ms <= max_vio_lag_ms
+        as healthy without gating on OpenVINS q; keep q >= min_vio_quality for source='vio'.
+        """
+        vo = self._vio
+        vo_age = t - vo["t"]
+        if vo_age > self.cfg.max_vio_age_s or vo["lag_ms"] > self.cfg.max_vio_lag_ms:
+            return False
+        src = str(vo.get("source") or "none").lower()
+        if src == "none":
+            return False
+        if src == "lidar":
+            return True
+        return vo["quality"] >= self.cfg.min_vio_quality
 
     def update_vio(self, t, quality, lag_ms=0.0, source="vio"):
         self._vio = {
@@ -912,12 +937,11 @@ class OffboardExecutive(object):
                  and lp["v_xy_valid"] and _finite(lp["x"], lp["y"], lp["z"], lp["vx"], lp["vy"], lp["vz"], lp["heading"]))
         rec("local_pos_valid", lp_ok, "local position invalid or stale (age=%.2f s)" % (t - lp["t"]))
 
-        # 4. VIO / pos_supervisor quality & lag
+        # 4. VIO / pos_supervisor quality & lag (source=='lidar' healthy without OpenVINS q>=50)
         if self.cfg.require_vio:
             vo = self._vio
             vo_age = t - vo["t"]
-            vo_ok = (vo_age <= self.cfg.max_vio_age_s and vo["quality"] >= self.cfg.min_vio_quality
-                     and vo["lag_ms"] <= self.cfg.max_vio_lag_ms and vo["source"] != "none")
+            vo_ok = self._supervisor_ok(t)
             rec("vio_ok", vo_ok, "q=%d src=%s lag=%.0f ms age=%.2f s" % (
                 vo["quality"], vo["source"], vo["lag_ms"], vo_age))
         else:
@@ -948,14 +972,17 @@ class OffboardExecutive(object):
         else:
             rec("battery_ok", True, "")
 
-        # 6b. ESC temperature gate (telemetry-only by default; opt-in via esc_thermal_gate_enabled=True)
+        # 6b. ESC temperature gate (telemetry-only by default; opt-in via esc_thermal_gate_enabled=True;
+        # ignores AM32 edt_suspect drifted readings so faulty ESC ADC never false-blocks)
         esc = self._esc
         esc_fresh = (esc["max_c"] is not None and (t - esc["t"]) <= self.cfg.max_esc_age_s)
         if self.cfg.esc_thermal_gate_enabled:
-            if esc_fresh:
+            if esc_fresh and not esc.get("edt_suspect"):
                 esc_ok = esc["max_c"] < self.cfg.esc_entry_max_c
                 rec("esc_temp_ok", esc_ok, "esc_max=%.1f C (>= %.1f C entry limit)" % (
                     esc["max_c"], self.cfg.esc_entry_max_c))
+            elif esc_fresh and esc.get("edt_suspect"):
+                rec("esc_temp_ok", True, "")
             elif self.cfg.require_esc:
                 rec("esc_temp_ok", False, "ESC temperature telemetry missing/stale")
             else:
@@ -1529,7 +1556,7 @@ class OffboardExecutive(object):
             self._esc_hot_since = None
             return
         esc = self._esc
-        if esc["max_c"] is None or (t - esc["t"]) > self.cfg.max_esc_age_s:
+        if esc["max_c"] is None or esc.get("edt_suspect") or (t - esc["t"]) > self.cfg.max_esc_age_s:
             self._esc_hot_since = None
             return
         max_c = esc["max_c"]
@@ -1564,10 +1591,9 @@ class OffboardExecutive(object):
             self._vio_bad_since = None
             return
         vo = self._vio
-        # Per Dec 14-15 logs (#12): brief vio_q dips are benign while pos_supervisor holds lidar/holdover;
-        # degrade only when supervisor output itself drops to none / low q / stale / high lag.
-        bad = ((t - vo["t"]) > self.cfg.max_vio_age_s or vo["quality"] < self.cfg.min_vio_quality
-               or vo["lag_ms"] > self.cfg.max_vio_lag_ms or vo["source"] == "none")
+        # Per Dec 14-15 logs (#12): fresh source='lidar' is healthy even when OpenVINS q<50;
+        # degrade only when supervisor drops to none / stale / high lag or vio q < min_vio_quality.
+        bad = not self._supervisor_ok(t)
         if bad:
             if self._vio_bad_since is None:
                 self._vio_bad_since = t
@@ -1716,6 +1742,7 @@ class OffboardExecutive(object):
                 "battery_v_cell_ema": round(self._bat["v_cell_ema"], 3) if self._bat.get("v_cell_ema") is not None else None,
                 "esc_max_c": round(self._esc["max_c"], 1) if (self._esc["max_c"] is not None and (now_t - self._esc["t"]) <= self.cfg.max_esc_age_s) else None,
                 "esc_temps_c": [round(c, 1) for c in self._esc["temps_c"]] if (now_t - self._esc["t"]) <= self.cfg.max_esc_age_s else [],
+                "esc_edt_suspect": bool(self._esc.get("edt_suspect", False)) if (now_t - self._esc["t"]) <= self.cfg.max_esc_age_s else False,
                 "vio_q": int(self._vio["quality"]),
                 "vio_source": str(self._vio["source"]),
                 "offboard_hz": off_hz,

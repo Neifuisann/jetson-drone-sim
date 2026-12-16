@@ -38,22 +38,26 @@ Key flight-data and interface constraints applied:
    - *Fix*: Mapped `np.isposinf(d)` to `6000.0 mm` (clear space at max camera range) while keeping `NaN`/`<= 0` as `0` (true blind hole) in `perception_from_gz()` (`scripts/mission_sitl_test.py`), and tightened all RTH SITL pass gates to require `final_state == "IDLE"`. `sitl_low_bat_rth` dropped from `0.127–0.157 m` (`HOLDING`) to **`0.0186–0.0216 m` (`IDLE`)**.
 7. **Scorer filtering & pilot-override landing metric (`scripts/mission_score.py`, `scripts/mission_sitl_test.py`)**:
    - *Fix*: Made `mission_score.py` skip auxiliary state JSONs (`.offboard.json`, `.obstacles.json`) by requiring `"case"` and `"passed"`, and set `land_err_m = None` for `sitl_pilot_override` (where the pilot intentionally lands in-place `~2.9 m` away from home after instant takeover cancellation).
+8. **QA review integration fixes (`real/jetson/offboard_exec.py`, `real/jetson/offboard_node.py`)**:
+   - *Lidar-primary supervisor health*: Added `_supervisor_ok(t)` so fresh `source == "lidar"` with `lag_ms <= max_vio_lag_ms` stays healthy at entry and in-flight without requiring OpenVINS `q >= 50` (`q == 0` in `--no-vio` and `< 50` during `11.4–25.2%` of Dec 14–15 flights while lidar ICP + EKF held lock).
+   - *Non-sticky per-mission geofence*: Saved `_base_geofence_r` / `_base_min_agl_m` / `_base_max_agl_m` in `CommandBridge` so each `/mission/start` clamps against base executive limits rather than permanently shrinking across subsequent missions.
+   - *`pos_supervisor.py` ESC schema & `edt_suspect` immunity*: Added `ingest_vio_json()` reading `fc.esc.{max_c,temps_c,edt_suspect}` and top-level `esc_*` fields, passing `edt_suspect` into `update_esc()` so opt-in `esc_thermal_gate_enabled=True` ignores drifted AM32 EDT readings while still reporting `esc_max_c` and `esc_edt_suspect`.
 
 ### Verification Results
 
-#### 1. Python 3.6 AST + Offline Suite (`mission-offline-final`, 2 repeats)
+#### 1. Python 3.6 AST + Offline Suite (`mission-offline-fix`, 2 repeats)
 
 Command:
 ```bash
 python3 -c 'import ast
 for p in ["real/jetson/offboard_exec.py", "real/jetson/mission_nav.py", "real/jetson/offboard_node.py"]:
     ast.parse(open(p).read(), filename=p, feature_version=(3, 6))'
-OPENBLAS_NUM_THREADS=1 python3 scripts/mission_test.py --out /tmp/mission-offline-final --reps 2
-python3 scripts/mission_score.py /tmp/mission-offline-final
+OPENBLAS_NUM_THREADS=1 python3 scripts/mission_test.py --out /tmp/mission-offline-fix --reps 2
+python3 scripts/mission_score.py /tmp/mission-offline-fix
 ```
 
 - **Python 3.6 AST**: PASS on all 3 Jetson modules (`offboard_exec.py`, `mission_nav.py`, `offboard_node.py`).
-- **Unit tests**: **PASS (9/9)**: `dry_run_shadow_zero_tx`, `no_auto_arm_guard`, `entry_checklist_all_gates`, `esc_telemetry_only_default_and_optin_gate`, `px4_v118_entry_prestream_ack_verify`, `entry_ack_denied_clean_abort`, `persistent_arming_home`, `http_ipc_and_shm_json_contract`, `v118_cdr_status_v4_and_ack_v1`.
+- **Unit tests**: **PASS (12/12)**: `dry_run_shadow_zero_tx`, `no_auto_arm_guard`, `entry_checklist_all_gates`, `esc_telemetry_only_default_and_optin_gate`, `px4_v118_entry_prestream_ack_verify`, `entry_ack_denied_clean_abort`, `persistent_arming_home`, `http_ipc_and_shm_json_contract`, `v118_cdr_status_v4_and_ack_v1`, `lidar_primary_low_vio_q_healthy`, `non_sticky_geofence_per_mission`, `esc_pos_supervisor_schema_and_edt_suspect`.
 - **Closed-loop kinematic & fault-injection runs (10 scenarios x 2 repeats = 20/20 PASS)**:
 
 | Case | Pass | Lands | Med / Max Land Err (m) | Min Clr (m) | Contacts | CPU mean / p95 (ms) | Notes |

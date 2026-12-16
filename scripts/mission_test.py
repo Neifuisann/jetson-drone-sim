@@ -353,6 +353,82 @@ def run_unit_tests():
     assert pa == {"timestamp": 111222, "command": 176, "result": 0}
     passed.append("v118_cdr_status_v4_and_ack_v1")
 
+    # 10. Lidar-primary supervisor (source=="lidar", OpenVINS q==0 / <50) stays healthy at entry & in-flight
+    e_lid = fresh_live()
+    _feed_healthy(e_lid, 2.0, nav=oe.NAV_POSCTL, vio_q=0, vio_src="lidar")
+    r_lid = e_lid.check_entry_ready(2.0)
+    assert r_lid["ok"] and r_lid["checks"]["vio_ok"], "fresh source=='lidar' must pass entry even with q=0"
+    ok_l, _ = e_lid.start_mission(2.0, mn.MissionNav(m))
+    assert ok_l
+    for k in range(40):
+        t = 2.05 + k * 0.05
+        _feed_healthy(e_lid, t, nav=oe.NAV_POSCTL, vio_q=15, vio_src="lidar")
+        e_lid.step(t)
+    e_lid.update_command_ack(4.05, oe.CMD_DO_SET_MODE, oe.CMD_RESULT_ACCEPTED)
+    _feed_healthy(e_lid, 4.05, nav=oe.NAV_OFFBOARD, vio_q=0, vio_src="lidar")
+    e_lid.step(4.05)
+    assert e_lid.state == oe.STATE_ACTIVE_MISSION
+    # Sustained 7 s in lidar-primary mode with q=0 must NOT degrade or enter HOLDING
+    for k in range(140):
+        t = 4.10 + k * 0.05
+        _feed_healthy(e_lid, t, nav=oe.NAV_OFFBOARD, vio_q=0, vio_src="lidar")
+        e_lid.step(t)
+    assert e_lid.state == oe.STATE_ACTIVE_MISSION and e_lid._vio_bad_since is None
+    # Whereas source=="vio" with q=20 or source=="none" MUST fail entry
+    _feed_healthy(e_lid, 11.2, nav=oe.NAV_POSCTL, vio_q=20, vio_src="vio")
+    assert not e_lid.check_entry_ready(11.2)["checks"]["vio_ok"]
+    _feed_healthy(e_lid, 11.3, nav=oe.NAV_POSCTL, vio_q=90, vio_src="none")
+    assert not e_lid.check_entry_ready(11.3)["checks"]["vio_ok"]
+    passed.append("lidar_primary_low_vio_q_healthy")
+
+    # 11. Narrow mission geofence must not permanently shrink executive geofence for subsequent missions
+    e_gf = oe.OffboardExecutive(
+        config=oe.ExecConfig(dry_run=False, geofence_radius_m=15.0, max_agl_m=3.0),
+        transport=oe.MockTransport(),
+    )
+    _feed_healthy(e_gf, 1.0, armed=False, h=0.20)
+    _feed_healthy(e_gf, 1.1, armed=True, h=0.20)
+    _feed_healthy(e_gf, 2.0, armed=True, h=1.10)
+    br_gf = on.CommandBridge(e_gf, lambda: 2.0)
+    m_small = dict(m, geofence={"radius_m": 5.0, "min_agl_m": 0.40, "max_agl_m": 2.0})
+    m_wide = dict(m, geofence={"radius_m": 20.0, "min_agl_m": 0.20, "max_agl_m": 4.0})
+    c_s, b_s = br_gf.handle("POST", "/mission/start", {"mission": m_small})
+    assert c_s == 200 and b_s["ok"] and abs(e_gf.cfg.geofence_radius_m - 5.0) < 1e-6
+    assert abs(e_gf.cfg.max_agl_m - 2.0) < 1e-6 and abs(e_gf.cfg.min_agl_m - 0.40) < 1e-6
+    br_gf.handle("POST", "/mission/cancel", {})
+    c_w, b_w = br_gf.handle("POST", "/mission/start", {"mission": m_wide})
+    assert c_w == 200 and b_w["ok"] and abs(e_gf.cfg.geofence_radius_m - 15.0) < 1e-6, "must restore base 15 m, not stay 5 m"
+    assert abs(e_gf.cfg.max_agl_m - 3.0) < 1e-6 and abs(e_gf.cfg.min_agl_m - 0.25) < 1e-6
+    passed.append("non_sticky_geofence_per_mission")
+
+    # 12. pos_supervisor.py ESC schema (fc.esc.max_c + edt_suspect + top-level keys) interop
+    e_sup = oe.OffboardExecutive(
+        config=oe.ExecConfig(dry_run=False, esc_thermal_gate_enabled=True),
+        transport=oe.MockTransport(),
+    )
+    _feed_healthy(e_sup, 1.0, armed=False, h=0.20)
+    _feed_healthy(e_sup, 1.1, armed=True, h=0.20)
+    _feed_healthy(e_sup, 2.0, armed=True, h=1.10)
+    # AM32 EDT drift flagged as edt_suspect=True must NOT block entry even when opt-in gate is ON
+    vj_drift = {
+        "t": 2.0, "q": 0, "lag_ms": 35.0, "source": "lidar",
+        "fc": {"esc": {"max_c": 111.0, "temps_c": [111.0, 104.0, 99.0, 108.0], "edt_suspect": True}},
+        "esc_max_c": 111.0, "esc_edt_suspect": True,
+    }
+    assert on.ingest_vio_json(e_sup, vj_drift, 2.0)
+    st_drift = e_sup.status(2.0)
+    assert st_drift["safety"]["esc_max_c"] == 111.0 and st_drift["safety"]["esc_edt_suspect"] is True
+    assert st_drift["ready"]["ok"] and st_drift["ready"]["checks"]["esc_temp_ok"], "edt_suspect must not false-block opt-in gate"
+    # Genuine (edt_suspect=False) fc.esc.max_c=98 C MUST block opt-in entry gate
+    vj_hot = {
+        "t": 2.1, "q": 85, "lag_ms": 30.0, "source": "vio",
+        "fc": {"esc": {"max_c": 98.0, "edt_suspect": False}},
+    }
+    assert on.ingest_vio_json(e_sup, vj_hot, 2.1)
+    r_hot = e_sup.check_entry_ready(2.1)
+    assert not r_hot["ok"] and not r_hot["checks"]["esc_temp_ok"]
+    passed.append("esc_pos_supervisor_schema_and_edt_suspect")
+
     return {"passed": True, "checks": passed, "count": len(passed)}
 
 

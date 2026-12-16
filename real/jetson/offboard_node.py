@@ -99,6 +99,35 @@ def _read_json_safe(path):
         return None
 
 
+def ingest_vio_json(executive, vj, t_sample):
+    """Ingest pos_supervisor.py .vio_px4.json snapshot (source/q/lag + fc.esc / top-level ESC fields).
+
+    Compatible with both pos_supervisor.py f14a730 (fc.esc.{max_c,temps_c,edt_suspect} and
+    top-level esc_max_c/esc_temps_c/esc_edt_suspect) and older schemas (fc.esc.esc_max_c).
+    """
+    if not isinstance(vj, dict):
+        return False
+    executive.update_vio(
+        t_sample,
+        quality=vj.get("q", 0),
+        lag_ms=vj.get("lag_ms", 0.0) if vj.get("lag_ms") is not None else 0.0,
+        source=vj.get("source", "none"),
+    )
+    fc_esc = (vj.get("fc") or {}).get("esc") or {}
+    edt_suspect = bool(fc_esc.get("edt_suspect") or vj.get("esc_edt_suspect"))
+    temps = fc_esc.get("temps_c") or fc_esc.get("esc_temps_c") or vj.get("esc_temps_c")
+    max_c = fc_esc.get("max_c")
+    if max_c is None:
+        max_c = fc_esc.get("esc_max_c")
+    if max_c is None:
+        max_c = vj.get("esc_max_c")
+    if temps:
+        executive.update_esc(t_sample, temps, edt_suspect=edt_suspect)
+    elif max_c is not None:
+        executive.update_esc(t_sample, [max_c], edt_suspect=edt_suspect)
+    return True
+
+
 class LocalPositionExtParser(object):
     """Extends px4_cdr.LocalPositionParser with heading and z_reset_counter (self-verifying CDR)."""
 
@@ -224,6 +253,10 @@ class CommandBridge(object):
         self.payload_hook = payload_hook
         self.lock = threading.Lock()
         self.staged_mission = None
+        # Preserve base executive geofence limits so narrower missions never shrink them permanently
+        self._base_geofence_r = float(self.exec.cfg.geofence_radius_m)
+        self._base_min_agl_m = float(self.exec.cfg.min_agl_m)
+        self._base_max_agl_m = float(self.exec.cfg.max_agl_m)
 
     def handle(self, method, path, req):
         req = req if isinstance(req, dict) else {}
@@ -254,10 +287,14 @@ class CommandBridge(object):
                     self.staged_mission = norm
                 if self.staged_mission is None:
                     return 400, {"ok": False, "msg": "no mission uploaded/staged", "state": self.exec.state}
-                # Apply mission geofence safely (never widen beyond executive hard limit)
+                # Apply mission geofence relative to base limits (can tighten per mission, never stick or widen)
                 gf = self.staged_mission.get("geofence") or {}
-                if "radius_m" in gf:
-                    self.exec.cfg.geofence_radius_m = min(float(self.exec.cfg.geofence_radius_m), float(gf["radius_m"]))
+                self.exec.cfg.geofence_radius_m = min(
+                    self._base_geofence_r, float(gf.get("radius_m", self._base_geofence_r)))
+                self.exec.cfg.min_agl_m = max(
+                    self._base_min_agl_m, float(gf.get("min_agl_m", self._base_min_agl_m)))
+                self.exec.cfg.max_agl_m = min(
+                    self._base_max_agl_m, float(gf.get("max_agl_m", self._base_max_agl_m)))
                 nav = MissionNav(self.staged_mission, planner_cfg=self.planner_cfg, payload_hook=self.payload_hook)
                 ok, msg = self.exec.start_mission(t, nav)
                 return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state}
@@ -275,6 +312,10 @@ class CommandBridge(object):
                 return 200, {"ok": ok, "msg": msg, "state": self.exec.state}
 
             if path == "/rth/start":
+                if self.exec.state not in ("ACTIVE_MISSION", "PAUSED"):
+                    self.exec.cfg.geofence_radius_m = self._base_geofence_r
+                    self.exec.cfg.min_agl_m = self._base_min_agl_m
+                    self.exec.cfg.max_agl_m = self._base_max_agl_m
                 height_m = float(req.get("height_m", 1.05))
                 use_bc = bool(req.get("use_breadcrumbs", True))
                 ok, msg = self.exec.start_rth(t, height_m=height_m, use_breadcrumbs=use_bc, reason="http_rth_start")
@@ -569,19 +610,7 @@ def main():
                 age_w = max(0.0, now_wall - float(vj.get("t", 0.0)))
                 if age_w < 5.0:
                     last_shm["vio_t"] = float(vj["t"])
-                    executive.update_vio(
-                        t_now - age_w,
-                        quality=vj.get("q", 0),
-                        lag_ms=vj.get("lag_ms", 0.0) if vj.get("lag_ms") is not None else 0.0,
-                        source=vj.get("source", "none"),
-                    )
-                    # Also ingest optional ESC thermal telemetry exposed by pos_supervisor.py (#13)
-                    fc_esc = (vj.get("fc") or {}).get("esc") or {}
-                    temps = fc_esc.get("esc_temps_c") or fc_esc.get("temps_c")
-                    if temps:
-                        executive.update_esc(t_now - age_w, temps)
-                    elif fc_esc.get("esc_max_c") is not None:
-                        executive.update_esc(t_now - age_w, [fc_esc["esc_max_c"]])
+                    ingest_vio_json(executive, vj, t_now - age_w)
         if args.obs_state and not args.obs_topic:
             oj = _read_json_safe(args.obs_state)
             if isinstance(oj, dict) and oj.get("t", 0.0) > last_shm["obs_t"]:
