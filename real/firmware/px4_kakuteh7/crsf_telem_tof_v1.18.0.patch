@@ -11,21 +11,125 @@ index 99395ea..13b3ef1 100644
  /* PWM input driver. Use FMU AUX5 pins attached to timer4 channel 2 */
  
 diff --git a/src/drivers/rc_input/crsf_telemetry.cpp b/src/drivers/rc_input/crsf_telemetry.cpp
-index fb557f8..214e9b6 100644
+index fb557f8..9c8917c 100644
 --- a/src/drivers/rc_input/crsf_telemetry.cpp
 +++ b/src/drivers/rc_input/crsf_telemetry.cpp
-@@ -65,6 +65,10 @@ bool CRSFTelemetry::update(const hrt_abstime &now)
- 	case 3:
- 		sent = send_flight_mode();
- 		break;
-+
-+	case 4:
-+		sent = send_baro_altitude();
-+		break;
+@@ -41,56 +41,120 @@ CRSFTelemetry::CRSFTelemetry(int uart_fd) :
+ 
+ bool CRSFTelemetry::update(const hrt_abstime &now)
+ {
+-	const int update_rate_hz = 10;
+-
+-	if (now - _last_update <= 1_s / (update_rate_hz * num_data_types)) {
++	if (_last_tx != 0 && (now - _last_tx) < MIN_FRAME_INTERVAL) {
+ 		return false;
  	}
  
- 	_last_update = now;
-@@ -75,22 +79,26 @@ bool CRSFTelemetry::update(const hrt_abstime &now)
+-	bool sent = false;
+-
+-	switch (_next_type) {
+-	case 0:
+-		sent = send_battery();
+-		break;
++	// Priority 1: Flight Mode (0x21) immediately on nav_state / arming_state change
++	vehicle_status_s vehicle_status{};
++	const bool status_valid = _vehicle_status_sub.copy(&vehicle_status) && (vehicle_status.timestamp != 0);
++
++	if (status_valid) {
++		const bool fm_changed = (vehicle_status.nav_state != _last_nav_state)
++					|| (vehicle_status.arming_state != _last_arming_state);
++
++		if (fm_changed && send_flight_mode(vehicle_status)) {
++			_last_nav_state = vehicle_status.nav_state;
++			_last_arming_state = vehicle_status.arming_state;
++			_last_fm_tx = now;
++			_last_tx = now;
++			return true;
++		}
++	}
+ 
+-	case 1:
+-		sent = send_gps();
+-		break;
++	// Priority 2: Fast dynamic sensors — Baro/ToF (0x09) and Attitude (0x1E) at 20 Hz (50 ms)
++	const bool baro_due = (_last_baro_tx == 0) || ((now - _last_baro_tx) >= BARO_INTERVAL);
++	const bool att_due = (_last_attitude_tx == 0) || ((now - _last_attitude_tx) >= ATTITUDE_INTERVAL);
++
++	if (baro_due || att_due) {
++		const bool try_baro_first = baro_due && (!att_due || !_last_fast_was_baro);
++
++		if (try_baro_first) {
++			if (send_baro_altitude()) {
++				_last_baro_tx = now;
++				_last_fast_was_baro = true;
++				_last_tx = now;
++				return true;
++			}
++
++			if (att_due && send_attitude()) {
++				_last_attitude_tx = now;
++				_last_fast_was_baro = false;
++				_last_tx = now;
++				return true;
++			}
++
++		} else {
++			if (att_due && send_attitude()) {
++				_last_attitude_tx = now;
++				_last_fast_was_baro = false;
++				_last_tx = now;
++				return true;
++			}
++
++			if (baro_due && send_baro_altitude()) {
++				_last_baro_tx = now;
++				_last_fast_was_baro = true;
++				_last_tx = now;
++				return true;
++			}
++		}
++	}
+ 
+-	case 2:
+-		sent = send_attitude();
+-		break;
++	// Priority 3: Battery (0x08) at 5 Hz (200 ms)
++	if ((_last_battery_tx == 0) || ((now - _last_battery_tx) >= BATTERY_INTERVAL)) {
++		if (send_battery()) {
++			_last_battery_tx = now;
++			_last_tx = now;
++			return true;
++		}
++	}
+ 
+-	case 3:
+-		sent = send_flight_mode();
+-		break;
++	// Priority 4: Flight Mode (0x21) heartbeat at 2 Hz (500 ms) for ELRS reconnect recovery
++	if (status_valid && ((_last_fm_tx == 0) || ((now - _last_fm_tx) >= FM_HEARTBEAT))) {
++		if (send_flight_mode(vehicle_status)) {
++			_last_nav_state = vehicle_status.nav_state;
++			_last_arming_state = vehicle_status.arming_state;
++			_last_fm_tx = now;
++			_last_tx = now;
++			return true;
++		}
+ 	}
+ 
+-	_last_update = now;
+-	_next_type = (_next_type + 1) % num_data_types;
++	// Priority 5: GPS (0x02) at 2 Hz (500 ms) only when sensor_gps actually updated
++	if ((_last_gps_tx == 0) || ((now - _last_gps_tx) >= GPS_INTERVAL)) {
++		if (send_gps()) {
++			_last_gps_tx = now;
++			_last_tx = now;
++			return true;
++		}
++	}
+ 
+-	return sent;
++	return false;
+ }
  
  bool CRSFTelemetry::send_battery()
  {
@@ -59,7 +163,7 @@ index fb557f8..214e9b6 100644
  
  	if (!_vehicle_gps_position_sub.update(&vehicle_gps_position)) {
  		return false;
-@@ -98,9 +106,11 @@ bool CRSFTelemetry::send_gps()
+@@ -98,9 +162,11 @@ bool CRSFTelemetry::send_gps()
  
  	int32_t latitude = static_cast<int32_t>(round(vehicle_gps_position.latitude_deg * 1e7));
  	int32_t longitude = static_cast<int32_t>(round(vehicle_gps_position.longitude_deg * 1e7));
@@ -73,18 +177,39 @@ index fb557f8..214e9b6 100644
  	uint8_t num_satellites = vehicle_gps_position.satellites_used;
  
  	return crsf_send_telemetry_gps(_uart_fd, latitude, longitude, groundspeed,
-@@ -124,64 +134,123 @@ bool CRSFTelemetry::send_attitude()
+@@ -109,79 +175,137 @@ bool CRSFTelemetry::send_gps()
  
- bool CRSFTelemetry::send_flight_mode()
+ bool CRSFTelemetry::send_attitude()
  {
--	vehicle_status_s vehicle_status;
-+	vehicle_status_s vehicle_status{};
+-	vehicle_attitude_s vehicle_attitude;
++	vehicle_attitude_s vehicle_attitude{};
  
--	if (!_vehicle_status_sub.update(&vehicle_status)) {
-+	if (!_vehicle_status_sub.copy(&vehicle_status) || vehicle_status.timestamp == 0) {
+-	if (!_vehicle_attitude_sub.update(&vehicle_attitude)) {
++	if (!_vehicle_attitude_sub.copy(&vehicle_attitude) || vehicle_attitude.timestamp == 0) {
  		return false;
  	}
  
+ 	matrix::Eulerf attitude = matrix::Quatf(vehicle_attitude.q);
++
++	if (!PX4_ISFINITE(attitude(0)) || !PX4_ISFINITE(attitude(1)) || !PX4_ISFINITE(attitude(2))) {
++		return false;
++	}
++
+ 	int16_t pitch = attitude(1) * 1e4f;
+ 	int16_t roll = attitude(0) * 1e4f;
+ 	int16_t yaw = attitude(2) * 1e4f;
+ 	return crsf_send_telemetry_attitude(_uart_fd, pitch, roll, yaw);
+ }
+ 
+-bool CRSFTelemetry::send_flight_mode()
++bool CRSFTelemetry::send_flight_mode(const vehicle_status_s &vehicle_status)
+ {
+-	vehicle_status_s vehicle_status;
+-
+-	if (!_vehicle_status_sub.update(&vehicle_status)) {
+-		return false;
+-	}
+-
 -	const char *flight_mode = "(unknown)";
 +	const bool armed = (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED);
 +	const char *flight_mode = armed ? "Unknown" : "DIS:Unknown";
@@ -215,7 +340,7 @@ index fb557f8..214e9b6 100644
 +	return crsf_send_telemetry_baro_altitude(_uart_fd, altitude_packed, vertical_speed_cms);
 +}
 diff --git a/src/drivers/rc_input/crsf_telemetry.h b/src/drivers/rc_input/crsf_telemetry.h
-index 910a0ec..92b2594 100644
+index 910a0ec..5c75b95 100644
 --- a/src/drivers/rc_input/crsf_telemetry.h
 +++ b/src/drivers/rc_input/crsf_telemetry.h
 @@ -42,6 +42,7 @@
@@ -226,10 +351,12 @@ index 910a0ec..92b2594 100644
  #include <uORB/topics/sensor_gps.h>
  #include <uORB/topics/vehicle_status.h>
  #include <drivers/drv_hrt.h>
-@@ -77,15 +78,17 @@ private:
+@@ -76,17 +77,32 @@ private:
+ 	bool send_battery();
  	bool send_gps();
  	bool send_attitude();
- 	bool send_flight_mode();
+-	bool send_flight_mode();
++	bool send_flight_mode(const vehicle_status_s &vehicle_status);
 +	bool send_baro_altitude();
  
  	uORB::Subscription _vehicle_gps_position_sub{ORB_ID(vehicle_gps_position)};
@@ -238,13 +365,29 @@ index 910a0ec..92b2594 100644
  	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
 +	uORB::Subscription _vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
  
- 	hrt_abstime _last_update{0};
+-	hrt_abstime _last_update{0};
++	static constexpr hrt_abstime MIN_FRAME_INTERVAL{10_ms}; ///< min inter-frame gap to avoid RX FIFO bursts
++	static constexpr hrt_abstime BARO_INTERVAL{50_ms};      ///< 20 Hz Baro/ToF Alt + VSpd (0x09)
++	static constexpr hrt_abstime ATTITUDE_INTERVAL{50_ms};  ///< 20 Hz Attitude (0x1E)
++	static constexpr hrt_abstime BATTERY_INTERVAL{200_ms};  ///<  5 Hz Battery (0x08)
++	static constexpr hrt_abstime FM_HEARTBEAT{500_ms};      ///<  2 Hz Flight Mode heartbeat (0x21)
++	static constexpr hrt_abstime GPS_INTERVAL{500_ms};      ///<  2 Hz GPS (0x02), only when updated
  
 -	static constexpr int num_data_types{4}; ///< number of different telemetry data types
-+	static constexpr int num_data_types{5}; ///< number of different telemetry data types
- 	int _next_type{0};
+-	int _next_type{0};
++	hrt_abstime _last_tx{0};
++	hrt_abstime _last_baro_tx{0};
++	hrt_abstime _last_attitude_tx{0};
++	hrt_abstime _last_battery_tx{0};
++	hrt_abstime _last_fm_tx{0};
++	hrt_abstime _last_gps_tx{0};
++
++	uint8_t _last_nav_state{UINT8_MAX};
++	uint8_t _last_arming_state{UINT8_MAX};
++	bool _last_fast_was_baro{false};
  
  	int _uart_fd;
+ };
 diff --git a/src/lib/rc/crsf.cpp b/src/lib/rc/crsf.cpp
 index 383a0fb..86dcd0d 100644
 --- a/src/lib/rc/crsf.cpp
