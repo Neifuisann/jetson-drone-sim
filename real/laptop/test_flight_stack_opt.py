@@ -1579,6 +1579,391 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
             self.assertEqual(am.active_map, "newest_room.npz")
             self.assertEqual(res2.get("candidates_checked"), 1)
 
+    def test_vio_velocity_fallback_frame_and_lead_clamp(self):
+        """Fix 1 (log25): OpenVINS velocity fallback rotates NED->FRD, checks features, and clamps lead."""
+        import pos_supervisor as ps
+        sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True, vio_vel_fallback=True)
+        yaw = math.pi / 2.0  # nose pointing East (+Y_ned)
+        q_wxyz = ps.quat_from_rpy_wxyz(0.0, 0.0, yaw)
+        q_xyzw = (q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0])
+        # Fly East at +0.60 m/s (body forward = +0.60, right = 0.0)
+        for k in range(40):
+            t = 1.0 + k * 0.05
+            ey = 0.60 * (t - 1.0)
+            sup.on_ekf_att(t, q_wxyz)
+            sup.on_ekf_lpos(t, 0.0, ey, -1.2, 0.0, 0.60, 0.0, hagl=1.2, hagl_valid=True, xy_valid=True)
+            sup.on_features("msckf", 16, t)
+            sup.on_vio_pose(t, (0.0, ey, -1.2), q_xyzw, None, t, prealigned_ned=True)
+        t_now = 1.0 + 39 * 0.05
+        out = sup.step(t_now)
+        self.assertIsNotNone(out)
+        bv = sup.vio_velocity(t_now)
+        self.assertIsNotNone(bv)
+        vel, var = bv
+        self.assertAlmostEqual(vel[0], 0.60, delta=0.05)  # East -> body forward
+        self.assertAlmostEqual(vel[1], 0.00, delta=0.05)
+        self.assertAlmostEqual(var[2], 100.0, delta=1e-6)
+        # Low features must suppress VIO velocity fallback
+        sup.on_features("msckf", 4, t_now)
+        self.assertIsNone(sup.vio_velocity(t_now))
+        sup.on_features("msckf", 16, t_now)
+        # Large disagreement when EKF is NOT suspect must withhold velocity (protects healthy EKF)
+        sup.ekf_vel = [0.0, -0.50, 0.0]  # diff = 1.10 m/s > 0.55 m/s
+        sup.ekf_vel_suspect_until = -1e9
+        self.assertIsNone(sup.vio_velocity(t_now))
+        # Large disagreement when EKF IS suspect must clamp to max_lead = 0.55 m/s toward VIO
+        sup.ekf_vel_suspect_until = t_now + 5.0
+        bv2 = sup.vio_velocity(t_now)
+        self.assertIsNotNone(bv2)
+        self.assertAlmostEqual(bv2[0][0], -0.50 + 0.55, delta=0.03)
+
+    def test_ekf_poison_guard_protects_healthy_vio_log25(self):
+        """Fix 2 (log25): F=ma tilt arbiter keeps truthful OpenVINS locked when flow poisons EKF2 vx."""
+        import pos_supervisor as ps
+        def run(thr, vfb):
+            sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True,
+                                        ekf_phys_err_thr=thr, vio_vel_fallback=vfb)
+            x_true, vx_true = 0.0, -0.75
+            x_ekf, vx_ekf = 0.0, -0.75
+            re_before = None
+            vio_ok = 0
+            vel_ok = 0
+            for k in range(180):
+                t = 1.0 + k * 0.05
+                # Nose up +2.5 deg while flying backwards; after t=5.0s bogus flow drags EKF vx positive!
+                pitch = math.radians(2.5) if 4.5 <= t <= 6.5 else math.radians(0.8)
+                q_wxyz = ps.quat_from_rpy_wxyz(0.0, pitch, 0.0)
+                q_xyzw = (q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0])
+                ax = -9.81 * math.tan(pitch) - 0.15 * vx_true
+                vx_true += ax * 0.05
+                x_true += vx_true * 0.05
+                if t < 5.0:
+                    vx_ekf, x_ekf = vx_true, x_true
+                else:
+                    # Flow poison pulls EKF vx from -0.85 -> +0.40 m/s despite nose-up pitch
+                    vx_ekf = min(0.40, vx_ekf + 0.60 * 0.05)
+                    x_ekf += vx_ekf * 0.05
+                sup.on_ekf_att(t, q_wxyz)
+                sup.on_ekf_lpos(t, x_ekf, 0.0, -1.2, vx_ekf, 0.0, 0.0, hagl=1.2, hagl_valid=True, xy_valid=True)
+                sup.on_features("msckf", 18, t)
+                sup.on_vio_pose(t, (x_true, 0.0, -1.2), q_xyzw, None, t, prealigned_ned=True)
+                if k % 2 == 0:
+                    if t >= 5.0 and re_before is None:
+                        re_before = sup.reanchors
+                    out = sup.step(t)
+                    if t >= 5.0:
+                        if out and out["source"] == "vio":
+                            vio_ok += 1
+                        if sup.vio_velocity(t) is not None:
+                            vel_ok += 1
+            return sup.reanchors - (re_before or 0), vio_ok, vel_ok, sup.ekf_poison_events
+
+        old_re, old_vio, old_vel, old_pois = run(0.0, False)
+        new_re, new_vio, new_vel, new_pois = run(0.38, True)
+        self.assertGreaterEqual(old_re, 2, "baseline must reproduce log25 VIO re-anchors")
+        self.assertEqual(new_re, 0, f"Fix 2 must avoid re-anchoring healthy VIO onto poisoned EKF (got {new_re})")
+        self.assertGreaterEqual(new_pois, 1)
+        self.assertEqual(new_vio, 50)
+        self.assertEqual(new_vel, 50)
+
+    def test_ekf_poison_guard_still_catches_vio_runaway_log79(self):
+        """Fix 2 must NOT suppress real OpenVINS hover runaways (log79/80) or steady hover creep."""
+        import pos_supervisor as ps
+        for mode in ("accel_runaway", "steady_creep"):
+            sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True,
+                                        ekf_phys_err_thr=0.38, vio_vel_fallback=True)
+            q_wxyz = ps.quat_from_rpy_wxyz(0.0, 0.0, 0.0)
+            q_xyzw = (0.0, 0.0, 0.0, 1.0)
+            x_vio = 0.0
+            caught = False
+            for k in range(140):
+                t = 1.0 + k * 0.05
+                sup.on_ekf_att(t, q_wxyz)
+                sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True, xy_valid=True)
+                sup.on_features("msckf", 18, t)
+                if t >= 3.5:
+                    if mode == "accel_runaway":
+                        x_vio += min(1.0, 0.8 * (t - 3.5)) * 0.05
+                    else:
+                        x_vio += 0.40 * 0.05
+                sup.on_vio_pose(t, (x_vio, 0.0, -1.2), q_xyzw, None, t, prealigned_ned=True)
+                if sup.vio_state and str(sup.vio_state.get("why", "")).startswith("drift"):
+                    caught = True
+                    self.assertIsNone(sup.vio_velocity(t))
+                    break
+            self.assertTrue(caught, f"Fix 2 failed to catch VIO {mode} while hovering flat")
+            self.assertEqual(sup.ekf_poison_events, 0)
+
+    def test_log26_hover_drift_not_swallowed_into_corr(self):
+        """Flight #6 Seg 6 regression: real slow drift (5-7 cm 5 Hz lidar steps) during hands-off hover
+        must pass through to pub_xy and NOT get swallowed into growing corr_xy or pin wrong-sign ep."""
+        import pos_supervisor as ps
+        sup = ps.PositionSupervisor(rate_hz=10.0)
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        t = 100.0
+        # Seed steady lidar lock at (0, 0.05) NED (map_y=-0.05) while EKF is at (0, 0.50) via relock (corr_y=-0.45 m)
+        for i in range(4):
+            ti = t + i * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.50, -1.17, 0.0, 0.0, 0.0, hagl=1.17, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            sup.on_lidar_fix(ti, (0.0, -0.50, 0.0), 3, 0.70, 40, now=ti)
+            sup.step(ti)
+        # Simulate Flight #6 Seg 6: map_to_ekf = identity, lidar ref is at +0.05 NED while EKF is at +0.50 NED
+        # and a brief wrong-sign open innovation (+0.05 m -> last_pub_y = ref_y - corr_y = +0.55)
+        sup.map_to_ekf = (0.0, 0.0, 0.0)
+        sup.lidar_last_good_err = (t + 0.3, 0.0, -0.45, 0.0)
+        sup.corr_xy = [0.0, -0.50]
+        sup.last_pub_xy = [0.0, 0.55]
+        sup.last_ekf_xy = [0.0, 0.50]
+        c_init = abs(sup.corr_xy[1])
+        # Real drone drifts -18 cm in NED Y over 6 scans (-3 cm per 0.2 s lidar scan = 15 cm/s real hover drift,
+        # cleanly within v_eff*dt=3.6 cm/tick while staying inside max_lead=0.25 m)
+        ref_y_ned = 0.05
+        out_last = None
+        for k in range(12):
+            ti = t + 0.5 + k * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.50, -1.17, 0.0, -0.02, 0.0, hagl=1.17, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            if k % 2 == 0:
+                ref_y_ned -= 0.03
+                st = sup.on_lidar_fix(ti, (0.0, -ref_y_ned, 0.0), 3, 0.68, 40, now=ti)
+                self.assertEqual(st, "ok")
+            out_last = sup.step(ti)
+        # corr_xy must NOT grow (actually shrinks at v_corr_hover!) and pub_y tracks full -18 cm drift (~0.37)
+        self.assertLess(abs(sup.corr_xy[1]), c_init,
+                        f"real hover drift swallowed into corr_xy: {c_init:.3f} -> {abs(sup.corr_xy[1]):.3f}")
+        self.assertIsNotNone(out_last)
+        self.assertLess(out_last["pos"][1], 0.40,
+                        f"pub_y stayed pinned on wrong side instead of tracking -18 cm drift: {out_last['pos'][1]:.3f}")
+
+    def test_log26_locked_lidar_skips_search_and_blocks_alias(self):
+        """Flight #6 regression: never run wide grid search when local ICP already has a valid locked fix,
+        and reject corridor-alias search candidates > 0.35 m from prior_ekf while locked."""
+        import pos_supervisor as ps
+        good_fix = {"pose": np.array([-0.60, -0.45, 0.0]), "rank": 3, "inl": 0.62, "n": 32}
+        self.assertFalse(ps._should_lidar_search(False, good_fix, False, 0.50, 24))
+        self.assertTrue(ps._should_lidar_search(False, {"pose": np.zeros(3), "rank": 3, "inl": 0.42, "n": 32}, False, 0.50, 24))
+        self.assertTrue(ps._should_lidar_search(False, {"pose": np.zeros(3), "rank": 2, "inl": 0.62, "n": 32}, False, 0.50, 24))
+        self.assertTrue(ps._should_lidar_search(True, good_fix, False, 0.50, 24))
+        self.assertFalse(ps._should_lidar_search(True, good_fix, True, 0.50, 24))
+        # Corridor alias 0.60 m ahead with higher inl=0.72 MUST be rejected when locked!
+        alias_fix = {"pose": np.array([0.00, -0.45, 0.0]), "rank": 3, "inl": 0.72, "n": 36}
+        prior = np.array([-0.60, -0.45, 0.0])
+        self.assertFalse(ps._accept_search_fix(False, good_fix, alias_fix, prior, 0.50))
+        # Close genuine improvement (0.10 m away, +0.12 inl) IS accepted
+        close_better = {"pose": np.array([-0.52, -0.45, 0.0]), "rank": 3, "inl": 0.74, "n": 38}
+        self.assertTrue(ps._accept_search_fix(False, good_fix, close_better, prior, 0.50))
+        # When lost (need_search=True), far genuine relock IS accepted
+        self.assertTrue(ps._accept_search_fix(True, good_fix, alias_fix, prior, 0.50))
+
+    def test_log26_automap_frontier_extension_accepts_partial_inl(self):
+        """Flight #6 regression: AutoMap.record_fix must accept rank-3 frontier scans (inl=0.58, lxy0>=12,
+        dxy<=0.20) so the map grows past takeoff, while rejecting weak lxy0<12, inl<0.55, or dxy>0.20."""
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        xs = np.linspace(-2.0, 2.0, 41)
+        pts = np.repeat(np.vstack([np.column_stack([xs, np.full_like(xs, -2.0)]),
+                                   np.column_stack([np.full_like(xs, 2.0), xs])]), 2, axis=0)
+        g = GridMap.build(pts, res=0.05, min_hits=2)
+        am = ps.AutoMap(mode="auto", map_dir="/tmp", extend_period_s=8.0, extend_min_scans=4, extend_min_novel_pts=20)
+        am.on_self_map_built("/tmp/dummy_frontier.npz", g)
+        # Frontier scan with 30 points beyond existing walls (x=-4.0)
+        L_front = np.column_stack([np.full(30, -4.0), np.linspace(-1.5, 1.5, 30)])
+        # Rejected: weak 2D geometry lxy0 < 12
+        self.assertFalse(am.record_fix(10.0, L_front, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), "ok", 3, 0.62, 0.2, 2.0, g, lxy=(8.0, 25.0)))
+        # Rejected: dxy > 0.20 m
+        self.assertFalse(am.record_fix(10.2, L_front, (0.25, 0.0, 0.0), (0.0, 0.0, 0.0), "ok", 3, 0.62, 0.2, 2.0, g, lxy=(18.0, 25.0)))
+        # Rejected: inl < 0.55
+        self.assertFalse(am.record_fix(10.4, L_front, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), "ok", 3, 0.50, 0.2, 2.0, g, lxy=(18.0, 25.0)))
+        self.assertEqual(am._ext_scans, 0)
+        # Accepted: frontier scan with inl=0.60, lxy0=18.0, dxy=0.05 -> buffers and triggers after 8 s
+        triggered = False
+        for k in range(10):
+            triggered = am.record_fix(20.0 + k * 1.0, L_front, (0.05, 0.0, 0.0), (0.0, 0.0, 0.0),
+                                      "ok", 3, 0.60, 0.2, 2.0, g, lxy=(18.0, 25.0)) or triggered
+        self.assertTrue(triggered, "AutoMap frontier extension failed to trigger on inl=0.60 rank-3 scans")
+
+    def test_log26_vel_aided_holdover_prevents_src_none(self):
+        """Flight #6 Drop1/Drop2 regression: with healthy belly_vel (vel_aiding_ok=True), holdover lasts up to
+        holdover_vel_s=9.0 s at pos_std=1.50 m so PX4 does not drop EV_pos and trigger xy_reset_counter++;
+        without belly_vel, holdover still expires at holdover_s=2.5 s."""
+        import pos_supervisor as ps
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        for vel_ok, expected_at_6s in [(True, "holdover"), (False, None)]:
+            sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True, holdover_s=2.5, holdover_vel_s=9.0)
+            for k in range(30):
+                t = 1.0 + k * 0.1
+                sup.on_ekf_att(t, q0)
+                sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+                sup.on_features("msckf", 16, t)
+                sup.on_vio_pose(t, (0.0, 0.0, -1.2), (0.0, 0.0, 0.0, 1.0), None, t, prealigned_ned=True)
+                sup.step(t, vel_aiding_ok=vel_ok)
+            # Now VIO drops features for 6.0 s
+            out_6s = None
+            for k in range(60):
+                t = 4.0 + k * 0.1
+                sup.on_ekf_att(t, q0)
+                sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+                sup.on_features("msckf", 4, t)
+                out_6s = sup.step(t, vel_aiding_ok=vel_ok)
+            if expected_at_6s is None:
+                self.assertIsNone(out_6s)
+            else:
+                self.assertIsNotNone(out_6s)
+                self.assertEqual(out_6s["source"], expected_at_6s)
+                self.assertAlmostEqual(out_6s["pos_var"][0], 1.50 * 1.50, places=2)
+
+    def test_log26_vio_vel_tilt_lag_compensation(self):
+        """Flight #6 regression: vio_velocity() compensates ~250 ms OpenVINS lag using pure attitude tilt F=ma
+        and stays immune to poisoned EKF velocity."""
+        import pos_supervisor as ps
+        sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True, vio_vel_fallback=True, ekf_phys_err_thr=0.38)
+        pitch = -math.radians(8.0)  # nose down -> a_x = -g*tan(pitch) = +1.379 m/s^2
+        q0_wxyz = ps.quat_from_rpy_wxyz(0.0, 0.0, 0.0)
+        q0_xyzw = (0.0, 0.0, 0.0, 1.0)
+        q_wxyz = ps.quat_from_rpy_wxyz(0.0, pitch, 0.0)
+        q_xyzw = (0.0, math.sin(pitch / 2.0), 0.0, math.cos(pitch / 2.0))
+        a_x = -9.81 * math.tan(pitch)
+        x_true = 0.0
+        vx_true = 0.0
+        # 1.5 s steady settle first (clears vio_settle_s=0.8 + vio_q_hold=0.5), then 0.8 s forward acceleration
+        for k in range(48):
+            t = 1.0 + k * 0.05
+            accel = (t >= 2.5)
+            if accel:
+                vx_true += a_x * 0.05
+                x_true += vx_true * 0.05
+            sup.on_ekf_att(t, q_wxyz if accel else q0_wxyz)
+            sup.on_ekf_lpos(t, x_true, 0.0, -1.2, vx_true, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_features("msckf", 18, t)
+            # Feed delayed OpenVINS poses only up to t=3.15 (200 ms lag at t_now=3.35!)
+            if t <= 3.151:
+                sup.on_vio_pose(t, (x_true, 0.0, -1.2), q_xyzw if accel else q0_xyzw, None, t, prealigned_ned=True)
+        t_now = 1.0 + 47 * 0.05  # 3.35 s
+        self.assertIsNotNone(sup.vio_vel_ned)
+        raw_v = sup.vio_vel_ned[1]  # velocity at t_mid ≈ 3.06 s (lag ~0.29 s!)
+        res = sup.vio_velocity(t_now)
+        self.assertIsNotNone(res)
+        vf_comp = res[0][0]
+        # True velocity at t_now=3.35 is vx_true; compensated vf_comp must be MUCH closer to vx_true than raw_v
+        err_raw = abs(raw_v - vx_true)
+        err_comp = abs(vf_comp - vx_true)
+        self.assertGreater(err_raw, 0.25)
+        self.assertLess(err_comp, 0.12, f"tilt lag comp failed: raw={raw_v:.3f}, comp={vf_comp:.3f}, true={vx_true:.3f}")
+
+    def test_audit_fast_hit_does_not_skip_360_on_false_L0_symmetry(self):
+        """Teamwork audit [HIGH] regression: _worker_match_candidates must NOT skip the 360-deg / all-anchor
+        search based on single-scan L0 at anchors[0] when multi-scan consensus fails; rotated takeoff at
+        (3.0, 0.0, pi) must still match the true pose."""
+        import tempfile
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        # Asymmetric L-room: identical box walls near (0,0,0) and (3,0,pi) on L0, PLUS a big side room
+        # opening only at x=[1.2..2.4], y=[+2.0..+5.0] and solid west/east asymmetry so (0,0,0) gets a
+        # high-inl false peak on L0 (triggers fast_hit if unchecked!) yet FAILS consensus as the drone moves
+        # 1.5 m forward along +x_body (which is -x in map from (3,0,pi), entering the x=1.5 alcove!).
+        segs = [
+            (np.linspace(-2.0, 5.0, 141), np.full(141, -2.0)),  # south wall
+            (np.linspace(-2.0, 1.0, 61),  np.full(61,   2.0)),  # north wall west
+            (np.linspace(2.6,  5.0, 49),  np.full(49,   2.0)),  # north wall east
+            (np.full(61,  1.0), np.linspace(2.0, 5.0, 61)),     # alcove west wall
+            (np.full(61,  2.6), np.linspace(2.0, 5.0, 61)),     # alcove east wall
+            (np.linspace(1.0,  2.6, 33),  np.full(33,   5.0)),  # alcove far north wall
+            (np.full(81, -2.0), np.linspace(-2.0, 2.0, 81)),    # west wall
+            (np.full(81,  5.0), np.linspace(-2.0, 2.0, 81)),    # east wall
+        ]
+        walls = np.vstack([np.column_stack(s) for s in segs])
+        g = GridMap.build(np.repeat(walls, 3, axis=0), res=0.05, min_hits=2)
+        with tempfile.TemporaryDirectory() as td:
+            mp = os.path.join(td, "asym_room.npz")
+            poses_saved = np.array([[0.0, 0.0, 0.0, 0.0], [1.0, 3.0, 0.0, 0.0]], dtype=np.float64)
+            g.save(mp, poses=poses_saved, rmax=np.array(11.5))
+
+            def ray_scan(px, py, pyaw):
+                dx = walls[:, 0] - px
+                dy = walls[:, 1] - py
+                c, s = math.cos(-pyaw), math.sin(-pyaw)
+                bx = c * dx - s * dy
+                by = s * dx + c * dy
+                ang = np.arctan2(by, bx)
+                rng = np.hypot(bx, by)
+                bins = {}
+                for i in range(len(walls)):
+                    if 0.35 <= rng[i] <= 10.0:
+                        b = int(round(math.degrees(ang[i]) / 4.0))
+                        if b not in bins or rng[i] < bins[b][0]:
+                            bins[b] = (rng[i], (bx[i], by[i]))
+                return np.array([v[1] for v in bins.values()], dtype=np.float32)
+
+            # Take off rotated 180 deg at (3.0, 0.0, pi) and fly into the alcove (x=1.8, y=+2.0 -> body +x=+1.2, -y=-2.0)
+            true_poses = [
+                (3.0, 0.0, math.pi),
+                (2.2, 0.0, math.pi),
+                (1.8, 1.2, math.pi),
+                (1.8, 2.5, math.pi),
+            ]
+            ekf_poses = [
+                (0.0, 0.0, 0.0),
+                (0.8, 0.0, 0.0),
+                (1.2, -1.2, 0.0),
+                (1.2, -2.5, 0.0),
+            ]
+            scans = [ray_scan(*p) for p in true_poses]
+            res = ps._worker_match_candidates([mp], scans, ekf_poses, min_inl=0.68, min_pts=24, max_res_m=0.06, min_agree=3)
+            self.assertTrue(res.get("matched"), f"rotated takeoff failed to match: {res}")
+            p0 = res["pose0"]
+            self.assertLess(math.hypot(p0[0] - 3.0, p0[1] - 0.0), 0.15)
+            self.assertLess(abs(ps.wrap_pi(p0[2] - math.pi)), math.radians(5.0))
+
+    def test_audit_hover_jitter_respects_v_nudge_at_10hz_and_20hz(self):
+        """Teamwork audit [MEDIUM] regression: alternating 9 cm lidar hover jitter at 10 Hz and 20 Hz must
+        never exceed v_eff (dt-scaled rate limit; no 0.05 m/tick floor bypass)."""
+        import pos_supervisor as ps
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        for rate_hz in (10.0, 20.0):
+            dt = 1.0 / rate_hz
+            sup = ps.PositionSupervisor(rate_hz=rate_hz, v_nudge=0.05)  # v_nudge_max=0.05
+            t = 100.0
+            for i in range(4):
+                ti = t + i * dt
+                sup.on_ekf_att(ti, q0)
+                sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+                sup.on_rc(ti, 0.0, 0.0, 0.0)
+                sup.on_lidar_fix(ti, (0.0, 0.0, 0.0), 3, 0.85, 50, now=ti)
+                sup.step(ti)
+            prev_out = sup.last_pub_xy
+            max_rate = 0.0
+            for k in range(20):
+                ti = t + (4 + k) * dt
+                sup.on_ekf_att(ti, q0)
+                sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+                sup.on_rc(ti, 0.0, 0.0, 0.0)
+                # Alternating +/-4.5 cm = 9 cm jitter steps
+                jx = 0.045 if (k % 2 == 0) else -0.045
+                sup.on_lidar_fix(ti, (jx, 0.0, 0.0), 3, 0.80, 50, now=ti)
+                out = sup.step(ti)
+                self.assertIsNotNone(out)
+                step_m = math.hypot(out["pos"][0] - prev_out[0], out["pos"][1] - prev_out[1])
+                max_rate = max(max_rate, step_m / dt)
+                prev_out = list(out["pos"][:2])
+            self.assertLessEqual(max_rate, 0.055, f"rate={rate_hz}Hz exceeded v_nudge=0.05: max_rate={max_rate:.3f} m/s")
+
+    def test_audit_locked_rank2_and_none_search_blocks_corridor_alias(self):
+        """Teamwork audit [LOW-MEDIUM] regression: when locked (need_search=False), _accept_search_fix must
+        reject a +0.80 m corridor alias even when local ICP degraded to rank=2 or None."""
+        import pos_supervisor as ps
+        prior = np.array([-0.60, -0.45, 0.0])
+        alias = {"pose": np.array([+0.20, -0.45, 0.0]), "rank": 3, "inl": 0.78, "n": 40}  # +0.80 m away
+        close = {"pose": np.array([-0.50, -0.45, 0.0]), "rank": 3, "inl": 0.72, "n": 36}  # +0.10 m away
+        r2_fix = {"pose": np.array([-0.60, -0.45, 0.0]), "rank": 2, "inl": 0.62, "n": 28}
+        self.assertFalse(ps._accept_search_fix(False, r2_fix, alias, prior, 0.50))
+        self.assertFalse(ps._accept_search_fix(False, None, alias, prior, 0.50))
+        self.assertTrue(ps._accept_search_fix(False, r2_fix, close, prior, 0.50))
+        self.assertTrue(ps._accept_search_fix(False, None, close, prior, 0.50))
+        self.assertTrue(ps._accept_search_fix(True, r2_fix, alias, prior, 0.50))
+
 
 if __name__ == "__main__":
     unittest.main()

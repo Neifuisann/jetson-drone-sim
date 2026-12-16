@@ -1,0 +1,17 @@
+# De-weight MTF-01 optical flow + tighten outlier gate + Slot 2 Altitude override (2026-12-16):
+# log25 (2026-12-16): over a smooth/shiny floor patch belly_vel gated itself out (NaN) and MTF-01 aliased
+# with wrong sign (+0.37..+1.12 m/s at q=98..113), pulling EKF2 vx from -0.77 to +0.89 m/s.
+# - EKF2_OF_CTRL stays 1 (Gazebo SITL proved EKF2_OF_CTRL 0 deadlocks pre-arm xy_valid bootstrap).
+# - EKF2_OF_N_MIN 0.10 -> 0.30 rad/s (9x lower variance weight), EKF2_OF_N_MAX 0.22 -> 0.50 rad/s,
+#   EKF2_OF_GATE 3.0 -> 1.5 (4x tighter outlier rejection), paired with pos_supervisor.py OpenVINS EV_vel
+#   fallback + F=ma tilt-physics poison guard. Verified in Gazebo SITL (fix12_3a_clean: p50=1.1 cm,
+#   p95=5.7 cm, 0 resets, mot20ms=0.011, EV_vel fused 100%).
+# - COM_FLTMODE2 11 -> 1 (Altitude): leaves SB (CH6: -100%/0%/+100% -> Slots 1/4/6 = Land/Position/Takeoff)
+#   unchanged, while an EdgeTX CH6 Replace mix (Source MAX, Weight -55%, Switch SA down) selects Slot 2
+#   (~1225 us) to force Altitude mode from any SB position.
+# Backup: real/params/fc_backup/kakuteh7_px4_1180_20261216_1817_pre_fix3_sa.params
+# Vehicle-Id Component-Id Name Value Type
+1	1	EKF2_OF_N_MIN	0.30	9
+1	1	EKF2_OF_N_MAX	0.50	9
+1	1	EKF2_OF_GATE	1.5	9
+1	1	COM_FLTMODE2	1	6

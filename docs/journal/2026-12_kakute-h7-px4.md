@@ -1272,6 +1272,88 @@ lidar, belly CSVs, bag `rec_20261212_130020`, belly video). Arms 20:00:27, 20:03
   from the relock candidate). Offline: relock old never / new 11.0 s and 8.9 s after arming (1.9 m offset both);
   switching model 102 -> 7.5 per min. land_state stepped through land/disarm/re-arm/take-off/carry.
 
+## 2026-12-14: crash `sess223/log100` = motor 2 stop again, on one-way DShot300 with the fan
+
+File: SD `sess223/log100.ulg` (MAVLink log id 0, not the highest id), copied to
+`data_bench/fclog/fc_20261214/log0_20000101_070532.ulg` and `~/Documents/log_bay/kakute_20261214/sess223_log100.ulg`.
+Same build `0cda9a8`, `PWM_MAIN_TIM0/1 -4` (DShot300), `DSHOT_BIDIR_EDT 0`, `FT_3MOT_EN 0`. Armed `71.3 s`, takeoff
+`75.7 s`, Position mode, fault `248 s` after takeoff at `1.12 m`.
+
+- **Order of events**: pilot releases a pitch stick of `-0.84` (`323.3-323.9 s`); current peaks at `26.3 A` at
+  `323.70 s` (flight mean `20.8 A`, max `30.6 A`). From `323.72 s` the total current falls (`26.3 -> 13.2 A` by
+  `323.84 s`) while motors 1/3/4 still run at `0.24-0.50`. Yaw rate turns negative (`-0.31 rad/s` at `323.84 s`,
+  the CCW motor's torque gone), roll negative and pitch positive (rear-left corner drops). Motor 2's command climbs
+  `0.44 -> 1.0` by `323.95 s` and stays at `1.0`; motor 1 goes to `0`. Roll `-52 deg`, fall from `1.12 m` at
+  `3.4 m/s`, impact `324.40 s` (`-22.9 m/s^2` sample), drone came to rest at `-34 deg` roll, kill switch `325.2 s`.
+- **Same signature as `log128/131/134`**: rear-left corner, CCW, the controller saturating motor 2 while the
+  current drops. The current falls while the command rises, so motor 2 stopped drawing power: ESC/signal/power side,
+  or a prop that came off. No sign of a slowly loosening prop: accel vibration flat `0.155-0.173 m/s^2` from `80 s`
+  to `320 s` (5 s windows); gyro `0.06 rad/s` at `310-320 s` follows the stick inputs.
+- **Not thermal**: ICM `42-48 C`, BMI `42-48 C`, the same band as the clean flights (`37-51 C`).
+- **Not a random rate: stops come in runs, and every clean run started after work on the ESC/power stack.**
+  Sequence: motor 1 stops `log67/82/86` (v1.17, no caps, `log77/85` clean between); 2026-12-07 `2x 1000 uF` caps soldered
+  on -> `log94 437 s`, `log95 390 s`, `log127 295 s` clean (`19 min`); then motor 2 stops `log128` (`23 s`), `log131`
+  (`23 s`), `log134` (`97 s`) with only prop 2 tightened between; 2026-12-11 fan fitted + cap swapped for one 1500 uF
+  (plus DShot300 since 12-09) -> `log139-148` clean (`30.4 min`); then this stop at `248 s`. Pattern: good for
+  `~20-30 min` airborne after the stack is handled, then the fault comes back and repeats fast. That fits a joint or
+  wire on the motor path that rework/handling resets and vibration/heat cycles open again; a constant rate does not
+  (an earlier draft of this entry said the clean streak was `~42 %` chance: wrong model).
+- **No precursor in the logs**: across `log139 -> crash` motor 2 vs mean `-0.023..-0.008`, accel vib
+  `0.167-0.192 m/s^2`, `|dV|` p95 `0.56-0.64 V`, source resistance `39-59 mOhm` are flat. `battery_status` at `5 Hz` can't
+  see a joint opening. Ripple p95 fell `1.35-1.51 -> 0.56-0.89 V` when the caps went in (motor 1 run ended), but was
+  the same in the motor 2 failing and clean flights.
+- Protocol: today's stop was on one-way DShot300 like the clean run, so the protocol is not the whole story. Firmware:
+  today's build added `MPC_TKO_XY_LOCK` (take-off only); the 12-12 flash (`MPC_XY_I_HDG`) was followed by clean
+  flights, so a new flash does not mark the runs.
+- Next: find the joint before flying. Props off, battery, motor test at hover throttle on motor 2 while flexing its
+  phase wires, signal wire and the stack; inspect ESC motor 2 / power pad and cap joints under a loupe; check the fan
+  mount does not press on wires; swap motor 2 onto another ESC output to see if the fault follows the motor or channel.
+- Earlier stops on v1.17 one-way DShot before the caps were motor 1 (the other CCW motor, on the other timer).
+- Bench 2026-12-14 (props off, `15.35 V`): actuator test of PX4 motor 2 alone (FC output 2, `PWM_MAIN_FUNC2 102`),
+  `8 %` for `3 s`: accepted, `0.62 -> 1.15 A` (`+0.53 A`), and the **rear-left** motor spun (user). The ESC's pad
+  labels are not assumed to match PX4 numbers; find motor 2's ESC pads by tracing the rear-left motor's wires.
+- Bench A/B 2026-12-14 (props off, `15.32 V`, motor 2 at `8 %`, `10 s` each, `5 Hz` battery current): hands off,
+  min `0.75 A`, median `1.03 A`, `0/19` samples at or below idle (`0.65 A`); wiggling the FC-ESC cable, min `0.32 A`,
+  median `0.83 A`, `8/20` samples at or below idle (`0.57-0.68 A`, one `0.32 A`, below idle). The motor did not visibly
+  stop (it coasts with no prop). The same cable carries the current-sense pin (`log95` had a loose CUR pin), so the
+  dips may be the reading, not the motor: next, wiggle it with the motors off.
+- Motors-off check (same session): hands off `0.39-0.60 A` (spread `0.21 A`); wiggling the FC-ESC cable `0.00-0.82 A`
+  (spread `0.82 A`), voltage steady `15.30-15.34 V`. **The current-sense pin in that cable is loose**: the motor-on
+  dips above are mostly the reading, not motor 2. The flight stop is still real (attitude + motor 2 saturation). The
+  current-based motor test and current logs are unreliable until the cable is reseated or replaced.
+- BDShot bench (2026-12-14 18:22-18:40, props off, `PWM_MAIN_TIM0/1 -7` temporarily, backup
+  `fc_backup/kakuteh7_px4_1180_20261214_1822_pre_bdshot_bench.params`; restored to `-4`, reboot, full dump identical).
+  Each motor alone at `8 %` for `10 s`, `dshot status` fail_crc on its own channel: motor 2 (Ch2) `6.7 / 3.1 / 6.2 %`,
+  motor 4 (Ch1, same timer) `2.5 / 3.7 / 2.7 %`; non-spinning channels `0`. Wiggling the FC-ESC cable with motor 2 on:
+  `8.8 %`. Spinning gives reply errors on any channel; the ranges overlap, so the bench does not single out motor 2's
+  signal path at `8 %` (no load, no prop). The fault needs load/vibration or is on the power side; still to inspect:
+  motor 2's ESC phase pads and FETs, the cap and battery joints, and the FC-ESC cable (its current-sense pin is loose).
+- **ESC flipped and rewired (user, 2026-12-14 evening)**: board mirrored, plug header facing the same way; motor
+  identity and direction set by the user in QGC (directions live in the ESCs, not in PX4 params). Backup
+  `fc_backup/kakuteh7_px4_1180_20261214_1952_post_esc_flip.params`. Only change vs `_1822_pre_bdshot_bench`:
+  `PWM_MAIN_FUNC1-4` `104/102/103/101 -> 102/104/101/103`. Output (= ESC channel, cable unchanged) -> motor now:
+  1 -> motor 2 rear-left, 2 -> motor 4 rear-right, 3 -> motor 1 front-right, 4 -> motor 3 front-left. The old
+  failing channel (output/ESC ch 2) now drives the rear-right motor; rear-left motor 2 is on ESC ch 1 (Timer3).
+  Next stop on the rear-right = ESC channel; on the rear-left again = motor 2, its wires or arm.
+
+## 2026-12-14 night: first flight after the ESC flip (`sess229/log100`), clean
+
+Files: `data_bench/fclog/fc_20261214/sess229_log100.ulg` (MAVLink id 6), console
+`data_bench/flight_sessions/20261214_203256/`, Jetson bag `rec_20261209_103659` (Jetson clock, 69.5 MB, not copied).
+`PWM_MAIN_FUNC1-4 102/104/101/103`, DShot300. Armed `69.4 s`, takeoff `73.2 s`, Position mode, Land mode, touchdown
+`369.8 s`, disarm `370.3 s`: `~297 s` airborne, `0` motor stops, failure flags `0`, touchdown `0.30 m` from home.
+- Height median `1.15 m`; span `2.89 x 2.15 m`; max `0.73 m/s`; sticks over `0.3`: pitch `23 %`, roll `27 %`, yaw `10 %`
+  of the time. Tilt p95 roll `3.7` / pitch `2.9 deg` (max `8.1 / 7.8`); body rate rms `0.093 / 0.083 / 0.074 rad/s`.
+- Motors 1-4 mean `0.383 / 0.386 / 0.474 / 0.476`, max `0.48 / 0.48 / 0.57 / 0.57`; largest 100 ms rise `0.10-0.12`.
+  **CCW-CW split `-0.091`** (log142-148 and the crash flight `-0.03..-0.01`): the CW motors now carry a constant
+  yaw load. New since the crash/rework: arm twist in a T-joint, a bent motor mount, or a prop; check the arms.
+- Battery `16.11 -> 14.35 V`, `21.4 A` median, `31.9 A` max, `|dV|` p95 `0.56 V`; BMI `31-46 C`.
+- Jetson (console, 282 records in the air): position source lidar `74 %`, VIO `24 %`, holdover/none `2 %`; lidar rank
+  3 on `254/282`; self-map 11 builds (712 scans, 3013 cells); VIO quality < 50 in `40/282` (feature-poor, `hyst`);
+  EV innovation p50 `0.14` / p95 `0.25 m`; obstacle output `>= 7 Hz` (depth `7.5 Hz`, lidar `6 Hz`).
+- One clean `5 min` flight is what the run pattern predicts after rework (`~20-30 min` clean); it does not clear the
+  fault yet. A stop on the rear-right would point at old ESC channel 2, on the rear-left at motor 2 / its wiring.
+
 ## 2026-12-16: Dec 14–15 flight forensics (`log0` crash, `sess229`, `log13` AM32 EDT drift & FC CPU), param/patch proposals, and log tools
 
 Forensic audit of all 11 PX4 v1.18 (`ver_sw 0cda9a859b81`, Kakute H7, 4S 3300 mAh) ULogs from 2026-12-14..15
@@ -1382,3 +1464,110 @@ totalling `7,463 ms`; console `data_bench/flight_sessions/20261216_120847/consol
 - **4/4 flights on the old Jetson stack hit the SelfMap Build #1 freeze (`1,796 ms` at `121.9 s` -> `xy_reset`)** and
   `50` lidar<->VIO re-anchors / `33.8 %` moving `belly_vel` `tracking weak` — all targeted by our new stack (`_SelfMapWorker`,
   `lidar_drop_grace_s`, `belly_vel` fixes), not yet synced/flown on the real drone.
+
+## 2026-12-16 afternoon/evening: Flights #2–#7 (`log19`, `log20`, `log25`, `log26`, `log27`), ESC `16 kHz` thermal model, `log25` poison fix, `log26` supervisor optimizations, and Teamwork audit
+
+Summary across all 6 airborne flights on `2026-12-16` (Kakute H7 PX4 v1.18.0, patched AM32 v2.22 `fbc961d`, 4S 5300 mAh pack):
+
+| Flight / ULog (`data_bench/fclog/`) | Airborne | `I_avg` med / `V_min` | ESC peak `[M1..M4]` | Air resets `xy/vxy/z/hdg` | FC CPU `med/p95` | Key change / outcome |
+|---|---:|---|---|---|---|---|
+| #1 `fc_20261216/log17_20000101_070604.ulg` | `261.9 s` | `20.48 A` / `14.19 V` | `[89, 84, 75, 87] C` (`24 kHz`) | `6 / 0 / 0 / 0` | `72.2 / 75.2 %` | Baseline patched AM32 (`fbc961d`), pre-opt Jetson, `DNF=3/FFT=1` |
+| #2 `fc_20261216_2/log19_20000101_070430.ulg` | `176.8 s` | `20.98 A` / `14.30 V` | `[91, 86, 78, 90] C` (`24 kHz`) | `0 / 0 / 0 / 0` | `70.2 / 74.0 %` | New Jetson stack + CRSF 20 Hz + `DNF=1/FFT=0`; landed `~0.15 m`, `111` lidar `<70 cm` self-hits |
+| #3 `fc_20261216_3/log20_20000101_070404.ulg` | `170.6 s` | `20.44 A` / `14.58 V` | `[88, 83, 74, 86] C` (`24 kHz`) | `0 / 0 / 0 / 0` | `70.1 / 73.4 %` | Hover clamp + `--lidar-rmin 0.32 m` (`0/1,379` self-hits, `+/-3 cm` climb, `5.6/2.5 cm` hover); `f7f6e17` |
+| #5 `fc_20261216_4/log25_20000101_070206.ulg` | `47.7 s` | `20.63 A` / `15.22 V` | `[69, 63, 54, 66] C` (`16 kHz`) | `0 / 1 / 0 / 0` | `72.0 / 75.4 %` | `DNF=3/FFT=1` restored + `16 kHz + auto_advance`; white-floor `MTF-01` aliasing poisoned EKF (`+7.90 m`) -> wall touch & kill |
+| #6 `fc_20261216_6/log26_20000101_070456.ulg` | `212.7 s` | `20.56 A` / `14.22 V` | `[80, 75, 66, 78] C` (`16 kHz`) | `2 / 0 / 0 / 0` | `72.5 / 75.8 %` | Fixes 1–3 (`EV_vel` + `F=ma` guard + `OF_N_MIN=0.30` + `SA` Alt): white floor to `-8.6 m` clean, `~0.20 m` land; `-5.6..-6.0 C` ESC heat |
+| #7 `fc_20261216_7/log27_20000101_070510.ulg` | `235.8 s` | `20.32 A` / `14.18 V` | `[78, 74, 64, 77] C` (`16 kHz`) | `1 / 0 / 0 / 0` | `72.3 / 75.3 %` | 5 supervisor opts: `AutoMap` `1.9 s` match + `8` extends to `-5.6 m`, `140 -> 1` searches, `87 -> 9` `src=none`, `0 ms` VIO vel lag |
+
+### 1. ESC thermal ODE physics model & `16 kHz fixed + auto_advance` validation (`real/laptop/esc_thermal_model.py`)
+- Live EEPROM readback via `esc_4way.py` (`real/params/fc_backup/am32_esc_settings_20261216_1701.json`) confirmed all 4
+  MicoAir 70A ESCs were already on `24 kHz` fixed (`advance_level=34` = `22.5 deg`, `auto_advance=0`, `DEAD_TIME=75` = `625 ns`).
+- Joint ODE fit across `log17/19/20` (`0` per-flight parameters, RMSE `0.80–1.48 C`, `R^2 = 0.977–0.995`): stagnant-stack
+  `R_th = 12.10 K/W`, `C_th = 3.20 J/K` (`tau = 38.7 s`, idle `0.95 W` -> `+11.5 C`), active 4-ch loss `3.32–3.58 W`
+  (`31.8 %` `I^2 R`, `31.8 %` dead-time body diode, `29.6 %` switching/`Qrr`/`Coss`, `5.7 %` gate).
+- Switched all 4 ESCs to **`16 kHz` fixed + `auto_advance=1`** (`advance_level=31` = `19.69 deg` base, backup
+  `am32_esc_settings_20261216_1712_16khz.json`). Real-flight validation:
+  - `log26` (`212.7 s`, `311.7 W` vs `log17` `305.9 W` `+1.9 %`): steady-state `dT` at `180–212 s` dropped
+    **`+42.5 -> +36.5..+36.9 C`** (`-5.6 to -6.0 C`, `-13.5 %`), `M1` peak **`89 -> 80 C`** (`-9 C`), `0` desyncs,
+    `IMU1` vib `0.44` vs `0.45 m/s^2`, `IMU0` `1.77 m/s^2`.
+  - `log27` (`235.8 s`): `M1..M4` peaks `[78, 74, 64, 77] C` (`dT +38 C`), `0` desyncs.
+
+### 2. Flight #5 (`log25`) white-floor velocity poisoning -> Fixes 1–3 & Gazebo SITL A/B
+- **Root cause (`log25`, `47.7 s` airborne)**: over a smooth/shiny floor patch, `belly_vel` gated itself out (`NaN`),
+  `MTF-01` optical flow aliased with wrong sign (`+0.37..+1.12 m/s` at `q = 98..113`) pulling EKF2 `vx` to `+7.90 m`
+  error (`1` `vxy` reset), and `pos_supervisor.py` blamed truthful OpenVINS (`vio_ekf_err`) and re-anchored it `5x`
+  onto the poisoned EKF, causing a slow wall bump and pilot motor kill.
+- **Fixes implemented & verified**:
+  1. `pos_supervisor.py` (`--vio-vel-std 0.25`, `--vio-vel-max-lead 0.55`): OpenVINS `EV_vel` fallback (NED -> body FRD)
+     when `belly_vel` is `None` airborne, clamped within `0.55 m/s` of EKF.
+  2. `pos_supervisor.py` (`--ekf-phys-err 0.38`): 1 s velocity-change $F=ma$ tilt-physics guard (`ekf_pois`) so a
+     poisoned EKF cannot force healthy OpenVINS to re-anchor (`log25` replay: `64/64` VIO ticks, `0` holdover drops,
+     `64/64` `EV_vel` ticks vs `8` re-anchors / `24` holdover before; `log79/80` VIO runaways still caught).
+  3. FC params (`real/params/kakuteh7_px4_of_deweight_alt_slot2.params`, backup `*_20261216_1817_pre_fix3_sa.params`):
+     `EKF2_OF_N_MIN 0.30`, `EKF2_OF_N_MAX 0.50`, `EKF2_OF_GATE 1.5`, `COM_FLTMODE2 1` (`SA down` Altitude override).
+- **Gazebo SITL (`scripts/vio_px4_test.sh --px4-params`)**:
+  - `fix12_3b_of_off` (`EKF2_OF_CTRL 0`): **DEADLOCK** — pre-arm `xy_valid` never became true; kept `EKF2_OF_CTRL 1`.
+  - `fix12_3a_clean` (`EKF2_OF_N_MIN 0.30`, 70 s faults + push + lidar drop + VIO jump + 360 deg yaw, `--belly-port 0`):
+    **PASS** (`ekf_err` p50 `1.1 cm`, p95 `5.7 cm`, max `8.0 cm`, `0` resets, `mot20ms = 0.011`, `EV_vel` `100.0 %`, land `2.5 cm`).
+
+### 3. Flight #6 (`log26`) validation -> 5 supervisor optimizations & Teamwork pre-flight audit
+- **`log26` (`212.7 s` airborne)**: Fixes 1–3 held the white-floor excursion to `x = -8.6 m` with `0` `vxy/hdg/z` resets,
+  `EV_VEL` `1,981/1,981` (`100.0 %` fused / `0.0 %` rej), `ekf_pois` `10` ticks (`t = 159–161 s`), `SA down` Altitude
+  worked (`5.6 s`), touchdown `~0.20 m` from home, PX4 tracking `p50 = 4.5 cm` / `v_p50 = 4.2 cm/s`.
+- **Pre-relock in-air error diagnosis (`t = 20–190 s`)**: `|ekf - lidar_ref|` was `0.295 m` p50 / `0.603 m` p75 /
+  `0.741 m` p90 / `0.928 m` max (vs `0.068 m` p50 after home relock), caused by 5 `pos_supervisor.py`/`scan_loc.py` issues:
+  1. `hover_calm` clamped `pub_step > 0.04 m` to `0.001 m/tick` -> raised teleport threshold `0.04 -> 0.12 m` with strict
+     `dt`-scaled `max_step = v_eff * dt` (`Seg 6` wrong-sign ticks `82/140 -> 0/140`, `max corr_m 0.805 -> 0.553 m`).
+  2. Locked `srch=1` wide search fired `140x` (`29.1 s` ICP CPU, `51.9 %` core) and walked lidar `+0.64 m` onto a
+     corridor alias -> skip search while local ICP holds rank-3 lock (`inl >= 0.50, n >= 24`), enforce `0.35 m / 8 deg`
+     alias fence on ALL locked ranks (`rank == 2` / `None` included), throttle out-of-map searches (`1.0 / 3.0 s` after
+     3 empty scans), `scan_loc.py` `topk=12`.
+  3. `AutoMap` `record_fix` required `inl >= 0.78` (`12` scans in `167 s`, stalled at `747 occ` / `x >= -2.4 m`) ->
+     decoupled `extend_min_inl = 0.55`, `extend_min_lxy0 = 12.0`, `dxy <= 0.20 m / 5 deg`, `--self-map-grow 8.0 s`,
+     `extend_min_scans = 8`, `extend_min_novel_pts = 40`, plus consensus-gated local-first takeoff match (`min_inl = 0.68`,
+     `--auto-map-max-candidates 5`).
+  4. Velocity-aided holdover (`--holdover-vel-s 9.0`, `1.0 s` blink grace) cut `log26` `src = none` `87 -> 3` (`-96.6 %`).
+  5. OpenVINS `EV_vel` tilt-physics $F=ma$ lag compensation (`ekf_tilt_dv(..., min_span=0.04)`) cut `log26` (`n = 581`)
+     `EV_vel` RMSE `-18.4 %` fwd (`0.1386 -> 0.1131 m/s`) and `-19.5 %` right (`0.0594 -> 0.0478 m/s`).
+- **Teamwork pre-flight audit (`f853d841`, PX4 SITL built in `/dev/shm`, cleaned up)**:
+  - `r2_faults`: `PASS` (`SCORE_GATE=PASS`, `ekf_p50=4.0 cm / p95=14.4 cm / max=17.4 cm`, `EV 100 % fused`, `rst vxy=0 hdg=0`, `mot20ms=0.010`).
+  - `r2_check` 3 m square: `PASS` (`ekf_p95=13.6 cm`, true landing `6.3 cm`, `EV 100 % fused`).
+  - Caught 3 edge-case bugs (`fast_hit` premature 360-search skip, `0.05 m/tick` clamp floor / zero-crossing bypass,
+    `_accept_search_fix` missing `rank == 2` fence) — all 3 fixed, covered by `real/laptop/test_flight_stack_opt.py`
+    (**`38/38` PASS**), Python 3.6.9 compiled, and synced to Jetson. Also cataloged 6 Gazebo SITL realism gaps
+    (shiny white floor, synthetic `belly_flow` drops + `MTF-01` aliasing, `11 deg` pitched OpenVINS camera, parallel
+    corridor alias room, multi-zone AutoMap takeoff/extension, hover-only drift).
+
+### 4. Flight #7 (`log27`, `235.8 s` airborne) — A/B vs Flight #6 (`log26`) & remaining issues
+Files: `data_bench/fclog/fc_20261216_7/log27_20000101_070510.ulg` (`29.7 MB`), `pos_supervisor_20261216_124456.csv`,
+`pos_lidar_20261216_124456.csv`, `belly_vel_20261216_124456.csv`, `auto_map_20261216_113648.npz`.
+
+| Metric | Flight #6 (`log26`, `212.7 s`) | Flight #7 (`log27`, `235.8 s`) | Change |
+|---|---:|---:|---|
+| `AutoMap` takeoff match | `17.3 s` (`0` matched) | **`1.9 s`** (`inl 0.85`, `4/4` scans) | `-89 %` time |
+| `AutoMap` live extensions / occ / reach | `1` / `811 occ` / `x >= -2.4 m` | **`8`** / **`1,370 occ`** / **`x >= -5.6 m`** | `+3.2 m` reach |
+| Locked wide searches (`srch=1`) | `140` (`29.1 s` ICP) | **`1`** | **`-99.3 %`** |
+| ICP median / CPU core | `65.5 ms` / `51.9 %` | **`39.4 ms` / `39.0 %`** | **`-40 %` / `-12.9 pp`** |
+| Airborne `src = none` ticks | `87` (`8.7 s`) | **`9`** (`0.9 s`) | **`-90 %`** |
+| `EV_POS` / `EV_VEL` fused | `96.6 %` (`73` rej) / `100.0 %` | **`99.4 %` (`13` rej) / `100.0 %` (`2,164/2,164`)** | `-82 %` pos rej |
+| `EV_vel (vio)` lag | `~250 ms` | **`0 ms`** | lag eliminated |
+| Airborne resets `xy/vxy/hdg/z` | `2 / 0 / 0 / 0` | **`1 / 0 / 0 / 0`** (`dxy = 2.9 cm`) | `-1` xy reset |
+| Median `corr_m` | `0.072 m` | **`0.025 m`** | **`-65 %`** |
+
+**Remaining Flight #7 issues (open for next swarm session):**
+1. **Yaw-turn drift at `x = -2.83 m` (`air_t = 90.6–109.7 s`, `+353 deg` spin)**: `0` lidar fixes during the `19 s` turn
+   because `132` valid `rank == 2` corridor scans (`t = 40–100 s`) were discarded while `lidar_lost == True` AND `86/186`
+   `rank == 2` scans returned `u_perp = NaN` in `real/loopclose/scan_loc.py:656` (eigenvalue threshold `lxy[0] >= 5.0`
+   vs `lam[0] < 5.0`). OpenVINS had `0–6` features for `16 s`, while `belly_vel` blinked `NaN` on `26 %` (`49/190`) of
+   ticks where `MTF-01` spiked `+1.95 m/s` (`t = 105.1 s`) and `(-1.40, -1.99) m/s` (`t = 112.6 s`) with mean bias
+   `(+2.8, -4.1) cm/s` -> `0.76 m` drift (`ekf = (-2.71, +0.01)` vs `lidar = (-3.07, -0.66)`).
+2. **New bug — `lidar_last_good_err` corridor-slide snowball (`t = 210–214 s`, `corr = 1.47 m`)**: `map_prior_from_ekf()`
+   (`pos_supervisor.py:1845-1848`) feeds `lidar_last_good_err` back into the next ICP prior, pinning lidar along parallel
+   corridor walls (`-3.85..-4.09 m`) while the drone moved to `-1.97 m` until dropping and snapping to true `-0.54 m`
+   (`inl 0.93–1.00`). Also `AutoMap.record_fix()` (`pos_supervisor.py:3990`) checked `dxy <= 0.20 m` against `prior_ekf`
+   (which includes `lidar_last_good_err`) rather than raw `ekf`, admitting one slid `-3.94 m` scan into the map.
+3. **`-8 m` unmapped excursion (`t = 140–200 s`)**: map reached `x = -5.6 m` (`0` lidar beyond `-5.6 m`); `ekf_pois`
+   fired `15` ticks (`t = 158–161 s`) preventing EKF blowup, leaving `~0.25–0.50 m` solo VIO drift. Minor takeoff note
+   (`t = 31–35 s`): pilot walking away behind drone (`Bw: 2.06 -> 8.01 m` while `Fw` held `2.69 m`) briefly pulled ICP `+1.1 m`.
+
+**Not verified yet**: Gazebo SITL re-run after the 3 final Teamwork-audit bug fixes in `pos_supervisor.py`; fixes for
+the 3 Flight #7 issues above; charger refill mAh check on `BAT1_A_PER_V 84`.

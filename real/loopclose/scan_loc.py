@@ -455,7 +455,7 @@ def _search_grid(m, L, center, xs, ys, yaws, sigma=0.15):
     return cands
 
 
-def search(m, L, prior, xy=0.6, yaw_deg=6.0, step=0.1, yaw_step_deg=1.5):
+def search(m, L, prior, xy=0.6, yaw_deg=6.0, step=0.1, yaw_step_deg=1.5, topk=12):
     if len(L) == 0:
         return np.array(prior, float), 0.0
     if xy > 0.7 or yaw_deg > 7.0:
@@ -467,7 +467,7 @@ def search(m, L, prior, xy=0.6, yaw_deg=6.0, step=0.1, yaw_step_deg=1.5):
         vol, dx, dy, angs = _search_vol(m, L, prior, xs_c, ys_c, yaws_c, sigma=0.25)
         M = len(dx)
         flat = vol.ravel()
-        topk = 20
+        topk = int(max(1, topk))
         cand_n = min(len(flat), max(topk * 25, 250))
         top_idx = np.argpartition(flat, -cand_n)[-cand_n:]
         top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]

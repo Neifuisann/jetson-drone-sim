@@ -35,7 +35,71 @@ bring-up of 2026-11-25.
   Actuators tab, verify `OPTICAL_FLOW_RAD` + EKF2 fusion, and test `GF_MAX_VER_DIST 0.9 m` fence.
   Note `CBRK_USB_CHK 197848` allows arming on USB (keep props off while plugged in).
 
-### ESCs: Bluejay 0.21.0 (flashed 2026-12-03)
+### ESCs: MicoAir 70A 4-in-1, AM32 2.22 (patched), BDShot300 + EDT (since 2026-12-15)
+
+Replaces the J-H-30 Bluejay board (motor 2 stops, below). AT32F421 per channel, AM32 target `F4A_4IN1_F421`,
+bootloader PA2. Shipped on 2.19, flashed to **2.22** (EEPROM layout 4) with https://am32.ca/configurator in Brave
+through PX4's `esc_4way` passthrough on the FC USB (esc-configurator.com can't read layout 3+). Motor order and
+direction were set in QGC: `PWM_MAIN_FUNC1-4 = 101/103/102/104`, ESC 3 Reversed.
+
+On 2026-12-16, all 4 ESCs were flashed with our patched AM32 v2.22 (`real/firmware/am32_micoair70a/`, commit `fbc961d`)
+which sets `NO_VOLTAGE_SENSE` / `NO_CURRENT_SENSE` and smooths the AT32F421 die temperature (fixing AM32 #376 / #479
+fake `19.75-21.00 V` / `78-102 A` EDT readings and `22-33 C` jitter). Later on 2026-12-16 (backup
+`real/params/fc_backup/am32_esc_settings_20261216_1712_16khz.json`), PWM was lowered from `24 kHz` to **`16 kHz` fixed**
+with **`auto_advance` on** (`19.69 deg` base, `advance_level=31`), backed by the thermal ODE model
+`real/laptop/esc_thermal_model.py` (`R_th = 12.10 K/W`, `C_th = 3.20 J/K`).
+
+| AM32 setting | Value | Why |
+|---|---|---|
+| Motor KV / poles | `900` / `14` | default KV `2220` sets AM32's low-RPM power cap for a 2.5x faster motor: about `46 %` duty max near hover (`~5,300 rpm`, estimate) and `~78 %` at full speed on 4S |
+| Timing | `19.69 deg` base (`level=31`), **auto advance on** | switched from `22.5 deg` fixed on 2026-12-16; `0` desyncs in `log25/26/27` |
+| Demag compensation | `1/32 power cut` (mildest) | new in 2.22; clean on 10" props across `log13/17/19/20/25/26/27` |
+| PWM | **fixed `16 kHz`**, complementary on | lowered from `24 kHz` on 2026-12-16; cut steady-state ESC rise `-5.6..-6.0 C` (`M1` peak `78-80 C` in `log26/27` vs `89-91 C` in `log17/19`) |
+| Stuck rotor protection | **off** | above `~15 %` throttle, `10` missed zero crossings latch the motor off until throttle returns to zero |
+| Sinusoidal startup | off | would run idle (`DSHOT_MIN 0.07`) to `15 %` open-loop, then switch modes in the air |
+| Current limit | **disabled, keep it** | MicoAir 70A has no per-ESC shunt; stock 2.21+ read PA6 NTC as `~40 A` (AM32 #479) |
+| Temperature limit, low-voltage cut-off | disabled / off | PX4 handles battery and warns at `ESC_TEMP_WARN_TH 90` |
+| Brake on stop / zero throttle | off / default | — |
+
+**Temperature & telemetry:** stock 2.19 read PA6 with the MCU formula (`90-176 C`, #479); stock 2.22 read the unsmoothed
+AT32 die sensor (`24-60 C` jumps at rest) alongside floating-ADC EDT voltage (`17 -> 21 V`) and fake current. With
+patched AM32 v2.22 (`fbc961d`), EDT reports `0.00 V`, `0.0 A`, and smooth `1-2 C` p2p die temps (`0` PX4 thermal alarms
+in `log17/19/20/25/26/27`; steady-state `M1-M4` peaks `[78, 74, 64, 77] C` in `235.8 s` `log27` at `16 kHz`). Battery
+voltage and current come from the FC ADC (`BAT1_SOURCE 0`).
+
+**PX4 (applied 2026-12-15 18:19, `real/params/kakuteh7_px4_bdshot_am32.params`, backup
+`fc_backup/kakuteh7_px4_1180_20261215_1818_pre_bdshot_am32.params`):** `PWM_MAIN_TIM0/1 -7` (BDShot300),
+`DSHOT_BIDIR_EDT 1`, `DSHOT_ESC_TYPE 1`, `IMU_GYRO_DNF_EN 3` (ESC-RPM notch + FFT; testing `DNF=1, FFT=0` in `log19/20`
+only saved `~2 %` FC CPU `70.1 vs 72.3 %`, so `3 / 1` was restored on 2026-12-16), `COM_ARM_CHK_ESCS 1`.
+After reboot, disarmed: all 4 online, EDT mask `0x0f`, `~20,500` replies per channel with `9` CRC errors on outputs
+1 and 3 (all at boot, `0` new over 30 s). Revert: `kakuteh7_px4_dshot300.params`.
+
+**First flight 2026-12-15 18:37 (`sess236/log100`, console `flight_sessions/20261215_183633`, log_bay
+`kakute_20261215/`, plot `sess236_esc_heat.png`):** `327 s` armed, hover `~1.1 m`, landed `0.71 m` from home.
+- BDShot clean: 4/4 online all flight, `0` CRC errors in the air (errors only at arming and after disarm), no motor
+  dropout (min `4,800 rpm` airborne). Hover `6,000-6,300 rpm`, motor 1 highest.
+- ESC temperature rose from `33-45 C` (disarmed) to `72-86 C` median per ESC in `~2 min`, then flat; peaks
+  `97-111 C`. EDT voltage drifted the same way (`17 -> 21 V` while the pack fell `16.7 -> 14.4 V`), triggering `40`
+  PX4 "High ESC temperature" warnings (`ESC_TEMP_WARN_TH 90`). Later confirmed as AM32 #376 ADC drift and fixed by
+  patching AM32 v2.22 (`fbc961d`) on 2026-12-16.
+- FC battery current still used the old ESC's `BAT1_A_PER_V 19.8`: median `7.0 A` in hover, `689 mAh` logged on the
+  **4S 6000 mAh** pack (rested at `15.19 V`, `3.80 V`/cell).
+
+**Current calibration (2026-12-15 18:59, updated 2026-12-16):** `real/params/kakuteh7_px4_bat_micoair_6000.params`
+(backup `fc_backup/kakuteh7_px4_1180_20261215_1859_pre_bat_micoair.params`): from `log134` electrical power
+`P = 0.329 W x sum(krpm^3) + 8.6 W` (`5 %` rms), `sess236` hovered at `~311 W`, `20.5 A` mean airborne ->
+`BAT1_A_PER_V 84` (`76-93` for `+-10 %`; MicoAir spec `98`), `BAT_V_OFFS_CURR 0.100`, `BAT_AVRG_CURRENT 20.5`.
+On 2026-12-16 switched back to the 4S 5300 mAh pack (`BAT1_CAPACITY` reverted) and set `BAT1_I_FILT 0.5` (`s`) to cut
+raw `5 Hz` current ripple (`-2.67..+58.00 A`, `std 12.75 A` in `log17`) while keeping `I_avg = 20.32-20.98 A` across
+`log17/19/20/25/26/27`. Check with a charger refill (mAh back vs FC mAh at unplug).
+
+**Optical-flow de-weighting & `SA down` Altitude override (applied 2026-12-16, `real/params/kakuteh7_px4_of_deweight_alt_slot2.params`,
+backup `fc_backup/kakuteh7_px4_1180_20261216_1817_pre_fix3_sa.params`):** `EKF2_OF_N_MIN 0.30`, `EKF2_OF_N_MAX 0.50`,
+`EKF2_OF_GATE 1.5` (keeps `EKF2_OF_CTRL 1` and `EKF2_OF_QMIN 25`, since SITL proved `OF_CTRL 0` deadlocks pre-arm
+`xy_valid`), and `COM_FLTMODE2 1` (Altitude on CH6 Slot 2 for RadioMaster Pocket `SA down -> Replace -55 %`).
+Verified in `log26` (`5.6 s` Altitude mode + white-floor stability) and `log27` (`235.8 s`, `0` `vxy/z/hdg` resets).
+
+### ESCs: Bluejay 0.21.0 (flashed 2026-12-03, replaced 2026-12-15)
 
 4-in-1 ESC, all four channels `J-H-30` (EFM8BB21). Was BLHeli_S 16.7 with demag compensation
 **Low**, timing Medium, startup power 0.50, direction Reversed on all 4. Changed because of the log67

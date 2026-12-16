@@ -256,6 +256,78 @@ correcting drift slowly:
 - **Params file (flown in `log85`, 2026-12-04)**: `real/params/kakuteh7_px4_pos_supervisor.params`
   (`EKF2_EV_CTRL 9`, `EKF2_EVP_GATE 3.0`, `EKF2_EVP_NOISE 0.15`, `EKF2_EVA_NOISE 0.05`, `EKF2_EV_NOISE_MD 0`,
   `EKF2_EV_QMIN 50`, `EKF2_EV_DELAY 0`).
+- **OpenVINS `EV_vel` fallback, EKF poison guard, and `MTF-01` de-weighting (2026-12-16, `log25` fix)**:
+  In `log25`, `belly_vel` gated itself out (`NaN`) over a smooth floor patch and `MTF-01` aliased with wrong sign
+  (`+0.37..+1.12 m/s` at `q=98..113`), poisoning EKF2 `vx` (`+7.90 m` error); `pos_supervisor.py` then blamed
+  truthful OpenVINS (`vio_ekf_err`) and re-anchored it 5x onto the poisoned EKF. Three layered fixes:
+  1. `pos_supervisor.py` (`--vio-vel-std 0.25`, `--vio-vel-max-lead 0.55`): when `belly_vel` is `None` in flight,
+     publishes smoothed healthy OpenVINS velocity (rotated NED -> body FRD, clamped within `0.55 m/s` of EKF so it
+     never triggers PX4 `log67` velocity resets).
+  2. `pos_supervisor.py` (`--ekf-phys-err 0.38`): compares both EKF and VIO 1 s velocity changes against tilt-predicted
+     $F=ma$ (`a_tilt = R_z(yaw)[-g tan(pitch), g tan(roll)] - 0.15 v`); when EKF violates $F=ma$ while VIO obeys it
+     with good features, keeps VIO locked (`ekf_pois`) instead of re-anchoring onto the poisoned EKF (`log79/80` VIO
+     runaways still violate $F=ma$ and are caught identically). `log25` replay: `64/64` VIO ticks, `0` holdover drops,
+     `64/64` `EV_vel` ticks (vs `8` re-anchors / `24` holdover ticks before).
+  3. FC params (`real/params/kakuteh7_px4_of_deweight_alt_slot2.params`, backup `*_20261216_1817_pre_fix3_sa.params`):
+     `EKF2_OF_N_MIN 0.30`, `EKF2_OF_N_MAX 0.50`, `EKF2_OF_GATE 1.5` (keeps `EKF2_OF_CTRL 1` and `EKF2_OF_QMIN 25`,
+     since Gazebo SITL proved `EKF2_OF_CTRL 0` deadlocks pre-arm `xy_valid`), plus `COM_FLTMODE2 1` (Altitude on CH6
+     Slot 2 for an EdgeTX `SA down -> Replace -55%` emergency override). Gazebo SITL (`fix12_3a_clean`, 70 s faults +
+     push + lidar drop + VIO jump + 360 deg yaw, `--belly-port 0`): `ekf_err` p50 `1.1 cm`, p95 `5.7 cm`, max `8.0 cm`,
+     `0` resets (`xy/vxy/hdg`), `mot20ms = 0.011`, `EV_vel` fused `100.0 %`, landing `2.5 cm`.
+     **Flight-verified in `log26` (2026-12-16, 212.7 s airborne):** white-floor excursion to `x = -8.6 m` held cleanly
+     (`0` airborne `vxy/hdg/z` resets, `EV_VEL` `1981/1981 = 100.0 %` fused / `0.0 %` rej, `ekf_pois` fired 10 ticks at
+     `t = 159..161 s` protecting VIO, `SA down` Altitude mode verified `5.6 s`, touchdown `~0.20 m` from home).
+     ESCs on `16 kHz fixed + auto_advance` ran `-5.6..-6.0 degC` cooler steady-state (`dT = +36.5..+36.9 degC` vs
+     `+42.5 degC` in `log17` at `24 kHz`; `M1` peak `80 degC` vs `89 degC`, `0` desyncs).
+- **Flight #6 (`log26`) in-air drift, lidar CPU, and AutoMap frontier optimizations (2026-12-16)**:
+  Before the final home lidar relock (`t < 190 s`), `log26` still had `0.295 m` median / `0.741 m` p90 / `0.928 m` max
+  in-air `|ekf - lidar_ref|` error (despite PX4 position tracking `p50 = 4.5 cm`), caused by 5 Jetson supervisor issues:
+  1. **Hover drift swallowing (`pos_supervisor.py` Step 3)**: `hover_calm` clamped any `pub_step > 0.04 m` to `0.001 m/tick`
+     and pinned wrong-sign innovation (`Seg 6`: `29 cm` real drift swallowed into `corr_m 0.43 -> 0.805 m`, `82/140` ticks
+     wrong-sign `pub_y`). Raised sudden teleport threshold `0.04 -> 0.12 m` while keeping strict `dt`-scaled
+     `max_step = v_eff * dt` (respects `v_nudge` at all tick rates under 9 cm hover jitter); `Seg 6` replay dropped
+     wrong-sign ticks `82/140 -> 0/140` (`max corr_m 0.805 -> 0.553 m`).
+  2. **Locked-state `want_search` & corridor-alias walk (`pos_supervisor.py` `_should_lidar_search`/`_accept_search_fix`,
+     `scan_loc.py` `topk=12`)**: `inl < 0.78` triggered `140` unnecessary `srch=1` wide searches while already locked
+     (`29.1 s` of `110.3 s` total ICP CPU = `51.9 %` of 1 Nano core) and walked lidar `+0.64 m` onto a false corridor alias
+     (`t = 121..136 s`, `1.42 m` snap at `138 s`). Never search while local ICP holds a valid rank-3 lock (`inl >= 0.50`,
+     `n >= 24`); enforce the `<= 0.35 m / 8 deg` alias fence on ALL locked searches (including `rank == 2` / `None`, plus
+     `+0.08` inl when already rank-3); throttle out-of-map searches (`1.0 / 3.0 s` after 3 empty scans). `log26` locked
+     searches `140 -> 0`.
+  3. **AutoMap frontier extension & fast room match (`AutoMap`)**: `record_fix` previously required `inl >= 0.78` (only
+     `12` scans near takeoff passed in `167 s`, stalling the map at `747 occ` and losing lidar for `50 s` on the `-8.6 m`
+     leg). Decoupled `extend_min_inl = 0.55` + `extend_min_lxy0 = 12.0` + `dxy <= 0.20 m / 5 deg` (`306` frontier scans
+     pass in `log26`), lowered `--self-map-grow 15 -> 8 s`, `extend_min_scans 15 -> 8`, `extend_min_novel_pts 80 -> 40`;
+     added local-first takeoff match pass (only skipping 360 deg search after multi-scan consensus confirms) and
+     `min_inl = 0.68` (`--auto-map-max-candidates 5`).
+  4. **Velocity-aided holdover (`--holdover-vel-s 9.0`)**: keeps `EV_pos` alive at `pos_std = 1.50 m` up to `9.0 s` while
+     `belly_vel` is healthy (`1.0 s` blink grace), cutting `log26` airborne `src = none` ticks `87 -> 3` (`-96.6 %`) to
+     eliminate the `73` NaN `EV_pos` rejections and `2` airborne `xy_reset_counter` steps (`t = 83.7, 121.1 s`).
+  5. **OpenVINS `EV_vel` tilt-physics lag compensation**: propagates differentiated VIO velocity forward from its window
+     midpoint (`~250 ms` lag) using pure attitude tilt $F=ma$ (zero EKF velocity feedback); `log26` (`n = 581`) `EV_vel`
+     RMSE dropped `0.1386 -> 0.1131 m/s` (`-18.4 %`) fwd and `0.0594 -> 0.0478 m/s` (`-19.5 %`) right.
+  Verified via `test_flight_stack_opt.py` (`38/38` pass), `log26` replay, Gazebo SITL `/dev/shm` `r2_faults` (`PASS`,
+  `ekf_p50=4.0 cm / p95=14.4 cm`, `EV 100 % fused`, `rst vxy=0 hdg=0`, pre-audit-fix build), Jetson Python 3.6.9
+  compile (`sync.sh`), and **Flight #7 (`log27`, 2026-12-16, `235.8 s` airborne)**:
+  - `AutoMap` matched `auto_map_20261216_113648.npz` at takeoff in **`1.9 s`** (`inl 0.85`, `4/4` scans, vs `17.3 s / 0`
+    in `log26`) and performed **`8` live frontier extensions** (`811 -> 1,370 occ`, extending map reach to `x = -5.6 m`
+    vs `-2.4 m` in `log26`).
+  - Locked-state wide searches dropped **`140 -> 1` (`-99.3 %`)**; ICP median dropped `65.5 -> 39.4 ms` (`-40 %`, CPU
+    `51.9 -> 39.0 %` of 1 Nano core); airborne `src = none` ticks fell **`87 -> 9` (`-90 %`)**; `EV_POS` fused
+    `99.4 %` (`13` rej vs `73`), `EV_VEL` fused **`100.0 %`** (`2,164/2,164`, `0` rej), `EV_vel (vio)` lag `250 -> 0 ms`,
+    airborne resets `xy/vxy/hdg/z = 1/0/0/0` (`dxy = 2.9 cm`), median `corr_m` `0.072 -> 0.025 m` (`-65 %`).
+  - **Remaining issues found in `log27` (open for next swarm)**:
+    1. *Yaw-turn drift at `x = -2.83 m` (`air_t = 90.6-109.7 s`, `+353 deg`)*: `0` lidar fixes during the `19 s` spin
+       (`132` valid `rank == 2` corridor scans discarded because `lidar_lost == True` and `86/186` `rank == 2` scans had
+       `u_perp = NaN` in `scan_loc.py:656` when `lxy[0] >= 5.0` while `lam[0] < 5.0`), while OpenVINS had `0-6` features
+       and `MTF-01` spiked `+1.95 m/s` / `(-1.40, -1.99) m/s` during `belly_vel` blinks (`26 %` of ticks) -> `0.76 m` drift.
+    2. *`lidar_last_good_err` corridor-slide snowball (`t = 210-214 s`, `corr = 1.47 m`)*: `map_prior_from_ekf()` feeds
+       `lidar_last_good_err` back into the next ICP prior, pinning lidar along parallel corridor walls (`-3.85..-4.09 m`)
+       while the drone moved to `-1.97 m`; `AutoMap.record_fix()` also checked `dxy <= 0.20 m` against `prior_ekf` rather
+       than raw `ekf`, admitting one slid `-3.94 m` scan.
+    3. *`-8 m` excursion (`t = 140-200 s`)*: beyond map reach (`x = -5.6 m`), `ekf_pois` fired `15` ticks (`t = 158-161 s`)
+       preventing EKF blowup, leaving `~0.25-0.50 m` solo VIO drift.
+  Not yet Gazebo-retested after the 3 final audit bug fixes in `pos_supervisor.py`.
 
 ### SITL & offline replay results (2026-12-03, `scripts/vio_px4_test.sh --ev supervisor`, 2 runs each)
 
