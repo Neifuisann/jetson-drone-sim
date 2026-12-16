@@ -51,6 +51,8 @@ class TestJetsonPy36Compat(unittest.TestCase):
         os.path.join(JETSON_DIR, "belly_vel.py"),
         os.path.join(JETSON_DIR, "obstacle_px4.py"),
         os.path.join(JETSON_DIR, "bench_ctl.py"),
+        os.path.join(JETSON_DIR, "rs_ir_pub.py"),
+        os.path.join(JETSON_DIR, "belly_flow.py"),
     ]
 
     def test_python36_ast_and_no_pymavlink(self):
@@ -1109,6 +1111,163 @@ finally:
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, "Headless Qt failed:\nSTDOUT:\n%s\nSTDERR:\n%s" % (p.stdout, p.stderr))
         self.assertIn("QT_HEADLESS_OK", p.stdout)
+
+
+class TestNanoCpuOpt(unittest.TestCase):
+    def test_rs_ir_pub_tonemap_roi_stats_and_image_buf_exact(self):
+        import cv2
+        import rs_ir_pub as rip
+
+        rng = np.random.default_rng(123)
+        roi = rip.parse_roi("0.10,0.25,0.90,0.875", 640, 480)
+        x0, y0, x1, y1 = roi
+
+        # 1) Exact roi_stats match vs reference np.median / np.mean
+        for _ in range(10):
+            im = rng.integers(0, 256, size=(480, 640), dtype=np.uint8)
+            p50, sat, mean = rip.roi_stats(im, roi)
+            sub = im[y0:y1:4, x0:x1:4]
+            self.assertEqual(p50, float(np.median(sub)))
+            self.assertAlmostEqual(sat, float((sub >= 250).mean()), places=12)
+            self.assertAlmostEqual(mean, float(im[::4, ::4].mean()), places=9)
+
+        # 2) Bit-for-bit ToneMapper.process match (clean, glare, fractional thr, clahe=0, dst=None vs dst=view)
+        def ref_process(tm_obj, img_u8, lut):
+            out = cv2.LUT(img_u8, lut)
+            if tm_obj._clahe is not None:
+                out = tm_obj._clahe.apply(out)
+            if tm_obj.glare_thr > 0.0 and int(img_u8.max()) >= tm_obj.glare_thr:
+                glare = img_u8 >= tm_obj.glare_thr
+                n_glare = int(np.count_nonzero(glare))
+                if 0 < n_glare < int(0.25 * img_u8.size):
+                    h, w = img_u8.shape[:2]
+                    ys = np.flatnonzero(glare.any(axis=1))
+                    xs = np.flatnonzero(glare.any(axis=0))
+                    ry0, ry1 = max(0, int(ys[0]) - 12), min(h, int(ys[-1]) + 13)
+                    rx0, rx1 = max(0, int(xs[0]) - 12), min(w, int(xs[-1]) + 13)
+                    mask = cv2.dilate(glare[ry0:ry1, rx0:rx1].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                    o_roi = out[ry0:ry1, rx0:rx1]
+                    soft = cv2.boxFilter(np.minimum(o_roi, np.uint8(200)), -1, (15, 15))
+                    np.copyto(o_roi, soft, where=mask)
+            return out
+
+        clean = np.clip(rng.normal(85, 25, size=(480, 640)), 18, 220).astype(np.uint8)
+        glare = clean.copy()
+        glare[20:60, 260:380] = 252
+        glare[15:40, 50:110] = 231
+        for clahe_c, gthr in ((1.2, 230.0), (1.2, 230.5), (0.0, 230.0), (1.2, 0.0)):
+            tm = rip.ToneMapper(c=8.0, headroom=16.0, clahe_clip=clahe_c, glare_thr=gthr)
+            lut = tm.lut(85.0, 12000.0, 64.0)
+            for im in (clean, glare):
+                ref = ref_process(tm, im, lut)
+                got = tm.process(im, lut)
+                self.assertTrue(np.array_equal(ref, got), "ToneMapper mismatch clahe=%s thr=%s" % (clahe_c, gthr))
+            # Value semantics: calling process(dst=None) twice must not alias the first output
+            o1 = tm.process(clean, lut)
+            o1_copy = o1.copy()
+            o2 = tm.process(glare, lut)
+            self.assertTrue(np.array_equal(o1, o1_copy))
+            self.assertFalse(np.array_equal(o1, o2))
+
+        # 3) _ImageBuf zero-copy dst write & fill_from (mono8 + 16UC1 + resize)
+        class FakeStamp(object):
+            def __init__(self):
+                self.sec = 0
+                self.nanosec = 0
+
+        class FakeHeader(object):
+            def __init__(self):
+                self.stamp = FakeStamp()
+                self.frame_id = ""
+
+        class FakeImage(object):
+            def __init__(self):
+                self.header = FakeHeader()
+                self.height = self.width = self.step = 0
+                self.encoding = ""
+                self._data = None
+
+            @property
+            def data(self):
+                return self._data
+
+            @data.setter
+            def data(self, value):
+                import array as _arr
+                # Mirror ROS 2 Jazzy's Image.data setter which copies into a fresh array('B')
+                self._data = _arr.array("B", value)
+
+        tm = rip.ToneMapper(c=8.0, headroom=16.0, clahe_clip=1.2, glare_thr=230.0)
+        lut = tm.lut(85.0, 12000.0, 64.0)
+        ib = rip._ImageBuf(FakeImage, 640, 480, "camera_infra1_optical_frame", "mono8", 1)
+        tm.process(glare, lut, dst=ib.view)
+        msg = ib.stamp(1765860000.25)
+        self.assertEqual(msg.header.stamp.sec, 1765860000)
+        self.assertEqual(msg.header.stamp.nanosec, 250000000)
+        self.assertEqual(bytes(msg.data), ref_process(tm, glare, lut).tobytes())
+
+        depth = rng.integers(0, 6000, size=(480, 640), dtype=np.uint16)
+        ib_d = rip._ImageBuf(FakeImage, 640, 480, "camera_infra1_optical_frame", "16UC1", 2)
+        msg_d = ib_d.fill_from(depth, 1765860001.5, 640, 480)
+        self.assertEqual(bytes(msg_d.data), depth.tobytes())
+        # Dynamic resize check
+        ib_d.ensure(320, 240)
+        self.assertEqual((ib_d.msg.width, ib_d.msg.height, ib_d.msg.step), (320, 240, 640))
+
+    def test_belly_flow_rays_and_tracker_exact_and_clock_jump(self):
+        import cv2
+        import belly_flow as bf
+
+        # 1) Trig-free rays_xy matches exact atan2/cos/sin formula (including exact center & >70 deg edge)
+        pts = np.array([
+            [319.5, 179.5],  # exact optical center (r == 0)
+            [320.0, 180.0],
+            [100.0, 80.0],
+            [590.0, 310.0],
+            [0.0, 0.0],      # corner near/past 70 deg
+            [639.0, 359.0],
+        ], dtype=np.float64)
+        got_xy, got_ok = bf.rays_xy(pts, 640, 360)
+        f = (640 / 2.0) / math.radians(75)
+        dx, dy = pts[:, 0] - (640 / 2.0 - 0.5), pts[:, 1] - (360 / 2.0 - 0.5)
+        th = np.hypot(dx, dy) / f
+        az = np.arctan2(dy, dx)
+        ref_ok = th < math.radians(70)
+        t = np.tan(np.minimum(th, math.radians(70)))
+        ref_xy = np.stack([t * np.cos(az), t * np.sin(az)], 1)
+        self.assertTrue(np.array_equal(got_ok, ref_ok))
+        self.assertTrue(np.allclose(got_xy, ref_xy, atol=1e-12))
+
+        # 2) Tracker tracks textured moving floor & handles backward clock jump cleanly
+        cv2.setNumThreads(1)
+        rng = np.random.default_rng(9)
+        canvas = np.clip(rng.normal(128, 30, size=(500, 800)), 0, 255).astype(np.uint8)
+        for y in range(0, 500, 32):
+            cv2.line(canvas, (0, y), (800, y), 40, 2)
+        for x in range(0, 800, 32):
+            cv2.line(canvas, (x, 0), (x, 500), 40, 2)
+        for _ in range(300):
+            cv2.circle(canvas, (int(rng.integers(10, 790)), int(rng.integers(10, 490))), 3, 230, -1)
+
+        tr = bf.Tracker(640, 360)
+        dx0, dy0, dyaw0, nin0 = tr.step(canvas[50:410, 60:700], 10.0)
+        self.assertTrue(math.isnan(dx0) and nin0 == 0)
+        tracked_n = 0
+        for i in range(1, 16):
+            # Shift window +4 px/frame in x, +2 px/frame in y (planar crop under 150-deg fisheye -> central inliers)
+            fr = canvas[50 + 2 * i:410 + 2 * i, 60 + 4 * i:700 + 4 * i]
+            # Simulate a backward clock jump on frame 10 -> keyframe must still renew cleanly
+            ts = 10.0 + i / 15.0 if i < 10 else 2.0 + (i - 10) / 15.0
+            dx_, dy_, dyaw_, nin_ = tr.step(fr, ts)
+            self.assertTrue(math.isfinite(dx_) and math.isfinite(dy_) and math.isfinite(dyaw_))
+            self.assertGreaterEqual(nin_, 20)
+            self.assertGreater(dx_, 0.0)  # consistent +x floor translation sign
+            self.assertGreater(dy_, 0.0)  # consistent +y floor translation sign
+            self.assertLess(abs(math.degrees(dyaw_)), 1.0)
+            if i == 10:
+                self.assertEqual(tr.key_t, 2.0, "backward clock jump did not trigger keyframe renewal")
+            tracked_n += 1
+        self.assertEqual(tracked_n, 15)
 
 
 class TestRealFlightReports(unittest.TestCase):

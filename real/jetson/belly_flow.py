@@ -22,6 +22,8 @@ Why each default is what it is (all measured offline on log142, 2026-12-12, real
              than frame-to-frame, short enough that KLT keeps 97-100 % of frames at 1.1-1.4 m height.
   mask       legs and the antenna wire in the lower corners move with the drone and are cut out.
   nice 5     OpenVINS and the supervisor come first.
+  cv-threads 1 (default since 2026-12-16): avoids OpenCV multi-thread spin-wait oversubscription on the
+             4-core Jetson Nano (~4.4x lower total CPU time on real flight video, exact same tracking).
 """
 import argparse
 import collections
@@ -49,12 +51,16 @@ def mask_img(w, h):
 def rays_xy(pts, w, h):
     """image points -> floor coords per unit height, 150 deg equidistant model (the frame belly_calib.json uses)."""
     f = (w / 2.0) / math.radians(75)
-    dx, dy = pts[:, 0] - (w / 2.0 - 0.5), pts[:, 1] - (h / 2.0 - 0.5)
-    th = np.hypot(dx, dy) / f
-    az = np.arctan2(dy, dx)
-    ok = th < math.radians(70)
-    t = np.tan(np.minimum(th, math.radians(70)))
-    return np.stack([t * np.cos(az), t * np.sin(az)], 1), ok
+    max_th = math.radians(70)
+    dx = pts[:, 0] - (w / 2.0 - 0.5)
+    dy = pts[:, 1] - (h / 2.0 - 0.5)
+    r = np.hypot(dx, dy)
+    th = r / f
+    ok = th < max_th
+    t = np.tan(np.minimum(th, max_th))
+    # Algebraically identical to [t*cos(atan2(dy,dx)), t*sin(atan2(dy,dx))] without 3 extra trig passes
+    scale = np.where(r > 1e-12, t / np.where(r > 1e-12, r, 1.0), 0.0)
+    return np.stack([dx * scale, dy * scale], 1), ok
 
 
 class Tracker(object):
@@ -62,43 +68,71 @@ class Tracker(object):
         self.w, self.h = w, h
         self.mask = mask_img(w, h)
         self.key_img = self.key_pts = None
+        self.key_rays = self.key_ok = None
         self.key_t = 0.0
         self.prev_cur = np.eye(3)
+        self._prev_pose = (1.0, 0.0, 0.0, 0.0)  # (cos, sin, tx, ty) for closed-form SE(2) inverse
+        self._f = (w / 2.0) / math.radians(75)
+        self._cx = w / 2.0 - 0.5
+        self._cy = h / 2.0 - 0.5
+        self._max_th = math.radians(70)
+
+    def _rays_f32(self, pts):
+        dx = pts[:, 0] - self._cx
+        dy = pts[:, 1] - self._cy
+        r = np.hypot(dx, dy)
+        th = r / self._f
+        ok = th < self._max_th
+        t = np.tan(np.minimum(th, self._max_th))
+        scale = np.where(r > 1e-12, t / np.where(r > 1e-12, r, 1.0), 0.0)
+        return np.stack([dx * scale, dy * scale], 1).astype(np.float32), ok
 
     def _new_key(self, g, t):
-        self.key_img, self.key_t, self.prev_cur = g, t, np.eye(3)
+        self.key_img, self.key_t = g, t
+        self.prev_cur = np.eye(3)
+        self._prev_pose = (1.0, 0.0, 0.0, 0.0)
         self.key_pts = cv2.goodFeaturesToTrack(g, 250, 0.01, 8, mask=self.mask, blockSize=5)
+        if self.key_pts is not None and len(self.key_pts) > 0:
+            self.key_rays, self.key_ok = self._rays_f32(self.key_pts.reshape(-1, 2))
+        else:
+            self.key_rays = self.key_ok = None
 
     def step(self, g, t):
         """returns (dx, dy, dyaw, nin) previous frame -> this frame, NaNs when lost or on the first frame."""
         if self.key_img is None:
             self._new_key(g, t)
             return float("nan"), float("nan"), float("nan"), 0
-        cur, nin = None, 0
+        cur_pose, nin = None, 0
         if self.key_pts is not None and len(self.key_pts) >= 12:
             nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.key_img, g, self.key_pts, None, winSize=(21, 21), maxLevel=4)
             st = st.ravel() == 1
-            if st.sum() >= 12:
-                a, oka = rays_xy(self.key_pts[st].reshape(-1, 2), self.w, self.h)
-                b, okb = rays_xy(nxt[st].reshape(-1, 2), self.w, self.h)
-                k = oka & okb
-                if k.sum() >= 12:
-                    M, inl = cv2.estimateAffinePartial2D(b[k].astype(np.float32), a[k].astype(np.float32),
+            if int(st.sum()) >= 12:
+                b, okb = self._rays_f32(nxt[st].reshape(-1, 2))
+                a = self.key_rays[st]
+                k = self.key_ok[st] & okb
+                if int(k.sum()) >= 12:
+                    M, inl = cv2.estimateAffinePartial2D(b[k], a[k],
                                                          method=cv2.RANSAC, ransacReprojThreshold=0.01,
                                                          maxIters=500, confidence=0.99)
                     if M is not None:
                         nin = int(inl.sum())
                         s = math.hypot(M[0, 0], M[1, 0])
                         if nin >= 12 and 0.9 < s < 1.1:
-                            cur = np.vstack([np.hstack([M[:, :2] / s, M[:, 2:]]), [0, 0, 1]])
-        if cur is None:
+                            cur_pose = (float(M[0, 0]) / s, float(M[1, 0]) / s, float(M[0, 2]), float(M[1, 2]))
+        if cur_pose is None:
             self._new_key(g, t)
             return float("nan"), float("nan"), float("nan"), nin
-        step = np.linalg.inv(self.prev_cur).dot(cur)
-        self.prev_cur = cur
-        if (t - self.key_t > 0.5) or abs(math.atan2(cur[1, 0], cur[0, 0])) > math.radians(15) or nin < 40:
+        c0, s0, x0, y0 = self._prev_pose
+        c1, s1, x1, y1 = cur_pose
+        dx_ = x1 - x0
+        dy_ = y1 - y0
+        step_x = c0 * dx_ + s0 * dy_
+        step_y = -s0 * dx_ + c0 * dy_
+        step_yaw = math.atan2(c0 * s1 - s0 * c1, c0 * c1 + s0 * s1)
+        self._prev_pose = cur_pose
+        if (t - self.key_t > 0.5) or (t < self.key_t) or abs(math.atan2(s1, c1)) > math.radians(15) or nin < 40:
             self._new_key(g, t)
-        return float(step[0, 2]), float(step[1, 2]), math.atan2(step[1, 0], step[0, 0]), nin
+        return float(step_x), float(step_y), float(step_yaw), nin
 
 
 def open_log(d, keep=10):
@@ -127,7 +161,11 @@ def main():
     ap.add_argument("--log-dir", default=os.path.expanduser("~/drone_ws/data/belly_flow"))
     ap.add_argument("--stats", default="/run/lock/belly_flow.json")
     ap.add_argument("--frames", type=int, default=0, help="stop after this many frames (bench tests)")
+    ap.add_argument("--cv-threads", type=int, default=1,
+                    help="OpenCV worker threads (default 1: avoids 4-core spin-wait on Jetson Nano; 0 = OpenCV default)")
     a = ap.parse_args()
+    if a.cv_threads > 0:
+        cv2.setNumThreads(a.cv_threads)
     try:
         os.nice(5)
     except OSError:
@@ -150,10 +188,10 @@ def main():
     print("belly_flow: 127.0.0.1:%d -> udp %s:%d" % (a.port, dst[0], dst[1]), flush=True)
     tr = Tracker(w, h)
     log = open_log(a.log_dir)
-    prev_t = None
+    prev_m = None
     n = 0
-    win = collections.deque(maxlen=300)  # (t, tracked, nin, proc_ms)
-    last_stats = 0.0
+    win = collections.deque(maxlen=300)  # (t_m, tracked, nin, proc_ms)
+    last_stats_m = 0.0
     try:
         os.makedirs(os.path.dirname(a.stats))
     except OSError:
@@ -168,25 +206,24 @@ def main():
         g = fr if fr.ndim == 2 else cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
         if g.shape[1] != w or g.shape[0] != h:
             g = cv2.resize(g, (w, h), interpolation=cv2.INTER_AREA)
-        dx, dy, dyaw, nin = tr.step(g, t)
+        dx, dy, dyaw, nin = tr.step(g, p0)
         proc = (time.monotonic() - p0) * 1e3
-        dt = (t - prev_t) if prev_t is not None else 0.0
-        prev_t = t
+        dt = max(0.0, p0 - prev_m) if prev_m is not None else 0.0
+        prev_m = p0
         pkt = {"t": t, "dt": dt, "dx": dx, "dy": dy, "dyaw": dyaw, "nin": nin, "seq": n}
         try:
             sk.sendto(json.dumps(pkt).encode(), dst)
         except OSError:
             pass
         log.write("%.4f,%.4f,%.6f,%.6f,%.6f,%d,%.1f\n" % (t, dt, dx, dy, dyaw, nin, proc))
-        win.append((t, math.isfinite(dx), nin, proc))
+        win.append((p0, math.isfinite(dx), nin, proc))
         n += 1
-        if t - last_stats >= 1.0:
-            last_stats = t
+        if p0 - last_stats_m >= 1.0:
+            last_stats_m = p0
             log.flush()
-            ts = [x[0] for x in win if t - x[0] < 5.0]
-            rec = [x for x in win if t - x[0] < 5.0]
+            rec = [x for x in win if p0 - x[0] < 5.0]
             pr = sorted(x[3] for x in rec)
-            st = {"t": t, "fps": (len(ts) - 1) / max(1e-3, ts[-1] - ts[0]) if len(ts) > 1 else 0.0,
+            st = {"t": t, "fps": (len(rec) - 1) / max(1e-3, rec[-1][0] - rec[0][0]) if len(rec) > 1 else 0.0,
                   "tracked": sum(1 for x in rec if x[1]) / float(max(1, len(rec))),
                   "nin_med": float(np.median([x[2] for x in rec])) if rec else 0.0,
                   "proc_ms_p50": pr[len(pr) // 2] if pr else 0.0,

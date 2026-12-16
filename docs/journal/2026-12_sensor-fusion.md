@@ -1215,3 +1215,24 @@ Forensic audit of `log0` (`20261214_171519`), `sess229` (`20261214_203256`), and
   rejected all 3 maps in brand-new Room D -> built `auto_map_*.npz` -> matched `-70 deg` next flight; extended Room A with
   a 3 m East wing (`occ 465 -> 711`, `100.0 %` original cells preserved) while rejecting bad poses and `+500 m` outliers
   without touching the original file on disk. Not verified on physical Jetson Nano hardware yet.
+
+**6. Jetson Nano CPU optimizations for `rs_ir_pub.py` and `belly_flow.py` (2026-12-16):**
+- Live Jetson Nano profile (`2026-12-16 13:17`, total `~244 % / 400 %` CPU, `796 / 3964 MB` RAM) showed `#1`
+  `rs_ir_pub.py` (`70.4 %` CPU, `141 MB` RSS) and `#2` `belly_flow.py` (`31.8 %` CPU, `72 MB` RSS) dominating over
+  OpenVINS C++ (`23.7 %`).
+- **`real/jetson/rs_ir_pub.py`**: default `--cv-threads 1` (`cv2.setNumThreads(1)` eliminates 4-core spin-wait
+  oversubscription); pre-allocated `_ImageBuf` (reused `sensor_msgs/Image` + `array('B')` + NumPy view) and 3-slot
+  `main -> ir_worker` frame pool eliminate ~12 per-cycle `> 128 KB` `mmap`/`munmap` page-fault allocations;
+  `ToneMapper.process(..., dst=...)` writes directly into `Image.data` using pre-allocated LUT/glare scratch buffers
+  and SIMD `cv2.threshold` / `cv2.countNonZero` / `cv2.boundingRect` / `cv2.THRESH_TRUNC`; `roi_stats()` uses
+  `np.bincount` + `cv2.mean`; `dotted()` uses `np.count_nonzero`. Laptop full 15 Hz stereo+depth cycle benchmark
+  (`150` cycles, bit-for-bit `max_abs_diff = 0`): no-glare CPU `10.938 -> 2.716 ms/cycle` (**`4.03x`** less CPU;
+  `1.10x` single-threaded), indoor-lamp glare CPU `13.485 -> 2.716 ms/cycle` (**`4.96x`** less CPU; `1.33x`
+  single-threaded).
+- **`real/jetson/belly_flow.py`**: default `--cv-threads 1`; precomputed keyframe rays (`self.key_rays`, `self.key_ok`)
+  in `_new_key()`; trig-free `rays_xy` (`< 1e-12` vs `atan2/cos/sin`); closed-form SE(2) step inverse (no
+  `np.linalg.inv` / `vstack` per frame); monotonic `dt` / stats clock + backward-jump keyframe renewal guard. Laptop
+  real-video benchmark on `belly_20261212_183141_0002.mkv` & `belly_20261212_200535_0002.mkv` (`240` frames each @
+  15 fps, exact `rms_xy = 0.000000`, `rms_yaw = 0.0000 deg`, `tr = 239/239` & `234/234`, `nin = 52/52` & `68/68`):
+  CPU `10.705 -> 2.429 ms/fr` (**`4.41x`**) and `10.436 -> 2.216 ms/fr` (**`4.71x`**).
+- **Not verified yet**: post-optimization `%CPU` and RSS measured live on the physical Jetson Nano ARM64 hardware.
