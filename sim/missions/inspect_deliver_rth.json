@@ -1,0 +1,30 @@
+{
+  "id": "inspect_deliver_rth",
+  "name": "Inspect + Deliver Hover + RTH",
+  "frame": "home_ned",
+  "defaults": {
+    "speed_ms": 0.60,
+    "accel_ms2": 0.75,
+    "jerk_ms3": 2.20,
+    "z_speed_ms": 0.35,
+    "yaw_rate_deg_s": 16.0,
+    "accept_radius_m": 0.22,
+    "accept_alt_m": 0.14,
+    "accept_yaw_deg": 10.0,
+    "yaw_policy": "face_target",
+    "timeout_s": 70.0,
+    "abort_policy": "rth"
+  },
+  "geofence": {
+    "radius_m": 12.0,
+    "min_agl_m": 0.30,
+    "max_agl_m": 2.50
+  },
+  "tasks": [
+    {"type": "goto", "n": 2.8, "e": -1.4, "agl": 1.15},
+    {"type": "yaw_scan", "dwell_at_deg": [0, 90, 180, -90], "dwell_s": 0.6, "yaw_rate_deg_s": 16.0, "agl": 1.15},
+    {"type": "goto", "n": 4.2, "e": 0.8, "agl": 1.10},
+    {"type": "deliver_hover", "agl": 0.85, "settle_s": 0.8, "duration_s": 2.0, "action_name": "release_payload", "hook_params": {"slot": 1}},
+    {"type": "rth", "height_m": 1.05, "use_breadcrumbs": true}
+  ]
+}

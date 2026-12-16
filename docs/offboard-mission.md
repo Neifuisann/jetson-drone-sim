@@ -1,0 +1,116 @@
+# Offboard Executive & Autonomous Mission Navigation (PX4 v1.18)
+
+Current state (`2026-12-16`): implemented, offline-verified (`12/12` unit checks, `20/20` kinematic runs), and PX4 v1.18 + Gazebo Harmonic SITL verified (`10/10` MAVLink closed-loop runs + `2/2` live ROS 2 uXRCE-DDS `offboard_node.py` + HTTP `:14680` runs). **Not yet flight-tested on physical Kakute H7 hardware or Jetson Nano ARM64.** Real-drone command publishing stays **off by default** (`dry_run=True`; explicit `--enable-live` required).
+
+## Files
+
+| File | Role |
+|---|---|
+| `real/jetson/offboard_exec.py` | Shared PX4 v1.18 Offboard Executive, 10-gate entry checklist, pilot takeover cancellation, safety monitors, kinematic braking velocity shield, persistent `HomeRecord`, `BreadcrumbTrail`, and RTH handoff arbiter (Python 3.6 clean). |
+| `real/jetson/mission_nav.py` | General-purpose waypoint & automation task engine (`goto`, `hover`/`dwell`, `yaw_scan`/`inspect`, `deliver_hover`/`payload_hook`, `rth`, `land`), 2.5D depth-cone-aware local occupancy grid + A* detouring, smooth accel/jerk velocity filter, deadlock detector (Python 3.6 clean). |
+| `real/jetson/offboard_node.py` | ROS 2 / uXRCE-DDS node wrapper (`drone-ros:vio` Humble or laptop Jazzy SITL), `/dev/shm/drone_vio/.offboard.json` atomic 5 Hz status writer, and loopback HTTP IPC on `127.0.0.1:14680` for `bench_ctl.py` / `flight_console.py` (Python 3.6 clean). |
+| `sim/missions/*.json` | Example general-purpose indoor missions: `indoor_square_rth.json`, `inspect_deliver_rth.json`, `obstacle_corridor_rth.json`. |
+| `scripts/mission_test.py` | Fast offline unit + 10-scenario closed-loop kinematic & fault-injection suite (`~5 s` for 2 repeats). |
+| `scripts/mission_sitl_test.py` | Real PX4 v1.18 + Gazebo Harmonic 8.x closed-loop SITL runner (5 scenarios + `--dds-only` live `offboard_node.py` + `MicroXRCEAgent` smoke test). |
+| `scripts/mission_score.py` | Batch scorer for both offline and Gazebo SITL JSON outputs (exit `0` iff all checks, clearance, contact, and landing gates pass). |
+
+## Architecture & Shared Contract (#8)
+
+`OffboardExecutive` is the **sole** publisher of PX4 Offboard streams (`/fmu/in/offboard_control_mode`, `/fmu/in/trajectory_setpoint`, `/fmu/in/vehicle_command`). Both `MissionNav` and RTH (`real/jetson/rth.py`, via `step_exec(obs)` or `LegacyRthAdapter`) are pure-Python controllers that return desired setpoints without owning DDS I/O.
+
+- **Never auto-arms**: `VEHICLE_CMD_COMPONENT_ARM_DISARM (400)` raises `RuntimeError` inside both `OffboardExecutive` and every transport (`Ros2DdsTransport`, `MavlinkSitlTransport`, `MockTransport`). The pilot always arms and takes off in `Position` / `Auto.Takeoff`, centers sticks, and keeps switch SB in the middle (`Position`).
+- **Dry-run shadow default**: `ExecConfig.dry_run = True` (`offboard_node.py` without `--enable-live`). The full state machine, entry checklist, planner, safety monitors, `.offboard.json`, and HTTP IPC run with **zero** `/fmu/in/*` messages published.
+- **Persistent arming home (`HomeRecord`)**: captured once on `DISARMED -> ARMED` with valid local position and ground rangefinder offset (`h_ground`, default `0.196 m`), frozen across in-flight mode switches, and shared with both `MissionNav` (`frame: "home_ned"`) and RTH.
+- **Outbound safe breadcrumbs (`BreadcrumbTrail`)**: records visited `(n, e)` poses every `0.45 m` whenever 360-deg obstacle clearance is `>= 0.45 m` beyond the `0.40 m` swept radius (`>= 0.85 m` raw, no unknown bins), with safe loop pruning (`<= 0.45 m`), handed directly to RTH on completion or auto-RTH.
+- **Status file**: `/dev/shm/drone_vio/.offboard.json` (tmpfs atomic rename at `5 Hz`, never synced to SD). Read by `bench_ctl.py /flight` and displayed in `flight_console.py`.
+- **Loopback HTTP IPC (`127.0.0.1:14680`)**:
+  - `GET /status`
+  - `POST /mission/upload`, `/mission/start`, `/mission/pause`, `/mission/resume`, `/mission/cancel`
+  - `POST /rth/start`, `/rth/cancel`
+  - `POST /home/set`
+
+## Safety Gates & Real Kakute H7 PX4 v1.18 Limits
+
+Defaults are anchored to the Dec 14-15 Kakute H7 PX4 v1.18 flight logs (`fc_20261215/log13_20000101_070700.ulg`):
+
+| Gate / Limit | Default | Rationale (Dec 14-15 real logs) |
+|---|---|---|
+| Entry checklist (10 checks) | Armed & airborne (`>= 0.40 m` AGL), `Position` mode (`nav_state=2`) & SB mid, valid local XY/Z (`<= 0.50 s`), VIO/supervisor `q >= 50` & `lag <= 200 ms`, fresh obstacles (`<= 1.0 s`), `v_cell_ema >= 3.75 V`, home valid, sticks centered (`<= 0.14`, `not sticks_moving`), min obstacle `>= 0.75 m`, inside geofence | Prevents offboard engagement on ground, with stale sensors, or while pilot is commanding sticks (`MAN_DEADZONE=0.14`). |
+| PX4 v1.18 Offboard entry | `20 Hz` current-pose `OffboardControlMode` + `TrajectorySetpoint` pre-stream for `2.0 s` -> `DO_SET_MODE(1, 6)` -> require `VehicleCommandAck` `ACCEPTED (0)` + `nav_state == OFFBOARD (14)` within `1.5 s` | Satisfies PX4 v1.18 `COM_OF_LOSS_T=1.0 s` and rejects silent entry failures before commanding any motion. |
+| Instant pilot takeover | Cancel in `0` ticks (`0.000 s`) on `sticks_moving`, stick `> 0.16`, stick rate `>= 1.0 /s` (`MAN_OVERRIDE_SPD=1.0`), SB move, or unexpected `nav_state` change; immediately stops streaming setpoints (`0` extra setpoints) | Matches `COM_OBL_RC_ACT=0` (POSCTL). Requires explicit new `/mission/start` or `/rth/start` after cancellation. |
+| Battery low / critical | Voltage-primary EMA (`tau=1.5 s`, `3.0 s` debounce): entry `>= 3.75 V/cell`, auto-RTH `< 3.60 V/cell`, critical land `< 3.50 V/cell`; `use_battery_rem_gate=False`; mission budget `<= 270 s` (`4.5 min`) | `log13` `BAT1_A_PER_V=19.8` under-reported true `21 A` hover draw ~3x, making `battery.remaining` read `50%` at `14.14 V` (`3.54 V/cell`). |
+| ESC temperature | **Telemetry-only by default** (`esc_thermal_gate_enabled=False`); opt-in thresholds `warn=90 C`, `entry=95 C`, `rth=105 C`; ignores `edt_suspect=True` readings | Stock AM32 v2.22 on MicoAir 70A F421 had uncalibrated `22-33 C` jitter and floating-pin ADC drift (`111 C` / `21.8 V` at `5.3 A/motor`); reads `pos_supervisor.py` `fc.esc.{max_c,temps_c,edt_suspect}` and never false-blocks on drifted sensors. |
+| VIO / EKF health | Fresh `source == "lidar"` with `lag_ms <= 200 ms` is healthy even when OpenVINS `q < 50`; `source == "vio"` requires `q >= 50` (brief dips cap speed to `0.35 m/s`); sustained `source == "none"` / stale / degraded (`> 5.0 s`), `not xy_valid`, or EKF reset (`> 0.30 m` or `> 0.50 m/s`) forces safe `HOLDING` / abort | `log13`/`sess229` showed `vio_q < 50` on `11-25%` of flight while rank-3 lidar ICP + EKF stayed solid; hard aborts reserved for real outages or EKF jumps. |
+| Kinematic obstacle shield | Independent velocity brake along all 72 bins: `v_max = sqrt((a*tau)^2 + 2*a*room) - a*tau`, `hard_stop_obs_m=0.85 m` (`0.40 m` swept + `0.45 m` clearance), `obs_delay_s=0.25 s`, `brake_accel_ms2=1.20 m/s^2` (`< MPC_ACC_HOR=1.5`) | PX4 `CollisionPrevention` (`CP_DIST=0.70 m`) does **not** run in Offboard mode; this shield enforces safe stopping distance independently of the planner. |
+| Velocity / yaw clamps | `|v_xy| <= 0.85 m/s`, `v_up <= 0.50 m/s`, `v_dn <= 0.30 m/s`, `|yaw_rate| <= 20 deg/s` | Inside Kakute H7 `MPC_XY_VEL_MAX=1.0`, `MPC_Z_VEL_MAX_UP=0.7`, `MPC_LAND_SPEED=0.30`, `MPC_MAN_Y_MAX=20 deg/s`. |
+| Geofence | Soft inward velocity clamp within `0.50 m` of cylinder radius; auto-RTH (`geofence_action="rth"`) beyond `radius + 0.60 m`; AGL clamped to `[0.25, 3.0] m` | Mission `geofence.radius_m` can only tighten, never widen, the executive hard limit. |
+
+## Mission Schema (`real/jetson/mission_nav.py`)
+
+Missions are JSON (or YAML when `PyYAML` is installed) validated by `validate_mission()`:
+
+- `frame`: `"home_ned"` (relative to arming `HomeRecord`, default) or `"local_ned"`.
+- `defaults`: `speed_ms` (`0.60`), `accel_ms2` (`0.75`), `jerk_ms3` (`2.20`), `z_speed_ms` (`0.35`), `yaw_rate_deg_s` (`16.0`), `accept_radius_m` (`0.25`), `accept_alt_m` (`0.15`), `accept_yaw_deg` (`10.0`), `yaw_policy` (`"face_target" | "fixed" | "hold"`), `timeout_s` (`60.0`), `abort_policy` (`"rth" | "hold" | "land"`).
+- `geofence`: `radius_m`, `min_agl_m`, `max_agl_m`.
+- `tasks` (ordered list):
+  - `goto`: `n`, `e`, `agl` (or `d`), optional per-task overrides.
+  - `hover` / `dwell`: `duration_s`, optional `n`, `e`, `agl`, `yaw_deg`.
+  - `yaw_scan` / `inspect`: `dwell_at_deg` (list of target headings) or `sweep_deg`, `dwell_s`, `yaw_rate_deg_s`.
+  - `deliver_hover` / `payload_hook`: descends/settles (`settle_s`) at target `agl`, invokes `payload_hook(task, obs)` once (`action_name`, `hook_params`), holds for `duration_s`.
+  - `rth`: hands off to `OffboardExecutive` RTH (`height_m`, `use_breadcrumbs`).
+  - `land`: requests PX4 `AUTO.LAND` after `settle_s`.
+
+Local obstacle avoidance uses a vectorized `0.15 m` `LocalOccupancyGrid` (`±9.0 m`, inflated to `0.85 m` clearance). All 72 fused bins mark hits (`< 2.5 m` latch immediately), while free-space carving is restricted to the forward `±35 deg` 3D depth cone so 2D lidar rays passing over a low table (`0.65 m` high) never erase it from memory. Before advancing along a new path direction, `MissionNav` yaws to within `12 deg` (`yaw_before_move_deg`) with zero horizontal velocity so the forward D430 always inspects the corridor ahead.
+
+## How to Run
+
+### 1. Offline Unit + Kinematic Suite (`~5 s`, 2 repeats)
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 scripts/mission_test.py --out /tmp/mission-offline --reps 2
+python3 scripts/mission_score.py /tmp/mission-offline
+```
+
+### 2. Real PX4 v1.18 + Gazebo Harmonic SITL (5 scenarios x 2 repeats)
+
+Requires a staged PX4 v1.18 SITL build (`/dev/shm/px4_v118_build` or `~/src/px4_v118_test/build/px4_sitl_default`):
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 scripts/mission_sitl_test.py --out /tmp/mission-sitl --reps 2 --instance 5
+python3 scripts/mission_score.py /tmp/mission-sitl --max-land-err 0.35
+```
+
+### 3. Live ROS 2 uXRCE-DDS `offboard_node.py` + HTTP IPC Smoke Test (2 repeats)
+
+Requires `/home/neifui/Desktop/jetson/install/agent/bin/MicroXRCEAgent` and `/dev/shm/px4_msgs_v118/install/setup.bash`:
+
+```bash
+OPENBLAS_NUM_THREADS=1 python3 scripts/mission_sitl_test.py --out /tmp/mission-dds --dds-only --reps 2 --instance 7
+python3 scripts/mission_score.py /tmp/mission-dds --max-land-err 0.35
+```
+
+### 4. Jetson / Bench Dry-Run Shadow Mode (safe default)
+
+```bash
+# Inside drone-ros:vio (never publishes /fmu/in/* without --enable-live)
+python3 ~/drone_ws/offboard_node.py --mission ~/drone_ws/indoor_square_rth.json
+```
+
+## Verification Summary (`2026-12-16`)
+
+Full per-run tables, ULog notes, and bug root-causes are in [journal/2026-12_offboard-mission.md](journal/2026-12_offboard-mission.md).
+
+| Suite | Pass | Min Clr (m) | Contacts | Med / Max Land Err (m) | CPU mean / p95 (ms) | Notes |
+|---|---:|---:|---:|---|---|---|
+| Offline unit suite (`mission_test.py`) | 12/12 | — | 0 | — | — | dry-run zero TX, no auto-arm, 10 gates, ESC opt-in + `edt_suspect`, lidar-primary health, non-sticky geofence, v1.18 ACK/CDR, HTTP IPC, arming home |
+| Offline kinematic (`10` cases x `2` reps) | 20/20 | 0.551 | 0 | 0.0008 / 0.0026 | 0.48–2.31 / 0.68–7.75 | incl. low `0.65 m` depth-only table (`0.551 m` clr), `0.000 s` pilot override, VIO/EKF/geofence/deadlock |
+| PX4 v1.18 + Gazebo SITL (`5` cases x `2` reps) | 10/10 | 0.692 | 0 | 0.0157–0.0201 / 0.0231 | 0.97–2.88 / 4.62–11.50 | `patrol`, `obstacle_detour` (`0.692 m` clr), `inspect_deliver` (`hooks=1`), `pilot_override` (`0.000 s`), `low_bat_rth` (`0.019–0.022 m` IDLE) |
+| Live uXRCE-DDS `offboard_node.py` (`2` reps) | 2/2 | 2.529 | 0 | 0.2274 / 0.2411 | — | live `MicroXRCEAgent` + `/fmu/out/*_v4/_v1` + HTTP `:14688` `IDLE->ENTERING->ACTIVE_MISSION->LANDING->IDLE` |
+
+Cross-check against Dec 14–15 Kakute H7 System ID (`rl/sysid_kakute_h7_20261215.json`, `875.9 s` airborne): real horizontal velocity lag is `0.168 s` (`tau=0.040 s + delay=0.128 s`), leaving `+0.082 s` margin inside `obs_delay_s=0.25 s`; real hover discharge `-0.299 V/min` reaches `3.60 V/cell` in `5.63 min`, leaving `1.13 min` RTH reserve beyond `max_mission_duration_s=270 s` (`4.5 min`).
+
+## Not Yet Verified / Open Items
+
+- **Physical Jetson Nano (ARM64, ROS 2 Humble in `drone-ros:vio`, Python 3.6)**: AST syntax verified with `ast.parse(..., feature_version=(3, 6))`, but not yet benchmarked on the Jetson's Cortex-A57 CPU.
+- **Physical Kakute H7 PX4 v1.18 flight**: not tested on real hardware, real RC SB switch AUX mapping (`sb_aux_index` defaults to `None` until verified on the real transmitter), or real D430 active depth glare / indoor lighting.
+- **Integrated multi-worktree SITL merge**: `offboard_exec.py` tested here against baseline `real/jetson/rth.py` via `LegacyRthAdapter`; combined verification with `@rth-builder`'s updated `rth.py` (`step_exec(obs)`), `@flight-analyst`'s `bench_ctl.py` / `flight_console.py`, and `@colab-gpu`'s `rl_policy_np.py` happens during `@sim-verifier`'s integrated merge check.

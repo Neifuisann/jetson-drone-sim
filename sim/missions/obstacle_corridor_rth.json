@@ -1,0 +1,28 @@
+{
+  "id": "obstacle_corridor_rth",
+  "name": "Obstacle Corridor Detour + RTH",
+  "frame": "home_ned",
+  "defaults": {
+    "speed_ms": 0.55,
+    "accel_ms2": 0.75,
+    "jerk_ms3": 2.20,
+    "z_speed_ms": 0.35,
+    "yaw_rate_deg_s": 16.0,
+    "accept_radius_m": 0.25,
+    "accept_alt_m": 0.15,
+    "accept_yaw_deg": 10.0,
+    "yaw_policy": "face_target",
+    "timeout_s": 90.0,
+    "abort_policy": "rth"
+  },
+  "geofence": {
+    "radius_m": 12.0,
+    "min_agl_m": 0.30,
+    "max_agl_m": 2.50
+  },
+  "tasks": [
+    {"type": "goto", "n": 5.2, "e": 0.0, "agl": 1.05},
+    {"type": "hover", "duration_s": 1.5, "agl": 1.05},
+    {"type": "rth", "height_m": 1.05, "use_breadcrumbs": true}
+  ]
+}
