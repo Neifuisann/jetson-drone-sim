@@ -436,6 +436,55 @@ def strip_ros_env(env):
     return out
 
 
+_FALLBACK_NOGST_SERVER_CONFIG = """<server_config>
+  <plugins>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-air-pressure-system" name="gz::sim::systems::AirPressure"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-air-speed-system" name="gz::sim::systems::AirSpeed"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-apply-link-wrench-system" name="gz::sim::systems::ApplyLinkWrench"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-magnetometer-system" name="gz::sim::systems::Magnetometer"/>
+    <plugin entity_name="*" entity_type="world" filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin entity_name="*" entity_type="world" filename="libOpticalFlowSystem.so" name="custom::OpticalFlowSystem"/>
+  </plugins>
+</server_config>
+"""
+
+
+def write_nogst_server_config(gz_env_path, dst_path):
+    """Write a Gazebo server.config with libGstCameraSystem stripped so headless SITL NEVER streams RTP to UDP 5600/5601."""
+    src_cfg = None
+    try:
+        for line in Path(gz_env_path).read_text().splitlines():
+            s = line.strip()
+            if s.startswith("export PX4_GZ_SERVER_CONFIG="):
+                cand = Path(s.split("=", 1)[1].strip().strip("\"'"))
+                if cand.is_file():
+                    src_cfg = cand
+                    break
+    except OSError:
+        pass
+    if src_cfg is None and Path("/dev/shm/px4_v118_server_nogst.config").is_file():
+        src_cfg = Path("/dev/shm/px4_v118_server_nogst.config")
+    xml_text = src_cfg.read_text() if src_cfg is not None else _FALLBACK_NOGST_SERVER_CONFIG
+    root = ET.fromstring(xml_text)
+    plugins = root.find("plugins")
+    if plugins is not None:
+        for p in list(plugins):
+            fn = (p.get("filename") or "").lower()
+            nm = (p.get("name") or "").lower()
+            if "gstcamera" in fn or "gstcamera" in nm:
+                plugins.remove(p)
+    ET.ElementTree(root).write(str(dst_path))
+    return Path(dst_path)
+
+
 class SitlSession(object):
     """Launches and cleanly tears down one isolated PX4 v1.18 + Gazebo Harmonic instance."""
 
@@ -462,12 +511,15 @@ class SitlSession(object):
         airframe_dst = self.work / "etc/init.d-posix/airframes/4050_gz_x500_full"
         shutil.copy2(ROOT / "sim/airframes/4050_gz_x500_full", airframe_dst)
         shutil.copy2(self.px4_build / "rootfs/gz_env.sh", rootfs / "gz_env.sh")
+        nogst_cfg = write_nogst_server_config(rootfs / "gz_env.sh", rootfs / "server_nogst.config")
 
         with open(rootfs / "gz_env.sh", "a") as f:
             f.write("\nexport PX4_GZ_MODELS=\"%s\"\n" % (ROOT / "sim/models"))
             f.write("export PX4_GZ_WORLDS=\"%s\"\n" % self.world_dir)
             f.write("export GZ_SIM_RESOURCE_PATH=\"%s:%s:$GZ_SIM_RESOURCE_PATH\"\n" % (
                 ROOT / "sim/models", self.world_dir))
+            f.write("export PX4_GZ_SERVER_CONFIG=\"%s\"\n" % nogst_cfg)
+            f.write("export GZ_SIM_SERVER_CONFIG_PATH=\"%s\"\n" % nogst_cfg)
             f.write("export PX4_GZ_MODEL_POSE=\"0,0,0.28,0,0,1.570796327\"\n")
             f.write("export PX4_PARAM_EKF2_OF_CTRL=1\n")
             f.write("export PX4_PARAM_COM_RC_IN_MODE=1\n")
@@ -478,6 +530,7 @@ class SitlSession(object):
         env.update({
             "GZ_PARTITION": self.gz_part,
             "GZ_IP": "127.0.0.1",
+            "GZ_SIM_SERVER_CONFIG_PATH": str(nogst_cfg),
             "HEADLESS": "1",
             "PX4_SYS_AUTOSTART": "4050",
             "PX4_SIM_MODEL": "gz_rth_quad",
