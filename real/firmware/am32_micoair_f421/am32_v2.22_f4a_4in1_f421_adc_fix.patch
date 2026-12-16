@@ -1,0 +1,331 @@
+diff --git a/Inc/targets.h b/Inc/targets.h
+index 6306fd6..f06b48a 100644
+--- a/Inc/targets.h
++++ b/Inc/targets.h
+@@ -891,6 +891,14 @@
+ #define HARDWARE_GROUP_AT_E
+ #define USE_SERIAL_TELEMETRY
+ #define USE_PA14_TELEMETRY
++// F4A 4-in-1 (e.g. MicoAir 55A/70A) has no per-ESC VBAT divider on PA3 and no
++// per-ESC current shunt on PA6 (PA6 carries an uncharacterized NTC; pack shunt
++// goes directly to the FC). The AT32F421 internal die sensor is uncalibrated
++// (up to +-50 C chip-to-chip offset), so report filtered VREFINT-compensated
++// temp over telemetry without allowing false thermal throttle cutoffs.
++#define NO_VOLTAGE_SENSE
++#define NO_CURRENT_SENSE
++#define NO_TEMP_LIMIT
+ #endif
+ 
+ #ifdef F4A_RUSH_F421
+diff --git a/Mcu/f421/Src/ADC.c b/Mcu/f421/Src/ADC.c
+index d43b483..d64015c 100644
+--- a/Mcu/f421/Src/ADC.c
++++ b/Mcu/f421/Src/ADC.c
+@@ -6,13 +6,28 @@
+ 
+ #ifdef USE_ADC
+ 
+-
+-#if defined(USE_ADC_INPUT) || defined(USE_NTC)
+-uint16_t ADCDataDMA[5];
++#if defined(NO_VOLTAGE_SENSE) && defined(NO_CURRENT_SENSE) && !defined(USE_ADC_INPUT) && !defined(USE_NTC)
++#define F421_ADC_INTERNAL_ONLY
++static volatile uint16_t ADCDataDMA[2];
++#elif defined(USE_ADC_INPUT) || defined(USE_NTC)
++static volatile uint16_t ADCDataDMA[5];
+ #else
+-uint16_t ADCDataDMA[4];
++static volatile uint16_t ADCDataDMA[4];
+ #endif
+ 
++// AT32F421 internal reference (VINTRV, ADC_CHANNEL_17): 1.20 V typical (1.16-1.24 V).
++// At VDDA = 3.30 V, nominal counts = 1200 * 4096 / 3300 = 1489.
++// Accept 1100..2200 counts (VDDA ~2.23..4.47 V) before falling back to nominal 3.30 V.
++#define F421_VREFINT_MIN_COUNTS 1100U
++#define F421_VREFINT_MAX_COUNTS 2200U
++
++// Q8 fixed-point IIR accumulators (tau = 256 ms at 1 kHz PROCESS_ADC_FLAG rate)
++// for VINTRV and internal temperature sensor. Eliminates single-sample ripple
++// (~22-33 C p2p seen unfiltered in flight logs) with zero rounding-stall bias.
++static uint32_t adc_temp_acc_q8 = 0;
++static uint32_t adc_vrefint_acc_q8 = 0;
++static uint16_t adc_vrefint_filtered = 0;
++static uint8_t adc_filter_init = 0;
+ 
+ extern uint16_t ADC_raw_temp;
+ extern uint16_t ADC_raw_volts;
+@@ -21,28 +36,54 @@ extern uint16_t ADC_raw_input;
+ extern uint16_t ADC_raw_ntc;
+ 
+ void ADC_DMA_Callback()
+-{ // read dma buffer and set extern variables
+-#ifdef USE_ADC_INPUT
+-    ADC_raw_temp = ADCDataDMA[3];
++{ // read completed dma buffer and set extern variables
++    if (dma_flag_get(DMA1_FDT1_FLAG) == RESET) {
++        return;
++    }
++    DMA1->clr = DMA1_GL1_FLAG;
++
++    uint16_t raw_temp = 0;
++    uint16_t raw_vref = 0;
++
++#ifdef F421_ADC_INTERNAL_ONLY
++    raw_vref = ADCDataDMA[0];
++    raw_temp = ADCDataDMA[1];
++    ADC_raw_volts = 0;
++    ADC_raw_current = 0;
++#elif defined(USE_ADC_INPUT)
++    raw_temp = ADCDataDMA[3];
+     ADC_raw_volts = ADCDataDMA[1] / 2;
+     ADC_raw_current = ADCDataDMA[2];
+     ADC_raw_input = ADCDataDMA[0];
+-#else
+-  #ifdef USE_NTC
++#elif defined(USE_NTC)
+     ADC_raw_ntc = ADCDataDMA[4];
+-    ADC_raw_temp = ADCDataDMA[3];
++    raw_temp = ADCDataDMA[3];
++    raw_vref = ADCDataDMA[2];
+     ADC_raw_volts = ADCDataDMA[0];
+     ADC_raw_current = ADCDataDMA[1];
+-  #else
+-    ADC_raw_temp = ADCDataDMA[3];
++#else
++    raw_temp = ADCDataDMA[3];
++    raw_vref = ADCDataDMA[2];
+     ADC_raw_volts = ADCDataDMA[0];
+     ADC_raw_current = ADCDataDMA[1];
+-  #endif
+ #endif
++
++    if (!adc_filter_init) {
++        adc_temp_acc_q8 = (uint32_t)raw_temp << 8;
++        adc_vrefint_acc_q8 = (uint32_t)raw_vref << 8;
++        adc_filter_init = 1;
++    } else {
++        adc_temp_acc_q8 = adc_temp_acc_q8 - ((adc_temp_acc_q8 + 128U) >> 8) + (uint32_t)raw_temp;
++        adc_vrefint_acc_q8 = adc_vrefint_acc_q8 - ((adc_vrefint_acc_q8 + 128U) >> 8) + (uint32_t)raw_vref;
++    }
++    ADC_raw_temp = (uint16_t)((adc_temp_acc_q8 + 128U) >> 8);
++    adc_vrefint_filtered = (uint16_t)((adc_vrefint_acc_q8 + 128U) >> 8);
+ }
+ 
+ void ADC_Init(void)
+ {
++    // Keep external ADC pins in analog mode (disables digital Schmitt input buffers
++    // to prevent CMOS shoot-through current on floating or mid-rail NTC pins).
+ #ifdef PA2_VOLTAGE
+     gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_PINS_2);
+ #else
+@@ -51,15 +92,16 @@ void ADC_Init(void)
+     gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, VOLTAGE_ADC_PIN);
+ #ifdef USE_NTC
+     gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, NTC_ADC_PIN);
+-#endif 
+-
++#endif
+ 
+-	dma_init_type dma_init_struct;
++    dma_init_type dma_init_struct;
+     crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
+     // nvic_irq_enable(DMA1_Channel1_IRQn, 3, 0);
+     dma_reset(DMA1_CHANNEL1);
+     dma_default_para_init(&dma_init_struct);
+-#ifdef USE_NTC
++#ifdef F421_ADC_INTERNAL_ONLY
++    dma_init_struct.buffer_size = 2;
++#elif defined(USE_NTC)
+     dma_init_struct.buffer_size = 5;
+ #else
+     dma_init_struct.buffer_size = 4;
+@@ -75,23 +117,27 @@ void ADC_Init(void)
+     dma_init_struct.loop_mode_enable = TRUE;
+     dma_init(DMA1_CHANNEL1, &dma_init_struct);
+ 
+-    // dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, TRUE);
+-    dma_channel_enable(DMA1_CHANNEL1, TRUE);
+-
+     adc_base_config_type adc_base_struct;
+     crm_periph_clock_enable(CRM_ADC1_PERIPH_CLOCK, TRUE);
+-    crm_adc_clock_div_set(CRM_ADC_DIV_16);
++    crm_adc_clock_div_set(CRM_ADC_DIV_16); // 120 MHz / 16 = 7.5 MHz (max 14 MHz)
+ 
+     adc_base_default_para_init(&adc_base_struct);
+     adc_base_struct.sequence_mode = TRUE;
+     adc_base_struct.repeat_mode = FALSE;
+     adc_base_struct.data_align = ADC_RIGHT_ALIGNMENT;
+-#ifdef USE_NTC
++    // At 7.5 MHz ADC clock, AT32F421 datasheet requires >= 5.1 us (>= 38.25 cycles)
++    // for both VINTRV (ch 17) and internal VTS (ch 16); 239.5 cycles = 31.9 us.
++#ifdef F421_ADC_INTERNAL_ONLY
++    adc_base_struct.ordinary_channel_length = 2;
++    adc_base_config(ADC1, &adc_base_struct);
++    adc_ordinary_channel_set(ADC1, ADC_CHANNEL_17, 1, ADC_SAMPLETIME_239_5);
++    adc_ordinary_channel_set(ADC1, TEMP_ADC_CHANNEL, 2, ADC_SAMPLETIME_239_5);
++#elif defined(USE_NTC)
+     adc_base_struct.ordinary_channel_length = 5;
+     adc_base_config(ADC1, &adc_base_struct);
+     adc_ordinary_channel_set(ADC1, VOLTAGE_ADC_CHANNEL, 1, ADC_SAMPLETIME_28_5);
+     adc_ordinary_channel_set(ADC1, CURRENT_ADC_CHANNEL, 2, ADC_SAMPLETIME_28_5);
+-    adc_ordinary_channel_set(ADC1, ADC_CHANNEL_17, 3, ADC_SAMPLETIME_28_5);
++    adc_ordinary_channel_set(ADC1, ADC_CHANNEL_17, 3, ADC_SAMPLETIME_239_5);
+     adc_ordinary_channel_set(ADC1, TEMP_ADC_CHANNEL, 4, ADC_SAMPLETIME_239_5);
+     adc_ordinary_channel_set(ADC1, NTC_ADC_CHANNEL, 5, ADC_SAMPLETIME_28_5);
+ #else
+@@ -99,21 +145,34 @@ void ADC_Init(void)
+     adc_base_config(ADC1, &adc_base_struct);
+     adc_ordinary_channel_set(ADC1, VOLTAGE_ADC_CHANNEL, 1, ADC_SAMPLETIME_28_5);
+     adc_ordinary_channel_set(ADC1, CURRENT_ADC_CHANNEL, 2, ADC_SAMPLETIME_28_5);
+-    adc_ordinary_channel_set(ADC1, ADC_CHANNEL_17, 3, ADC_SAMPLETIME_28_5);
++    adc_ordinary_channel_set(ADC1, ADC_CHANNEL_17, 3, ADC_SAMPLETIME_239_5);
+     adc_ordinary_channel_set(ADC1, TEMP_ADC_CHANNEL, 4, ADC_SAMPLETIME_239_5);
+ #endif
+     adc_tempersensor_vintrv_enable(TRUE);
+     adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_SOFTWARE, TRUE);
+ 
+-    adc_dma_mode_enable(ADC1, TRUE);
+-
++    // Enable ADC and wait >= 100 us (satisfies t_STAB before calibration and
++    // internal temperature sensor / VINTRV t_START <= 100 us). Force an update
++    // event on UTILITY_TIMER first so its div=119 shadow prescaler is active.
+     adc_enable(ADC1, TRUE);
++    UTILITY_TIMER->swevt |= TMR_OVERFLOW_SWTRIG;
++    delayMicros(100);
++
++    // Calibrate before enabling DMA so calibration cannot issue stray DMA beats.
+     adc_calibration_init(ADC1);
+     while (adc_calibration_init_status_get(ADC1))
+         ;
+     adc_calibration_start(ADC1);
+     while (adc_calibration_status_get(ADC1))
+         ;
++
++    adc_flag_clear(ADC1, ADC_CCE_FLAG);
++    DMA1->clr = DMA1_GL1_FLAG;
++    dma_channel_enable(DMA1_CHANNEL1, TRUE);
++    adc_dma_mode_enable(ADC1, TRUE);
++
++    // Trigger one initial scan so ADCDataDMA[] is populated before tick 0.
++    adc_ordinary_software_trigger_enable(ADC1, TRUE);
+ }
+ 
+ #ifdef USE_NTC
+@@ -127,7 +186,18 @@ int16_t getNTCDegrees(uint16_t ntcrawtemp){
+ 
+ int16_t getConvertedDegrees(uint16_t adcrawtemp)
+ {
+-    return (12800 - (int32_t)adcrawtemp * 33000 / 4096) / -42 + 25;
++    // AT32F421 datasheet Table 44: T(C) = (V25 - Vts) / Avg_Slope + 25
++    // V25 = 1.28 V (12800 in 0.1 mV), Avg_Slope = -4.30 mV/C (-43 in 0.1 mV/C).
++    // Compensate VDDA drift using filtered VINTRV (1.20 V = 12000 in 0.1 mV):
++    //   Vts_01mv = adcrawtemp * 12000 / adc_vrefint_filtered
++    int32_t vts_01mv;
++    if (adc_vrefint_filtered >= F421_VREFINT_MIN_COUNTS &&
++        adc_vrefint_filtered <= F421_VREFINT_MAX_COUNTS) {
++        vts_01mv = ((int32_t)adcrawtemp * 12000) / (int32_t)adc_vrefint_filtered;
++    } else {
++        vts_01mv = ((int32_t)adcrawtemp * 33000) / 4096;
++    }
++    return (int16_t)((12800 - vts_01mv) / -43 + 25);
+ }
+ 
+ #endif // USE_ADC
+diff --git a/Src/dshot.c b/Src/dshot.c
+index f203a9b..d00f953 100644
+--- a/Src/dshot.c
++++ b/Src/dshot.c
+@@ -262,7 +262,13 @@ void make_dshot_package(uint16_t com_time)
+                 telem_scheduler.voltage_count = 0;
+             }
+             else if (telem_scheduler.temp_count >= TEMP_EDT_RATE_DIVISOR) {
+-                extended_frame_to_send = 0b0010 << 8 | (uint8_t)degrees_celsius;
++                int16_t edt_temp = degrees_celsius;
++                if (edt_temp < 0) {
++                    edt_temp = 0;
++                } else if (edt_temp > 255) {
++                    edt_temp = 255;
++                }
++                extended_frame_to_send = 0b0010 << 8 | (uint8_t)edt_temp;
+                 telem_scheduler.temp_count = 0;
+             }
+         }
+diff --git a/Src/main.c b/Src/main.c
+index 3680936..0b26b84 100644
+--- a/Src/main.c
++++ b/Src/main.c
+@@ -744,9 +744,11 @@ void loadEEpromSettings()
+             eepromBuffer.limits.temperature = 255;
+         }
+ 
++#ifndef NO_CURRENT_SENSE
+         if (eepromBuffer.limits.current > 0 && eepromBuffer.limits.current <= 100) {
+             use_current_limit = 1;
+         }
++#endif
+         
+         currentPid.Kp = eepromBuffer.current_P*2;
+         currentPid.Ki = eepromBuffer.current_I;
+@@ -1539,6 +1541,7 @@ void tenKhzRoutine()
+ #ifdef USE_RGB_LED
+                             setIndividualRGBLed(0,1,0);
+ #endif
++#ifndef NO_VOLTAGE_SENSE
+                             if ((cell_count == 0) && eepromBuffer.low_voltage_cut_off == 1) {
+                                 cell_count = battery_voltage / 370;
+                                 for (int i = 0; i < cell_count; i++) {
+@@ -1546,7 +1549,9 @@ void tenKhzRoutine()
+                                     delayMillis(100);
+                                     RELOAD_WATCHDOG_COUNTER();
+                                 }
+-                            } else {
++                            } else
++#endif
++                            {
+ #ifdef MCU_AT415
+ 															play_tone_flag = 4;
+ #else
+@@ -1849,10 +1854,13 @@ void runBrushedLoop()
+     brushed_duty_cycle = map(adjusted_input, 48, 2047, 0,
+         (TIMER1_MAX_ARR - (TIMER1_MAX_ARR / 20)));
+ 
++#ifndef NO_TEMP_LIMIT
+     if (degrees_celsius > eepromBuffer.limits.temperature) {
+         duty_cycle_maximum = map(degrees_celsius, eepromBuffer.limits.temperature,
+             eepromBuffer.limits.temperature + 20, TIMER1_MAX_ARR / 2, 1);
+-    } else {
++    } else
++#endif
++    {
+         duty_cycle_maximum = TIMER1_MAX_ARR - 50;
+     }
+     if (brushed_duty_cycle > duty_cycle_maximum) {
+@@ -2326,6 +2334,7 @@ if(zero_crosses < 5){
+             if (actual_current < 0) {
+                 actual_current = 0;
+             }
++#ifndef NO_VOLTAGE_SENSE
+             if (eepromBuffer.low_voltage_cut_off == 1) {  
+                 if (battery_voltage < (cell_count * low_cell_volt_cutoff)) {
+                   low_voltage_count++;
+@@ -2353,6 +2362,7 @@ if(zero_crosses < 5){
+               zero_input_count = 0;
+               armed = 0;
+              }
++#endif
+            
+             PROCESS_ADC_FLAG = 0;
+ #ifdef USE_ADC_INPUT
+@@ -2390,10 +2400,12 @@ if(zero_crosses < 5){
+ 							duty_cycle_maximum = 2000;
+ 						}
+ 
++#ifndef NO_TEMP_LIMIT
+             if (degrees_celsius > eepromBuffer.limits.temperature) {
+               duty_cycle_maximum = map(degrees_celsius, eepromBuffer.limits.temperature - 10, eepromBuffer.limits.temperature + 10,
+                 throttle_max_at_high_rpm / 2, 1);
+             }
++#endif
+             if (zero_crosses < 100 && commutation_interval > 500) {
+               filter_level = 12;
+             } else {
