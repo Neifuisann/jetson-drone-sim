@@ -1142,3 +1142,59 @@ Bench, flight mode (`--px4 --lidar --supervisor`, dots on, no map), Jetson load 
   `depth_in_hz` 15.0, `depth_hz` 7.5 (`--depth-rate 10`), obstacles 8.5-9.0 Hz (was 6.0-7.5), RcvbufErrors +0 in 20 s.
 - Not checked yet: whether OpenVINS' own 15 drops/s were costing it anything (reliable IR = retransmits).
   VIO quality after the restart was 42 ("feat 6"), the same dim bench scene as before (grey 46 at 14 ms / gain 248).
+
+## 2026-12-16: Dec 14–15 EV freeze (`SelfMap` GIL stall), lidar re-anchor churn, `belly_vel` weak-tracking, and `ObstacleFilter` clock-jump fixes
+
+Forensic audit of `log0` (`20261214_171519`), `sess229` (`20261214_203256`), and `log13` (`20261215_183633`), plus real
+`log145` belly-flow CSVs (`data_bench/flight_20261212_1831/`), identified four Jetson-side bottlenecks and fixed all four
+(Python 3.6-safe, verified in `real/laptop/test_flight_stack_opt.py` — `13/13` pass across `2/2` runs):
+
+**1. `SelfMap` Build #1 `967–2,014 ms` EV freeze (3/3 flights) -> off-GIL `_SelfMapWorker` subprocess (`real/jetson/pos_supervisor.py`):**
+- Every Dec 14–15 flight had a ~1–2 s EV blackout on SelfMap Build #1 that immediately caused a PX4 EKF `xy_reset`:
+  - `log0`: Build #1 (`1.9 s`) -> EV gap `1,120 ms` (`97.4–98.5 s`) -> `xy_reset` at `98.79 s`.
+  - `sess229`: Build #1 (`2.8 s`) -> EV gap `2,014 ms` (`96.9–98.9 s`) -> `xy_reset` at `99.22 s`.
+  - `log13`: Build #1 (`1.6 s`) -> EV gap `967 ms` (`117.3–118.3 s`) -> `xy_reset` (`0.018 m`, the ONLY airborne reset in `log13`) at `118.51 s`.
+  - Subsequent grow builds (`8–17` per flight) caused `203–250 ms` EV gaps.
+- Root cause: `scan_loc.py:170` (`_Cv2Ndimage.__init__`) executed the first `import cv2` inside a Python worker thread (holding
+  the GIL for `1–2 s`), followed by `np.add.at` GIL contention and synchronous `g.save()` to the SD card.
+- Fix: added `_SelfMapWorker` (low-priority `nice 10` subprocess forked at startup **before** `import rclpy` / `rclpy.init()`
+  so zero CycloneDDS threads exist at fork; pre-imports `cv2` and `scan_loc` at boot; runs `GridMap.build`, `_thick_wall_tables`,
+  and `g.save()` completely off-GIL; `--no-self-map-proc` restores legacy thread fallback).
+- Laptop benchmark (`test_off_gil_build_no_main_loop_stall`, 200 synthetic 360-ray scans, `282 x 322` cells + `_thick_wall_tables` + `.npz` save,
+  concurrent 50 Hz / `20.0 ms` main loop, 2 runs): Run 1 `build = 0.100 s`, `max_gap = 20.1 ms` (`0.1 ms` jitter);
+  Run 2 `build = 0.104 s`, `max_gap = 20.1 ms` (`0.1 ms` jitter).
+
+**2. Sub-1 Hz `lidar <-> vio` re-anchor churn (`73–119` re-anchors/flight, ~22/min) -> `--lidar-stale-s 1.2` + `--lidar-drop-grace-s 0.35` (`real/jetson/pos_supervisor.py`):**
+- In `log0` (`73` re-anchors, `49` source switches), `sess229` (`116`, `47`), and `log13` (`119`, `45`), over half of source
+  switches were brief sub-1 Hz lidar dips that immediately bounced back to lidar, re-anchoring VIO each time.
+- Fix: raised default `--lidar-stale-s` `0.9 -> 1.2 s` and added `--lidar-drop-grace-s 0.35 s` (carries `active_source == "lidar"`
+  via EKF delta with inflated `pos_std >= 0.35 m` and `hover_hold = False` before switching to VIO; drops immediately if EKF
+  resets or drifts `> 0.8 m`). Unit test (`test_lidar_drop_grace_prevents_reanchor_churn`): `0` re-anchors and `0` switches
+  across periodic `1.4 s` lidar drops, while sustained `2.0 s` drops still switch cleanly to `vio`.
+- Also switched `s_hist`/`s_t0` publish-rate windows to `time.monotonic()` (immune to Jetson clock sync jumps) and added
+  `eval_land_state` tipped-over crash latch (`airborne + h < 0.25 m + tilt >= 28 deg -> hold + zero-vel`, fixing `log0`'s
+  `324.5–330.2 s` post-impact floor slide).
+
+**3. `belly_vel.py` `tracking weak` on `22.5–42.7 %` of moving armed samples + sync SD CSV flushes (`real/jetson/belly_vel.py`):**
+- Measured actual `belly_vel` velocity error vs EKF by inlier count on real `log145` CSVs (`flight_20261212_1831/belly_flow` &
+  `belly_vel_frames`):
+  - `nin 12–17`: `0.332 m/s` median error (`p95 > 1.0 m/s`)
+  - `nin 18–24`: `0.200 m/s` median error (`0.829 m/s` p95) -> **kept `min_nin = 25`** (lowering to 18 rejected by data)
+  - `nin 25–40`: `0.112 m/s` median error -> accepted with `1.25x` std inflation for `25 <= nin < 35`
+  - `nin 41+`: `0.066 m/s` median error
+- Real root causes of false `tracking weak` in `log145`: frame `dt` p50/p95/p99 = `0.0675 / 0.1181 / 0.1983 s` (`273` valid
+  frames dropped by `dt_max = 0.15 s`), and `101` `tracking weak` ticks had `nin_med >= 25` but failed `good < 0.6` or had a
+  single `nin = 0` keyframe-reset frame drag the median down. Also `belly_vel.py` called synchronous `write()` + `flush()` every
+  16 ticks inside `pos_supervisor.tick()`.
+- Fix: added `_AsyncTextWriter` daemon thread + `BellyVel.close()`, raised `dt_max` `0.15 -> 0.22 s`, `avg_s` `0.20 -> 0.25 s`,
+  `min_good` `0.60 -> 0.50` (`len(g) >= 2`), computed `nin_med` over valid frames `g` while keeping `min_nin = 25` (`1.25x` std
+  for `25 <= nin < 35`), and used `time.monotonic()` for `_check_flag`.
+
+**4. `ObstacleFilter` backward clock-jump immunity & metrics (`real/jetson/obstacle_px4.py`):**
+- In `sess229`, the Jetson clock was `-442,595 s` behind laptop time; syncing wall time mid-run would make `t_val - self.ts < 0`
+  and freeze held obstacles permanently in `ObstacleFilter.update()`.
+- Fix: rebase `self.ts[:] = t_val` when `t_val < self.last_t - 0.5`, switch rate deques to `time.monotonic()`, and add
+  `min_cm`, `min_deg`, and `max_gap_ms` (10 s window) to `.obstacles.json`.
+
+- **Not verified yet**: Jetson Nano ARM64 timing of `_SelfMapWorker` next to live OpenVINS, live flight with the updated
+  `pos_supervisor.py` / `belly_vel.py` / `obstacle_px4.py`.

@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""Offline/unit regression tests for the 2026-12-16 flight-stack & dashboard optimizations.
+
+Run (with Qt offscreen for headless flight_console test):
+  QT_QPA_PLATFORM=offscreen python3 -m unittest -v real/laptop/test_flight_stack_opt.py
+
+Covers:
+  1. Python 3.6 compatibility AST audit of all edited Jetson scripts (plus stdlib-only bench_ctl.py)
+  2. _SelfMapWorker off-GIL subprocess build + 20 Hz tick jitter benchmark (eliminates 967-2014 ms EV freezes)
+  3. PositionSupervisor lidar_drop_grace_s (eliminates sub-1 Hz lidar<->VIO re-anchor churn)
+  4. eval_land_state tipped-over crash floor-slide latch (fixes log0 324.5-330.2 s slide)
+  5. parse_esc_status (v1.17 8-ESC & v1.18 12-ESC layouts, true overheat vs AM32 EDT ADC drift)
+  6. BellyVel async CSV logging, dt_max=0.22, valid-frame nin_med, min_nin=25 gate & std inflation
+  7. ObstacleFilter backward clock-jump immunity & write_state metrics (min_cm, min_deg, max_gap_ms)
+  8. bench_ctl.py offboard HTTP proxy (200, 409 pass-through, 503 offline) & /flight schema
+  9. preflight.py (remote_id_unhealthy ignored, esc_dds_check AM32 drift, offboard_dds_check)
+ 10. flight_console.py headless Qt render (AM32 suspect ESC vs real overheat, RTH/Mission UI, V/cell, clock skew)
+ 11. px4_log_metrics.py & flight_report.py regression checks on Dec 14-15 logs (if data_bench present)
+"""
+import ast
+import collections
+import http.server
+import json
+import math
+import os
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+JETSON_DIR = os.path.join(REPO, "real", "jetson")
+LAPTOP_DIR = os.path.join(REPO, "real", "laptop")
+LOOPCLOSE_DIR = os.path.join(REPO, "real", "loopclose")
+for _d in (JETSON_DIR, LAPTOP_DIR, LOOPCLOSE_DIR):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+
+
+class TestJetsonPy36Compat(unittest.TestCase):
+    JETSON_FILES = [
+        os.path.join(JETSON_DIR, "pos_supervisor.py"),
+        os.path.join(JETSON_DIR, "belly_vel.py"),
+        os.path.join(JETSON_DIR, "obstacle_px4.py"),
+        os.path.join(JETSON_DIR, "bench_ctl.py"),
+    ]
+
+    def test_python36_ast_and_no_pymavlink(self):
+        fstring_eq_re = re.compile(r'f(["\']).*\{[^}]*=[^=][^}]*\}.*\1')
+        for path in self.JETSON_FILES:
+            with open(path, encoding="utf-8") as fp:
+                src = fp.read()
+            tree = ast.parse(src, filename=path)
+            for node in ast.walk(tree):
+                self.assertNotIsInstance(node, ast.NamedExpr, "walrus operator in %s" % path)
+                if isinstance(node, ast.arguments):
+                    posonly = getattr(node, "posonlyargs", [])
+                    self.assertEqual(len(posonly), 0, "posonlyargs in %s" % path)
+                if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                    names = [a.name for a in node.names]
+                    self.assertNotIn("annotations", names, "future annotations (3.7+) in %s" % path)
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        self.assertFalse(a.name.startswith("pymavlink"), "pymavlink in %s" % path)
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(node.module.startswith("pymavlink"), "pymavlink in %s" % path)
+            self.assertIsNone(fstring_eq_re.search(src), "f-string '=' specifier (3.8+) in %s" % path)
+
+    def test_bench_ctl_stdlib_only(self):
+        path = os.path.join(JETSON_DIR, "bench_ctl.py")
+        with open(path, encoding="utf-8") as fp:
+            src = fp.read()
+        tree = ast.parse(src, filename=path)
+        stdlib = getattr(sys, "stdlib_module_names", None)
+        if not stdlib:
+            return
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    top = a.name.split(".")[0]
+                    self.assertIn(top, stdlib, "non-stdlib import %s in bench_ctl.py" % top)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                self.assertIn(top, stdlib, "non-stdlib import %s in bench_ctl.py" % top)
+
+
+class TestSelfMapWorkerOffGil(unittest.TestCase):
+    def test_off_gil_build_no_main_loop_stall(self):
+        # Run in a fresh single-threaded subprocess (exact mirror of pos_supervisor.py startup before rclpy)
+        script = r"""
+import math, os, shutil, sys, tempfile, threading, time
+import numpy as np
+sys.path.insert(0, %r)
+sys.path.insert(0, %r)
+import pos_supervisor as ps
+
+# Start worker BEFORE any threads or cv2 import in parent
+worker = ps._SelfMapWorker()
+td = tempfile.mkdtemp(prefix="selfmap_test_")
+save_p = os.path.join(td, "self_map_test.npz")
+try:
+    sm = ps.SelfMap(seconds=1.0, max_seconds=10.0, min_scans=10,
+                    max_speed=1.0, max_tilt=15.0, min_hagl=0.3)
+    ang = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+    ca, sa = np.cos(ang), np.sin(ang)
+    rng = np.random.default_rng(42)
+    for i in range(200):
+        px = 1.5 * math.sin(i * 0.04)
+        py = 1.2 * math.cos(i * 0.03)
+        yaw = 0.3 * math.sin(i * 0.025)
+        c, s = math.cos(yaw), math.sin(yaw)
+        pts = []
+        for a_i in range(360):
+            dx = c * ca[a_i] - s * sa[a_i]
+            dy = s * ca[a_i] + c * sa[a_i]
+            ts = []
+            if abs(dx) > 1e-6:
+                for bx in (-6.0, 6.0):
+                    u = (bx - px) / dx
+                    if u > 0.2: ts.append(u)
+            if abs(dy) > 1e-6:
+                for by in (-5.0, 5.0):
+                    u = (by - py) / dy
+                    if u > 0.2: ts.append(u)
+            r = min(ts) + float(rng.normal(0.0, 0.01))
+            pts.append([r * ca[a_i], r * sa[a_i]])
+        # ek tuple: (x, y, z, vx, vy, vz, roll, pitch, yaw, hagl) in NED; map is (x, -y, -yaw)
+        ek = (px, -py, -1.0, 0.05, 0.0, 0.0, 0.01, -0.01, -yaw, 1.0)
+        ok = sm.add(100.0 + i * 0.16, np.asarray(pts, dtype=np.float32), ek)
+        assert ok, "SelfMap.add rejected valid hover scan"
+
+    done = threading.Event()
+    res = {}
+    def _bg():
+        try:
+            t0 = time.monotonic()
+            res["grid"] = sm.build(worker=worker, save_path=save_p)
+            res["build_s"] = time.monotonic() - t0
+        except Exception as exc:
+            res["err"] = repr(exc)
+        finally:
+            done.set()
+
+    th = threading.Thread(target=_bg, daemon=True)
+    th.start()
+    ticks = []
+    t_prev = time.monotonic()
+    while not done.is_set():
+        time.sleep(0.02)  # 50 Hz main loop
+        now = time.monotonic()
+        ticks.append((now - t_prev) * 1e3)
+        t_prev = now
+        if len(ticks) > 500:
+            break
+    th.join(timeout=15.0)
+    assert done.is_set(), "SelfMap build timed out"
+    assert "err" not in res, "Build error: " + str(res.get("err"))
+    g = res["grid"]
+    assert g is not None, "GridMap returned None"
+    assert os.path.exists(save_p), "Saved .npz missing"
+    assert hasattr(g, "_thick_tables") and len(g._thick_tables) == 2, "thick tables missing"
+    max_gap_ms = max(ticks) if ticks else 0.0
+    assert max_gap_ms < 80.0, f"Main-thread tick stalled {max_gap_ms:.1f} ms"
+    print(f"BENCH_OK build_s={res['build_s']:.3f} cells={g.occ.shape} max_gap_ms={max_gap_ms:.1f} ticks={len(ticks)}")
+finally:
+    worker.close()
+    shutil.rmtree(td, ignore_errors=True)
+""" % (JETSON_DIR, LOOPCLOSE_DIR)
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, "Subprocess failed:\nSTDOUT:\n%s\nSTDERR:\n%s" % (p.stdout, p.stderr))
+        self.assertIn("BENCH_OK", p.stdout)
+        print("  " + p.stdout.strip())
+
+
+class TestPositionSupervisorAndLandAndEsc(unittest.TestCase):
+    def _make_sup(self, lidar_drop_grace_s=0.35):
+        import pos_supervisor as ps
+        return ps.PositionSupervisor(
+            lidar_stale_s=1.2,
+            lidar_drop_grace_s=lidar_drop_grace_s,
+            allow_vio=True,
+            allow_lidar=True,
+        )
+
+    def test_lidar_drop_grace_prevents_reanchor_churn(self):
+        q_id = np.array([1.0, 0.0, 0.0, 0.0])
+        q_xyzw = np.array([0.0, 0.0, 0.0, 1.0])
+
+        def run_sim(grace_s):
+            sup = self._make_sup(lidar_drop_grace_s=grace_s)
+            t = 100.0
+            # Warm up both lidar (rank=3) and VIO for 3 s at 10 Hz
+            for k in range(30):
+                t += 0.1
+                x = 0.02 * k
+                sup.on_ekf_att(t, q_id)
+                sup.on_ekf_lpos(t, x, 0.0, -1.0, 0.2, 0.0, 0.0, 1.0, True, True, 0, 0, 0)
+                sup.on_features("slam", 40, t)
+                sup.on_vio_pose(t, np.array([x, 0.0, -1.0]), q_xyzw, None, t, prealigned_ned=True)
+                sup.on_lidar_fix(t, (x, 0.0, 0.0), 3, 0.80, 220, t)
+                sup.step(t)
+            self.assertEqual(sup.active_source, "lidar")
+            re_before = sup.reanchors
+            switches = 0
+            grace_inflated = 0
+            # Periodic 1.4 s lidar gaps (> 1.2 s lidar_stale_s, <= 1.2 + 0.35 = 1.55 s grace)
+            for cycle in range(5):
+                for j in range(14):
+                    t += 0.1
+                    x = 0.6 + 0.01 * (cycle * 20 + j)
+                    sup.on_ekf_att(t, q_id)
+                    sup.on_ekf_lpos(t, x, 0.0, -1.0, 0.1, 0.0, 0.0, 1.0, True, True, 0, 0, 0)
+                    sup.on_features("slam", 40, t)
+                    sup.on_vio_pose(t, np.array([x, 0.0, -1.0]), q_xyzw, None, t, prealigned_ned=True)
+                    prev_s = sup.active_source
+                    out = sup.step(t)
+                    if sup.active_source != prev_s:
+                        switches += 1
+                    if out is not None and j >= 12 and out["source"] == "lidar" and out["pos_std"] >= 0.35:
+                        grace_inflated += 1
+                        self.assertFalse(out["hover_hold"])
+                # Lidar returns for 0.6 s
+                for j in range(6):
+                    t += 0.1
+                    x = 0.6 + 0.01 * (cycle * 20 + 14 + j)
+                    sup.on_ekf_att(t, q_id)
+                    sup.on_ekf_lpos(t, x, 0.0, -1.0, 0.1, 0.0, 0.0, 1.0, True, True, 0, 0, 0)
+                    sup.on_features("slam", 40, t)
+                    sup.on_vio_pose(t, np.array([x, 0.0, -1.0]), q_xyzw, None, t, prealigned_ned=True)
+                    sup.on_lidar_fix(t, (x, 0.0, 0.0), 3, 0.80, 220, t)
+                    prev_s = sup.active_source
+                    sup.step(t)
+                    if sup.active_source != prev_s:
+                        switches += 1
+            return sup.reanchors - re_before, switches, grace_inflated
+
+        re_old, sw_old, _ = run_sim(0.0)
+        re_new, sw_new, grace_seen = run_sim(0.35)
+        self.assertGreater(sw_old, 0, "Expected lidar<->vio switches without grace")
+        self.assertEqual(sw_new, 0, "Expected 0 switches with 0.35 s lidar_drop_grace_s")
+        self.assertEqual(re_new, 0, "Expected 0 re-anchors with 0.35 s lidar_drop_grace_s")
+        self.assertGreater(grace_seen, 0, "Grace window pos_std>=0.35 was never exercised")
+
+        # Sustained drop (> 1.2 + 0.35 = 1.55 s) MUST cleanly fall back to VIO
+        sup = self._make_sup(lidar_drop_grace_s=0.35)
+        t = 200.0
+        for k in range(25):
+            t += 0.1
+            sup.on_ekf_att(t, q_id)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, True, True, 0, 0, 0)
+            sup.on_features("slam", 40, t)
+            sup.on_vio_pose(t, np.array([0.0, 0.0, -1.0]), q_xyzw, None, t, prealigned_ned=True)
+            sup.on_lidar_fix(t, (0.0, 0.0, 0.0), 3, 0.80, 220, t)
+            sup.step(t)
+        self.assertEqual(sup.active_source, "lidar")
+        for k in range(20):  # 2.0 s drop
+            t += 0.1
+            sup.on_ekf_att(t, q_id)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, True, True, 0, 0, 0)
+            sup.on_features("slam", 40, t)
+            sup.on_vio_pose(t, np.array([0.0, 0.0, -1.0]), q_xyzw, None, t, prealigned_ned=True)
+            sup.step(t)
+        self.assertEqual(sup.active_source, "vio")
+
+    def test_eval_land_state_crash_latch(self):
+        import pos_supervisor as ps
+        sup = types.SimpleNamespace(ekf_hagl=1.1, ekf_hagl_valid=True, ekf_tilt_deg=4.0)
+        st = {"airborne": False, "parked": False, "hold_prev": False}
+        now = 1000.0
+        fcs_air = {
+            "status": {"arming_state": 2, "nav_state": 2, "_t": now},
+            "land": {"landed": False, "ground_contact": False, "_t": now},
+        }
+        # Normal flight at 1.1 m
+        hold, gnd, zero = ps.eval_land_state(st, fcs_air, sup, now_w=now)
+        self.assertEqual((hold, gnd, zero), (False, False, False))
+        self.assertTrue(st["airborne"])
+
+        # Normal low hover at 0.20 m upright (tilt=5 deg) -> ground gate on, NOT crash-latched
+        sup.ekf_hagl = 0.20
+        sup.ekf_tilt_deg = 5.0
+        hold, gnd, zero = ps.eval_land_state(st, fcs_air, sup, now_w=now)
+        self.assertEqual((hold, gnd, zero), (False, True, False))
+
+        # log0 crash impact: POSCTL, still armed, landed=False, HAGL=0.11 m, tilt=34.5 deg
+        sup.ekf_hagl = 0.11
+        sup.ekf_tilt_deg = 34.5
+        hold, gnd, zero = ps.eval_land_state(st, fcs_air, sup, now_w=now)
+        self.assertEqual((hold, gnd, zero), (True, True, True))
+
+        # Disarm on floor -> stays parked
+        fcs_dis = {
+            "status": {"arming_state": 1, "nav_state": 2, "_t": now},
+            "land": {"landed": True, "ground_contact": True, "_t": now},
+        }
+        hold, gnd, zero = ps.eval_land_state(st, fcs_dis, sup, now_w=now)
+        self.assertEqual((hold, gnd, zero), (True, False, True))
+        self.assertTrue(st["parked"])
+
+        # Carried / lifted to 0.40 m -> park ends
+        sup.ekf_hagl = 0.40
+        hold, gnd, zero = ps.eval_land_state(st, fcs_dis, sup, now_w=now)
+        self.assertEqual((hold, gnd, zero), (False, False, False))
+
+    def test_parse_esc_status_layouts_and_am32_drift(self):
+        import pos_supervisor as ps
+        def mk_esc_msg(n_total, temps, volts, rpms=None, online=0x0f):
+            escs = []
+            for i in range(n_total):
+                if i < len(temps):
+                    escs.append(types.SimpleNamespace(
+                        esc_temperature=temps[i],
+                        esc_voltage=volts[i],
+                        esc_rpm=(rpms[i] if rpms else 5000),
+                        failures=0,
+                    ))
+                else:
+                    escs.append(types.SimpleNamespace(
+                        esc_temperature=0.0, esc_voltage=0.0, esc_rpm=0, failures=0))
+            return types.SimpleNamespace(esc=escs, esc_count=len(temps), esc_online_flags=online)
+
+        # v1.17 layout (8 ESCs), healthy
+        m17 = mk_esc_msg(8, [58.0, 61.0, 59.0, 60.0], [15.5, 15.6, 15.5, 15.6])
+        r = ps.parse_esc_status(m17, bat_v=15.55)
+        self.assertEqual(r["warn"], "ok")
+        self.assertFalse(r["edt_suspect"])
+        self.assertEqual(r["max_c"], 61.0)
+
+        # v1.18 layout (12 ESCs), true overheat (ESC_V matches FC bat_v)
+        m18_hot = mk_esc_msg(12, [95.0, 102.0, 91.0, 96.0], [15.1, 15.0, 15.1, 15.1])
+        r_hot = ps.parse_esc_status(m18_hot, bat_v=15.05)
+        self.assertEqual(r_hot["warn"], "crit")
+        self.assertFalse(r_hot["edt_suspect"])
+        self.assertEqual(r_hot["max_idx"], 2)
+
+        # v1.18 layout (12 ESCs), log13 AM32 Issue #376 ADC drift (ESC_V=21.0 V vs bat_v=14.66 V)
+        m18_drift = mk_esc_msg(12, [111.0, 103.0, 97.0, 106.0], [21.0, 20.4, 19.9, 20.6])
+        r_dr = ps.parse_esc_status(m18_drift, bat_v=14.66)
+        self.assertTrue(r_dr["edt_suspect"])
+        self.assertEqual(r_dr["warn"], "suspect")
+        self.assertEqual(r_dr["max_c"], 111.0)
+        self.assertGreater(r_dr["edt_v_ratio"], 1.35)
+
+
+class TestBellyVel(unittest.TestCase):
+    def _make_calib(self, td):
+        p = os.path.join(td, "belly_calib.json")
+        with open(p, "w") as fp:
+            json.dump({
+                "k": 500.0,
+                "Q": [[1.0, 0.0], [0.0, 1.0]],
+                "Ag": [[0.0, 0.0], [0.0, 0.0]],
+                "lever_wz": [0.0, 0.0],
+            }, fp)
+        return p
+
+    def test_async_csv_dtmax_nin_gate_and_std_inflation(self):
+        import belly_vel as bv_mod
+        td = tempfile.mkdtemp(prefix="belly_test_")
+        try:
+            cal = self._make_calib(td)
+            log_p = os.path.join(td, "belly_vel.csv")
+            bv = bv_mod.BellyVel(cal, enabled=True, log_path=log_p)
+            self.assertAlmostEqual(bv.dt_max, 0.22)
+            self.assertAlmostEqual(bv.avg_s, 0.25)
+            self.assertEqual(bv.min_nin, 25)
+            self.assertAlmostEqual(bv.min_good, 0.50)
+
+            t0 = 1000.0
+            for k in range(30):
+                tk = t0 + k * 0.05
+                bv.on_att(tk, [1.0, 0.0, 0.0, 0.0])
+                bv.on_gyro(tk, 0.0, 0.0, 0.0)
+                bv.on_lpos(tk, 0.2, 0.0, 0.0, 1.0, True)
+
+            # 1) 3 valid frames (including dt=0.19 s > old 0.15 s) + 1 NaN keyframe reset
+            t_f = t0 + 1.0
+            bv.on_frame({"t": t_f, "dt": 0.19, "dx": 18.0, "dy": 0.0, "nin": 80})
+            bv.on_frame({"t": t_f + 0.067, "dt": 0.067, "dx": float("nan"), "dy": float("nan"), "nin": 0})
+            bv.on_frame({"t": t_f + 0.133, "dt": 0.067, "dx": 6.5, "dy": 0.0, "nin": 85})
+            bv.on_frame({"t": t_f + 0.200, "dt": 0.067, "dx": 6.5, "dy": 0.0, "nin": 90})
+            res_hi = bv.velocity(t_f + 0.22)
+            self.assertIsNotNone(res_hi, "Expected valid vel (got why=%s)" % bv.why)
+            self.assertEqual(bv.why, "ok")
+            var_hi = res_hi[1][0]
+
+            # 2) nin=20 (< min_nin=25) MUST still be rejected
+            bv.frames.clear()
+            for j in range(4):
+                bv.on_frame({"t": t_f + j * 0.067, "dt": 0.067, "dx": 6.5, "dy": 0.0, "nin": 20})
+            res_lo = bv.velocity(t_f + 0.22)
+            self.assertIsNone(res_lo)
+            self.assertEqual(bv.why, "tracking weak")
+
+            # 3) 25 <= nin < 35 accepted with 1.25x std inflation (~1.56x variance)
+            bv.frames.clear()
+            for j in range(4):
+                bv.on_frame({"t": t_f + j * 0.067, "dt": 0.067, "dx": 6.5, "dy": 0.0, "nin": 30})
+            res_mid = bv.velocity(t_f + 0.22)
+            self.assertIsNotNone(res_mid, "Expected valid vel at nin=30 (why=%s)" % bv.why)
+            self.assertGreater(res_mid[1][0], var_hi * 1.45)
+
+            bv.close()
+            self.assertTrue(os.path.exists(log_p))
+            with open(log_p) as fp:
+                lines = fp.read().strip().splitlines()
+            self.assertGreaterEqual(len(lines), 4)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestObstacleFilterAndState(unittest.TestCase):
+    def test_backward_clock_jump_does_not_freeze_obstacle(self):
+        import obstacle_px4 as op
+        flt = op.ObstacleFilter(max_cm=800, hold_s=1.0, release_cms=150.0)
+        obs_hit = np.full(72, 801, dtype=np.uint16)
+        obs_hit[0] = 120
+        obs_clear = np.full(72, 801, dtype=np.uint16)
+
+        t0 = 1797334600.0
+        out1 = flt.update(obs_hit, 0.0, t0)
+        self.assertEqual(int(out1[0]), 120)
+
+        # Jump wall clock backward by 442,595 s (as in sess229)
+        t_jump = t0 - 442595.0
+        flt.update(obs_clear, 0.0, t_jump)
+        # Run 10 Hz updates for 6.5 s (1 s hold + 5.5 s release at 150 cm/s > 681 cm)
+        out_after = None
+        for k in range(1, 66):
+            out_after = flt.update(obs_clear, 0.0, t_jump + k * 0.1)
+        self.assertEqual(int(out_after[0]), 801, "Obstacle stayed stuck after backward clock jump!")
+
+    def test_write_state_metrics(self):
+        import obstacle_px4 as op
+        td = tempfile.mkdtemp(prefix="obs_test_")
+        try:
+            p = os.path.join(td, ".obstacles.json")
+            now_m = time.monotonic()
+            st = {
+                "t0": now_m - 2.0,
+                "h_state": collections.deque([now_m - 0.1 * i for i in range(20)]),
+                "h_lidar": collections.deque([now_m - 0.16 * i for i in range(12)]),
+                "h_depth_in": collections.deque([now_m - 0.067 * i for i in range(30)]),
+                "h_depth": collections.deque([now_m - 0.13 * i for i in range(15)]),
+                "h_gaps": collections.deque([(now_m - 0.5, 0.1423), (now_m - 0.2, 0.105)]),
+                "prev_b64": None,
+            }
+            obs = np.full(72, 801, dtype=np.uint16)
+            obs[18] = 95  # 90 deg right, 95 cm
+            op.write_state(p, st, obs, True, True)
+            with open(p) as fp:
+                d = json.load(fp)
+            self.assertEqual(d["min_cm"], 95)
+            self.assertEqual(d["min_deg"], 90)
+            self.assertAlmostEqual(d["max_gap_ms"], 142.3)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestBenchCtlProxy(unittest.TestCase):
+    def test_proxy_offboard_and_flight_state(self):
+        import bench_ctl as bc
+
+        class MockOffboard(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(ln) if ln else b"{}"
+                if self.path == "/rth/start":
+                    code, body = 200, {"ok": True, "mode": "rth", "echo": json.loads(raw.decode() or "{}")}
+                elif self.path == "/mission/start":
+                    code, body = 409, {"ok": False, "error": "not armed"}
+                else:
+                    code, body = 404, {"ok": False, "error": "unknown"}
+                b = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), MockOffboard)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        td = tempfile.mkdtemp(prefix="benchctl_test_")
+        old_url = bc.OFFBOARD_URL
+        old_shm = bc.SHM_DIR
+        old_data = bc.DATA
+        try:
+            bc.OFFBOARD_URL = "http://127.0.0.1:%d" % port
+            bc.SHM_DIR = td
+            bc.DATA = td
+            with open(os.path.join(td, ".offboard.json"), "w") as fp:
+                json.dump({"t": time.time(), "state": "idle", "ready": {"ok": True}}, fp)
+
+            code, data = bc.proxy_offboard("/rth/start", {"dry_run": True})
+            self.assertEqual(code, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["echo"]["dry_run"])
+
+            code409, data409 = bc.proxy_offboard("/mission/start", {})
+            self.assertEqual(code409, 409)
+            self.assertEqual(data409["error"], "not armed")
+
+            fl = bc.flight_state()
+            self.assertIn("offboard", fl)
+            self.assertEqual(fl["offboard"]["state"], "idle")
+            self.assertIn("jetson_clock_s", fl)
+            self.assertIsInstance(fl["jetson_clock_s"], float)
+
+            # Offline proxy returns 503 cleanly
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+            code503, data503 = bc.proxy_offboard("/rth/start", {})
+            self.assertEqual(code503, 503)
+            self.assertFalse(data503["ok"])
+        finally:
+            bc.OFFBOARD_URL = old_url
+            bc.SHM_DIR = old_shm
+            bc.DATA = old_data
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestPreflightAndFlightConsole(unittest.TestCase):
+    def test_preflight_remote_id_esc_and_offboard_checks(self):
+        import preflight as pf
+        self.assertIn("remote_id_unhealthy", pf.FS_NORMAL)
+
+        # ESC check: AM32 drift -> info (never false red!)
+        c_sus = pf.esc_dds_check({"esc": {
+            "age": 0.1, "max_c": 111.0, "max_idx": 1, "temps_c": [111.0, 103.0, 97.0, 106.0],
+            "edt_suspect": True, "edt_v_ratio": 1.43, "warn": "suspect",
+        }})
+        self.assertEqual(c_sus["level"], "info")
+        self.assertIn("AM32", c_sus["detail"])
+
+        # ESC check: real overheat -> fail
+        c_hot = pf.esc_dds_check({"esc": {
+            "age": 0.1, "max_c": 103.0, "max_idx": 2, "temps_c": [92.0, 103.0, 90.0, 91.0],
+            "edt_suspect": False, "edt_v_ratio": 1.01, "warn": "crit",
+        }})
+        self.assertEqual(c_hot["level"], "fail")
+
+        # Offboard check: offline / ready / waiting / FAULT
+        self.assertEqual(pf.offboard_dds_check({})["level"], "info")
+        self.assertEqual(pf.offboard_dds_check({"offboard": {
+            "t": time.time(), "age": 0.1, "state": "idle", "ready": {"ok": True, "failures": []},
+        }})["level"], "ok")
+        self.assertEqual(pf.offboard_dds_check({"offboard": {
+            "t": time.time(), "age": 0.1, "state": "idle", "ready": {"ok": False, "failures": ["no_home"]},
+        }})["level"], "info")
+        self.assertEqual(pf.offboard_dds_check({"offboard": {
+            "t": time.time(), "age": 0.1, "state": "FAULT", "last_reason": "ekf_reset",
+        }})["level"], "warn")
+
+        # fc_dds_checks with remote_id_unhealthy=True stays ok
+        fl = {"running": True, "vio_px4": {"age": 0.1, "att_deg": [0.5, -0.5, 0.0], "belly": {"why": "ok ground", "on": True}, "fc": {
+            "status": {"arming_state": 1, "nav_state": 2, "pre_flight_checks_pass": True, "failsafe": False, "age": 0.1},
+            "failsafe": {"set": ["remote_id_unhealthy", "global_position_invalid"], "age": 0.1},
+            "ekf": {"cs_tilt_align": True, "cs_yaw_align": True, "cs_ev_pos": True, "cs_ev_vel": True, "cs_ev_yaw": True, "cs_rng_hgt": True, "age": 0.1},
+            "battery": {"connected": True, "cell_count": 4, "voltage_v": 16.5, "current_a": 1.2, "remaining": 0.95, "age": 0.1},
+            "rc": {"age": 0.1, "valid": True, "data_source": 1, "throttle": -1.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+            "rng": {"dist_bottom": 0.12, "dist_bottom_valid": True, "age": 0.1},
+            "land": {"landed": True, "age": 0.1},
+            "esc": {"age": 0.1, "max_c": 42.0, "max_idx": 1, "temps_c": [42, 41, 40, 41], "edt_suspect": False, "edt_v_ratio": 1.0, "warn": "ok"},
+        }}}
+        old_get = pf.http_get
+        try:
+            pf.http_get = lambda path, timeout=3: (fl, "mock")
+            rows = {r["name"]: r for r in pf.fc_dds_checks()}
+        finally:
+            pf.http_get = old_get
+        self.assertEqual(rows["FC failsafe flags"]["level"], "ok")
+        self.assertEqual(rows["ESCs (DDS)"]["level"], "ok")
+        self.assertIn("Offboard / Autonomy", rows)
+
+    def test_flight_console_headless_qt_render(self):
+        env = os.environ.copy()
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["FLIGHT_NO_AUTO_AP"] = "1"
+        script = r"""
+import os, shutil, sys, tempfile, time
+sys.path.insert(0, %r)
+import preflight as pf
+td = tempfile.mkdtemp(prefix="fc_qt_test_")
+pf.SESS_DIR = td
+from PyQt5 import QtWidgets
+import flight_console as fc_mod
+
+# Prevent background network/video threads & speech subprocesses during unit test
+for cls in (fc_mod.FrameSource, fc_mod.Poller, fc_mod.IrPoller, fc_mod.FlightPoller):
+    cls.start = lambda self: None
+fc_mod.say = lambda *a, **kw: None
+
+app = QtWidgets.QApplication([])
+win = fc_mod.Main()
+win.timer.stop()
+win.st = {"vio_running": True}
+try:
+    now = time.time()
+    fc_suspect = {
+        "status": {"arming_state": 2, "nav_state": 14, "pre_flight_checks_pass": True, "failsafe": False, "age": 0.1},
+        "battery": {"connected": True, "cell_count": 4, "voltage_v": 14.2, "current_a": 21.0, "remaining": 0.25, "age": 0.1},
+        "rng": {"dist_bottom": 1.1, "dist_bottom_valid": True, "age": 0.1},
+        "ekf": {"cs_ev_pos": True, "cs_ev_vel": True, "cs_ev_yaw": True, "cs_rng_hgt": True, "age": 0.1},
+        "esc": {"age": 0.1, "max_c": 111.0, "max_idx": 1, "temps_c": [111.0, 103.0, 97.0, 106.0], "edt_suspect": True, "edt_v_ratio": 1.43, "warn": "suspect"},
+    }
+    d1 = {
+        "running": True,
+        "jetson_clock_s": now - 120.0,
+        "vio_px4": {
+            "age": 0.05, "source": "lidar", "rate_hz": 10.0, "ekf_pos": [1.2, -0.5, -1.1],
+            "ekf_vel": [0.2, 0.0, 0.0], "att_deg": [1.0, -2.0, 45.0], "reanchors": 2,
+            "belly": {"on": True, "why": "ok", "nin": 120, "v": [0.2, 0.0]},
+            "self_map": {"state": "ready", "builds": 3, "scans": 120},
+            "fc": fc_suspect,
+        },
+        "offboard": {
+            "t": now, "age": 0.1, "state": "mission", "active_mode": "mission", "dry_run": False,
+            "ready": {"ok": True, "failures": []},
+            "mission": {"name": "demo", "phase": "transit", "task_idx": 1, "task_count": 3,
+                        "waypoints_ned": [[0.0, 0.0, -1.0], [2.0, 0.0, -1.0], [2.0, 2.0, -1.0]]},
+            "rth": {"phase": "idle"},
+        },
+        "obstacles": {"age": 0.1, "bins": [801]*72, "inc_deg": 5.0, "min_cm": 110, "min_deg": 15, "max_gap_ms": 120.0, "rate_hz": 9.7},
+    }
+    b_txt, b_lvl = win._battery(fc_suspect, True)
+    assert "3.55/c" in b_txt, f"bad battery text: {b_txt}"
+    assert b_lvl == "fail", f"expected fail for 3.55 V/c armed, got {b_lvl}"
+
+    e_txt, e_lvl, e_alm = win._esc_hud(fc_suspect)
+    assert e_txt == "ESC 111C?" and e_lvl == "info" and e_alm is None, f"AM32 drift bad: {e_txt} {e_lvl} {e_alm}"
+
+    fc_hot = dict(fc_suspect)
+    fc_hot["esc"] = {"age": 0.1, "max_c": 102.0, "max_idx": 2, "temps_c": [90, 102, 88, 91], "edt_suspect": False, "edt_v_ratio": 1.0, "warn": "crit"}
+    e2_txt, e2_lvl, e2_alm = win._esc_hud(fc_hot)
+    assert e2_lvl == "fail" and e2_alm is not None and e2_alm[1] == "fail", f"Real overheat bad: {e2_txt} {e2_lvl} {e2_alm}"
+
+    win.resize(1280, 800)
+    win.show()
+    win.on_flight(d1)
+    win.tick()
+    warns = [w[0] for w in win._warnings()]
+    assert any("CLOCK" in w.upper() for w in warns), f"Expected Jetson clock warning, got {warns}"
+    assert not any("ESC" in w.upper() for w in warns), f"AM32 drift raised warning banner: {warns}"
+    assert len(win.map.waypoints) == 3, f"Waypoints not loaded into MapModel: {win.map.waypoints}"
+    app.processEvents()
+    pix = win.grab()
+    assert pix.width() > 0 and pix.height() > 0
+    # Also verify real overheat paints warning banner without raising
+    d2 = dict(d1)
+    d2["vio_px4"] = dict(d1["vio_px4"], fc=fc_hot)
+    win.on_flight(d2)
+    win.tick()
+    warns2 = [w[0] for w in win._warnings()]
+    assert any("ESC HOT" in w for w in warns2), f"Expected ESC HOT banner for real overheat, got {warns2}"
+    app.processEvents()
+    pix2 = win.grab()
+    assert pix2.width() > 0 and pix2.height() > 0
+    # Note: do not call win.close() since Main.closeEvent calls os._exit(0)
+    print("QT_HEADLESS_OK", flush=True)
+finally:
+    try: win.slog.f.close()
+    except Exception: pass
+    shutil.rmtree(td, ignore_errors=True)
+""" % LAPTOP_DIR
+        p = subprocess.run([sys.executable, "-c", script], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, "Headless Qt failed:\nSTDOUT:\n%s\nSTDERR:\n%s" % (p.stdout, p.stderr))
+        self.assertIn("QT_HEADLESS_OK", p.stdout)
+
+
+class TestRealFlightReports(unittest.TestCase):
+    DATA_ROOT = "/home/neifui/Desktop/jetson/data_bench"
+
+    def test_dec14_15_flight_reports(self):
+        if not os.path.isdir(self.DATA_ROOT):
+            self.skipTest("data_bench not available on this host")
+        import flight_report as fr
+
+        # 1) log0 crash
+        r0 = fr.analyze_flight(
+            os.path.join(self.DATA_ROOT, "fclog/fc_20261214/log0_20000101_070532.ulg"),
+            os.path.join(self.DATA_ROOT, "flight_sessions/20261214_171519/console.jsonl"),
+        )
+        self.assertEqual(r0["ekf"]["resets"]["xy"], 5)
+        self.assertGreater(r0["control"]["asymmetric_sat_samples"], 50)
+        self.assertGreater(r0["control"]["max_tilt_deg"], 50.0)
+        self.assertGreater(r0["ev"]["max_gap_ms"], 1000.0)
+
+        # 2) sess229 clean flight + clock skew + yaw trim
+        r229 = fr.analyze_flight(
+            os.path.join(self.DATA_ROOT, "fclog/fc_20261214/sess229_log100.ulg"),
+            os.path.join(self.DATA_ROOT, "flight_sessions/20261214_203256/console.jsonl"),
+        )
+        self.assertEqual(r229["ekf"]["resets"]["xy"], 2)
+        self.assertLess(r229["console"]["jetson_clock_skew_s"], -100000.0)
+        self.assertGreater(r229["ev"]["max_gap_ms"], 1900.0)
+
+        # 3) log13 AM32 EDT drift + BAT1_A_PER_V + FC CPU
+        r13 = fr.analyze_flight(
+            os.path.join(self.DATA_ROOT, "fclog/fc_20261215/log13_20000101_070700.ulg"),
+            os.path.join(self.DATA_ROOT, "flight_sessions/20261215_183633/console.jsonl"),
+        )
+        self.assertEqual(r13["ekf"]["resets"]["xy"], 1)
+        self.assertEqual(r13["esc"]["verdict"], "AM32_EDT_DRIFT_SUSPECT")
+        self.assertTrue(r13["esc"]["edt_suspect"])
+        self.assertGreaterEqual(r13["cpu"]["load_p95_pct"], 75.0)
+        self.assertLess(r13["battery"]["hover_i_med_a"], 10.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

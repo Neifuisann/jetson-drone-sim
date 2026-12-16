@@ -71,16 +71,25 @@ Why each default is what it is:
                      touchdown and while parked disarmed the message also carries zero horizontal velocity (0.03 m/s). log146 (2026-12-12 evening):
                      the hold ended at disarm, the EKF had slid 1.35 m at up to 0.78 m/s (belly 0.01 m/s) and VIO
                      re-anchored onto it, so the self-built lidar map never matched in flights 2-3.
-  --lidar-stale-s 0.9 s  A lidar fix stays usable this long, carried forward with the EKF's motion. Fixes arrive
-                     0.24-0.44 s after their scan (167 ms turn + 86-270 ms ICP); with 0.5 s, log146 flipped lidar <-> VIO
-                     235 times in 150 s. A relock candidate also seeds the next scan's ICP (did_search 3 in the lidar
-                     CSV): the 1.5 s wide search alone never gave two candidates < 1.5 s apart (log147/148).
+  --lidar-stale-s 1.2 s  A lidar fix stays usable this long, carried forward with the EKF's motion, plus
+                     --lidar-drop-grace-s 0.35 s grace (at pos_std 0.35 m) when active_source is already lidar
+                     and not lost: eliminates sub-1 Hz lidar <-> VIO bounce re-anchors (log13 had 118 re-anchors
+                     in 324 s, over half sub-1 Hz lidar bounces). Fixes arrive 0.24-0.44 s after scan time; a
+                     relock candidate also seeds the next scan's ICP (did_search 3 in the lidar CSV).
+  --self-map-proc    Run SelfMap GridMap.build() + _thick_wall_tables() + .npz save in a low-priority
+                     (nice 10) worker process forked BEFORE rclpy.init() with cv2 pre-imported at startup.
+                     On 3/3 Dec 14-15 flights (log0, sess229, log13), Build #1 in a Python thread imported cv2
+                     for the first time and held the GIL for 967-2014 ms (> 400 ms PX4 EV timeout), causing an
+                     airborne xy_reset_counter++ every flight (and 203-250 ms EV gaps on later rebuilds).
+  ESC telemetry      Subscribes gracefully to /fmu/out/esc_status (when published by PX4 dds_topics.yaml) and
+                     exposes fc.esc + top-level esc_max_c / esc_temps_c in .vio_px4.json (ignores AM32 EDT
+                     esc_voltage which drifted 16.5 -> 21.8 V with heat in log13).
   --stale-s 0.5 s    Never publish stale lidar or VIO data. Timestamps use PX4's timesync (UXRCE_DDS_SYNCT
                      1 on the drone, verified within 2 s of ROS clock; measured from vehicle_attitude
                      in --sim where SYNCT 0).
 
 Inputs: /fmu/out/vehicle_attitude, /fmu/out/vehicle_local_position(_v1), /fmu/out/manual_control_setpoint,
-/scan (with --lidar-map), /ov_msckf/poseimu, /ov_msckf/points_msckf|slam.
+/fmu/out/esc_status (optional), /scan (with --lidar-map), /ov_msckf/poseimu, /ov_msckf/points_msckf|slam.
 Output: /fmu/in/vehicle_visual_odometry (px4_msgs VehicleOdometry), optional /ov_msckf/init_state.
 Python 3.6-safe (numpy + stdlib in PositionSupervisor; rclpy/px4_msgs imported only in main()).
 """
@@ -88,6 +97,7 @@ import argparse
 import collections
 import json
 import math
+import multiprocessing
 import os
 import struct
 import sys
@@ -156,6 +166,243 @@ def _thick_wall_tables_of(g):
     _thick_wall_tables(g)
 
 
+def _self_map_worker_main(conn):
+    """Separate low-priority process for SelfMap builds + .npz saves (zero GIL contention with EV tick).
+    Forked BEFORE rclpy.init() so no CycloneDDS threads exist at fork time; pre-imports cv2 + scan_loc once
+    at startup so Build #1 never stalls EV publishing (eliminates the 967-2014 ms Build #1 EV freeze seen in
+    log0, sess229, and log13)."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        from scan_loc import GridMap, _thick_wall_tables
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn.send(("boot_err", repr(e)))
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        conn.send(("ready", None))
+    except Exception:  # noqa: BLE001
+        return
+    while True:
+        try:
+            req = conn.recv()
+        except (EOFError, OSError):
+            break
+        if req is None:
+            break
+        try:
+            pts_f32, poses_f64, res, min_hits, save_path = req
+            t0 = time.time()
+            g = GridMap.build(pts_f32.astype(float), res=res, min_hits=min_hits)
+            tw = _thick_wall_tables(g)
+            save_note = ""
+            if save_path:
+                try:
+                    g.save(save_path, poses=poses_f64, rmax=np.array(11.5))
+                    save_note = ", saved %s" % save_path
+                except Exception as se:  # noqa: BLE001
+                    save_note = ", save failed %r" % se
+            elapsed = time.time() - t0
+            payload = {
+                "origin": g.origin, "res": g.res, "occ": g.occ, "dist": g.dist, "near": g.near,
+                "normal": g.normal, "linear": g.linear, "cellpt": g.cellpt,
+                "thick_tables": tw, "elapsed": elapsed, "save_note": save_note,
+            }
+            conn.send(("ok", payload))
+        except Exception as e:  # noqa: BLE001
+            try:
+                conn.send(("err", repr(e)))
+            except Exception:  # noqa: BLE001
+                break
+
+
+class _SelfMapWorker(object):
+    """Pre-rclpy background process handle for off-GIL SelfMap builds (Python 3.6-safe)."""
+
+    def __init__(self):
+        self._pconn, cconn = multiprocessing.Pipe()
+        self._proc = multiprocessing.Process(target=_self_map_worker_main, args=(cconn,), daemon=True)
+        self._proc.start()
+        cconn.close()
+        self._lock = threading.Lock()
+        self._ready = False
+        if self._pconn.poll(15.0):
+            try:
+                tag, _ = self._pconn.recv()
+                self._ready = (tag == "ready")
+            except (EOFError, OSError):
+                self._ready = False
+
+    def alive(self):
+        return bool(self._ready and self._proc is not None and self._proc.is_alive())
+
+    def build_grid(self, pts_f32, poses_f64, res=0.05, min_hits=2, save_path=None, timeout=30.0):
+        """Run GridMap.build + _thick_wall_tables + optional save off-GIL. Returns (g, elapsed, save_note)."""
+        from scan_loc import GridMap
+        with self._lock:
+            if not self.alive():
+                raise RuntimeError("self-map worker not alive")
+            self._pconn.send((pts_f32, poses_f64, float(res), int(min_hits), save_path))
+            if not self._pconn.poll(timeout):
+                raise RuntimeError("self-map worker timeout after %.1f s" % timeout)
+            tag, res_obj = self._pconn.recv()
+            if tag != "ok":
+                raise RuntimeError("self-map worker error: %s" % res_obj)
+            g = GridMap(res_obj["origin"], res_obj["res"], res_obj["occ"], res_obj["dist"],
+                        res_obj["near"], res_obj["normal"], res_obj["linear"], cellpt=res_obj["cellpt"])
+            g._thick_tables = res_obj["thick_tables"]
+            g.extra = {"poses": poses_f64, "rmax": np.array(11.5)}
+            return g, float(res_obj["elapsed"]), str(res_obj["save_note"])
+
+    def close(self):
+        try:
+            if self._proc is not None and self._proc.is_alive():
+                try:
+                    self._pconn.send(None)
+                except OSError:
+                    pass
+                self._proc.join(timeout=1.5)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+        finally:
+            try:
+                self._pconn.close()
+            except OSError:
+                pass
+            self._ready = False
+
+
+def parse_esc_status(msg, bat_v=None):
+    """Extract per-motor ESC temperatures, EDT voltages, RPMs, online mask, and max temp from px4_msgs EscStatus.
+    Supports both PX4 v1.17 (EscReport[8]) and v1.18 (EscReport[12]) layouts. Cross-checks esc_voltage against
+    FC battery_status.voltage_v (bat_v): in log13 (2026-12-15), AM32 2.22 EDT voltage drifted +38..+41 %
+    (16.5 -> 21.0 V on a discharging 14.7 V 4S pack, corr=0.77-0.86 with reported temp), flagging ADC/VREF
+    drift (edt_suspect=True) so console/safety gates never raise false red thermal alarms."""
+    escs = getattr(msg, "esc", None) or []
+    esc_count = int(getattr(msg, "esc_count", 0) or 0)
+    online = int(getattr(msg, "esc_online_flags", 0) or 0)
+    n = min(max(esc_count, 4), len(escs))
+    temps = []
+    volts = []
+    rpms = []
+    fails = []
+    max_c = None
+    max_idx = None
+    edt_suspect = False
+    edt_ratio_max = None
+    bv_ok = (bat_v is not None and math.isfinite(float(bat_v)) and float(bat_v) > 5.0)
+    bv = float(bat_v) if bv_ok else None
+    for i in range(n):
+        e = escs[i]
+        is_on = bool(online & (1 << i)) if online else True
+        t_raw = getattr(e, "esc_temperature", float("nan"))
+        try:
+            tf = float(t_raw)
+        except (TypeError, ValueError):
+            tf = float("nan")
+        t_ok = is_on and math.isfinite(tf) and (-20.0 < tf < 220.0) and (tf != 0.0 or online != 0)
+        t_val = round(tf, 1) if t_ok else None
+        temps.append(t_val)
+        if t_val is not None and (max_c is None or t_val > max_c):
+            max_c = t_val
+            max_idx = i + 1
+        v_raw = getattr(e, "esc_voltage", float("nan"))
+        try:
+            vf = float(v_raw)
+        except (TypeError, ValueError):
+            vf = float("nan")
+        v_ok = is_on and math.isfinite(vf) and (0.5 < vf < 100.0)
+        v_val = round(vf, 2) if v_ok else None
+        volts.append(v_val)
+        if v_val is not None and bv is not None:
+            ratio = v_val / bv
+            if edt_ratio_max is None or abs(ratio - 1.0) > abs(edt_ratio_max - 1.0):
+                edt_ratio_max = round(ratio, 3)
+            if abs(v_val - bv) > 1.5 or abs(ratio - 1.0) > 0.10:
+                edt_suspect = True
+        try:
+            rpms.append(int(getattr(e, "esc_rpm", 0) or 0))
+        except (TypeError, ValueError):
+            rpms.append(0)
+        try:
+            fmask = int(getattr(e, "failures", 0) or 0)
+        except (TypeError, ValueError):
+            fmask = 0
+        if fmask:
+            fails.append((i + 1, fmask))
+    if max_c is None:
+        warn = "none"
+    elif edt_suspect:
+        warn = "suspect"
+    elif max_c >= 100.0:
+        warn = "crit"
+    elif max_c >= 90.0:
+        warn = "warn"
+    else:
+        warn = "ok"
+    return {
+        "count": esc_count or n,
+        "online": online,
+        "temps_c": temps,
+        "volts_v": volts,
+        "rpms": rpms,
+        "max_c": max_c,
+        "max_idx": max_idx,
+        "edt_suspect": edt_suspect,
+        "edt_v_ratio": edt_ratio_max,
+        "warn": warn,
+        "failures": fails,
+    }
+
+
+def eval_land_state(st, fcs, sup_, now_w=None):
+    """-> (landing hold, belly ground gate, zero velocity).
+    Hold = armed and (Land mode below 0.5 m, ground contact / landed below 0.5 m after airborne,
+    or tipped-over crash on floor: airborne + HAGL < 0.25 m + tilt >= 28 deg as in log0 at 324.5 s).
+    Parked (log146): hold stays on across disarm while HAGL < 0.25 m until lifted (>= 0.25 m)."""
+    w = time.time() if now_w is None else float(now_w)
+    stt = fcs.get("status") or {}
+    lnd = fcs.get("land") or {}
+    armed = stt.get("arming_state") == 2 and w - stt.get("_t", 0.0) < 3.0
+    h = sup_.ekf_hagl if sup_.ekf_hagl_valid else float("nan")
+    lifted = math.isfinite(h) and h >= 0.25          # missing height never ends a park
+    on_floor = math.isfinite(h) and h < 0.25
+    if not armed:
+        st["airborne"] = False
+        if st.get("hold_prev") and not lifted:
+            st["parked"] = True
+        if lifted:
+            st["parked"] = False
+        park = bool(st.get("parked"))
+        st["hold_prev"] = park
+        return park, False, park
+    if lnd.get("landed") is False and w - lnd.get("_t", 0.0) < 3.0:
+        st["airborne"] = True
+        st["parked"] = False
+    if lifted:
+        st["parked"] = False
+    low = math.isfinite(h) and h < 0.5
+    landing = stt.get("nav_state") == 18          # AUTO_LAND
+    touched = st.get("airborne", False) and bool(lnd.get("ground_contact") or lnd.get("landed"))
+    # log0 (2026-12-14): after motor-2 loss impact in POSCTL, drone sat motionless on the floor at roll=-34.5 deg
+    # (HAGL 0.11 m) for 5.7 s before disarm while holdover chased a >2 m EKF slide. Latch hold + zero-vel on impact.
+    crashed = bool(st.get("airborne", False) and on_floor and getattr(sup_, "ekf_tilt_deg", 0.0) >= 28.0)
+    parked = bool(st.get("parked"))
+    hold = (low and (landing or touched)) or crashed or parked
+    # armed again while parked: hold the position but no zero velocity (a take-off can start any moment)
+    zero = hold and (touched or crashed) and on_floor
+    st["hold_prev"] = hold
+    return hold, (low and h < 0.35), zero
+
+
 class SelfMap(object):
     """Lidar map built in flight, for places with no map made beforehand (--self-map, 2026-12-11).
 
@@ -211,20 +458,34 @@ class SelfMap(object):
         span = self.poses[-1][0] - self.poses[0][0]
         return span >= self.seconds or (t - self.t_first) >= self.max_seconds
 
-    def build(self):
+    def build(self, worker=None, save_path=None):
         from scan_loc import GridMap
         self.state = "building"
         t0 = time.time()
+        pts_arr = np.concatenate(self.pts, 0)
+        poses_arr = np.array(self.poses, float)
+        save_note = ""
         try:
-            g = GridMap.build(np.concatenate(self.pts, 0).astype(float), res=0.05, min_hits=2)
+            if worker is not None and worker.alive():
+                g, elapsed, save_note = worker.build_grid(pts_arr, poses_arr, res=0.05, min_hits=2,
+                                                          save_path=save_path)
+            else:
+                g = GridMap.build(pts_arr.astype(float), res=0.05, min_hits=2)
+                g.extra = {"poses": poses_arr, "rmax": np.array(11.5)}
+                if save_path:
+                    try:
+                        g.save(save_path, poses=poses_arr, rmax=np.array(11.5))
+                        save_note = ", saved %s" % save_path
+                    except Exception as se:  # noqa: BLE001
+                        save_note = ", save failed %r" % se
+                elapsed = time.time() - t0
         except Exception as e:  # noqa: BLE001
             self.state, self.info = "failed", repr(e)
             return None
-        g.extra = {"poses": np.array(self.poses, float), "rmax": np.array(11.5)}
         self.state = "ready"
         self.builds += 1
-        self.info = "%d scans over %.0f s, %dx%d cells, %d occupied, built in %.1f s" % (
-            len(self.poses), self.poses[-1][0] - self.poses[0][0], g.nx, g.ny, int(g.occ.sum()), time.time() - t0)
+        self.info = "%d scans over %.0f s, %dx%d cells, %d occupied, built in %.1f s%s" % (
+            len(self.poses), self.poses[-1][0] - self.poses[0][0], g.nx, g.ny, int(g.occ.sum()), elapsed, save_note)
         self.all_pts.extend(self.pts)
         self.pts = []
         self.new_scans = 0
@@ -244,19 +505,25 @@ class SelfMap(object):
             self.t_built = t
         return self.new_scans >= self.grow_min_scans and (t - self.t_built) >= self.grow_s
 
-    def rebuild(self, t):
+    def rebuild(self, t, worker=None):
         from scan_loc import GridMap
         t0 = time.time()
+        pts_arr = np.concatenate(self.all_pts, 0)
+        poses_arr = np.array(self.poses, float)
         try:
-            g = GridMap.build(np.concatenate(self.all_pts, 0).astype(float), res=0.05, min_hits=2)
+            if worker is not None and worker.alive():
+                g, elapsed, _ = worker.build_grid(pts_arr, poses_arr, res=0.05, min_hits=2, save_path=None)
+            else:
+                g = GridMap.build(pts_arr.astype(float), res=0.05, min_hits=2)
+                g.extra = {"poses": poses_arr, "rmax": np.array(11.5)}
+                elapsed = time.time() - t0
         except Exception as e:  # noqa: BLE001
             self.info = "rebuild failed %r" % e
             return None
-        g.extra = {"poses": np.array(self.poses, float), "rmax": np.array(11.5)}
         self.builds += 1
         self.new_scans = 0
         self.t_built = t
-        self.info = "build %d: %d scans, %d occupied, %.1f s" % (self.builds, len(self.poses), int(g.occ.sum()), time.time() - t0)
+        self.info = "build %d: %d scans, %d occupied, %.1f s" % (self.builds, len(self.poses), int(g.occ.sum()), elapsed)
         return g
 
     def status(self):
@@ -358,7 +625,8 @@ class PositionSupervisor(object):
         lidar_relock_gap_s=2.0,
         lidar_relock_max_yaw_deg=20.0,
         stale_s=0.5,
-        lidar_stale_s=0.9,
+        lidar_stale_s=1.2,
+        lidar_drop_grace_s=0.35,
         holdover_s=2.5,
         pos_std_holdover=1.50,
         yaw_std_holdover=0.50,
@@ -438,6 +706,7 @@ class PositionSupervisor(object):
         # between fixes fell back to VIO and back again: 235 source switches in 150 s, each a re-anchor. Between
         # fixes the lidar position is carried forward with the EKF's own motion (cm-accurate over 1 s).
         self.lidar_stale_s = max(float(lidar_stale_s), self.stale_s)
+        self.lidar_drop_grace_s = max(0.0, float(lidar_drop_grace_s))
         self.holdover_s = float(holdover_s)
         self.pos_std_holdover = float(pos_std_holdover)
         self.yaw_std_holdover = float(yaw_std_holdover)
@@ -1343,6 +1612,14 @@ class PositionSupervisor(object):
         vio_r2_fresh = vio_fresh
 
         lf = self.lidar_fix
+        lidar_age = (now - lf["t"]) if lf is not None else 1e9
+        lidar_in_grace = (
+            self.active_source == "lidar"
+            and self.lidar_drop_grace_s > 0.0
+            and lf is not None
+            and lf["rank"] == 3
+            and self.lidar_stale_s < lidar_age <= self.lidar_stale_s + self.lidar_drop_grace_s
+        )
         lidar_fresh = (
             self.allow_lidar
             and not self.lidar_lost
@@ -1350,17 +1627,21 @@ class PositionSupervisor(object):
             and (lf["rank"] == 3 or (lf["rank"] == 2 and lf.get("u_ned") is not None))
             and lf["inl"] >= self.lidar_min_inl
             and lf["n"] >= self.lidar_min_pts
-            and -0.10 <= now - lf["t"] <= self.lidar_stale_s
+            and ((-0.10 <= lidar_age <= self.lidar_stale_s) or lidar_in_grace)
         )
         if lidar_fresh:
-            dt_prop = max(0.0, min(now - lf["t"], 0.35))
+            dt_prop = max(0.0, min(lidar_age, 0.35))
             d_ex = self.ekf_pos[0] - lf["ekf_x"]
             d_ey = self.ekf_pos[1] - lf["ekf_y"]
             no_xy_rst = (
                 (self.last_xy_rst_t is None or self.last_xy_rst_t <= lf["t"])
                 and self.ekf_rst_counts["xy"] == lf.get("xy_rst", self.ekf_rst_counts["xy"])
             )
-            if no_xy_rst and math.hypot(d_ex, d_ey) <= 0.8 and now - lf["t"] <= self.lidar_stale_s:
+            if lidar_in_grace and not (no_xy_rst and math.hypot(d_ex, d_ey) <= 0.8):
+                lidar_fresh = False
+                lidar_in_grace = False
+        if lidar_fresh:
+            if no_xy_rst and math.hypot(d_ex, d_ey) <= 0.8 and lidar_age <= self.lidar_stale_s + self.lidar_drop_grace_s:
                 lx_p = lf["x"] + d_ex
                 ly_p = lf["y"] + d_ey
             else:
@@ -1630,6 +1911,7 @@ class PositionSupervisor(object):
         spd_thr = self.hover_speed * (1.5 if self.hover_hold else 1.0)
         hover_cond = (
             self.active_source == "lidar"
+            and not lidar_in_grace
             and rc_ok
             and speed_xy < spd_thr
             and self.ekf_tilt_deg < self.hover_tilt_deg
@@ -1652,7 +1934,9 @@ class PositionSupervisor(object):
             pos_std, yaw_std = self.pos_std_hover, self.yaw_std_hover
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         elif self.active_source == "lidar":
-            if (lf is not None and lf["inl"] >= 0.85 and lf["n"] >= 60
+            if lidar_in_grace:
+                pos_std = max(self.pos_std_lidar, 0.35)
+            elif (lf is not None and lf["inl"] >= 0.85 and lf["n"] >= 60
                     and (abs(self.ekf_yaw_rate) < math.radians(15.0) or self.gyro_t is not None)):
                 pos_std = min(self.pos_std_lidar, 0.16)
             elif lf is not None and lf["inl"] >= 0.80 and lf["n"] >= 45 and abs(self.ekf_yaw_rate) < math.radians(15.0):
@@ -1766,6 +2050,8 @@ def main():
                     help="s: add confidently matched scans to the in-flight map and rebuild it this often (0 = never)")
     ap.add_argument("--self-map-max", type=float, default=60.0,
                     help="s: build from what was collected after this long, if >= 60 scans")
+    ap.add_argument("--no-self-map-proc", action="store_true",
+                    help="run SelfMap builds in a thread instead of a pre-rclpy worker process")
     ap.add_argument("--no-vio", action="store_true")
 
     ap.add_argument("--rate", type=float, default=10.0, help="Hz, VehicleOdometry publish rate (5-12 Hz)")
@@ -1793,8 +2079,10 @@ def main():
     ap.add_argument("--hover-min-pts", type=int, default=28, help="min matched lidar pts for hover-hold")
     ap.add_argument("--hover-min-inl", type=float, default=0.60, help="min lidar inlier fraction for hover-hold")
     ap.add_argument("--stale-s", type=float, default=0.5, help="s, never publish older data")
-    ap.add_argument("--lidar-stale-s", type=float, default=0.9,
+    ap.add_argument("--lidar-stale-s", type=float, default=1.2,
                     help="s, lidar fixes count as fresh this long (carried forward with the EKF's motion)")
+    ap.add_argument("--lidar-drop-grace-s", type=float, default=0.35,
+                    help="s, extra EKF-carried lidar grace when active_source is already lidar (prevents bounce re-anchors)")
     ap.add_argument("--holdover-s", type=float, default=2.5,
                     help="s, EKF-propagated continuity during brief VIO/lidar outages (0 disables)")
 
@@ -1835,6 +2123,21 @@ def main():
     ap.add_argument("--belly-ground-gate", type=float, default=1.0,
                     help="m/s, the same gate while landing below 0.35 m (log145: there the EKF drifts, not the camera)")
     a = ap.parse_args()
+
+    # Fork the low-priority SelfMap worker process BEFORE importing/initializing rclpy or CycloneDDS
+    # so the process is still single-threaded (POSIX-safe) and cv2 is pre-imported off-GIL before arming.
+    self_map_worker = None
+    if not a.lidar_map and not a.no_lidar and a.self_map > 0 and not a.no_self_map_proc:
+        try:
+            self_map_worker = _SelfMapWorker()
+            if self_map_worker.alive():
+                print("pos_supervisor: self-map off-GIL worker ready (nice 10, cv2 pre-warmed)", flush=True)
+            else:
+                self_map_worker.close()
+                self_map_worker = None
+        except Exception as e:  # noqa: BLE001
+            print("pos_supervisor: self-map worker fallback to thread (%s)" % e, flush=True)
+            self_map_worker = None
 
     import rclpy
     from rclpy.clock import Clock, ClockType
@@ -1931,6 +2234,7 @@ def main():
         lidar_max_dyaw_rate_deg=a.lidar_max_dyaw_rate,
         stale_s=a.stale_s,
         lidar_stale_s=a.lidar_stale_s,
+        lidar_drop_grace_s=a.lidar_drop_grace_s,
         holdover_s=a.holdover_s,
         vio_feat_min=a.feat_min,
         vio_feat_good=a.feat_good,
@@ -2004,7 +2308,7 @@ def main():
         "start_w": time.monotonic(),
         "pub_n": 0,
         "s_hist": collections.deque(maxlen=400),
-        "s_t0": time.time(),
+        "s_t0": time.monotonic(),
         "lag": [],
         "vio_age": [],
         "icp_ms": [],
@@ -2204,13 +2508,13 @@ def main():
         pub.publish(msg)
         lag = max(0.0, n - out["stamp"])
         va = out.get("vio_age")
-        w_t = time.time()
+        w_m = time.monotonic()
         with lock:
             st["pub_n"] += 1
             st["lag"].append(lag)
             if va is not None:
                 st["vio_age"].append(va)
-            st["s_hist"].append((w_t, lag))
+            st["s_hist"].append((w_m, lag))
 
     def on_vio(m):
         n = now_s()
@@ -2229,24 +2533,21 @@ def main():
     mapst = {"gmap": gmap}
 
     def build_self_map():
-        g = self_map.build()
-        if g is not None and a.log:
-            try:
-                path = os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
-                g.save(path, poses=g.extra["poses"], rmax=np.array(11.5))
-                self_map.info += ", saved %s" % path
-            except Exception as e:  # noqa: BLE001
-                self_map.info += ", save failed %r" % e
+        save_path = (os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
+                     if a.log else None)
+        g = self_map.build(worker=self_map_worker, save_path=save_path)
         if g is not None:
-            _thick_wall_tables_of(g)
+            if getattr(g, "_thick_tables", None) is None:
+                _thick_wall_tables_of(g)
             with lock:
                 mapst["gmap"] = g
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
-        g = self_map.rebuild(t)
+        g = self_map.rebuild(t, worker=self_map_worker)
         if g is not None:
-            _thick_wall_tables_of(g)
+            if getattr(g, "_thick_tables", None) is None:
+                _thick_wall_tables_of(g)
             with lock:
                 mapst["gmap"] = g
         mapst["rebuilding"] = False
@@ -2470,49 +2771,7 @@ def main():
     odom_subs = {}
 
     def land_state(sup_):
-        """-> (landing hold, belly ground gate, zero velocity).
-        Hold = armed and (Land mode below 0.5 m, or ground contact / landed below 0.5 m after the drone was airborne
-        since arming); below 0.35 m the belly velocity also opens its gate (log145).
-        Parked (2026-12-12 evening, log146): a hold that is on when the drone disarms stays on while it sits on the
-        floor (HAGL < 0.25 m), through the next arming, until it is airborne again. Lifting it (rangefinder >= 0.25 m,
-        e.g. carried to a new spot) ends it, so VIO tracks the carry. In log146 the hold ended at disarm, VIO
-        re-anchored onto an EKF that had slid 1.35 m on the floor, and the self-built lidar map (drawn in the EKF
-        frame of flight 1) never matched again in flights 2 and 3.
-        Zero velocity: while held on the floor after a touchdown (ground contact / landed, HAGL < 0.25 m) and while
-        parked disarmed, the message carries a zero horizontal velocity (std 0.03 m/s; vertical variance 100, so it
-        never fights a climb). Not when armed again before a take-off. In log146 the EKF reached 0.78 m/s on the floor with no velocity aiding
-        (flow rejected, belly below its 0.12 m floor) while the belly video saw 0.01 m/s.
-        See PositionSupervisor.set_land_hold and belly_vel.py."""
-        w = time.time()
-        stt = fcs.get("status") or {}
-        lnd = fcs.get("land") or {}
-        armed = stt.get("arming_state") == 2 and w - stt.get("_t", 0.0) < 3.0
-        h = sup_.ekf_hagl if sup_.ekf_hagl_valid else float("nan")
-        lifted = math.isfinite(h) and h >= 0.25          # missing height never ends a park
-        on_floor = math.isfinite(h) and h < 0.25
-        if not armed:
-            st["airborne"] = False
-            if st.get("hold_prev") and not lifted:
-                st["parked"] = True
-            if lifted:
-                st["parked"] = False
-            park = bool(st.get("parked"))
-            st["hold_prev"] = park
-            return park, False, park
-        if lnd.get("landed") is False and w - lnd.get("_t", 0.0) < 3.0:
-            st["airborne"] = True
-            st["parked"] = False
-        if lifted:
-            st["parked"] = False
-        low = math.isfinite(h) and h < 0.5
-        landing = stt.get("nav_state") == 18          # AUTO_LAND
-        touched = st.get("airborne", False) and bool(lnd.get("ground_contact") or lnd.get("landed"))
-        parked = bool(st.get("parked"))
-        hold = (low and (landing or touched)) or parked
-        # armed again while parked: hold the position but no zero velocity (a take-off can start any moment)
-        zero = hold and touched and on_floor
-        st["hold_prev"] = hold
-        return hold, (low and h < 0.35), zero
+        return eval_land_state(st, fcs, sup_)
 
     def tick():
         if (not st["legacy_sub"] and st["odom_rx"] == 0
@@ -2651,6 +2910,35 @@ def main():
         sub_first(t_cls, tuple("/fmu/out/" + nm for nm in names), keep(key, t_cls, fields, tb), qos, raw=True,
                   keep_all=False)
 
+    # Optional ESC telemetry (/fmu/out/esc_status, requires PX4 dds_topics.yaml patch; absent on stock v1.18)
+    esc_cls = getattr(px4m, "EscStatus", None)
+    if esc_cls is not None:
+        esc_last_w = [0.0]
+
+        def on_esc(raw):
+            w_now = time.monotonic()
+            if w_now - esc_last_w[0] < 0.25:
+                return
+            esc_last_w[0] = w_now
+            try:
+                m = deserialize_message(raw, esc_cls)
+            except Exception as e:
+                bad["esc"] = bad.get("esc", 0) + 1
+                if bad["esc"] in (1, 100, 1000):
+                    print("pos_supervisor: esc message %d not readable (%s): ignored" % (bad["esc"], e), flush=True)
+                return
+            bat_d = fcs.get("battery") or {}
+            bat_v = bat_d.get("voltage_v") if (time.time() - bat_d.get("_t", 0.0) < 5.0) else None
+            d = parse_esc_status(m, bat_v=bat_v)
+            d["_t"] = time.time()
+            fcs["esc"] = d
+
+        esc_names = ("esc_status",)
+        esc_ver = int(getattr(esc_cls, "MESSAGE_VERSION", 0) or 0)
+        if esc_ver > 0:
+            esc_names = esc_names + ("esc_status_v%d" % esc_ver,)
+        sub_first(esc_cls, tuple("/fmu/out/" + nm for nm in esc_names), on_esc, qos, raw=True, keep_all=False)
+
     if not a.no_vio:
         subscribe(PoseWithCovarianceStamped, a.pose_topic, on_vio, 1)
         if not a.no_features:
@@ -2704,10 +2992,11 @@ def main():
 
     def write_state():
         now_w = time.time()
+        now_m = time.monotonic()
         with lock:
-            while st["s_hist"] and now_w - st["s_hist"][0][0] > 2.0:
+            while st["s_hist"] and now_m - st["s_hist"][0][0] > 2.0:
                 st["s_hist"].popleft()
-            win = min(2.0, max(now_w - st["s_t0"], 0.2))
+            win = min(2.0, max(now_m - st["s_t0"], 0.2))
             lags = sorted(x[1] for x in st["s_hist"])
             rate_hz = round(len(st["s_hist"]) / win, 1)
             lag_ms = round(lags[len(lags) // 2] * 1e3) if lags else None
@@ -2773,6 +3062,15 @@ def main():
         o["fc"] = {k: dict((f, v) for f, v in d.items() if f != "_t") for k, d in fcs_snap.items()}
         for k, d in fcs_snap.items():
             o["fc"][k]["age"] = round(now_w - d["_t"], 2)
+        esc_d = o["fc"].get("esc")
+        if esc_d and esc_d.get("age", 99.0) < 5.0:
+            o["esc_max_c"] = esc_d.get("max_c")
+            o["esc_temps_c"] = esc_d.get("temps_c")
+            o["esc_edt_suspect"] = bool(esc_d.get("edt_suspect"))
+        else:
+            o["esc_max_c"] = None
+            o["esc_temps_c"] = None
+            o["esc_edt_suspect"] = False
         try:
             d_sf = os.path.dirname(a.state_file)
             if d_sf:
@@ -2823,9 +3121,13 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if self_map_worker is not None:
+            self_map_worker.close()
         if poll is not None:
             poll.close()
         node.destroy_node()
+        if belly is not None:
+            belly.close()
         if log_f is not None:
             log_f.close()
         if lidar_log is not None:

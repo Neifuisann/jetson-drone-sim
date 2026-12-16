@@ -1271,3 +1271,62 @@ lidar, belly CSVs, bag `rec_20261212_130020`, belly video). Arms 20:00:27, 20:03
   zero horizontal EV velocity after touchdown and while parked; `--lidar-stale-s 0.9`; relock hint (next scan seeded
   from the relock candidate). Offline: relock old never / new 11.0 s and 8.9 s after arming (1.9 m offset both);
   switching model 102 -> 7.5 per min. land_state stepped through land/disarm/re-arm/take-off/carry.
+
+## 2026-12-16: Dec 14–15 flight forensics (`log0` crash, `sess229`, `log13` AM32 EDT drift & FC CPU), param/patch proposals, and log tools
+
+Forensic audit of all 11 PX4 v1.18 (`ver_sw 0cda9a859b81`, Kakute H7, 4S 3300 mAh) ULogs from 2026-12-14..15
+(`data_bench/fclog/fc_20261214/`, `fc_20261215/`, `log149_20000101_075428.ulg`), `data_bench/crash_export_20261214/`,
+`sess236_esc_heat.png`, and 6 console sessions (`data_bench/flight_sessions/20261214_*`, `20261215_183633`).
+Only 3 ULogs were airborne; the other 8 (`log139`, `log144-149`, `sess228`) were disarmed USB bench logs (`0.0 V`).
+
+| Flight (`data_bench/fclog/`) | Console session | Airborne | Outcome | Motors mean `[M1..M4]` | Yaw trim | Air resets (`xy/vxy/z/vz/hdg`) | EV max gap | Battery (`pre -> min`, `I_med`) | FC CPU (`med / p95 / max`) |
+|---|---|---:|---|---|---|---|---|---|---|
+| `fc_20261214/log0_20000101_070532.ulg` (`sess223`) | `20261214_171519` | `254.8 s` | **CRASH** (M2 loss) | `[0.401, 0.415, 0.435, 0.443]` | `-0.0113` | `5 / 1 / 0 / 0 / 0` | `1,120 ms` (`97.4 s`) | `16.63 -> 14.18 V` (`3.54 V/c`), `20.9 A` (`1,430 mAh`) | `59.9 / 63.3 / 66.8 %` |
+| `fc_20261214/sess229_log100.ulg` | `20261214_203256` | `296.6 s` | Clean `AUTO_LAND` (`0.30 m`) | `[0.383, 0.386, 0.474, 0.476]` | **`-0.0453`** | `2 / 0 / 0 / 0 / 0` | `2,014 ms` (`96.9 s`) | `16.73 -> 14.12 V` (`3.53 V/c`), `21.4 A` (`1,724 mAh`) | `60.2 / 63.8 / 70.4 %` |
+| `fc_20261215/log13_20000101_070700.ulg` (`sess236`) | `20261215_183633` | `324.5 s` | Clean `AUTO_LAND` (`0.71 m`) | `[0.428, 0.432, 0.427, 0.427]` | `+0.0014` | `1 / 0 / 0 / 0 / 0` | `967 ms` (`117.3 s`) | `16.67 -> 14.14 V` (`3.54 V/c`), **`7.0 A`** (`616 mAh`) | **`72.2 / 75.3 / 79.1 %`** |
+
+**1. `log0` (`sess223`, 2026-12-14) crash root cause — Motor 2 (rear-left CCW) thrust loss + post-impact floor slide:**
+- At FC `323.76 s` in POSCTL (`vx = -0.38 m/s`, `h = 1.09 m`), battery current collapsed `26.7 -> 8.0 -> 2.5 A` at
+  `323.80 s`, `M2` (`CA_ROTOR1 = (-1, -1, +0.05)`) saturated to `1.00`, `M1` cut to `0.00` (`91` asymmetric saturation
+  samples), drone rolled to `-52.7 deg`, fell at `az = -1.0 m/s^2`, and struck the floor at `324.40 s` (`az = -23.94 m/s^2`,
+  `imu0` accel clipped `[36, 46, 92]`). Pilot Kill engaged at `325.18 s`.
+- Earlier in `log0`, a `22.9 s` EV-pos=NaN outage (`169.8–192.7 s`, `9.9 %` of flight) occurred at `x = -5.0 m` outside the
+  initial SelfMap while OpenVINS had `0–6` features; PX4 logged `ev_pos` `rej = 9.9 %`, `innov = 5.01 m`, `test_ratio = 79.6`.
+- After impact (`324.5–330.2 s`), the drone sat tipped on the floor (`roll = -34.5 deg`, `rng = 0.11 m`) while still armed
+  in POSCTL; PX4 did not declare `landed` due to tilt, so `holdover` chased a `> 2 m` EKF floor slide. Fixed in
+  `pos_supervisor.py` (`eval_land_state` tipped-over crash latch: airborne + `h < 0.25 m` + `tilt >= 28 deg` -> `hold + zero-vel`).
+
+**2. `log13` (`sess236`, 2026-12-15, MicoAir 70A AM32 v2.22 BDShot300) — "111 C ESC overheat" is AM32 Issue #376 EDT ADC/VREF drift:**
+- Pre-arm (`10–85 s`): `FC_V = 16.67 V`, `ESC_V / FC_V = 0.960–1.021x`, raw `ESC_T = 33–45 C`.
+- Late airborne (`350–412 s`): `FC_V` sagged to `14.66 V`, while `ESC_V` rose to **`19.75–21.00 V`** (`ESC_V / FC_V = 1.340–1.435x`,
+  `+37.7 %..+40.5 %` impossible on a discharging 4S pack) alongside raw `ESC_T = 97–111 C` (`38` PX4 thermal warnings,
+  `corr(ESC_V/FC_V, ESC_T) = 0.769–0.856` on 10 s medians; `0.601` raw airborne). Post-disarm (`419–420 s`) `ESC_V` stayed
+  `19.8–21.2 V` while `ESC_T` jumped `+/-20 C` in `0.5 s`.
+- Root cause confirmed as **AM32 Issue #376** (`AT32F421` `AM32_F4A_4IN1_F421` ADC/VREF drift, not MOSFET overheating).
+- Cross-check implemented across `pos_supervisor.py` (`parse_esc_status`), `preflight.py`, `flight_console.py`,
+  `px4_log_metrics.py`, and `flight_report.py`: when `|esc_V - bat_V| > 1.5 V` or `> 10 %`, readings are flagged
+  `edt_suspect` (`INFO` / `ESC 111C?`) with **zero** false red alarms or safety aborts.
+- Also verified in `log13` writers and `~/src/px4_v118_test/src/modules/uxrce_dds_client/dds_topics.yaml`: stock PX4 v1.18
+  does **not** publish `/fmu/out/esc_status` over uXRCE-DDS. Added patch `real/firmware/px4_kakuteh7/uxrce_esc_status_v1.18.0.patch`
+  (adds `/fmu/out/esc_status` at `rate_limit: 2.`; verified clean with `git apply --check` against `~/src/px4_v118_test`; not compiled/flashed yet).
+
+**3. `log13` FC CPU (`72.2 / 75.3 / 79.1 %`), `BAT1_A_PER_V` (`19.8`), height hold, and bench DDS disconnects:**
+- **FC CPU**: `log13` ran `+12 %` higher CPU than `log0`/`sess229` (`59.9–60.2 %` med) because `IMU_GYRO_DNF_EN = 3`
+  (ESC RPM + FFT dynamic notch) and `IMU_GYRO_FFT_EN = 1` ran together redundantly while BDShot RPM telemetry was active.
+  Prepared `real/params/proposed/kakuteh7_px4_v118_dec15_opt.params` (`IMU_GYRO_DNF_EN 1`, `IMU_GYRO_FFT_EN 0`; not applied to FC, pending SITL verification).
+- **Battery current scale (`BAT1_A_PER_V = 19.8`)**: the new MicoAir 70A 4-in-1 ESC has a ~3x lower current-sense sensitivity
+  than the previous ESC, so `log13` read `7.0 A` hover / `616 mAh` (`remaining = 50 %` at `14.14 V` = `3.54 V/cell`) vs real
+  `20.9–21.4 A` / `1,430–1,724 mAh` in `log0`/`sess229`. Real 4S voltage curve across all 3 flights: `16.63–16.73 V` pre-arm ->
+  `-0.58..-0.62 V` initial hover sag -> `-0.281..-0.304 V/min` hover slope -> `14.12–14.18 V` (`3.53–3.54 V/cell`) transient min.
+  Needs bench clamp-meter calibration (`~59–61 A/V` estimate, not guessed into params).
+- **Height hold & obstacles (working cleanly across all 3 flights)**: `EKF2_HGT_REF=2, RNG_CTRL=2, BARO_CTRL=1` held
+  `|dist_bottom - rng|` median `0.040–0.041 m` / p95 `0.061–0.066 m` with `0` `z/vz` resets despite `-0.36..-1.44 m` baro drift;
+  `obstacle_distance` ran `9.6–9.7 Hz` airborne with `0` gaps `> 300 ms` (max `221–245 ms`).
+- **Bench DDS disconnects**: `sess222` (`log149`) had periodic `uxrce_dds_client: No ping response` every `57–89 s` (`6 s`
+  reconnect, FC CPU `88–98 %` on USB bench), whereas **0** DDS disconnects occurred airborne across all 3 flights (the single
+  logged disconnect in `log0` and `log13` happened pre-arm during boot/clock sync).
+- **Post-flight tools upgraded**: upgraded `real/laptop/px4_log_metrics.py` (bench-log safe; adds airborne EKF resets, EV
+  gaps/aid_src, obstacle gaps/min, ESC AM32 EDT drift check, CPU p95, SD dropouts) and added `real/laptop/flight_report.py`
+  (combined ULog + `console.jsonl` health report with `--json`). Verified against `log0`, `sess229`, `log13`, and `log149`.
+- **Not verified yet**: flashing/flying `uxrce_esc_status_v1.18.0.patch`, applying `kakuteh7_px4_v118_dec15_opt.params` to the
+  real FC, clamp-meter measurement of `BAT1_A_PER_V`, and real-hardware testing of the Jetson/console changes.

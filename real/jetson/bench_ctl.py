@@ -21,8 +21,11 @@ the Jetson's own AP DroneJetson5G (10.43.0.0/24, wifi_mode.sh ap), localhost, an
                           + "alternate": bool (default true when depth is on) -> rs_ir_pub.py --alternate
                           (30 fps, dots on every other frame for depth, clean tone-mapped IR for VIO; USB 3);
                           false passes --no-alternate (passive 15 fps)
-  GET  /flight            vio_px4.py + obstacle_px4.py state files (VIO quality, EKF position, attitude,
-                          obstacle bins, 80x60 depth preview), each with its age, for flight_console.py
+  GET  /flight            vio_px4.py + obstacle_px4.py + offboard_node.py state files (VIO quality, EKF position,
+                          attitude, obstacle bins, 80x60 depth preview, offboard/mission/RTH state), each with age
+  POST /mission/{upload,start,pause,resume,cancel}
+  POST /rth/{start,cancel}
+  POST /home/set          proxy to local offboard_node.py HTTP IPC (http://127.0.0.1:14680); never arms FC
   GET  /checks            Jetson-side pre-flight checks [{name, level ok|warn|fail|info, detail, fix}]
                           (real/laptop/preflight.py adds the laptop, link and FC checks)
   POST /vio_stop          also writes /run/lock/vio_user_stop: vio_autostart.py (vio-autostart.service)
@@ -54,6 +57,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -67,6 +71,11 @@ APPLY_MARK = "/run/lock/vio_apply_t"  # touched when an /apply begins: vio_autos
 # which restarted a stopped VIO on 2026-12-08
 CONTAINER = "drone-ros-vio"
 VIEW = "http://127.0.0.1:8091"
+OFFBOARD_URL = os.environ.get("OFFBOARD_IPC_URL", "http://127.0.0.1:14680")
+OFFBOARD_PATHS = (
+    "/mission/upload", "/mission/start", "/mission/pause", "/mission/resume", "/mission/cancel",
+    "/rth/start", "/rth/cancel", "/home/set",
+)
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
           "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
 ALLOWED = ("10.5.0.", "192.168.55.", "10.42.0.", "10.43.0.", "127.")
@@ -973,11 +982,38 @@ def flight_state():
     if bf:
         bf["age"] = round(time.time() - bf.get("t", 0), 2)
     return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
+            "offboard": state_file(".offboard.json"),
             "belly_flow": bf,
+            "jetson_clock_s": round(time.time(), 3),
             "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": st["running"],
             "cam": {"pub_hz": ch["pub_hz"], "stalls": ch["stalls"], "usb": ch["usb"],
                     "usb2_fallback": ch["usb2_fallback"], "initialised": ch["initialised"],
                     "ov_alive": ch["ov_alive"]}}
+
+
+def proxy_offboard(path, req, timeout=3.0, base_url=None):
+    """Forward Mission / RTH / Home IPC requests to local offboard_node.py (:14680). Never arms FC."""
+    url = (base_url or OFFBOARD_URL).rstrip("/") + path
+    body = json.dumps(req if isinstance(req, dict) else {}).encode("utf-8")
+    r = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try:
+                obj = json.loads(raw) if raw else {"ok": True, "msg": "ok", "state": "OK"}
+            except ValueError:
+                obj = {"ok": True, "msg": raw[:200], "state": "OK"}
+            return int(getattr(resp, "status", 200)), obj
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", "replace")
+            obj = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            obj = {"ok": False, "msg": raw[:200] or str(e), "state": "ERROR"}
+        return int(e.code), obj
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 503, {"ok": False, "msg": "offboard_node not reachable (%s)" % e, "state": "OFFLINE"}
 
 
 def eval_vio_check(v, ch):
@@ -1120,9 +1156,8 @@ def checks():
     add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
                                                                       "on" if args.get("lidar") else "off"))
     if args.get("supervisor") and args.get("lidar") and not args.get("lidar_map"):
-        # 2026-12-08 19:27 flight: VIO restarted at boot without a map, so position hold rested on VIO alone
-        add("Lidar map", "warn", "none loaded: position hold rests on VIO alone (drops out in fast yaw). "
-            "Pick the map and Start VIO", "start_vio")
+        # Since 2026-12-11 pos_supervisor builds an in-flight SelfMap after 20 s of steady hover
+        add("Lidar map", "info", "self-map mode (builds 20 s after takeoff); pick a saved map to lock on the ground")
     ag = agent_state()
     add("uXRCE-DDS agent session", "ok" if ag["session"] else "fail",
         ("session with the FC, %d recent error lines" % ag["errors"]) if ag["session"] else
@@ -1276,6 +1311,10 @@ def make_handler(rec, vio):
                 ok, msg = rec.stop("button")
             elif path == "/shutdown":
                 self.reply(vio.shutdown(rec))
+                return
+            elif path in OFFBOARD_PATHS:
+                code, obj = proxy_offboard(path, req)
+                self.reply(obj, code=code)
                 return
             else:
                 self.reply({"ok": False, "error": "not found"}, code=404)

@@ -21,11 +21,20 @@ The left of the window is one painted stage, the right a side panel (checks, sta
   dock: map, left IR, obstacles (polar bins + D430 depth). Click a tile, or press `1` belly, `2` map,
   `3` IR, `4` obstacles, to make it the main view. The main view's corner shows its fps and
   "stalls / 10 s" (pauses > 0.3 s between frames).
-- **Top bar**: `DISARMED` / `ARMED` / `IN FLIGHT`, flight mode, pre-flight verdict (click = checks tab), and
-  on the right battery, link + RTT, video fps (belly / IR), VIO source + quality + rate, RC, `REC`, Jetson temp.
-- **Warnings** (centre top of the main view): `NO BATTERY`, `BATTERY LOW` (< 3.70 V/cell), `RC LOST`,
-  `VIO OFF`, `VIO LOST`, `NO OBSTACLE DATA`, `NO FC TELEMETRY`, `BELLY VIDEO LOST`, `JETSON NOT REACHABLE`,
-  Jetson >= 75 C. Red when it matters for flying (armed), orange otherwise.
+- **Top bar**: `DISARMED` / `ARMED` / `IN FLIGHT`, flight mode, Autonomy chip (`RTH` / `MIS` / `AUTO RDY`),
+  pre-flight verdict (click = checks tab), and on the right battery (`V` and `V/cell`), ESC temp chip (AM32 EDT
+  drift-aware: shows `ESC 111C?` as `info` when `ESC_V` diverges from FC `bat_V`, red only on validated overheat),
+  link + RTT, video fps (belly / IR), VIO source + quality + rate, RC, `REC`, Jetson temp.
+- **Warnings** (centre top of the main view): `NO BATTERY`, `BATTERY LOW` (armed `< 3.70 V/cell` warn / `< 3.60 V/cell`
+  fail; disarmed `< 3.85 / < 3.70 V/cell`), `ESC HOT` (only when `edt_suspect` is false), `JETSON CLOCK OFF` (`> 5 s`
+  skew vs laptop), `RC LOST`, `VIO OFF`, `VIO LOST`, `NO OBSTACLE DATA`, `NO FC TELEMETRY`, `BELLY VIDEO LOST`,
+  `JETSON NOT REACHABLE`, Jetson `>= 75 C`. Red when it matters for flying (armed), orange otherwise.
+- **Autonomy (RTH / Mission) panel (2026-12-16)**: side-panel controls for `Start RTH`, `Cancel RTH/Mis`, `Load Mission`,
+  `Start Mission`, `Pause`, and `Resume` (confirmation dialogs, disabled when `offboard_node` is offline, never arms the FC).
+  `bench_ctl.py` exposes `"offboard"` (`.offboard.json`) and `"jetson_clock_s"` on `GET /flight` and proxies
+  `POST /mission/{upload,start,pause,resume,cancel}`, `/rth/{start,cancel}`, and `/home/set` to local `offboard_node`
+  (`http://127.0.0.1:14680`, HTTP 503 if offline). `Set home here` also syncs `POST /home/set`. Active mission waypoints
+  render as a green dashed path with numbered circles on the map.
 - **Attitude ball** (bottom dock): heading-up, horizon from roll / pitch, compass ring, obstacles closer than
   4 m as arcs (red < CP_DIST + 0.2 m, orange < 1.5 m), home direction `H` with a dashed line, heading on top.
 - **Flight numbers**: `D` distance to home (m), `H` height over home (m, EKF), `H.S` / `V.S` (m/s),
@@ -102,7 +111,10 @@ confirmation and a full dump to `real/params/fc_backup/`.
 | FC | profile `real/params/kakuteh7_px4_smooth_move.params` | any value differs (WARN, Fix applies it) | log67 fixes, SITL-tested; applied 2026-12-03 18:42, not flown |
 | FC | motor test | never / failed / > 12 h old | |
 | FC over DDS (field) | link | no `vehicle_status` for > 3 s while VIO runs | the agent session or the FC is down |
-| FC over DDS (field) | failsafe flags | any set except the ones normal here (no GCS, no GPS lock, no home, no mission, no offboard); FAIL for motor/ESC/IMU/battery/RC loss | DDS gives no pre-arm text; these flags name the reason |
+| FC over DDS (field) | failsafe flags | any set except the ones normal here (no GCS, no GPS lock, no home, no mission, no offboard, `remote_id_unhealthy`); FAIL for motor/ESC/IMU/battery/RC loss | DDS gives no pre-arm text; these flags name the reason |
+| FC over DDS (field) | ESCs (DDS) | `>= 90 C` WARN, `>= 100 C` FAIL (if `edt_suspect` false); INFO if missing or AM32 EDT ADC drift (`|ESC_V - FC_V| > 1.5 V` or `> 10 %`) | requires `uxrce_esc_status_v1.18.0.patch`; avoids false alarms on AM32 Issue #376 |
+| Jetson (field) | Offboard / Autonomy | OK when ready, INFO when offline or waiting on preconditions, WARN on `FAULT` | reads `.offboard.json` via `/flight` |
+| FC over USB (bench) | CPU / current scale warnings | WARN on `IMU_GYRO_DNF_EN=3 + IMU_GYRO_FFT_EN=1` (redundant FFT load) or `DSHOT_BIDIR_EDT=1 + BAT1_A_PER_V~19.8` | caught in `log13` (`72.2–79.1 %` CPU, `7.0 A` low current reading) |
 | FC over DDS (field) | EKF2 | tilt not aligned or a baro/rangefinder/accel fault = FAIL; yaw not aligned or no VIO position = WARN | no compass: yaw aligns from VIO yaw (seen 2026-12-03 before VIO was fused) |
 | FC over DDS (field) | parameters, kill switch | repeated from the last USB check (WARN if older than 48 h); kill switch INFO | DDS cannot read parameters or the kill switch |
 
@@ -114,9 +126,10 @@ and 15 Hz active dotted depth). Untick it (`--no-alternate`) for a passive-depth
 
 - `data_bench/flight_sessions/<YYYYMMDD_HHMMSS>/console.jsonl`: every check result, FC params read,
   action, and at 1 Hz the Jetson's `/flight` state (throttled from the 5 Hz UI poll so session files stay
-  compact: VIO/supervisor quality, source, rate, lag, FC battery/mode/EKF/RC, EKF position/velocity,
-  attitude, obstacle bins and rates). Lives on the laptop, so it survives a Jetson that dies in a crash.
-  `motor_test_<time>.json` next to it.
+  compact: VIO/supervisor quality, source, rate, lag, FC battery/ESC/mode/EKF/RC, EKF position/velocity,
+  attitude, obstacle bins/rates/gaps, plus laptop-side `link` RTT, `video` fps/stalls, `jetson_clock_skew_s`,
+  and active `warnings`). Lives on the laptop, so it survives a Jetson that dies in a crash.
+  `motor_test_<time>.json` next to it. Post-flight summary: `python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>`.
 - Jetson bag `~/drone_ws/data/rec_<UTC>` in flight mode (`bench_ctl.py FLIGHT_TOPICS`, ~120 KB/s): FC IMU,
   `/camera/infra1/exposure`, `/ov_msckf/poseimu`, FC attitude / local position / odometry / status, what went
   to the FC (`/fmu/in/vehicle_visual_odometry`, `/fmu/in/obstacle_distance`) and `/scan`. Raw stereo IR images

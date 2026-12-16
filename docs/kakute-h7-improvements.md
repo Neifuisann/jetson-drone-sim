@@ -224,3 +224,28 @@ at +14.5 % and 0.84-0.85 -> 0.43-0.44 m at +30 %, back 3.5 -> 2.0 s. Faster hove
 `estimator_event_flags` is re-published every 1.0 s with the last flags still set. Counting its
 `reset_*` fields gives 38-146 fake resets per flight; the real count (`information_event_changes`,
 or the `*_reset_counter` fields of `vehicle_local_position`) was 1-4.
+
+## 10. Dec 14–15 PX4 v1.18 + MicoAir 70A AM32 findings (2026-12-16; proposed files, not applied)
+
+Full forensics in [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-px4.md) (2026-12-16) and
+[journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) (2026-12-16); run
+`python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>` after every flight.
+
+- **FC CPU load (`72.2 %` med / `75.3 %` p95 / `79.1 %` max in `log13`, vs `59.9–60.2 %` med in `log0`/`sess229`)**:
+  `IMU_GYRO_DNF_EN = 3` (ESC RPM + FFT) ran `IMU_GYRO_FFT_EN = 1` alongside active BDShot RPM telemetry.
+  Prepared `real/params/proposed/kakuteh7_px4_v118_dec15_opt.params` (`IMU_GYRO_DNF_EN 1`, `IMU_GYRO_FFT_EN 0`);
+  pending PX4 v1.18 SITL check before applying to the FC.
+- **AM32 v2.22 EDT "111 C" reading (`log13`)**: confirmed as **AM32 Issue #376** (`AT32F421` ADC/VREF drift: `ESC_V`
+  rose to `19.75–21.00 V` = `1.34–1.44x` FC `14.66 V` while raw `ESC_T` hit `97–111 C`, `corr = 0.77–0.86`), not
+  MOSFET overheating. Live DDS ESC monitoring requires `real/firmware/px4_kakuteh7/uxrce_esc_status_v1.18.0.patch`
+  (adds `/fmu/out/esc_status` at `rate_limit: 2.`, checked with `git apply --check`; not compiled/flashed yet).
+  Console and `pos_supervisor.py` cross-check `esc_voltage` against `battery_status.voltage_v` so drifted readings
+  never trigger false red alarms.
+- **Current scale (`BAT1_A_PER_V = 19.8` in `log13`)**: read `7.0 A` hover (`616 mAh`, `remaining = 50 %` at `3.54 V/cell`)
+  vs true `20.9–21.4 A` (`1,430–1,724 mAh` in `log0`/`sess229`). Measure with a bench clamp meter (~`59–61 A/V` expected)
+  before updating `BAT1_A_PER_V`; console now always shows `V/cell` directly (`3.70` warn / `3.60 V/cell` fail armed).
+- **Motor 2 cutout in `log0` (`323.76 s`)**: asymmetric motor saturation (`M2 = 1.00, M1 = 0.00`), current drop
+  `26.7 -> 2.5 A`, `-52.7 deg` roll, impact `az = -23.94 m/s^2`. New MicoAir 70A ESC in `log13` flew `324.5 s` with
+  balanced motors `[0.428, 0.432, 0.427, 0.427]` and yaw trim `+0.0014` (vs `-0.0453` in `sess229`).
+- **Not verified yet on physical hardware**: `kakuteh7_px4_v118_dec15_opt.params`, `uxrce_esc_status_v1.18.0.patch`,
+  `BAT1_A_PER_V` clamp-meter value, and live Jetson Nano timing of `_SelfMapWorker`.

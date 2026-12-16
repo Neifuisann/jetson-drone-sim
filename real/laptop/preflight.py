@@ -505,7 +505,8 @@ def fc_checks(fc, log=None):
         load = ss.load / 10.0
         out.append(check(G, "FC CPU load", OK if load < 70 else WARN, "%.0f %%" % load))
     p = fc.params(list(CRITICAL) + ["EKF2_EV_CTRL", "BAT1_N_CELLS", "RC_MAP_KILL_SW", "RC_KILLSWITCH_TH",
-                                    "DSHOT_BIDIR_EN", "CA_R0_SLEW", "CP_DIST"])
+                                    "DSHOT_BIDIR_EN", "DSHOT_BIDIR_EDT", "BAT1_A_PER_V",
+                                    "IMU_GYRO_DNF_EN", "IMU_GYRO_FFT_EN", "CA_R0_SLEW", "CP_DIST"])
     if log:
         log.write("fc_params", p)
     bat = fc.last.get("BATTERY_STATUS")
@@ -523,16 +524,30 @@ def fc_checks(fc, log=None):
             cur = bat.current_battery / 100.0 if bat.current_battery >= 0 else float("nan")
             out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
                 v, per, cells, cur, "" if per < 4.25 else " (above 4.25 V/cell: BAT1_N_CELLS wrong?)")))
+    bat_v_fc = v if (bat is not None and "v" in locals() and v is not None) else None
     ei = fc.last.get("_esc_info")
+    es_m = fc.last.get("_esc_status") or {}
     if ei is not None and ei["count"] > 0:
         n_esc = min(ei["count"], 4)
         online_n = sum(1 for k in range(n_esc) if ei["online"] & (1 << k))
         temps = [t for t in ei["temp_c"][:n_esc] if t is not None and t > 0]
         fail_n = sum(1 for f in ei["fail"][:n_esc] if f)
-        lvl = FAIL if (online_n < 4 or fail_n > 0 or (temps and max(temps) >= 85)) else (
-            WARN if (temps and max(temps) >= 70) else OK)
+        esc_vs = [x for x in (es_m.get("volt") or [])[:n_esc] if x is not None and math.isfinite(x) and x > 1.0]
+        edt_suspect = bool(bat_v_fc and bat_v_fc > 5.0 and esc_vs
+                           and any(abs(ev - bat_v_fc) > 1.5 or abs(ev / bat_v_fc - 1.0) > 0.10 for ev in esc_vs))
+        if online_n < 4 or fail_n > 0:
+            lvl = FAIL
+        elif edt_suspect:
+            lvl = INFO
+        elif temps and max(temps) >= 100:
+            lvl = FAIL
+        elif temps and max(temps) >= 90:
+            lvl = WARN
+        else:
+            lvl = OK
         t_str = "/".join("%.0f" % t for t in ei["temp_c"][:n_esc] if t is not None and t > 0) or "?"
-        out.append(check(G, "ESCs (BDShot)", lvl, "%d/4 online, temp %s C, fail %d" % (online_n, t_str, fail_n)))
+        note = " (AM32 EDT drift suspect: ESC V %.1f vs FC %.1f V)" % (max(esc_vs), bat_v_fc) if edt_suspect else ""
+        out.append(check(G, "ESCs (BDShot)", lvl, "%d/4 online, temp %s C, fail %d%s" % (online_n, t_str, fail_n, note)))
     att = fc.last.get("ATTITUDE")
     if att is not None:
         r, pi = math.degrees(att.roll), math.degrees(att.pitch)
@@ -595,6 +610,14 @@ def fc_checks(fc, log=None):
     if p.get("CP_DIST") and p["CP_DIST"] > 0:
         out.append(check(G, "Collision prevention", INFO, "CP_DIST %.2f m: PX4 will not move sideways without "
                          "obstacle data (Jetson must run in flight mode)" % p["CP_DIST"]))
+    if p.get("IMU_GYRO_DNF_EN") == 3 and p.get("IMU_GYRO_FFT_EN") == 1:
+        out.append(check(G, "Param IMU_GYRO_DNF_EN", WARN,
+                         "3 + IMU_GYRO_FFT_EN=1 runs BOTH RPM and 512-pt FFT notches (log13 FC CPU 72-79%%); "
+                         "see real/params/proposed/kakuteh7_px4_v118_dec15_opt.params"))
+    if p.get("DSHOT_BIDIR_EDT") == 1 and p.get("BAT1_A_PER_V") is not None and abs(float(p["BAT1_A_PER_V"]) - 19.8) < 0.5:
+        out.append(check(G, "Param BAT1_A_PER_V", WARN,
+                         "19.8 (old ESC scale) with BDShot EDT ESC: log13 read 7 A vs ~21 A real (remaining %% inflated); "
+                         "calibrate with clamp meter or use voltage-only battery params"))
     out.append(motor_test_check())
     save_usb_snapshot([c for c in out if c["name"].startswith(SNAP_PREFIXES)], p)
     return out
@@ -620,10 +643,10 @@ SNAP_PREFIXES = ("Param ", "EKF2_EV_CTRL", "Profile ")
 SNAP_MAX_H = 48
 NAV_STATES = {0: "Manual", 1: "Altitude", 2: "Position", 3: "Mission", 4: "Hold", 5: "Return", 10: "Acro",
               12: "Descend", 13: "Termination", 14: "Offboard", 15: "Stabilized", 17: "Takeoff", 18: "Land"}
-# failsafe_flags that are normal on this drone (no GPS lock indoors, no GCS on MAVLink, no mission)
+# failsafe_flags that are normal on this drone (no GPS lock indoors, no GCS on MAVLink, no mission, no Remote ID)
 FS_NORMAL = {"gcs_connection_lost", "home_position_invalid", "global_position_invalid",
              "global_position_invalid_relaxed", "auto_mission_missing", "offboard_control_signal_lost",
-             "position_accuracy_low"}
+             "position_accuracy_low", "remote_id_unhealthy"}
 FS_FAIL = {"fd_critical_failure", "fd_esc_arming_failure", "fd_imbalanced_prop", "fd_motor_failure",
            "battery_unhealthy", "attitude_invalid", "angular_velocity_invalid", "manual_control_signal_lost",
            "local_altitude_invalid"}
@@ -656,10 +679,49 @@ def belly_check(v, fl):
     why = b.get("why", "")
     if tr and (tr.get("age", 0) > 3 or tr.get("fps", 0) < 8):
         return check(G, "Belly camera flow", WARN, "tracker not running (belly_cam.sh BELLY_FLOW=1?)%s" % trk)
-    if why == "ok" or why.startswith("height"):
-        return check(G, "Belly camera flow", OK, "%s (sends above 0.3 m), %d sent%s" % (
-            "sending" if why == "ok" else "waiting: " + why, b.get("sent", 0), trk))
+    if why in ("ok", "ok ground") or why.startswith("height"):
+        return check(G, "Belly camera flow", OK, "%s (sends above 0.12 m), %d sent%s" % (
+            "sending" if why.startswith("ok") else "waiting: " + why, b.get("sent", 0), trk))
     return check(G, "Belly camera flow", WARN, "%s%s" % (why, trk))
+
+
+def esc_dds_check(fc):
+    """Live ESC telemetry over DDS (requires PX4 v1.18 uxrce_esc_status patch).
+    Cross-checks AM32 EDT ADC/VREF drift (edt_suspect) so drifted readings show INFO, never false FAIL."""
+    G = "fc"
+    esc = (fc or {}).get("esc")
+    if not esc or esc.get("age", 99.0) > 5.0:
+        return check(G, "ESCs (DDS)", INFO,
+                     "no /fmu/out/esc_status over DDS (stock PX4 v1.18 omits it; see uxrce_esc_status_v1.18.0.patch)")
+    temps = esc.get("temps_c") or []
+    t_str = "/".join(("%.0f" % t) if t is not None else "-" for t in temps[:4]) or "?"
+    max_c = esc.get("max_c")
+    if esc.get("edt_suspect"):
+        ratio = esc.get("edt_v_ratio")
+        r_s = (" (ESC/FC V %.2fx)" % ratio) if ratio is not None else ""
+        return check(G, "ESCs (DDS)", INFO,
+                     "AM32 EDT drift suspect%s: raw %s C unreliable (AM32 Issue #376)" % (r_s, t_str))
+    if max_c is None:
+        return check(G, "ESCs (DDS)", INFO, "online mask 0x%x, no temperature telemetry" % int(esc.get("online") or 0))
+    lvl = FAIL if max_c >= 100.0 else (WARN if max_c >= 90.0 else OK)
+    return check(G, "ESCs (DDS)", lvl, "temp %s C (max %.0f C)" % (t_str, max_c))
+
+
+def offboard_dds_check(fl):
+    """Autonomy / Offboard executive status from /dev/shm/drone_vio/.offboard.json (if running)."""
+    ob = (fl or {}).get("offboard")
+    if not ob or ob.get("age", 99.0) > 3.0:
+        return check("jetson", "Offboard / Autonomy", INFO, "offboard_node not running (manual flight only)")
+    st = str(ob.get("state") or "?")
+    dry = " [DRY-RUN]" if ob.get("dry_run") else ""
+    rdy = ob.get("ready") or {}
+    fails = rdy.get("failures") or []
+    if st == "FAULT":
+        return check("jetson", "Offboard / Autonomy", WARN, "%s%s: %s" % (st, dry, ob.get("last_reason") or "fault"))
+    if rdy.get("ok"):
+        return check("jetson", "Offboard / Autonomy", OK, "%s%s, ready" % (st, dry))
+    return check("jetson", "Offboard / Autonomy", INFO, "%s%s, waiting: %s" % (
+        st, dry, ", ".join(str(x) for x in fails[:4]) or "preconditions"))
 
 
 def usb_snapshot_checks():
@@ -757,6 +819,8 @@ def fc_dds_checks():
             out.append(check(G, "EKF2_EV_CTRL", FAIL, "EKF fuses EV velocity but pos_supervisor sends no belly "
                              "velocity: an old VIO publisher? (log67 crash trigger)", "apply_profile"))
     out.append(belly_check(v, fl))
+    out.append(esc_dds_check(fc))
+    out.append(offboard_dds_check(fl))
     rc = fc.get("rc")
     if not rc or rc["age"] > 1.5 or not rc.get("valid"):
         out.append(check(G, "RC link", FAIL, "no manual_control_setpoint%s: transmitter on? ELRS bound?" % (
