@@ -541,6 +541,9 @@ class Main(QtWidgets.QWidget):
         self.checks = []
         self._maps_seen = None
         self._map_user_picked = False
+        self._auto_log_user_set = False
+        self._last_rec_active = None
+        self._last_rec_auto = False
         self._last_depth_b64 = None
         self._t_labels = 0.0
         self._t_table = 0.0
@@ -677,6 +680,9 @@ class Main(QtWidgets.QWidget):
         mrow.addWidget(self.lidar_map, 1)
         g2.addLayout(mrow, 1, 0, 1, 3)
 
+        self.rec_auto = QtWidgets.QCheckBox("auto")
+        self.rec_auto.setToolTip("Automatically start flight log on the Jetson when armed/flying, and stop 8 s after disarming")
+        self.rec_auto.setChecked(True)
         self.rec_max = QtWidgets.QSpinBox()
         self.rec_max.setRange(30, 1800)
         self.rec_max.setValue(600)
@@ -685,10 +691,14 @@ class Main(QtWidgets.QWidget):
         self.rec_ir.setToolTip("Also record 9.2 MB/s raw stereo IR images (OFF by default: caused 37 s SD flush stalls "
                                "on obstacle_distance in log85; lightweight log keeps IMU, exposure, VIO, EKF, obstacles, /scan)")
         self.rec_ir.setChecked(False)
+        self.rec_auto.toggled.connect(self._on_auto_log_changed)
+        self.rec_max.valueChanged.connect(self._on_auto_log_changed)
+        self.rec_ir.toggled.connect(self._on_auto_log_changed)
         g3 = QtWidgets.QGridLayout()
         g3.addWidget(btn("rec", "Start flight log", self.do_rec_start), 0, 0)
         g3.addWidget(btn("recstop", "Stop flight log", self.do_rec_stop), 0, 1)
         rr = QtWidgets.QHBoxLayout()
+        rr.addWidget(self.rec_auto)
         rr.addWidget(self.rec_max)
         rr.addWidget(self.rec_ir)
         g3.addLayout(rr, 0, 2)
@@ -1065,6 +1075,20 @@ class Main(QtWidgets.QWidget):
 
         say("Shutting down Jetson.")
         self.run_bg("shutdown Jetson", fn)
+
+    def _on_auto_log_changed(self, *_args):
+        self._auto_log_user_set = True
+        req = {"enabled": self.rec_auto.isChecked(), "max_s": self.rec_max.value(), "images": self.rec_ir.isChecked()}
+
+        def _push():
+            try:
+                if self.link.base:
+                    self.link.post("/auto_log", req, timeout=3.0)
+                else:
+                    pf.http_post("/auto_log", req, timeout=3.0)
+            except Exception:  # noqa: BLE001
+                pass
+        threading.Thread(target=_push, daemon=True).start()
 
     def do_rec_start(self):
         req = {"max_s": self.rec_max.value(), "images": self.rec_ir.isChecked()}
@@ -1555,14 +1579,34 @@ class Main(QtWidgets.QWidget):
         L["jet"].setText("load %.1f, %s MB free, %.0f C, %s GB disk" % (
             sy.get("load", 0), sy.get("mem_mb"), sy.get("temp_c") or 0, sy.get("disk_free_gb")))
         rec = st.get("rec") or {}
-        if rec.get("active"):
-            L["rec"].setText("RECORDING %s  %.0f / %d s, %.2f GB" % (rec["name"], rec["elapsed"], rec["max_s"],
-                                                                     rec.get("bytes", 0) / 1e9))
+        if "auto_log" in rec and not self._auto_log_user_set:
+            if self.rec_auto.isChecked() != bool(rec["auto_log"]):
+                self.rec_auto.blockSignals(True)
+                self.rec_auto.setChecked(bool(rec["auto_log"]))
+                self.rec_auto.blockSignals(False)
+        active_now = bool(rec.get("active"))
+        auto_now = bool(rec.get("auto_started"))
+        if self._last_rec_active is not None:
+            if active_now and not self._last_rec_active and auto_now:
+                self.msg("AUTO flight log started: %s (max %d s)" % (rec.get("name", "?"), rec.get("max_s", 600)))
+                say("Auto flight log started.")
+            elif not active_now and self._last_rec_active and self._last_rec_auto:
+                last = rec.get("last") or {}
+                self.msg("AUTO flight log saved: %s (%.0f s, %s)" % (
+                    last.get("name", "?"), last.get("duration_s", 0), last.get("stop", "auto")))
+                say("Flight log saved.")
+        self._last_rec_active = active_now
+        self._last_rec_auto = auto_now if active_now else False
+        if active_now:
+            tag = "AUTO REC" if auto_now else "RECORDING"
+            L["rec"].setText("%s %s  %.0f / %d s, %.2f GB" % (tag, rec["name"], rec["elapsed"], rec["max_s"],
+                                                              rec.get("bytes", 0) / 1e9))
             L["rec"].setStyleSheet("color:#e53935")
         else:
             last = rec.get("last")
-            L["rec"].setText("off" + ("  (last %s, %.0f s, %s)" % (last["name"], last["duration_s"], last["stop"]) if last else ""))
-            L["rec"].setStyleSheet("")
+            idle_s = "auto-ready (on arm)" if rec.get("auto_log", self.rec_auto.isChecked()) else "off"
+            L["rec"].setText(idle_s + ("  (last %s, %.0f s, %s)" % (last["name"], last["duration_s"], last["stop"]) if last else ""))
+            L["rec"].setStyleSheet("color:#43a047" if rec.get("auto_log", self.rec_auto.isChecked()) else "")
         args = st.get("vio_args") or {}
         if not st.get("vio_running"):
             L["vio"].setText("not running: Start VIO (flight)")

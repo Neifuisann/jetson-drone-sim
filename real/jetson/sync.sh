@@ -8,15 +8,16 @@ J=${JETSON_HOST:-jetson}
 SO=${JETSON_SSH_OPTS:-}   # e.g. "-o HostKeyAlias=192.168.55.1" over Wi-Fi (real/laptop/jetson_link.py)
 cd "$(dirname "$0")/../.."
 ssh $SO "$J" 'mkdir -p ~/drone_ws/src'
-rsync -e "ssh $SO" -a --delete --exclude build --exclude .git ros2_ws/src/px4_msgs "$J":~/drone_ws/src/
-rsync -e "ssh $SO" -a --delete --exclude build --exclude .git Micro-XRCE-DDS-Agent "$J":~/drone_ws/
+if [ -d ros2_ws/src/px4_msgs ]; then rsync -e "ssh $SO" -a --delete --exclude build --exclude .git ros2_ws/src/px4_msgs "$J":~/drone_ws/src/; fi
+if [ -d Micro-XRCE-DDS-Agent ]; then rsync -e "ssh $SO" -a --delete --exclude build --exclude .git Micro-XRCE-DDS-Agent "$J":~/drone_ws/; fi
 rsync -e "ssh $SO" -a real/jetson/Dockerfile real/jetson/run.sh real/jetson/setup_lidar_pins.sh "$J":~/drone_ws/
 ssh $SO "$J" 'mkdir -p ~/drone_ws/scripts'
 rsync -e "ssh $SO" -a scripts/px4_imu_to_ros.py real/jetson/ydlidar_s2.py real/jetson/scan_view.py "$J":~/drone_ws/scripts/
 rsync -e "ssh $SO" -a real/jetson/fc_mavlink_imu.py real/jetson/rs_ir_pub.py real/jetson/rs_usb_check.py real/jetson/rs_alt_ae_probe.py real/jetson/setup_wifi_dongle.sh real/jetson/install_8821cu.sh real/jetson/install_8812eu.sh real/jetson/wifi_mode.sh real/jetson/wifi_watchdog.sh real/jetson/wifi_cap.sh real/jetson/vio_view.py real/jetson/vio_mavlink.py real/jetson/depth_obstacle.py "$J":~/drone_ws/scripts/
 # PX4 (Kakute) side, docs/vio-px4.md + docs/lidar-loc.md; scan_loc.py is the lidar map library (numpy only on the Jetson)
 rsync -e "ssh $SO" -a real/jetson/belly_flow.py real/jetson/belly_vel.py real/jetson/belly_calib.json "$J":~/drone_ws/scripts/
-rsync -e "ssh $SO" -a real/jetson/px4_cdr.py real/jetson/vio_px4.py real/jetson/pos_supervisor.py real/jetson/obstacle_px4.py real/jetson/lidar_loc.py real/loopclose/scan_loc.py "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/px4_cdr.py real/jetson/vio_px4.py real/jetson/pos_supervisor.py real/jetson/obstacle_px4.py real/jetson/lidar_loc.py real/loopclose/scan_loc.py real/jetson/imu_health.py "$J":~/drone_ws/scripts/
+rsync -e "ssh $SO" -a real/jetson/rth.py real/jetson/pad.py real/jetson/offboard_exec.py real/jetson/mission_nav.py real/jetson/offboard_node.py "$J":~/drone_ws/scripts/
 # Kakute on the Jetson's USB: fc_tcp_relay.py gives laptop tools (real/laptop/px4_params.py) its MAVLink;
 # flashing from the Jetson needs pyserial (pure Python, from this laptop) and PX4's px_uploader.py
 rsync -e "ssh $SO" -a real/jetson/fc_tcp_relay.py real/jetson/lidar_check.py real/jetson/cam_tilt_check.py "$J":~/drone_ws/scripts/

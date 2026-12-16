@@ -778,7 +778,7 @@ try:
     max_gap_ms = max(ticks) if ticks else 0.0
     assert matched and g_matched is not None, f"failed to match room_a: {info}"
     assert am.active_map == "room_a.npz", f"picked wrong map: {am.active_map}"
-    assert am.status == "matched" and am.candidates_checked == 3
+    assert am.status == "matched" and 1 <= am.candidates_checked <= 3
     assert am.match_score >= 0.85, f"low score {am.match_score}"
     p0_est = info["pose0"]
     pos_err = math.hypot(p0_est[0] - true_poses[0][0], p0_est[1] - true_poses[0][1])
@@ -1318,6 +1318,266 @@ class TestRealFlightReports(unittest.TestCase):
             self.assertAlmostEqual(r17["esc"]["max_temp_c"], 89.0, delta=0.5)
             self.assertGreater(r17["ev"]["max_gap_ms"], 1700.0)
             self.assertGreaterEqual(r17["cpu"]["load_p95_pct"], 75.0)
+
+
+class TestAutoFlightLog(unittest.TestCase):
+    def test_detect_flight_state(self):
+        import bench_ctl as bc
+        t = 1000.0
+        self.assertEqual(bc.detect_flight_state(None, now=t), ("unknown", ""))
+        self.assertEqual(bc.detect_flight_state({"t": t - 5.0, "fc": {"status": {"age": 0.1, "arming_state": 2}}}, now=t), ("unknown", ""))
+        self.assertEqual(bc.detect_flight_state({"t": t - 0.1, "fc": {"status": {"age": 0.2, "arming_state": 2}}}, now=t), ("flying", "armed"))
+        self.assertEqual(
+            bc.detect_flight_state(
+                {"t": t - 0.1, "fc": {"status": {"age": 0.2, "arming_state": 1},
+                                      "rng": {"age": 0.1, "dist_bottom_valid": True, "dist_bottom": 1.2}}},
+                now=t,
+            ),
+            ("disarmed", "disarmed"),
+        )
+        self.assertEqual(
+            bc.detect_flight_state(
+                {"t": t - 0.1, "fc": {"status": {"age": 5.0, "arming_state": 1},
+                                      "rng": {"age": 0.1, "dist_bottom_valid": True, "dist_bottom": 0.85}}},
+                now=t,
+            ),
+            ("flying", "airborne"),
+        )
+
+    def test_recorder_auto_start_stop_and_override(self):
+        import bench_ctl as bc
+        rec = bc.Recorder()
+        started = []
+        stopped = []
+
+        class _FakeProc:
+            def __init__(self):
+                self._alive = True
+
+            def poll(self):
+                return None if self._alive else 0
+
+        def fake_start(max_s, images=False, auto=False, reason=None):
+            rec.proc = _FakeProc()
+            rec.t0 = time.time()
+            rec.name = "rec_fake"
+            rec.max_s = max_s
+            rec.auto_started = bool(auto)
+            rec._auto_disarmed_since = None
+            started.append((max_s, images, auto, reason))
+            return True, rec.name
+
+        def fake_stop(reason="button"):
+            was_auto = rec.auto_started
+            rec.auto_started = False
+            rec._auto_disarmed_since = None
+            if reason == "button" and was_auto:
+                rec._auto_suppressed = True
+            rec.proc = None
+            stopped.append(reason)
+            return True, {"name": "rec_fake", "stop": reason}
+
+        rec.start = fake_start
+        rec.stop = fake_stop
+
+        t = 2000.0
+        vp_armed = {"t": t, "fc": {"status": {"age": 0.1, "arming_state": 2}}}
+        vp_dis = {"t": t, "fc": {"status": {"age": 0.1, "arming_state": 1}}}
+        # Bench mode does not auto-start
+        self.assertEqual(rec.step_auto_log(True, {"mode": "bench"}, vp_armed, now=t), "noop")
+        self.assertEqual(len(started), 0)
+        # Flight mode + armed auto-starts with 600 s max, no IR
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, vp_armed, now=t), "started")
+        self.assertEqual(started[-1], (600, False, True, "armed"))
+        self.assertTrue(rec.status()["auto_started"])
+        # Disarm < 8 s does not stop yet
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 1.0, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 1.0), "noop")
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 7.5, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 7.5), "noop")
+        self.assertEqual(len(stopped), 0)
+        # At >= 8 s disarmed, auto-stops cleanly
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 9.1, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 9.1), "stopped")
+        self.assertEqual(stopped[-1], "auto: disarmed")
+        # Manual stop while armed suppresses restart until disarm
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 10.0, "fc": {"status": {"age": 0.1, "arming_state": 2}}}, now=t + 10.0), "started")
+        rec.stop("button")
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 11.0, "fc": {"status": {"age": 0.1, "arming_state": 2}}}, now=t + 11.0), "noop")
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 12.0, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 12.0), "noop")
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 13.0, "fc": {"status": {"age": 0.1, "arming_state": 2}}}, now=t + 13.0), "started")
+        # Manual recording is never auto-stopped on disarm
+        rec.stop("button")
+        rec.start(600, images=False, auto=False)
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 20.0, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 20.0), "noop")
+        self.assertEqual(rec.step_auto_log(True, {"mode": "flight"}, {"t": t + 35.0, "fc": {"status": {"age": 0.1, "arming_state": 1}}}, now=t + 35.0), "noop")
+        self.assertTrue(rec.active())
+
+
+class TestDriftAndSelfHitFixes(unittest.TestCase):
+    def test_lidar_rmin_clears_frame_self_hits(self):
+        import obstacle_px4 as ox
+        # 360 rays (1 deg), mostly 3.0 m walls, with 0.13-0.24 m self-hits at 110-115 deg and real 0.45 m wall at 0 deg
+        r = np.full(360, 3.0, dtype=np.float64)
+        r[110:116] = [0.12, 0.13, 0.14, 0.18, 0.22, 0.24]
+        r[0:5] = 0.45
+        b_old = ox.lidar_bins(r, 0.0, math.radians(1.0), 0.0, 0.0, 1.15, rmin=0.15, kth=3)
+        b_new = ox.lidar_bins(r, 0.0, math.radians(1.0), 0.0, 0.0, 1.15, rmin=0.32, kth=3)
+        self.assertLess(int(np.min(b_old[b_old < ox.CLEAR])), 30)
+        self.assertGreaterEqual(int(np.min(b_new[b_new < ox.CLEAR])), 44)
+        self.assertLessEqual(int(np.min(b_new[b_new < ox.CLEAR])), 46)
+
+    def test_hover_calm_suppresses_relock_rubberband_and_climb_jump(self):
+        import pos_supervisor as ps
+        sup = ps.PositionSupervisor(rate_hz=10.0)
+        self.assertAlmostEqual(sup.pos_std_vio, 0.35, places=3)
+        t = 100.0
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        # Seed steady EKF & lidar lock at (0, 0)
+        for i in range(5):
+            ti = t + i * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.1, 0.0, 0.0, 0.0, hagl=1.1, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            sup.on_lidar_fix(ti, (0.0, 0.0, 0.0), 3, 0.90, 80, now=ti)
+            sup.step(ti)
+        # Inject 0.60 m unpaid relock offset while hovering hands-off (sticks centred, speed=0)
+        sup.corr_xy = [0.60, 0.0]
+        c0 = math.hypot(*sup.corr_xy)
+        for i in range(10):
+            ti = t + 0.5 + i * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.1, 0.0, 0.0, 0.0, hagl=1.1, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            sup.on_lidar_fix(ti, (0.60, 0.0, 0.0), 3, 0.90, 80, now=ti)
+            sup.step(ti)
+        c_hover = math.hypot(*sup.corr_xy)
+        # Over 1.0 s hands-off hover, corr_xy drained <= 0.025 m (not 0.36 m!)
+        self.assertLess(c0 - c_hover, 0.025)
+        # Now pilot moves sticks -> corr_xy drains quickly (> 0.20 m over 1.0 s)
+        for i in range(10):
+            ti = t + 1.5 + i * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.1, 0.4, 0.0, 0.0, hagl=1.1, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.5, 0.0)
+            sup.on_lidar_fix(ti, (0.60, 0.0, 0.0), 3, 0.90, 80, now=ti)
+            sup.step(ti)
+        c_moved = math.hypot(*sup.corr_xy)
+        self.assertGreater(c_hover - c_moved, 0.20)
+        # Rising-edge hover_calm absorbs open innovation back into corr_xy (no post-stop rubber-band)
+        # while auto_nav=True (OFFBOARD/RTH) bypasses hover_calm so autonomy converges to exact map home.
+        sup.corr_xy = [0.50, 0.0]
+        ti_stop = t + 2.5
+        sup.on_ekf_att(ti_stop, q0)
+        sup.on_ekf_lpos(ti_stop, 0.0, 0.0, -1.1, 0.0, 0.0, 0.0, hagl=1.1, hagl_valid=True)
+        sup.on_rc(ti_stop, 0.0, 0.0, 0.0)
+        sup.on_lidar_fix(ti_stop, (0.60, 0.0, 0.0), 3, 0.90, 80, now=ti_stop)
+        out_stop = sup.step(ti_stop)
+        self.assertIsNotNone(out_stop)
+        self.assertLess(abs(out_stop["pos"][0]), 0.01)
+        sup.auto_nav = True
+        c_before_auto = math.hypot(*sup.corr_xy)
+        for i in range(10):
+            ti = t + 2.6 + i * 0.1
+            sup.on_ekf_att(ti, q0)
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.1, 0.0, 0.0, 0.0, hagl=1.1, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            sup.on_lidar_fix(ti, (0.60, 0.0, 0.0), 3, 0.90, 80, now=ti)
+            sup.step(ti)
+        self.assertGreater(c_before_auto - math.hypot(*sup.corr_xy), 0.20)
+        # Sudden 0.25 m vertical-climb lidar step (under lidar_max_step) while hovering hands-off stays <= 0.02 m lead
+        sup2 = ps.PositionSupervisor(rate_hz=10.0)
+        for i in range(4):
+            ti = t + i * 0.1
+            sup2.on_ekf_att(ti, q0)
+            sup2.on_ekf_lpos(ti, 0.0, 0.0, -1.5, 0.0, 0.0, 0.0, hagl=1.5, hagl_valid=True)
+            sup2.on_rc(ti, 0.0, 0.0, 0.0)
+            st = sup2.on_lidar_fix(ti, (0.0, 0.0, 0.0), 3, 0.90, 80, now=ti)
+            self.assertEqual(st, ("init_wait", "init")[i] if i < 2 else "ok")
+            sup2.step(ti)
+        ti2 = t + 0.4
+        sup2.on_ekf_att(ti2, q0)
+        sup2.on_ekf_lpos(ti2, 0.0, 0.0, -1.5, 0.0, 0.0, 0.0, hagl=1.5, hagl_valid=True)
+        sup2.on_rc(ti2, 0.0, 0.0, 0.0)
+        self.assertEqual(sup2.on_lidar_fix(ti2, (0.25, 0.0, 0.0), 3, 0.90, 80, now=ti2), "ok")
+        out = sup2.step(ti2)
+        self.assertIsNotNone(out)
+        self.assertLess(abs(out["pos"][0]), 0.02)
+        self.assertGreater(abs(sup2.corr_xy[0]), 0.23)
+
+    def test_extend_grid_origin_alignment_prevents_occ_shrunk(self):
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        # Build dense room walls with adjacent occupied cells
+        xs = np.linspace(-2.0, 2.0, 81)
+        walls = np.vstack([
+            np.column_stack([xs, np.full_like(xs, -2.0)]),
+            np.column_stack([xs, np.full_like(xs,  2.0)]),
+            np.column_stack([np.full_like(xs, -2.0), xs]),
+            np.column_stack([np.full_like(xs,  2.0), xs]),
+        ])
+        pts0 = np.repeat(walls, 3, axis=0)
+        g0 = GridMap.build(pts0, res=0.05, min_hits=2)
+        orig_occ = int(g0.occ.sum())
+        old_pts = ps._extract_grid_occ_points(g0)
+        # New scans shift min_x by half a cell (-0.025 m) + extend one wall by 1 m
+        xs_new = np.linspace(-2.025, 3.0, 40)
+        new_pts = np.repeat(np.column_stack([xs_new, np.full_like(xs_new, -2.025)]), 3, axis=0)
+        res = ps._worker_extend_grid(old_pts, new_pts, np.zeros((2, 4)), res=0.05, min_hits=2,
+                                     save_path=None, orig_occ_count=orig_occ, old_origin=g0.origin)
+        self.assertTrue(res.get("ok"), "extend failed: %s" % res)
+        self.assertGreater(res["occ_count"], orig_occ)
+
+    def test_automap_probe_gates_clear_stale_and_early_exit(self):
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        with tempfile.TemporaryDirectory() as td:
+            # Build 2 distinct rooms (newest = room1 matching our hover probes, older = room2)
+            xs = np.linspace(-2.5, 2.5, 101)
+            w1 = np.vstack([
+                np.column_stack([xs, np.full_like(xs, -2.0)]),
+                np.column_stack([xs, np.full_like(xs,  2.5)]),
+                np.column_stack([np.full_like(xs, -2.5), np.linspace(-2.0, 2.5, 101)]),
+                np.column_stack([np.full_like(xs,  2.5), np.linspace(-2.0, 2.5, 101)]),
+            ])
+            w2 = np.vstack([
+                np.column_stack([xs, np.full_like(xs, -4.0)]),
+                np.column_stack([xs, np.full_like(xs,  4.0)]),
+                np.column_stack([np.full_like(xs, -1.5), np.linspace(-4.0, 4.0, 101)]),
+                np.column_stack([np.full_like(xs,  1.5), np.linspace(-4.0, 4.0, 101)]),
+            ])
+            p2 = os.path.join(td, "older_room.npz")
+            p1 = os.path.join(td, "newest_room.npz")
+            g2 = GridMap.build(np.repeat(w2, 3, axis=0), res=0.05, min_hits=2)
+            g1 = GridMap.build(np.repeat(w1, 3, axis=0), res=0.05, min_hits=2)
+            ps._atomic_save_grid(g2, p2, poses=np.array([[0.0, 0.0, 0.0, 0.0]]))
+            os.utime(p2, (1000.0, 1000.0))
+            ps._atomic_save_grid(g1, p1, poses=np.array([[0.0, 0.0, 0.0, 0.0]]))
+            os.utime(p1, (2000.0, 2000.0))
+
+            am = ps.AutoMap(mode="auto", map_dir=td, probe_scans=4, probe_dt=0.3, max_search_attempts=2)
+            self.assertEqual(os.path.basename(am.candidates[0]), "newest_room.npz")
+            # Low altitude (0.55 m < 0.75 m) and fast climb (|vz|=0.50 > 0.30) must be rejected
+            ek_low = (0.0, 0.0, -0.55, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55)
+            ek_climb = (0.0, 0.0, -1.0, 0.0, 0.0, -0.50, 0.0, 0.0, 0.0, 1.0)
+            ek_ok = (0.0, 0.0, -1.1, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 1.1)
+            self.assertFalse(am.add_probe(10.0, w1[::4].astype(np.float32), ek_low))
+            self.assertFalse(am.add_probe(10.5, w1[::4].astype(np.float32), ek_climb))
+            self.assertEqual(len(am._probes), 0)
+
+            # Failed attempt #1 (wrong geometry) must clear _probes so attempt #2 never reuses stale scans
+            wrong_scan = (w1[::4] * 0.45 + np.array([0.8, -0.6])).astype(np.float32)
+            for i in range(4):
+                self.assertTrue(am.add_probe(20.0 + i * 0.5, wrong_scan, ek_ok))
+            matched1, _, _ = am.run_match(worker=None)
+            self.assertFalse(matched1)
+            self.assertEqual(len(am._probes), 0)
+
+            # Now feed 4 fresh steady hover scans from room 1 -> early-exits after checking ONLY 1/2 maps!
+            for i in range(4):
+                self.assertTrue(am.add_probe(35.0 + i * 0.5, w1[::4].astype(np.float32), ek_ok))
+            self.assertTrue(am.probe_ready(37.0))
+            matched2, g_hit, res2 = am.run_match(worker=None)
+            self.assertTrue(matched2 and g_hit is not None, f"expected match on attempt #2: {res2}")
+            self.assertEqual(am.active_map, "newest_room.npz")
+            self.assertEqual(res2.get("candidates_checked"), 1)
 
 
 if __name__ == "__main__":

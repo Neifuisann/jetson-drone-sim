@@ -412,6 +412,45 @@ def cam_health():
                 "lidar_pts": s["lidar_pts"], "lidar_bad": s["lidar_bad"], "restarts_in_log": s["restarts"]}
 
 
+AUTO_LOG_STOP_DISARM_S = 8.0   # wait 8 s after disarm before auto-stopping (captures landing + stillness tail)
+AUTO_LOG_AIRBORNE_M = 0.45     # backup airborne trigger when arming_state is absent (ignored when disarmed)
+
+
+def detect_flight_state(vp, now=None):
+    """Classify flight state from pos_supervisor .vio_px4.json -> ('flying'|'disarmed'|'unknown', why)."""
+    if not isinstance(vp, dict):
+        return "unknown", ""
+    t_now = time.time() if now is None else float(now)
+    ts = vp.get("t")
+    if ts is None:
+        return "unknown", ""
+    try:
+        if (t_now - float(ts)) > 3.0:
+            return "unknown", ""
+    except (TypeError, ValueError):
+        return "unknown", ""
+    fc = vp.get("fc") or {}
+    st = fc.get("status") or {}
+    try:
+        st_fresh = float(st.get("age", 99.0)) < 3.0
+    except (TypeError, ValueError):
+        st_fresh = False
+    arm_state = st.get("arming_state") if st_fresh else None
+    if arm_state == 2:
+        return "flying", "armed"
+    if arm_state == 1:
+        return "disarmed", "disarmed"
+    rng = fc.get("rng") or {}
+    try:
+        rng_fresh = float(rng.get("age", 99.0)) < 3.0
+        db = rng.get("dist_bottom")
+        if rng_fresh and rng.get("dist_bottom_valid") and db is not None and float(db) > AUTO_LOG_AIRBORNE_M:
+            return "flying", "airborne"
+    except (TypeError, ValueError):
+        pass
+    return "unknown", ""
+
+
 class Recorder:
     def __init__(self):
         self.lock = threading.Lock()
@@ -426,11 +465,33 @@ class Recorder:
         self.t_writing = None
         self.topics = TOPICS
         self.has_images = True
+        self.auto_enabled = True
+        self.auto_max_s = 600
+        self.auto_images = False
+        self.auto_started = False
+        self._auto_disarmed_since = None
+        self._auto_suppressed = False
 
     def active(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, max_s, images=False):
+    def set_auto_log(self, enabled=None, max_s=None, images=None):
+        with self.lock:
+            if enabled is not None:
+                self.auto_enabled = bool(enabled)
+                if self.auto_enabled:
+                    self._auto_suppressed = False
+            if max_s is not None:
+                self.auto_max_s = max(10, min(int(max_s), 3600))
+            if images is not None:
+                self.auto_images = bool(images)
+            msg = "auto flight log %s (max %d s%s)" % (
+                "ON" if self.auto_enabled else "OFF", self.auto_max_s,
+                ", +IR" if self.auto_images else "")
+        print(msg, flush=True)
+        return True, msg
+
+    def start(self, max_s, images=False, auto=False, reason=None):
         with self.lock:
             if self.active():
                 return False, "already recording %s" % self.name
@@ -442,8 +503,12 @@ class Recorder:
             self.name = time.strftime("rec_%Y%m%d_%H%M%S", time.gmtime())
             self.max_s = max(10, min(int(max_s), 3600))
             self.marks = [(time.time(), "start")]
+            if auto and reason:
+                self.marks.append((time.time(), "auto_%s" % reason))
             self.stop_reason = None
             self.bytes = 0
+            self.auto_started = bool(auto)
+            self._auto_disarmed_since = None
             args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
             if args.get("mode") == "flight":
                 self.topics = FLIGHT_TOPICS + (FLIGHT_IMAGE_TOPICS if images else [])
@@ -464,7 +529,7 @@ class Recorder:
                                          stderr=subprocess.DEVNULL)
             self.t0 = time.time()
             self.t_writing = None  # when the bag first has image data in it (watch() sets it)
-            print("recording %s (max %d s)" % (self.name, self.max_s), flush=True)
+            print("recording %s (max %d s%s)" % (self.name, self.max_s, ", auto" if auto else ""), flush=True)
             return True, self.name
 
     def mark(self, label):
@@ -481,6 +546,12 @@ class Recorder:
         with self.lock:
             if not self.active():
                 return False, "not recording"
+            was_auto = self.auto_started
+            self.auto_started = False
+            self._auto_disarmed_since = None
+            if reason == "button":
+                if was_auto or detect_flight_state(state_file(".vio_px4.json"))[0] == "flying":
+                    self._auto_suppressed = True
             self.stop_reason = reason
             self.marks.append((time.time(), "stop"))
             dexec("kill -INT $(cat /data/.rec_pid)", timeout=10)
@@ -550,11 +621,38 @@ class Recorder:
         except subprocess.TimeoutExpired:
             print("sidecar write timed out for %s" % self.name, flush=True)
 
+    def step_auto_log(self, vio_running, vio_args, vp, now=None):
+        """Auto-start a fixed-duration flight bag on arm/takeoff, and auto-stop 8 s after disarm."""
+        t_now = time.time() if now is None else float(now)
+        fstate, fwhy = detect_flight_state(vp, now=t_now)
+        if fstate == "disarmed":
+            self._auto_suppressed = False
+        flight_mode = bool(vio_running and isinstance(vio_args, dict) and vio_args.get("mode") == "flight")
+        if self.auto_enabled and flight_mode and not self.active() and not self._auto_suppressed and fstate == "flying":
+            ok, msg = self.start(self.auto_max_s, images=self.auto_images, auto=True, reason=fwhy)
+            if ok:
+                print("auto flight log started (%s): %s" % (fwhy, msg), flush=True)
+            return "started" if ok else "start_failed"
+        if self.active() and self.auto_started:
+            if fstate == "disarmed":
+                if self._auto_disarmed_since is None:
+                    self._auto_disarmed_since = t_now
+                elif (t_now - self._auto_disarmed_since) >= AUTO_LOG_STOP_DISARM_S:
+                    self.stop("auto: disarmed")
+                    return "stopped"
+            else:
+                self._auto_disarmed_since = None
+        return "noop"
+
     def watch(self):
-        """Safety stops; also notices a recorder that died by itself."""
+        """Safety stops, automatic flight-log trigger, and dead-recorder cleanup."""
         while True:
             time.sleep(1.0)
             try:
+                if self.auto_enabled or self.auto_started:
+                    v_run = _static_snapshot()["running"]
+                    v_args = read_json(os.path.join(DATA, ".vio_args.json"))
+                    self.step_auto_log(v_run, v_args, state_file(".vio_px4.json"))
                 proc = self.proc
                 if proc is None:
                     continue
@@ -589,12 +687,16 @@ class Recorder:
                 print("watch: %s" % e, flush=True)
 
     def status(self):
+        base = {"auto_log": self.auto_enabled, "auto_max_s": self.auto_max_s,
+                "auto_images": self.auto_images, "auto_started": self.auto_started}
         if self.active():
-            return {"active": True, "name": self.name, "elapsed": round(time.time() - self.t0, 1),
-                    "writing": self.t_writing is not None,
-                    "max_s": self.max_s, "bytes": self.bytes,
-                    "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]}
-        return {"active": False, "last": self.last}
+            base.update({"active": True, "name": self.name, "elapsed": round(time.time() - self.t0, 1),
+                         "writing": self.t_writing is not None,
+                         "max_s": self.max_s, "bytes": self.bytes,
+                         "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]})
+            return base
+        base.update({"active": False, "last": self.last})
+        return base
 
 
 def repair_cut_recordings(rec):
@@ -1391,6 +1493,12 @@ def make_handler(rec, vio):
                 ok, msg = rec.mark(str(req.get("label", "mark"))[:40].replace(",", " "))
             elif path == "/rec_stop":
                 ok, msg = rec.stop("button")
+            elif path == "/auto_log":
+                ok, msg = rec.set_auto_log(
+                    enabled=req.get("enabled") if "enabled" in req else None,
+                    max_s=req.get("max_s") if "max_s" in req else None,
+                    images=req.get("images") if "images" in req else None,
+                )
             elif path == "/shutdown":
                 self.reply(vio.shutdown(rec))
                 return

@@ -245,17 +245,26 @@ def _payload_to_grid(res_obj, poses_f64=None):
 
 
 def _extract_grid_occ_points(g):
-    """Return (M, 2) float32 world coordinates of every occupied cell in GridMap g."""
+    """Return (M, 2) float32 world coordinates of every occupied cell in GridMap g.
+    Clamps sub-cell centroids 5% inside each cell so float32 rounding + GridMap.build
+    truncation never merges adjacent wall cells (eliminates occ_shrunk in log19)."""
     oy, ox = np.nonzero(g.occ)
     if len(oy) == 0:
         return np.zeros((0, 2), dtype=np.float32)
+    res = float(g.res)
+    lo_x = float(g.origin[0]) + (ox.astype(np.float64) + 0.05) * res
+    hi_x = float(g.origin[0]) + (ox.astype(np.float64) + 0.95) * res
+    lo_y = float(g.origin[1]) + (oy.astype(np.float64) + 0.05) * res
+    hi_y = float(g.origin[1]) + (oy.astype(np.float64) + 0.95) * res
     if g.cellpt is not None:
-        pts = g.cellpt[oy, ox].astype(np.float32)
+        pts = g.cellpt[oy, ox].astype(np.float64)
         fin = np.isfinite(pts).all(axis=1)
         if fin.all():
-            return pts
-    wx = g.origin[0] + (ox.astype(np.float64) + 0.5) * float(g.res)
-    wy = g.origin[1] + (oy.astype(np.float64) + 0.5) * float(g.res)
+            cx = np.clip(pts[:, 0], lo_x, hi_x)
+            cy = np.clip(pts[:, 1], lo_y, hi_y)
+            return np.stack([cx, cy], 1).astype(np.float32)
+    wx = float(g.origin[0]) + (ox.astype(np.float64) + 0.5) * res
+    wy = float(g.origin[1]) + (oy.astype(np.float64) + 0.5) * res
     return np.stack([wx, wy], 1).astype(np.float32)
 
 
@@ -423,6 +432,12 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.78, min
                         "rmax": rm,
                     })
                     best_win = (score, pl)
+            if (best_win is not None and best_win[1]["match_score"] >= 0.84
+                    and best_win[1]["n_agree"] >= K and best_win[1]["mean_res_m"] <= max_res_m):
+                break
+        if (best_win is not None and best_win[1]["match_score"] >= 0.84
+                and best_win[1]["n_agree"] >= K and best_win[1]["mean_res_m"] <= max_res_m):
+            break
 
     if best_win is None:
         return {"matched": False, "candidates_checked": checked, "elapsed": time.time() - t0}
@@ -432,9 +447,11 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.78, min
     return res_pl
 
 
-def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save_path, orig_occ_count, rmax=11.5):
-    """Off-GIL online map extension: preserves 100% of existing occupied cells, merges new strongly-locked
-    scans, validates cell-count & grid-bounds sanity checks, and writes atomically to save_path."""
+def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save_path, orig_occ_count,
+                        rmax=11.5, old_origin=None):
+    """Off-GIL online map extension: preserves 100% of existing occupied cells (with grid-lattice origin
+    snapping so half-cell shifts never merge adjacent cells), merges new strongly-locked scans, validates
+    cell-count & grid-bounds sanity checks, and writes atomically to save_path."""
     from scan_loc import GridMap, _thick_wall_tables
 
     t0 = time.time()
@@ -460,7 +477,21 @@ def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save
     if est_nx > 2400 or est_ny > 2400:
         return {"ok": False, "reason": "bounds_exceeded_%dx%d" % (est_nx, est_ny)}
 
-    g = GridMap.build(pts_all.astype(float), res=float(res), min_hits=int(min_hits))
+    # Align GridMap.build origin to old_origin lattice via a 1-hit sentinel (< min_hits=2 -> never occupied)
+    pts_build = pts_all.astype(float)
+    if int(min_hits) >= 2:
+        r_f = float(res)
+        if old_origin is not None:
+            oo = np.asarray(old_origin, dtype=float).reshape(2)
+            lo_snap = oo + np.floor((lo.astype(float) - oo) / r_f) * r_f
+        else:
+            lo_snap = np.floor(lo.astype(float) / r_f) * r_f
+        # Shift 1 cell below lo if already equal so it stays strictly 1-hit (never creates an extra occupied cell)
+        if np.all(lo_snap >= lo.astype(float) - 1e-6):
+            lo_snap = lo_snap - r_f
+        pts_build = np.vstack([pts_build, lo_snap.reshape(1, 2)])
+
+    g = GridMap.build(pts_build, res=float(res), min_hits=int(min_hits))
     occ_new = int(g.occ.sum())
     orig_occ = int(max(0, orig_occ_count))
     if orig_occ > 0:
@@ -606,13 +637,14 @@ class _SelfMapWorker(object):
         return res_obj, g
 
     def extend_grid(self, old_pts_f32, new_pts_f32, poses_f64, res=0.05, min_hits=2,
-                    save_path=None, orig_occ_count=0, rmax=11.5, timeout=30.0):
+                    save_path=None, orig_occ_count=0, rmax=11.5, old_origin=None, timeout=30.0):
         """Off-GIL online map extension + sanity checks + atomic save."""
+        oo = np.asarray(old_origin, dtype=np.float64) if old_origin is not None else None
         res_obj = self._call(
             "extend",
             (np.asarray(old_pts_f32, dtype=np.float32), np.asarray(new_pts_f32, dtype=np.float32),
              np.asarray(poses_f64, dtype=np.float64) if poses_f64 is not None else np.zeros((0, 4)),
-             float(res), int(min_hits), save_path, int(orig_occ_count), float(rmax)),
+             float(res), int(min_hits), save_path, int(orig_occ_count), float(rmax), oo),
             timeout=timeout,
         )
         if not res_obj.get("ok"):
@@ -922,7 +954,7 @@ class AutoMap(object):
     def __init__(self, mode="auto", map_dir="", manual_path="", max_candidates=8,
                  probe_scans=4, probe_dt=0.4, min_inl=0.78, min_pts=24, max_res_m=0.06, min_agree=3,
                  extend_period_s=15.0, extend_min_scans=15, extend_min_novel_pts=80, max_search_attempts=2,
-                 max_ext_scans=120):
+                 max_ext_scans=120, probe_min_hagl=0.75, probe_max_vz=0.30):
         self.mode = str(mode)
         self.map_dir = str(map_dir or "")
         self.max_candidates = int(max_candidates)
@@ -937,6 +969,8 @@ class AutoMap(object):
         self.extend_min_novel_pts = int(extend_min_novel_pts)
         self.max_search_attempts = int(max_search_attempts)
         self.max_ext_scans = int(max(extend_min_scans, max_ext_scans))
+        self.probe_min_hagl = float(probe_min_hagl)
+        self.probe_max_vz = float(probe_max_vz)
 
         self.candidates = discover_candidate_maps(self.map_dir, max_candidates=self.max_candidates) \
             if self.mode == "auto" else []
@@ -985,6 +1019,11 @@ class AutoMap(object):
         if self.mode != "auto" or self.status != "searching" or self.searching_bg:
             return False
         if ek is None or len(L) < self.min_pts:
+            return False
+        # Skip low-altitude takeoff climb scans (furniture/floor clutter, log20 ta=0..2 s)
+        if len(ek) >= 10 and math.isfinite(ek[9]) and float(ek[9]) < self.probe_min_hagl:
+            return False
+        if len(ek) >= 6 and math.isfinite(ek[5]) and abs(float(ek[5])) > self.probe_max_vz:
             return False
         tilt = math.degrees(math.hypot(ek[6], ek[7]))
         if tilt > 12.0:
@@ -1060,6 +1099,10 @@ class AutoMap(object):
             self._probes = []
             return True, g, res_obj
 
+        # Clear stale probe scans on failure & advance _last_search_t by match elapsed time so
+        # attempt #2 always collects fresh hover scans instead of immediately reusing failed climb scans (log20).
+        self._probes = []
+        self._last_search_t = t_ref + float(res_obj.get("elapsed", 0.0))
         if self._search_attempts >= self.max_search_attempts:
             self.status = "building"
             self.info = "no match in %d map(s) (%.1f s); building new map" % (
@@ -1170,11 +1213,13 @@ class AutoMap(object):
                 res_obj, g_new = worker.extend_grid(
                     old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
                     save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
+                    old_origin=gmap.origin,
                 )
             else:
                 res_obj = _worker_extend_grid(
                     old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
                     save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
+                    old_origin=gmap.origin,
                 )
                 g_new = _payload_to_grid(res_obj, poses_f64=all_poses) if res_obj.get("ok") else None
         except Exception as e:  # noqa: BLE001
@@ -1283,7 +1328,7 @@ class PositionSupervisor(object):
         max_yaw_lead_deg=12.0,
         pos_std_hover=0.20,
         pos_std_lidar=0.22,
-        pos_std_vio=0.70,
+        pos_std_vio=0.35,
         pos_std_r2_vio=0.45,
         pos_std_r2_unconstrained=10.0,
         yaw_std_hover=0.10,
@@ -1327,6 +1372,7 @@ class PositionSupervisor(object):
         log=None,
         v_nudge_max=None,
         v_nudge_gain=0.60,
+        v_corr_hover=0.010,
         lidar_relock_min_pts=None,
         lidar_relock_min_inl=None,
         lidar_relock_max_dxy=0.15,
@@ -1341,6 +1387,7 @@ class PositionSupervisor(object):
         else:
             self.v_nudge_max = max(self.v_nudge, float(v_nudge_max))
         self.v_nudge_gain = float(v_nudge_gain)
+        self.v_corr_hover = max(0.0, float(v_corr_hover))
         self.yaw_nudge = math.radians(yaw_nudge_deg)
         self.max_lead = float(max_lead)
         self.max_yaw_lead = math.radians(max_yaw_lead_deg)
@@ -1499,6 +1546,8 @@ class PositionSupervisor(object):
         self.land_max_lead = 0.6
         self.land_v = 0.6
         self.pos_std_land = 0.35
+        self.auto_nav = False
+        self._prev_hover_calm = False
 
     def set_land_hold(self, on):
         """Landing hold, set by the publish loop from the FC's nav state, land detector and rangefinder (Land below
@@ -2260,6 +2309,7 @@ class PositionSupervisor(object):
             self._r2_using_vio = False
             self.hover_hold = False
             self.hover_since = None
+            self._prev_hover_calm = False
             self._log_none(now)
             return None
         if now - self.ekf_lpos_t > self.stale_s or now - self.ekf_att_t > self.stale_s:
@@ -2267,6 +2317,7 @@ class PositionSupervisor(object):
             self._r2_using_vio = False
             self.hover_hold = False
             self.hover_since = None
+            self._prev_hover_calm = False
             self._log_none(now)
             return None
 
@@ -2422,6 +2473,7 @@ class PositionSupervisor(object):
             self._r2_using_vio = False
             self.hover_hold = False
             self.hover_since = None
+            self._prev_hover_calm = False
             self._log_none(now)
             return None
 
@@ -2437,17 +2489,34 @@ class PositionSupervisor(object):
         r2_vio_toggle = (cand_source == "lidar_r2" and self.active_source == "lidar_r2"
                          and self._r2_using_vio != bool(vio_r2_fresh))
         c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
+        speed_xy_now = math.hypot(self.ekf_vel[0], self.ekf_vel[1])
+        # Hands-off hover (manual/hold modes only, not OFFBOARD/MISSION/RTL):
+        # live RC sticks centred & low horizontal speed -> suppress corr_xy rubber-band drift
+        # (log19 t=121..134 s: draining 0.50 m relock corr_xy + 0.25 m open lead at 0.36 m/s pulled drone ~75 cm).
+        hover_calm = (
+            not self.auto_nav
+            and self.rc_t is not None
+            and (now - self.rc_t) <= 1.0
+            and self.sticks_centred
+            and speed_xy_now < 0.15
+        )
         if cand_source in ("lidar", "lidar_r2"):
             v_eff = min(self.v_nudge_max, self.v_nudge + self.v_nudge_gain * c_norm)
         elif cand_source == "land":
             v_eff = self.land_v
+        elif cand_source == "vio":
+            v_vio_max = min(self.v_nudge_max, 0.25)
+            v_eff = min(v_vio_max, self.v_nudge + 0.5 * self.v_nudge_gain * c_norm) if not hover_calm else self.v_nudge
         else:
             v_eff = self.v_nudge
+        v_corr = min(v_eff, self.v_corr_hover) if (hover_calm and cand_source in ("lidar", "lidar_r2", "vio")) else v_eff
+        hover_calm_entered = False
         if cand_source == "holdover":
             self.corr_xy = [0.0, 0.0]
             self.corr_yaw = 0.0
             self.active_source = "holdover"
             self._r2_using_vio = False
+            self._prev_hover_calm = False
             dt = 0.0
         elif cand_source != self.active_source or gap or r2_vio_toggle:
             # Continuity anchor: match EKF after a gap, or last published pose on live handoff
@@ -2524,32 +2593,46 @@ class PositionSupervisor(object):
             if cand_source != "lidar_r2":
                 self._r2_using_vio = False
             dt = max(1e-3, min(now - self.last_pub_t, 0.5))
-            # Slew unpaid offset corr_xy -> 0 at <= v_eff
+            if (hover_calm and not self._prev_hover_calm
+                    and cand_source in ("lidar", "lidar_r2", "vio")
+                    and c_norm > 0.05 and self.last_pub_xy is not None):
+                # Pilot just came to a hands-off hover while an unpaid relock corr_xy was still draining:
+                # fold any open innovation (pub - ekf) back into corr_xy so EKF stops pulling the drone sideways.
+                self.corr_xy = [ref_xy[0] - p_ekf_xy[0], ref_xy[1] - p_ekf_xy[1]]
+                c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
+                hover_calm_entered = True
+            # Slew unpaid offset corr_xy -> 0 at <= v_corr (fast while moving, gentle <= v_corr_hover while hovering)
             if c_norm > 1e-6:
-                s = min(c_norm, v_eff * dt)
+                s = min(c_norm, v_corr * dt)
                 self.corr_xy[0] -= self.corr_xy[0] / c_norm * s
                 self.corr_xy[1] -= self.corr_xy[1] / c_norm * s
             if abs(self.corr_yaw) > 1e-6:
                 ys = min(abs(self.corr_yaw), self.yaw_nudge * dt)
                 self.corr_yaw -= math.copysign(ys, self.corr_yaw)
 
+        self._prev_hover_calm = bool(hover_calm)
         pub_xy = [ref_xy[0] - self.corr_xy[0], ref_xy[1] - self.corr_xy[1]]
         pub_yaw = wrap_pi(ref_yaw - self.corr_yaw)
 
         # 3. Safety rate-limit on innovation relative to EKF (prevents any sub-threshold glitch step)
-        if not gap and dt > 0.0 and self.last_pub_xy is not None and self.last_ekf_xy is not None:
+        if not gap and not hover_calm_entered and dt > 0.0 and self.last_pub_xy is not None and self.last_ekf_xy is not None:
             e_x = pub_xy[0] - p_ekf_xy[0]
             e_y = pub_xy[1] - p_ekf_xy[1]
             ep_x = self.last_pub_xy[0] - self.last_ekf_xy[0]
             ep_y = self.last_pub_xy[1] - self.last_ekf_xy[1]
             de_x, de_y = e_x - ep_x, e_y - ep_y
             de_norm = math.hypot(de_x, de_y)
-            max_step = v_eff * dt
+            pub_step = math.hypot(pub_xy[0] - self.last_pub_xy[0], pub_xy[1] - self.last_pub_xy[1])
+            # While hovering hands-off, absorb sudden ref jumps (e.g. vertical climb changing 2D lidar slice)
+            # into corr_xy at v_corr instead of yanking the drone sideways.
+            if hover_calm and cand_source in ("lidar", "lidar_r2", "vio") and pub_step > 0.04:
+                max_step = v_corr * dt
+            else:
+                max_step = v_eff * dt
             if de_norm > max_step:
                 # Allow innovation to shrink when EKF converges toward a steady pub_xy
                 e_norm = math.hypot(e_x, e_y)
                 ep_norm = math.hypot(ep_x, ep_y)
-                pub_step = math.hypot(pub_xy[0] - self.last_pub_xy[0], pub_xy[1] - self.last_pub_xy[1])
                 ekf_converged = (e_norm <= ep_norm and (e_x * ep_x + e_y * ep_y) >= 0.0 and pub_step <= max_step + 1e-6)
                 if not ekf_converged:
                     scale = max_step / de_norm
@@ -2743,13 +2826,15 @@ def main():
     ap.add_argument("--v-nudge-max", type=float, default=None,
                     help="m/s, max adaptive correction slew rate (default 0.36 when v-nudge >= 0.07, else v-nudge)")
     ap.add_argument("--v-nudge-gain", type=float, default=0.60, help="s^-1, adaptive v_nudge gain on corr_m")
+    ap.add_argument("--v-corr-hover", type=float, default=0.010,
+                    help="m/s, max corr_xy bleed rate when sticks are centred and hovering (prevents post-stop rubber-band drift)")
     ap.add_argument("--yaw-nudge", type=float, default=8.0, help="deg/s, max yaw correction slew rate")
     ap.add_argument("--max-lead", type=float, default=0.25, help="m, max innovation lead ahead of EKF")
     ap.add_argument("--max-yaw-lead", type=float, default=12.0, help="deg, max yaw lead ahead of EKF")
 
     ap.add_argument("--pos-std-hover", type=float, default=0.20, help="m, position std in hover-hold lidar")
     ap.add_argument("--pos-std-lidar", type=float, default=0.22, help="m, position std for moving/tilted lidar")
-    ap.add_argument("--pos-std-vio", type=float, default=0.70, help="m, position std for VIO backup")
+    ap.add_argument("--pos-std-vio", type=float, default=0.35, help="m, position std for VIO backup")
     ap.add_argument("--pos-std-r2-vio", type=float, default=0.45,
                     help="m, along-corridor position std for lidar_r2 with fresh VIO")
     ap.add_argument("--pos-std-r2-unconstrained", type=float, default=10.0,
@@ -2945,6 +3030,7 @@ def main():
         v_nudge=a.v_nudge,
         v_nudge_max=a.v_nudge_max,
         v_nudge_gain=a.v_nudge_gain,
+        v_corr_hover=a.v_corr_hover,
         yaw_nudge_deg=a.yaw_nudge,
         max_lead=a.max_lead,
         max_yaw_lead_deg=a.max_yaw_lead,
@@ -3306,6 +3392,8 @@ def main():
                 mapst["gmap"] = g
             if auto_map.mode == "auto":
                 auto_map.on_self_map_built(save_path, g)
+                with lock:
+                    mapst["self_map_active"] = False
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
@@ -3487,7 +3575,8 @@ def main():
                                        spd_xy, tilt_d, gmap):
                     auto_map.updating_bg = True
                     threading.Thread(target=extend_auto_map, args=(t_scan, gmap), daemon=True).start()
-            elif (self_map is not None and sm_active and fix is not None and not mapst.get("rebuilding")
+            elif (auto_map.mode != "auto" and self_map is not None and sm_active and fix is not None
+                    and not mapst.get("rebuilding")
                     and self_map.grow(t_scan, L, fix["pose"], status, fix["rank"], fix["inl"])):
                 mapst["rebuilding"] = True
                 threading.Thread(target=rebuild_self_map, args=(t_scan,), daemon=True).start()
@@ -3581,6 +3670,8 @@ def main():
         with lock:
             hold, low_h, zero_v = land_state(sup)
             sup.set_land_hold(hold)
+            stt = fcs.get("status") or {}
+            sup.auto_nav = (time.time() - stt.get("_t", 0.0) < 3.0) and (stt.get("nav_state") in (3, 5, 14))
             if belly is not None:
                 belly.ground = hold and low_h
             out = sup.step(n)

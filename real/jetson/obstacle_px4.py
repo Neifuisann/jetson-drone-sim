@@ -29,8 +29,10 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           computed negative scale and reversed stick acceleration. Filtering < 0.35 m (clears arms/props
           at r ~ 0.28 m), requiring 12 pts & 10th-nearest per 2-deg bin, and 2-frame persistence removes
           1-frame speckle drops while passing persistent obstacles after one extra depth frame (~0.13 s).
-  --lidar-kth 3 + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
-          3rd-nearest (median) of ~5 lidar beams per 5-deg bin + yaw-rotated EMA damps +-2 cm lidar
+  --lidar-kth 3 + --lidar-rmin 0.32 (--sim 0.15) + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
+          3rd-nearest (median) of ~5 lidar beams per 5-deg bin; rmin 0.32 m clears the 0.05-0.25 m frame/wire
+          self-hit cluster seen in rec_20261216_075340 (624 rays across 43.1% of scans -> -78% false <50 cm
+          CP_DIST braking triggers, p05 24 -> 73 cm, median wall distance unchanged). Yaw-rotated EMA damps +-2 cm lidar
           jitter that flipped PX4 _closest_dist_dir between adjacent bins during straight approaches;
           0.6 s asymmetric hold + fast attack prevents braking-tilt limit cycles when the fixed 2D lidar
           pitches/rolls above an edge like crate_tall (106 -> 801 cm snap). Use --obs-hold 0 --obs-alpha 1
@@ -278,6 +280,8 @@ def main():
     ap.add_argument("--no-lidar", action="store_true")
     ap.add_argument("--lidar-yaw", type=float, default=0.0, help="deg, lidar 0 mark from the nose, CCW")
     ap.add_argument("--lidar-kth", type=int, default=3, help="kth nearest beam per 5-deg lidar bin (3 = median)")
+    ap.add_argument("--lidar-rmin", type=float, default=None,
+                    help="m, min lidar obstacle range (drone 0.32 clears 0.05-0.25 m frame/wire self-hits; --sim 0.15)")
     ap.add_argument("--lidar-z", type=float, default=None,
                     help="m, scan plane above the rangefinder (hagl = dist_bottom). Kakute drone 0.17: scan plane "
                          "74.5 mm over the arm axis, PB04 98.5 mm under it (docs/drone-layout.md); --sim 0.07")
@@ -315,6 +319,8 @@ def main():
         a.cam_z = 0.0 if a.sim else 0.06
     if a.depth_rmin is None:
         a.depth_rmin = 0.2 if a.sim else 0.35
+    if a.lidar_rmin is None:
+        a.lidar_rmin = 0.15 if a.sim else 0.32
 
     import rclpy
     from rclpy.parameter import Parameter
@@ -381,7 +387,7 @@ def main():
         st["h_lidar"].append(time.monotonic())
         # FRD roll/pitch -> FLU for the levelling: roll same sign, pitch opposite (nose up positive in FLU y)
         st["lidar"] = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
-                                 st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, kth=a.lidar_kth)
+                                 st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin, kth=a.lidar_kth)
         st["t_lidar"] = now_s()
         publish()
 

@@ -727,7 +727,8 @@ def offboard_dds_check(fl):
 def usb_snapshot_checks():
     G = "fc"
     try:
-        snap = json.load(open(SNAP_FILE))
+        with open(SNAP_FILE) as fh:
+            snap = json.load(fh)
     except (OSError, ValueError):
         return [check(G, "FC parameters", WARN, "never checked over USB on this laptop: plug the Kakute's USB-C "
                       "in once (bench) and Run checks")]
@@ -855,7 +856,8 @@ def last_motor_test():
     files = sorted(glob.glob(os.path.join(SESS_DIR, "*", "motor_test_*.json")), key=os.path.getmtime)
     for f in reversed(files):
         try:
-            return json.load(open(f))
+            with open(f) as fh:
+                return json.load(fh)
         except (OSError, ValueError):
             continue
     return None
