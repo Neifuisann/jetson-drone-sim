@@ -1198,3 +1198,20 @@ Forensic audit of `log0` (`20261214_171519`), `sess229` (`20261214_203256`), and
 
 - **Not verified yet**: Jetson Nano ARM64 timing of `_SelfMapWorker` next to live OpenVINS, live flight with the updated
   `pos_supervisor.py` / `belly_vel.py` / `obstacle_px4.py`.
+
+**5. Off-GIL Auto-Map (`--lidar-map auto` default, 2026-12-16 `pos_supervisor.py`, `bench_ctl.py`, `flight_console.py`):**
+- Added `AutoMap` + `_SelfMapWorker.{match_candidates,extend_grid}` + `_atomic_save_grid` + `discover_candidate_maps`
+  so the drone automatically picks the right saved `*.npz` map (newest `<= 8` candidates in `/data`), adopts & extends it
+  online when exploring new areas, or falls back to building & saving `auto_map_<UTC>.npz` in a brand-new room so the next
+  flight locks onto it automatically — with zero manual map selection needed (`auto` default in `flight_console.py` /
+  `bench_ctl.py`; manual `.npz` and `none` remain selectable).
+- Matching runs 100 % off-GIL in `_SelfMapWorker`: 360-deg coarse-to-fine search over up to 4 anchors -> full ICP -> strict
+  multi-scan EKF-motion consensus (`rank == 3`, `inl >= 0.78`, `med_res <= 0.06 m`, `<= 0.25 m / 6 deg` EKF agreement across
+  `>= 3/4` scans). Online extension gates fixes strictly (`rank == 3`, `inl >= 0.78`, `dxy <= 0.30 m`, `dyaw <= 6 deg`,
+  `tilt <= 10 deg`, `speed <= 0.8 m/s`), requires `>= 80` novel wall points (`> 0.15 m`), preserves `100 %` of prior occupied
+  cells, checks cell-count & `<= 2400x2400` bounds, and writes atomically via `.tmp_*.npz` + `os.replace`.
+- Offline regression (`TestAutoMapOffGil` in `test_flight_stack_opt.py`, 2 runs): matched 135-deg rotated Room A out of 3
+  candidates (+ skipped corrupt file) with `pos_err = 0.002 m`, `score = 1.000`, 50 Hz loop `max_gap = 20.1 / 20.1 ms`;
+  rejected all 3 maps in brand-new Room D -> built `auto_map_*.npz` -> matched `-70 deg` next flight; extended Room A with
+  a 3 m East wing (`occ 465 -> 711`, `100.0 %` original cells preserved) while rejecting bad poses and `+500 m` outliers
+  without touching the original file on disk. Not verified on physical Jetson Nano hardware yet.

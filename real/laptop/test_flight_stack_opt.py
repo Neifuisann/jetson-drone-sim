@@ -98,8 +98,8 @@ class TestSelfMapWorkerOffGil(unittest.TestCase):
         script = r"""
 import math, os, shutil, sys, tempfile, threading, time
 import numpy as np
-sys.path.insert(0, %r)
-sys.path.insert(0, %r)
+sys.path.insert(0, __JETSON__)
+sys.path.insert(0, __LOOPCLOSE__)
 import pos_supervisor as ps
 
 # Start worker BEFORE any threads or cv2 import in parent
@@ -173,7 +173,7 @@ try:
 finally:
     worker.close()
     shutil.rmtree(td, ignore_errors=True)
-""" % (JETSON_DIR, LOOPCLOSE_DIR)
+""".replace("__JETSON__", repr(JETSON_DIR)).replace("__LOOPCLOSE__", repr(LOOPCLOSE_DIR))
         p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, "Subprocess failed:\nSTDOUT:\n%s\nSTDERR:\n%s" % (p.stdout, p.stderr))
         self.assertIn("BENCH_OK", p.stdout)
@@ -599,6 +599,249 @@ class TestBenchCtlProxy(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_lidar_maps_skips_hidden_and_tmp(self):
+        import bench_ctl as bc
+        td = tempfile.mkdtemp(prefix="lmaps_test_")
+        old_data = bc.DATA
+        try:
+            bc.DATA = td
+            for fn in ("hall.npz", "auto_map_20261216.npz", ".tmp_123_hall.npz", "hall.npz.tmp.npz", "notes.txt"):
+                with open(os.path.join(td, fn), "wb") as fp:
+                    fp.write(b"0" * 16)
+            got = bc.lidar_maps()
+            self.assertEqual(got, ["auto_map_20261216.npz", "hall.npz"])
+        finally:
+            bc.DATA = old_data
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class TestAutoMapOffGil(unittest.TestCase):
+    def test_auto_map_match_reject_extend_and_jitter(self):
+        """End-to-end off-GIL Auto-Map test in a clean single-threaded subprocess:
+        (a) picks right room out of 3 candidates (+ skips corrupt file) at rotated 135-deg heading with 50 Hz max_gap < 30 ms,
+        (b) rejects all saved maps in a brand-new room -> builds fresh SelfMap -> next flight matches it,
+        (c) online extends map with a new wing atomically preserving original cells & rejecting bad poses/outliers."""
+        script = r"""
+import math, os, shutil, sys, tempfile, threading, time
+import numpy as np
+sys.path.insert(0, __JETSON__)
+sys.path.insert(0, __LOOPCLOSE__)
+import pos_supervisor as ps
+from scan_loc import GridMap
+
+def raycast_segments(segs, pose, n_rays=360, rng=None):
+    px, py, yaw = pose
+    ang = np.linspace(0.0, 2.0 * np.pi, n_rays, endpoint=False)
+    ca, sa = np.cos(ang), np.sin(ang)
+    c, s = math.cos(yaw), math.sin(yaw)
+    pts = []
+    for i in range(n_rays):
+        dx = c * ca[i] - s * sa[i]
+        dy = s * ca[i] + c * sa[i]
+        best_t = 11.5
+        for (x1, y1, x2, y2) in segs:
+            sx, sy = x2 - x1, y2 - y1
+            den = dx * sy - dy * sx
+            if abs(den) < 1e-9:
+                continue
+            rx, ry = x1 - px, y1 - py
+            t = (rx * sy - ry * sx) / den
+            u = (rx * dy - ry * dx) / den
+            if t > 0.25 and 0.0 <= u <= 1.0 and t < best_t:
+                best_t = t
+        if best_t < 11.4:
+            r = best_t + (float(rng.normal(0.0, 0.008)) if rng is not None else 0.0)
+            pts.append([r * ca[i], r * sa[i]])
+    return np.asarray(pts, dtype=np.float32)
+
+def rect_segs(x0, x1, y0, y1):
+    return [(x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)]
+
+# Room A: asymmetric 7x5 m room with interior L-partition wall
+segs_a = rect_segs(-3.5, 3.5, -2.5, 2.5) + [(1.0, 0.5, 1.0, 2.5), (1.0, 0.5, 2.2, 0.5)]
+# Room A extended: East wall opens into a new 3 m wing [3.5..6.5, -1.5..1.5]
+segs_a_ext = [(-3.5, -2.5, 3.5, -2.5), (3.5, -2.5, 3.5, -1.5), (3.5, -1.5, 6.5, -1.5),
+              (6.5, -1.5, 6.5, 1.5), (6.5, 1.5, 3.5, 1.5), (3.5, 1.5, 3.5, 2.5),
+              (3.5, 2.5, -3.5, 2.5), (-3.5, 2.5, -3.5, -2.5),
+              (1.0, 0.5, 1.0, 2.5), (1.0, 0.5, 2.2, 0.5)]
+# Room B distractor: narrow 10x3.2 m hall with angled stub
+segs_b = rect_segs(-5.0, 5.0, -1.6, 1.6) + [(-1.5, -1.6, -1.5, -0.3)]
+# Room C distractor: small 4.2x4.0 m square
+segs_c = rect_segs(-2.1, 2.1, -2.0, 2.0)
+# Brand-new Room D (not in saved maps): 9.5x7.2 m room with diagonal chamfer
+segs_d = [(-4.7, -3.6, 4.8, -3.6), (4.8, -3.6, 4.8, 1.6), (4.8, 1.6, 2.8, 3.6),
+          (2.8, 3.6, -4.7, 3.6), (-4.7, 3.6, -4.7, -3.6)]
+
+def build_and_save(segs, path, seed=1):
+    rng = np.random.default_rng(seed)
+    pts_all, poses = [], []
+    for k in range(30):
+        p = (0.3 * math.sin(k * 0.2), 0.3 * math.cos(k * 0.17), 0.1 * k)
+        L = raycast_segments(segs, p, n_rays=360, rng=rng)
+        c, s = math.cos(p[2]), math.sin(p[2])
+        W = np.stack([c * L[:, 0] - s * L[:, 1] + p[0], s * L[:, 0] + c * L[:, 1] + p[1]], 1)
+        pts_all.append(W)
+        poses.append((10.0 + k * 0.2, p[0], p[1], p[2]))
+    g = GridMap.build(np.concatenate(pts_all, 0), res=0.05, min_hits=2)
+    ps._atomic_save_grid(g, path, poses=np.array(poses, float), rmax=11.5)
+    return g
+
+worker = ps._SelfMapWorker()
+td = tempfile.mkdtemp(prefix="automap_test_")
+try:
+    pa = os.path.join(td, "room_a.npz")
+    pb = os.path.join(td, "room_b_distractor.npz")
+    pc = os.path.join(td, "room_c_distractor.npz")
+    pbad = os.path.join(td, "corrupt_tiny.npz")
+    ga_orig = build_and_save(segs_a, pa, seed=1)
+    build_and_save(segs_b, pb, seed=2)
+    build_and_save(segs_c, pc, seed=3)
+    with open(pbad, "wb") as fp:
+        fp.write(b"not a valid npz")
+
+    # (a) Auto-pick RIGHT room (Room A) from rotated 135-deg heading + offset, concurrently with 50 Hz loop
+    am = ps.AutoMap(mode="auto", map_dir=td, probe_scans=4, probe_dt=0.3)
+    assert len(am.candidates) == 3, f"expected 3 valid candidates, got {am.candidates}"
+    rng = np.random.default_rng(10)
+    # True map poses rotated ~135 deg & shifted from (0,0,0), while EKF starts at (0,0,0) in its own frame
+    yaw0 = math.radians(135.0)
+    true_poses = [(-1.1, -0.7, yaw0), (-0.8, -0.5, yaw0 + 0.08), (-0.5, -0.3, yaw0 + 0.14), (-0.2, -0.2, yaw0 + 0.20)]
+    c0, s0 = math.cos(-yaw0), math.sin(-yaw0)
+    for idx, tp in enumerate(true_poses):
+        L = raycast_segments(segs_a, tp, n_rays=360, rng=rng)
+        # Express EKF pose in arbitrary startup frame (rotated relative to map!)
+        dx, dy = tp[0] - true_poses[0][0], tp[1] - true_poses[0][1]
+        ex = c0 * dx - s0 * dy
+        ey = s0 * dx + c0 * dy
+        eyaw = ps.wrap_pi(tp[2] - yaw0)
+        ek = (ex, -ey, -1.0, 0.1, 0.0, 0.0, 0.01, -0.01, -eyaw, 1.0)
+        assert am.add_probe(100.0 + idx * 0.5, L, ek)
+    assert am.probe_ready(102.0)
+
+    done = threading.Event()
+    mres = {}
+    def _do_match():
+        try:
+            mres["out"] = am.run_match(worker=worker)
+        except Exception as exc:
+            mres["err"] = repr(exc)
+        finally:
+            done.set()
+
+    th = threading.Thread(target=_do_match, daemon=True)
+    th.start()
+    ticks = []
+    t_prev = time.monotonic()
+    while not done.is_set():
+        time.sleep(0.02)  # 50 Hz loop
+        now = time.monotonic()
+        ticks.append((now - t_prev) * 1e3)
+        t_prev = now
+        if len(ticks) > 800:
+            break
+    th.join(timeout=20.0)
+    assert done.is_set() and "err" not in mres, f"match failed: {mres}"
+    matched, g_matched, info = mres["out"]
+    max_gap_ms = max(ticks) if ticks else 0.0
+    assert matched and g_matched is not None, f"failed to match room_a: {info}"
+    assert am.active_map == "room_a.npz", f"picked wrong map: {am.active_map}"
+    assert am.status == "matched" and am.candidates_checked == 3
+    assert am.match_score >= 0.85, f"low score {am.match_score}"
+    p0_est = info["pose0"]
+    pos_err = math.hypot(p0_est[0] - true_poses[0][0], p0_est[1] - true_poses[0][1])
+    yaw_err_deg = abs(math.degrees(ps.wrap_pi(p0_est[2] - true_poses[0][2])))
+    assert pos_err < 0.12 and yaw_err_deg < 3.0, f"pose err {pos_err:.3f}m / {yaw_err_deg:.2f}deg"
+    assert max_gap_ms < 30.0, f"50 Hz loop stalled {max_gap_ms:.1f} ms during off-GIL match"
+
+    # (b) Reject ALL saved maps in brand-new Room D -> build fresh SelfMap -> next flight matches it!
+    am_new = ps.AutoMap(mode="auto", map_dir=td, probe_scans=4, probe_dt=0.3, max_search_attempts=1)
+    sm = ps.SelfMap(seconds=1.0, max_seconds=10.0, min_scans=12, max_speed=1.0, max_tilt=15.0, min_hagl=0.3)
+    for idx in range(15):
+        tp = (0.2 * math.sin(idx * 0.3), 0.2 * math.cos(idx * 0.25), 0.05 * idx)
+        L = raycast_segments(segs_d, tp, n_rays=360, rng=rng)
+        ek = (tp[0], -tp[1], -1.0, 0.05, 0.0, 0.0, 0.01, -0.01, -tp[2], 1.0)
+        am_new.add_probe(200.0 + idx * 0.5, L, ek)
+        sm.add(200.0 + idx * 0.5, L, ek)
+    m_d, g_d, info_d = am_new.run_match(worker=worker)
+    assert not m_d and g_d is None, f"falsely matched brand-new room D: {info_d}"
+    assert am_new.status == "building", f"expected fallback status=building, got {am_new.status}"
+    new_path = am_new.new_save_path()
+    assert new_path.startswith(td) and os.path.basename(new_path).startswith("auto_map_")
+    g_built = sm.build(worker=worker, save_path=new_path)
+    assert g_built is not None and os.path.isfile(new_path)
+    am_new.on_self_map_built(new_path, g_built)
+    assert am_new.status == "ready" and am_new.active_map == os.path.basename(new_path)
+
+    # Next flight in Room D must automatically discover & match the newly saved auto_map_*.npz!
+    am_next = ps.AutoMap(mode="auto", map_dir=td, probe_scans=4, probe_dt=0.3)
+    yaw_d0 = math.radians(-70.0)
+    cd0, sd0 = math.cos(-yaw_d0), math.sin(-yaw_d0)
+    for idx in range(4):
+        tp = (0.4 + 0.2 * idx, -0.3 + 0.1 * idx, yaw_d0 + 0.05 * idx)
+        L = raycast_segments(segs_d, tp, n_rays=360, rng=rng)
+        dx, dy = tp[0] - 0.4, tp[1] - (-0.3)
+        ex = cd0 * dx - sd0 * dy
+        ey = sd0 * dx + cd0 * dy
+        eyaw = ps.wrap_pi(tp[2] - yaw_d0)
+        ek = (ex, -ey, -1.0, 0.05, 0.0, 0.0, 0.01, -0.01, -eyaw, 1.0)
+        am_next.add_probe(300.0 + idx * 0.5, L, ek)
+    m_next, _, _ = am_next.run_match(worker=worker)
+    assert m_next and am_next.active_map == os.path.basename(new_path), f"next flight missed saved room D: {am_next.active_map}"
+
+    # (c) Online map extension: preserve Room A cells + add East wing atomically; reject bad poses & huge outliers
+    orig_occ = int(g_matched.occ.sum())
+    am.extend_period_s = 1.0
+    am.extend_min_scans = 10
+    am.extend_min_novel_pts = 50
+    # Feed bad poses first (diverged prior, low inl, rank 2) -> MUST be rejected (0 points buffered)
+    L_dummy = raycast_segments(segs_a_ext, (3.2, 0.0, 0.0), n_rays=360, rng=rng)
+    assert not am.record_fix(400.0, L_dummy, (5.0, 0.0, 0.0), (3.2, 0.0, 0.0), "ok", 3, 0.95, 0.1, 2.0, g_matched)
+    assert not am.record_fix(400.2, L_dummy, (3.2, 0.0, 0.0), (3.2, 0.0, 0.0), "ok", 2, 0.95, 0.1, 2.0, g_matched)
+    assert not am.record_fix(400.4, L_dummy, (3.2, 0.0, 0.0), (3.2, 0.0, 0.0), "ok", 3, 0.50, 0.1, 2.0, g_matched)
+    assert am._ext_scans == 0, f"bad fixes leaked into buffer: {am._ext_scans}"
+
+    # Feed 12 valid rank-3 scans peering into the new East wing [3.5..6.5]
+    due = False
+    for idx in range(12):
+        p = (2.8 + 0.1 * (idx % 4), 0.15 * math.sin(idx), 0.05 * math.cos(idx))
+        Lw = raycast_segments(segs_a_ext, p, n_rays=360, rng=rng)
+        due = am.record_fix(410.0 + idx * 0.2, Lw, p, p, "ok", 3, 0.90, 0.2, 3.0, g_matched) or due
+    assert due, f"extend not triggered: scans={am._ext_scans} novel={am._ext_novel_pts}"
+    ok_e, g_ext, msg_e = am.run_extend(413.0, g_matched, worker=worker)
+    assert ok_e and g_ext is not None, f"extend failed: {msg_e}"
+    assert am.updates == 1 and int(g_ext.occ.sum()) > orig_occ + 40, f"occ {orig_occ} -> {int(g_ext.occ.sum())}"
+    # Verify original Room A wall cells are preserved in g_ext AND new wing walls (x > 5.0 m) exist
+    old_pts = ps._extract_grid_occ_points(g_matched)
+    ok_old, d_old, _, _, _ = g_ext.lookup(old_pts.astype(np.float64))
+    preserved_frac = float(np.mean(ok_old & (d_old <= 0.06)))
+    assert preserved_frac >= 0.98, f"original cells lost: preserved={preserved_frac:.3f}"
+    new_pts_all = ps._extract_grid_occ_points(g_ext)
+    assert int(np.sum(new_pts_all[:, 0] > 5.5)) > 30, "new East wing walls missing in extended map"
+    # Verify atomic save on disk (reloadable, no leftover .tmp_* files)
+    g_disk = GridMap.load(pa)
+    assert int(g_disk.occ.sum()) == int(g_ext.occ.sum())
+    assert not any(".tmp_" in fn for fn in os.listdir(td))
+
+    # Sanity check: outrageous outlier points (+500 m) MUST fail extend without corrupting pa on disk!
+    st_before = os.stat(pa)
+    bad_out, bad_g = worker.extend_grid(
+        old_pts, np.array([[500.0, 500.0]] * 20, dtype=np.float32),
+        np.zeros((0, 4)), res=0.05, min_hits=2, save_path=pa, orig_occ_count=int(g_ext.occ.sum()),
+    )
+    assert not bad_out.get("ok") and bad_g is None and "bounds_exceeded" in str(bad_out.get("reason"))
+    st_after = os.stat(pa)
+    assert st_after.st_size == st_before.st_size and st_after.st_mtime == st_before.st_mtime
+
+    print(f"AUTOMAP_OK match_gap_ms={max_gap_ms:.1f} score={am.match_score:.3f} pos_err={pos_err:.3f}m occ={orig_occ}->{int(g_ext.occ.sum())} preserved={preserved_frac:.3f}")
+finally:
+    worker.close()
+    shutil.rmtree(td, ignore_errors=True)
+""".replace("__JETSON__", repr(JETSON_DIR)).replace("__LOOPCLOSE__", repr(LOOPCLOSE_DIR))
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, "Auto-Map test failed:\nSTDOUT:\n%s\nSTDERR:\n%s" % (p.stdout, p.stderr))
+        self.assertIn("AUTOMAP_OK", p.stdout)
+        print("  " + p.stdout.strip())
+
 
 class TestPreflightAndFlightConsole(unittest.TestCase):
     def test_preflight_remote_id_esc_and_offboard_checks(self):
@@ -778,6 +1021,22 @@ try:
     app.processEvents()
     pix = win.grab()
     assert pix.width() > 0 and pix.height() > 0
+    # Verify Auto-Map default dropdown & HUD rendering
+    assert fc_mod.DEFAULT_LIDAR_MAP == "auto", f"DEFAULT_LIDAR_MAP={fc_mod.DEFAULT_LIDAR_MAP}"
+    win._sync_lidar_maps({"lidar_maps": ["room_a.npz", "auto_map_20261216.npz"], "vio_running": False})
+    assert win.lidar_map.currentText() == "auto", f"dropdown default not auto: {win.lidar_map.currentText()}"
+    d_am = dict(d1)
+    d_am["vio_px4"] = dict(d1["vio_px4"], auto_map={
+        "mode": "auto", "status": "matched", "active_map": "room_a.npz",
+        "candidates_checked": 2, "match_score": 0.92, "updates": 1, "info": "matched room_a.npz",
+    })
+    win._t_labels = 0.0
+    win.on_flight(d_am)
+    win.tick()
+    assert "room_a.npz" in win.lbl["auto_map"].text() and "+1 upd" in win.lbl["auto_map"].text(), win.lbl["auto_map"].text()
+    app.processEvents()
+    pix_am = win.grab()
+    assert pix_am.width() > 0 and pix_am.height() > 0
     # Also verify real overheat paints warning banner without raising
     d2 = dict(d1)
     d2["vio_px4"] = dict(d1["vio_px4"], fc=fc_hot)

@@ -702,27 +702,32 @@ class Vio:
                 if not container_running():
                     break
                 time.sleep(0.5)
-            lmap = str(req.get("lidar_map", "") or "").strip()
-            if lmap.lower() == "none":
-                lmap = ""
-            if lmap and (os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(DATA, lmap))):
+            raw_lmap = req.get("lidar_map", "auto")
+            lmap = str("auto" if raw_lmap is None else raw_lmap).strip()
+            if lmap == "":
+                lmap = "none"
+            elif lmap.lower() in ("auto", "none"):
+                lmap = lmap.lower()
+            elif os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(DATA, lmap)):
                 return False, "bad lidar_map: %s" % lmap
             args = {"exposure": exp, "gain": gain, "calib": calib, "rs": rs, "t": time.time(), "mode": mode,
                     "lidar": bool(req.get("lidar", True)), "alternate": alt,
                     "supervisor": bool(req.get("supervisor", mode == "flight")),
                     "lidar_map": lmap}
-            json.dump(args, open(os.path.join(DATA, ".vio_args.json"), "w"))
+            with open(os.path.join(DATA, ".vio_args.json"), "w") as _af:
+                json.dump(args, _af)
             if not req.get("autostart"):
-                # a person's map pick (console / GUI, "none" included) survives reboots: vio_autostart.py
-                # starts the boot VIO with it. Its own /apply (autostart: true) must not overwrite it: on
-                # 2026-12-08 a mapless boot start wrote lidar_map "" here and every later boot kept "" too.
+                # a person's map pick (console / GUI, "auto" / "none" included) survives reboots: vio_autostart.py
+                # starts the boot VIO with it. Its own /apply (autostart: true) must not overwrite it.
                 with open(os.path.join(DATA, ".lidar_map_pick"), "w") as f:
                     json.dump({"lidar_map": lmap, "t": time.time()}, f)
             # vio_view's reset at 30 m from the start would cut a 100 m field walk: off here; the
             # 5 m/s speed reset stays (walking is ~1.5 m/s)
             if mode == "flight":
-                # the drone: --px4 picks the drone's own Kalibr + IMU files, obstacles on, 2.5 m/s VIO reset
-                m_arg = (" --lidar-map '%s'" % lmap) if (lmap and args["lidar"]) else ""
+                # the drone: --px4 picks the drone's own Kalibr + IMU files, obstacles on, 2.5 m/s VIO reset.
+                # Only pass --lidar-map to vio_bench.sh for an explicit saved .npz file (vio_bench.sh checks -f);
+                # when lmap is "auto" or "none", pos_supervisor.py reads .vio_args.json and runs Auto-Map / SelfMap.
+                m_arg = (" --lidar-map '%s'" % lmap) if (lmap not in ("", "auto", "none") and args["lidar"]) else ""
                 cmd = ("./vio_bench.sh --px4%s%s%s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
                        % (" --lidar" if args["lidar"] else "", " --supervisor" if args["supervisor"] else "", m_arg, rs))
             else:
@@ -815,10 +820,11 @@ def system():
 
 
 def lidar_maps():
-    """Available scan_loc .npz maps in ~/drone_ws/data, sorted by name."""
+    """Available scan_loc .npz maps in ~/drone_ws/data, sorted by name (excludes hidden/temp atomic saves)."""
     try:
         return sorted(n for n in os.listdir(DATA)
-                      if n.endswith(".npz") and os.path.isfile(os.path.join(DATA, n)))
+                      if not n.startswith(".") and n.endswith(".npz") and not n.endswith(".tmp.npz")
+                      and os.path.isfile(os.path.join(DATA, n)))
     except OSError:
         return []
 
@@ -1196,9 +1202,20 @@ def checks():
         return out
     add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
                                                                       "on" if args.get("lidar") else "off"))
-    if args.get("supervisor") and args.get("lidar") and not args.get("lidar_map"):
-        # Since 2026-12-11 pos_supervisor builds an in-flight SelfMap after 20 s of steady hover
-        add("Lidar map", "info", "self-map mode (builds 20 s after takeoff); pick a saved map to lock on the ground")
+    if args.get("supervisor") and args.get("lidar"):
+        v_map = state_file(".vio_px4.json") or {}
+        am = v_map.get("auto_map") if v_map.get("age", 99) <= 5 else None
+        if am:
+            ast = str(am.get("status") or "?")
+            am_mode = str(am.get("mode") or "auto")
+            am_name = am.get("active_map")
+            sc_s = (" (%.0f%%)" % (100.0 * am["match_score"])) if am.get("match_score") is not None else ""
+            up_s = (", +%d" % am["updates"]) if am.get("updates") else ""
+            lvl_m = "ok" if ast in ("matched", "ready") else "info"
+            add("Lidar map", lvl_m, "%s: %s%s%s%s" % (
+                am_mode, ast, (" " + am_name) if am_name else "", sc_s, up_s))
+        elif args.get("lidar_map") in ("", "auto", "none", None):
+            add("Lidar map", "info", "auto-map mode (auto-matches saved maps or builds & saves a new one)")
     ag = agent_state()
     add("uXRCE-DDS agent session", "ok" if ag["session"] else "fail",
         ("session with the FC, %d recent error lines" % ag["errors"]) if ag["session"] else

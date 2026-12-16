@@ -51,7 +51,7 @@ REPO = pf.REPO
 LEVEL_COL = {"ok": "#43a047", "warn": "#fb8c00", "fail": "#e53935", "info": "#0288d1"}
 UNKNOWN = 65535
 ALT_DEFAULT = pf.VIO_ALTERNATE  # "dots" checkbox; preflight.py's "Start VIO" fix uses the same (docs/flight-console.md)
-DEFAULT_LIDAR_MAP = "hall_flight_map_20261205_r11.npz"
+DEFAULT_LIDAR_MAP = "auto"
 
 
 def _pill(text, bg, fg="#ffffff", bold=True):
@@ -570,6 +570,7 @@ class Main(QtWidgets.QWidget):
             ("esc", "ESCs"),
             ("fc_state", "FC state / RC"),
             ("autonomy", "Autonomy"),
+            ("auto_map", "Lidar map"),
             ("vio", "OpenVINS"),
             ("fc", "VIO -> FC"),
             ("ekf", "EKF / attitude"),
@@ -657,8 +658,10 @@ class Main(QtWidgets.QWidget):
         self.lidar_map_lbl = QtWidgets.QLabel("Map:")
         self.lidar_map = QtWidgets.QComboBox()
         self.lidar_map.setMinimumWidth(160)
-        self.lidar_map.setToolTip("2D lidar GridMap (.npz in ~/drone_ws/data on the Jetson) for scan-to-map localisation")
-        self.lidar_map.addItem("none")
+        self.lidar_map.setToolTip(
+            "2D lidar GridMap (.npz in ~/drone_ws/data): 'auto' matches saved maps or builds & updates one automatically; "
+            "'none' skips saved-map matching (fresh SelfMap only); or pick a specific .npz")
+        self.lidar_map.addItems(["auto", "none"])
         self.lidar_map.activated.connect(self._on_map_activated)
         self.lidar.toggled.connect(self.lidar_map.setEnabled)
         g2 = QtWidgets.QGridLayout()
@@ -809,9 +812,9 @@ class Main(QtWidgets.QWidget):
     def _sync_lidar_maps(self, st):
         maps = [str(m).strip() for m in (st.get("lidar_maps") or []) if str(m).strip()]
         active_map = str((st.get("vio_args") or {}).get("lidar_map") or "").strip()
-        if active_map and active_map not in maps and active_map != "none":
+        if active_map and active_map not in maps and active_map not in ("auto", "none"):
             maps.append(active_map)
-        items = ["none"] + [m for m in maps if m != "none"]
+        items = ["auto", "none"] + [m for m in maps if m not in ("auto", "none")]
         if items != self._maps_seen:
             cur = self.lidar_map.currentText()
             self._maps_seen = list(items)
@@ -821,13 +824,12 @@ class Main(QtWidgets.QWidget):
             if self._map_user_picked and cur in items:
                 pick = cur
             elif st.get("vio_running"):
-                # show what the running VIO uses, "none" included: showing the default map here hid that
-                # VIO had been restarted at boot without one (2026-12-08)
-                pick = active_map if active_map in items else "none"
+                # show what the running VIO uses ("auto", "none", or saved map)
+                pick = active_map if active_map in items else ("auto" if active_map == "" else "none")
             elif DEFAULT_LIDAR_MAP in items:
                 pick = DEFAULT_LIDAR_MAP
             else:
-                pick = "none"
+                pick = "auto"
             self.lidar_map.setCurrentIndex(items.index(pick))
             self.lidar_map.blockSignals(False)
 
@@ -998,7 +1000,12 @@ class Main(QtWidgets.QWidget):
                 "Restart VIO", "VIO is running. Restart it in flight mode? (OpenVINS starts over: drone still on the ground)"):
             return
         sel_map = self.lidar_map.currentText().strip()
-        lmap = "" if (not self.lidar.isChecked() or sel_map in ("", "none")) else sel_map
+        if not self.lidar.isChecked():
+            lmap = "none"
+        elif sel_map in ("", "auto"):
+            lmap = "auto"
+        else:
+            lmap = sel_map
         o = {
             "mode": "flight",
             "lidar": self.lidar.isChecked(),
@@ -1303,6 +1310,38 @@ class Main(QtWidgets.QWidget):
             L["autonomy"].setStyleSheet("")
             self.aut_lbl.setText("offboard_node offline (manual flight)")
             self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+
+        # 5. Auto-Map / Lidar map status row
+        am = (v or {}).get("auto_map") if v_fresh else None
+        if am:
+            am_mode = str(am.get("mode") or "auto")
+            am_st = str(am.get("status") or "?")
+            am_name = am.get("active_map")
+            sc = am.get("match_score")
+            upd = int(am.get("updates") or 0)
+            chk = int(am.get("candidates_checked") or 0)
+            bits = ["%s: %s" % (am_mode, am_st)]
+            if am_name:
+                bits.append(am_name)
+            if sc is not None:
+                bits.append("inl %.0f%%" % (100.0 * float(sc)))
+            if upd > 0:
+                bits.append("+%d upd" % upd)
+            elif am_st == "searching" and chk > 0:
+                bits.append("checked %d" % chk)
+            L["auto_map"].setText(" | ".join(bits))
+            L["auto_map"].setStyleSheet(
+                "color:#43a047" if am_st in ("matched", "ready") else (
+                    "color:#0a84ff" if am_st == "updating" else (
+                        "color:#fb8c00" if am_st in ("searching", "building") else "")))
+        elif v_fresh and (v or {}).get("self_map"):
+            sm = v["self_map"]
+            L["auto_map"].setText("self-map: %s (%d scans, %d builds)" % (
+                sm.get("state", "?"), sm.get("scans", 0), sm.get("builds", 0)))
+            L["auto_map"].setStyleSheet("color:#43a047" if sm.get("state") == "ready" else "color:#fb8c00")
+        else:
+            L["auto_map"].setText("-" if not running else "waiting for lidar map state")
+            L["auto_map"].setStyleSheet("")
 
     def _refresh_live_table(self, fl):
         """Update live telemetry check rows in-place without resetting static USB parameter check rows."""
@@ -1922,6 +1961,25 @@ class Main(QtWidgets.QWidget):
                     ot = "%s%s" % (ost, dry_t)
                 oc = C_RED if ost == "FAULT" else (C_ORANGE if ost == "HOLDING" else C_BLUE)
                 rr = _chip(g, x, y, ot, oc, px=14, h=h)
+                x = rr.right() + 8
+
+        if v:
+            am = v.get("auto_map")
+            if am and am.get("status") not in (None, "disabled"):
+                am_st = str(am.get("status"))
+                am_name = am.get("active_map")
+                upd = int(am.get("updates") or 0)
+                if am_st in ("matched", "ready"):
+                    short = (am_name[:-4] if am_name and am_name.endswith(".npz") else (am_name or am_st))
+                    if len(short) > 16:
+                        short = short[:15] + ".."
+                    mt = "MAP %s%s" % (short, (" +%d" % upd) if upd else "")
+                    mc = "#1f7a3a"
+                elif am_st == "updating":
+                    mt, mc = "MAP UPDATING", C_BLUE
+                else:
+                    mt, mc = "MAP %s" % am_st.upper(), "#b35c00"
+                rr = _chip(g, x, y, mt, mc, px=13, h=h)
                 x = rr.right() + 8
 
         # right side, right to left

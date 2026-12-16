@@ -221,13 +221,28 @@ correcting drift slowly:
   is also matched from that candidate's pose moved on by the EKF (`did_search` 3 in the lidar CSV). Offline on `log147/148`:
   relocked `11.0 s / 8.9 s` after arming; unit test (`test_flight_stack_opt.py`): `0` re-anchors across `1.4 s` drops,
   clean `vio` fallback on `2.0 s` drops.
-- **Off-GIL SelfMap worker (`_SelfMapWorker`, 2026-12-16)**: Dec 14-15 flights (`log0`, `sess229`, `log13`) all hit a
-  `967-2,014 ms` EV blackout on SelfMap Build #1 (causing an immediate EKF `xy_reset`) because the worker thread ran the
-  first `import cv2` inside the GIL and saved `.npz` synchronously. `pos_supervisor.py` now forks a low-priority (`nice 10`)
-  `_SelfMapWorker` subprocess **before** `import rclpy` / `rclpy.init()` (zero CycloneDDS threads at fork; pre-imports `cv2`
-  and `scan_loc`; runs `GridMap.build`, `_thick_wall_tables`, and `g.save()` off-GIL; `--no-self-map-proc` restores thread
-  fallback). Laptop 50 Hz benchmark (`282 x 322` cells, 200 scans, 2 runs): `build = 0.100 / 0.104 s`, `max_gap = 20.1 ms`
-  (`0.1 ms` jitter). Not timed on physical Jetson Nano hardware yet.
+- **Auto-Map (`--lidar-map auto`, new default 2026-12-16)**: replaces manual map picking in `pos_supervisor.py`,
+  `bench_ctl.py`, and `flight_console.py` (manual `<file>.npz` and `none` stay available as overrides). All map
+  loading, candidate matching, fresh builds, online extensions, and atomic `.npz` saves run **100 % off-GIL** inside
+  `_SelfMapWorker` (`nice 10`, forked pre-`rclpy`):
+  1. Scans saved `*.npz` maps in `--map-dir` (default `/data`, newest first, capped at `--auto-map-max-candidates 8`,
+     skipping hidden/temp/tiny `< 2 KB` or `> 25 MB` files).
+  2. Buffers `4` steady probe scans (`>= 0.4 s` apart, `tilt <= 12 deg`, `>= 24` pts) in parallel with SelfMap
+     collection, runs 360-deg multi-orientation coarse-to-fine search + strict multi-scan EKF-motion consensus
+     (`rank == 3`, `inl >= 0.78`, median residual `<= 0.06 m`, `<= 0.25 m / 6 deg` EKF motion agreement across `>= 3`
+     scans) so it never false-locks onto the wrong room.
+  3. On match, adopts the map immediately (with `map_to_ekf_hint` prior for instant local ICP lock) and **extends it
+     online** whenever `>= 15` strongly-locked rank-3 scans (`inl >= 0.78`, `dxy <= 0.30 m`, `dyaw <= 6 deg`,
+     `tilt <= 10 deg`, `speed <= 0.8 m/s`) observe `>= 80` novel wall points (`> 0.15 m` from existing walls):
+     preserves `100 %` of existing occupied cells, checks cell-count & `<= 2400x2400` bounds sanity, and saves
+     atomically via sibling `.tmp_*.npz` + `os.replace`.
+  4. If no saved map matches, falls back seamlessly to building a fresh SelfMap saved atomically as
+     `auto_map_<YYYYMMDD_HHMMSS>.npz` in `--map-dir` so the next flight in that room recognizes it automatically.
+  5. Exposes `auto_map` (`mode`, `status`, `active_map`, `candidates_checked`, `match_score`, `updates`, `info`) in
+     `.vio_px4.json` -> `flight_console.py`. Offline 3-room + new-room + wing-extension test
+     (`TestAutoMapOffGil` in `test_flight_stack_opt.py`): 135-deg rotated match `pos_err = 0.002 m`, `score = 1.000`,
+     50 Hz loop `max_gap = 20.1 ms` (2 runs), new-room `0` false locks -> built & matched on next flight, extension `465 -> 711`
+     occ with `100 %` original wall preservation and `+500 m` outlier rejection. Not verified on physical Jetson Nano yet.
 - **Optional `/fmu/out/esc_status` DDS telemetry (2026-12-16)**: `pos_supervisor.py` subscribes gracefully to
   `/fmu/out/esc_status` (requires `real/firmware/px4_kakuteh7/uxrce_esc_status_v1.18.0.patch`, since stock PX4 v1.18 omits it),
   handles both v1.17 (8 ESCs) and v1.18 (12 ESCs) layouts, cross-checks `esc_voltage` against FC `battery_status.voltage_v`

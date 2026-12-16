@@ -970,9 +970,9 @@ FIXES = {
     "jetson_clock": ("Set the Jetson clock + services (field_start.sh)", lambda log=None: in_terminal(
         os.path.join(REPO, "real/laptop/field_start.sh") + " --no-gui", "Jetson clock")),
     "sync": ("Copy this repo's Jetson scripts (sync.sh) + restart bench_ctl", lambda log=None: fix_sync()),
-    "start_vio": ("Start VIO in flight mode (--px4 --lidar)", lambda log=None: (lambda r: (r.get("ok"), r.get("msg")))(
-        http_post("/apply", {"mode": "flight", "lidar": True, "exposure": 0, "gain": 160, "depth": True,
-                             "alternate": VIO_ALTERNATE}))),
+    "start_vio": ("Start VIO in flight mode (--px4 --lidar, auto-map)", lambda log=None: (lambda r: (r.get("ok"), r.get("msg")))(
+        http_post("/apply", {"mode": "flight", "lidar": True, "lidar_map": "auto", "exposure": 0, "gain": 160,
+                             "depth": True, "alternate": VIO_ALTERNATE}))),
     "apply_profile": ("Back up FC params, then apply " + os.path.basename(PROFILE), fix_apply_profile),
     "motortest": ("Motor test (props OFF): flight_console.py or `preflight.py motortest`",
                   lambda log=None: (False, "run it from the console's Motor test button or `preflight.py motortest` (props off)")),

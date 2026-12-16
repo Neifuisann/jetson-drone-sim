@@ -163,14 +163,330 @@ def rot2_xy(angle, x, y):
 def _thick_wall_tables_of(g):
     """scan_loc.GridMap.load() precomputes the ICP's wall tables; a map built in memory needs the same."""
     from scan_loc import _thick_wall_tables
-    _thick_wall_tables(g)
+    return _thick_wall_tables(g)
+
+
+def _atomic_save_grid(g, path, poses=None, rmax=11.5):
+    """Save GridMap atomically via a sibling .tmp.npz + os.replace so a crash/power cut never
+    corrupts an existing map. Returns save_note string."""
+    if not path:
+        return ""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d or ".", ".tmp_%d_%s" % (os.getpid(), os.path.basename(path)))
+    if not tmp.endswith(".npz"):
+        tmp += ".npz"
+    extra = {"rmax": np.array(float(rmax))}
+    if poses is not None and len(poses) > 0:
+        extra["poses"] = np.asarray(poses, dtype=float)
+    try:
+        g.save(tmp, **extra)
+        if not os.path.isfile(tmp) or os.path.getsize(tmp) < 500:
+            raise OSError("atomic map save produced empty/tiny file")
+        os.replace(tmp, path)
+        return ", saved %s" % path
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def discover_candidate_maps(map_dir, max_candidates=8, min_bytes=2048, max_bytes=25 * 1024 * 1024):
+    """Scan map_dir for valid saved .npz maps, newest first, capped at max_candidates so Nano RAM/CPU stay lean."""
+    if not map_dir or not os.path.isdir(map_dir):
+        return []
+    found = []
+    try:
+        names = os.listdir(map_dir)
+    except OSError:
+        return []
+    for fn in names:
+        if fn.startswith(".") or not fn.endswith(".npz") or fn.endswith(".tmp.npz"):
+            continue
+        p = os.path.join(map_dir, fn)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if not os.path.isfile(p):
+            continue
+        if st.st_size < min_bytes or st.st_size > max_bytes:
+            continue
+        found.append((st.st_mtime, p))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [p for _, p in found[:int(max(1, max_candidates))]]
+
+
+def _grid_to_payload(g, tw, elapsed, save_note="", extra=None):
+    return {
+        "origin": g.origin, "res": g.res, "occ": g.occ, "dist": g.dist, "near": g.near,
+        "normal": g.normal, "linear": g.linear, "cellpt": g.cellpt,
+        "thick_tables": tw, "elapsed": float(elapsed), "save_note": str(save_note),
+        "extra": extra if extra is not None else {},
+    }
+
+
+def _payload_to_grid(res_obj, poses_f64=None):
+    from scan_loc import GridMap
+    g = GridMap(res_obj["origin"], res_obj["res"], res_obj["occ"], res_obj["dist"],
+                res_obj["near"], res_obj["normal"], res_obj["linear"], cellpt=res_obj["cellpt"])
+    g._thick_tables = res_obj["thick_tables"]
+    ex = dict(res_obj.get("extra") or {})
+    if poses_f64 is not None and "poses" not in ex:
+        ex["poses"] = poses_f64
+    if "rmax" not in ex:
+        ex["rmax"] = np.array(11.5)
+    g.extra = ex
+    return g
+
+
+def _extract_grid_occ_points(g):
+    """Return (M, 2) float32 world coordinates of every occupied cell in GridMap g."""
+    oy, ox = np.nonzero(g.occ)
+    if len(oy) == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    if g.cellpt is not None:
+        pts = g.cellpt[oy, ox].astype(np.float32)
+        fin = np.isfinite(pts).all(axis=1)
+        if fin.all():
+            return pts
+    wx = g.origin[0] + (ox.astype(np.float64) + 0.5) * float(g.res)
+    wy = g.origin[1] + (oy.astype(np.float64) + 0.5) * float(g.res)
+    return np.stack([wx, wy], 1).astype(np.float32)
+
+
+def _scan_med_residual(m, L, pose):
+    """Median point-to-wall distance (m) for points within 0.5 m of occupied walls."""
+    c, s = math.cos(float(pose[2])), math.sin(float(pose[2]))
+    W = np.empty((len(L), 2), dtype=np.float64)
+    W[:, 0] = c * L[:, 0] - s * L[:, 1] + float(pose[0])
+    W[:, 1] = s * L[:, 0] + c * L[:, 1] + float(pose[1])
+    ok, d, _, _, _ = m.lookup(W)
+    use = ok & np.isfinite(d) & (d < 0.5)
+    if int(use.sum()) < 8:
+        return 1e9
+    return float(np.median(d[use]))
+
+
+def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.78, min_pts=24,
+                             max_res_m=0.06, min_agree=3):
+    """Off-GIL multi-orientation search + multi-scan EKF-motion consensus across saved candidate maps.
+    Never false-locks onto a wrong room: requires rank-3 ICP, inl >= min_inl, median residual <= max_res_m,
+    and EKF-motion agreement (<= 0.25 m, <= 6 deg) across >= min_agree probe scans."""
+    from scan_loc import GridMap, _search_vol, _thick_wall_tables, icp, map_rmax
+
+    t0 = time.time()
+    K = len(scans_body)
+    if K == 0 or not map_paths:
+        return {"matched": False, "candidates_checked": 0, "elapsed": time.time() - t0}
+    need_agree = min(int(min_agree), K)
+    L0 = np.asarray(scans_body[0], dtype=np.float64)
+    if len(L0) < min_pts:
+        return {"matched": False, "candidates_checked": 0, "elapsed": time.time() - t0}
+    # Subsample L0 to <= 180 beams for fast coarse 360-deg search; full L0 used in ICP refinement
+    step0 = max(1, len(L0) // 180)
+    L0_c = L0[::step0]
+    ekf_arr = np.asarray(ekf_poses, dtype=np.float64)
+
+    xs_c = np.arange(-2.5, 2.51, 0.35)
+    ys_c = np.arange(-2.5, 2.51, 0.35)
+    yaws_c = np.radians(np.arange(-180.0, 180.0, 10.0))
+
+    best_win = None  # (score, payload_dict)
+    checked = 0
+
+    for path in map_paths:
+        try:
+            m = GridMap.load(path)
+        except Exception:  # noqa: BLE001
+            continue
+        if m.nx == 0 or m.ny == 0 or int(m.occ.sum()) < 40:
+            continue
+        checked += 1
+
+        # Build up to 4 well-spaced anchor poses from saved poses (or occupied-cell centroid)
+        anchors = []
+        poses_ex = (m.extra or {}).get("poses")
+        if poses_ex is not None and len(poses_ex) > 0:
+            poses_ex = np.asarray(poses_ex, dtype=np.float64)
+            if poses_ex.ndim == 2 and poses_ex.shape[1] >= 4:
+                for row in poses_ex[::max(1, len(poses_ex) // 40)]:
+                    ax, ay, ayaw = float(row[1]), float(row[2]), float(row[3])
+                    if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(ayaw)):
+                        continue
+                    if all(math.hypot(ax - p[0], ay - p[1]) >= 2.5 for p in anchors):
+                        anchors.append((ax, ay, ayaw))
+                        if len(anchors) >= 4:
+                            break
+        if not anchors:
+            oy, ox = np.nonzero(m.occ)
+            cx = float(m.origin[0] + (ox.mean() + 0.5) * m.res)
+            cy = float(m.origin[1] + (oy.mean() + 0.5) * m.res)
+            anchors.append((cx, cy, 0.0))
+
+        # Coarse 360-deg search + top-8 NMS peaks -> full ICP refinement on L0
+        cand_fixes = []
+        for anc in anchors:
+            vol, dx, dy, angs = _search_vol(m, L0_c, anc, xs_c, ys_c, yaws_c, sigma=0.25)
+            M = len(dx)
+            flat = vol.ravel()
+            if len(flat) == 0:
+                continue
+            topk = 8
+            cand_n = min(len(flat), max(topk * 20, 160))
+            top_idx = np.argpartition(flat, -cand_n)[-cand_n:]
+            top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]
+            picked = []
+            for fi in top_idx:
+                ia = int(fi // M)
+                im = int(fi % M)
+                cx_, cy_, ca_ = float(dx[im]), float(dy[im]), float(angs[ia])
+                if all(abs(cx_ - px_) >= 0.45 or abs(cy_ - py_) >= 0.45
+                       or abs(wrap_pi(ca_ - pa_)) >= math.radians(15.0) for px_, py_, pa_ in picked):
+                    picked.append((cx_, cy_, ca_))
+                    if len(picked) >= topk:
+                        break
+            for cx_, cy_, ca_ in picked:
+                fx0 = icp(m, L0, (cx_, cy_, ca_))
+                if fx0 is None or fx0["rank"] != 3 or fx0["n"] < min_pts or fx0["inl"] < min_inl:
+                    continue
+                r0 = _scan_med_residual(m, L0, fx0["pose"])
+                if r0 <= max_res_m:
+                    cand_fixes.append((fx0["inl"] - 2.0 * r0, fx0, r0))
+
+        if not cand_fixes:
+            continue
+        cand_fixes.sort(key=lambda x: x[0], reverse=True)
+        # Deduplicate top refined fixes for scan 0 (at most 3 distinct poses to verify)
+        uniq_fx0 = []
+        for sc0, fx0, r0 in cand_fixes:
+            p0 = fx0["pose"]
+            if all(math.hypot(p0[0] - q[1]["pose"][0], p0[1] - q[1]["pose"][1]) >= 0.25
+                   or abs(wrap_pi(p0[2] - q[1]["pose"][2])) >= math.radians(8.0) for q in uniq_fx0):
+                uniq_fx0.append((sc0, fx0, r0))
+                if len(uniq_fx0) >= 3:
+                    break
+
+        # Strict multi-scan EKF-motion consensus across scans 1..K-1
+        for _sc0, fx0, r0 in uniq_fx0:
+            p0 = fx0["pose"]
+            dyaw = wrap_pi(float(p0[2]) - float(ekf_arr[0, 2]))
+            c_d, s_d = math.cos(dyaw), math.sin(dyaw)
+            tx = float(p0[0]) - (c_d * float(ekf_arr[0, 0]) - s_d * float(ekf_arr[0, 1]))
+            ty = float(p0[1]) - (s_d * float(ekf_arr[0, 0]) + c_d * float(ekf_arr[0, 1]))
+            agree_inls = [float(fx0["inl"])]
+            agree_res = [float(r0)]
+            for k in range(1, K):
+                Lk = np.asarray(scans_body[k], dtype=np.float64)
+                if len(Lk) < min_pts:
+                    continue
+                ek = ekf_arr[k]
+                prx = c_d * float(ek[0]) - s_d * float(ek[1]) + tx
+                pry = s_d * float(ek[0]) + c_d * float(ek[1]) + ty
+                pryaw = wrap_pi(float(ek[2]) + dyaw)
+                fxk = icp(m, Lk, (prx, pry, pryaw))
+                if fxk is None or fxk["rank"] != 3 or fxk["n"] < min_pts or fxk["inl"] < min_inl:
+                    continue
+                dxy = math.hypot(float(fxk["pose"][0]) - prx, float(fxk["pose"][1]) - pry)
+                da = abs(wrap_pi(float(fxk["pose"][2]) - pryaw))
+                if dxy > 0.25 or da > math.radians(6.0):
+                    continue
+                rk = _scan_med_residual(m, Lk, fxk["pose"])
+                if rk > max_res_m:
+                    continue
+                agree_inls.append(float(fxk["inl"]))
+                agree_res.append(float(rk))
+
+            if len(agree_inls) >= need_agree:
+                mean_inl = float(np.mean(agree_inls))
+                mean_res = float(np.mean(agree_res))
+                score = mean_inl - 2.0 * mean_res
+                if best_win is None or score > best_win[0]:
+                    tw = _thick_wall_tables(m)
+                    rm = float(map_rmax(m))
+                    ex_out = {"rmax": np.array(rm)}
+                    if poses_ex is not None and len(poses_ex) > 0:
+                        ex_out["poses"] = poses_ex
+                    pl = _grid_to_payload(m, tw, time.time() - t0, extra=ex_out)
+                    pl.update({
+                        "matched": True,
+                        "path": path,
+                        "pose0": [float(p0[0]), float(p0[1]), float(p0[2])],
+                        "ekf0": [float(ekf_arr[0, 0]), float(ekf_arr[0, 1]), float(ekf_arr[0, 2])],
+                        "match_score": round(mean_inl, 3),
+                        "mean_res_m": round(mean_res, 4),
+                        "n_agree": len(agree_inls),
+                        "rmax": rm,
+                    })
+                    best_win = (score, pl)
+
+    if best_win is None:
+        return {"matched": False, "candidates_checked": checked, "elapsed": time.time() - t0}
+    res_pl = best_win[1]
+    res_pl["candidates_checked"] = checked
+    res_pl["elapsed"] = time.time() - t0
+    return res_pl
+
+
+def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save_path, orig_occ_count, rmax=11.5):
+    """Off-GIL online map extension: preserves 100% of existing occupied cells, merges new strongly-locked
+    scans, validates cell-count & grid-bounds sanity checks, and writes atomically to save_path."""
+    from scan_loc import GridMap, _thick_wall_tables
+
+    t0 = time.time()
+    old_p = np.asarray(old_pts_f32, dtype=np.float32)
+    new_p = np.asarray(new_pts_f32, dtype=np.float32)
+    if len(new_p) == 0:
+        return {"ok": False, "reason": "no_new_points"}
+    # Repeat existing occupied cell points min_hits times so 100% of prior map cells survive GridMap.build
+    if len(old_p) > 0:
+        old_rep = np.repeat(old_p, int(max(1, min_hits)), axis=0)
+        pts_all = np.concatenate([old_rep, new_p], axis=0)
+    else:
+        pts_all = new_p
+    fin = np.isfinite(pts_all).all(axis=1)
+    pts_all = pts_all[fin]
+    if len(pts_all) < 16:
+        return {"ok": False, "reason": "too_few_finite_points"}
+    # Guard bounds BEFORE allocating GridMap arrays (prevents outlier memory blowup on Nano)
+    lo = pts_all.min(0)
+    hi = pts_all.max(0)
+    est_nx = int(math.ceil((float(hi[0] - lo[0]) + 4.0) / float(res)))
+    est_ny = int(math.ceil((float(hi[1] - lo[1]) + 4.0) / float(res)))
+    if est_nx > 2400 or est_ny > 2400:
+        return {"ok": False, "reason": "bounds_exceeded_%dx%d" % (est_nx, est_ny)}
+
+    g = GridMap.build(pts_all.astype(float), res=float(res), min_hits=int(min_hits))
+    occ_new = int(g.occ.sum())
+    orig_occ = int(max(0, orig_occ_count))
+    if orig_occ > 0:
+        if occ_new < int(0.95 * orig_occ):
+            return {"ok": False, "reason": "occ_shrunk_%d_vs_%d" % (occ_new, orig_occ)}
+        if occ_new > orig_occ + max(6000, 4 * orig_occ):
+            return {"ok": False, "reason": "occ_exploded_%d_vs_%d" % (occ_new, orig_occ)}
+
+    tw = _thick_wall_tables(g)
+    save_note = ""
+    if save_path:
+        save_note = _atomic_save_grid(g, save_path, poses=poses_f64, rmax=rmax)
+    ex = {"rmax": np.array(float(rmax))}
+    if poses_f64 is not None and len(poses_f64) > 0:
+        ex["poses"] = np.asarray(poses_f64, dtype=float)
+    pl = _grid_to_payload(g, tw, time.time() - t0, save_note=save_note, extra=ex)
+    pl["ok"] = True
+    pl["occ_count"] = occ_new
+    return pl
 
 
 def _self_map_worker_main(conn):
-    """Separate low-priority process for SelfMap builds + .npz saves (zero GIL contention with EV tick).
-    Forked BEFORE rclpy.init() so no CycloneDDS threads exist at fork time; pre-imports cv2 + scan_loc once
-    at startup so Build #1 never stalls EV publishing (eliminates the 967-2014 ms Build #1 EV freeze seen in
-    log0, sess229, and log13)."""
+    """Separate low-priority process for SelfMap builds, Auto-Map matching, online extension & atomic .npz saves
+    (zero GIL contention with EV tick). Forked BEFORE rclpy.init() so no CycloneDDS threads exist at fork time;
+    pre-imports cv2 + scan_loc once at startup so Build #1 never stalls EV publishing (eliminates the 967-2014 ms
+    Build #1 EV freeze seen in log0, sess229, log13, and log17)."""
     try:
         os.nice(10)
     except OSError:
@@ -199,24 +515,34 @@ def _self_map_worker_main(conn):
         if req is None:
             break
         try:
-            pts_f32, poses_f64, res, min_hits, save_path = req
-            t0 = time.time()
-            g = GridMap.build(pts_f32.astype(float), res=res, min_hits=min_hits)
-            tw = _thick_wall_tables(g)
-            save_note = ""
-            if save_path:
-                try:
-                    g.save(save_path, poses=poses_f64, rmax=np.array(11.5))
-                    save_note = ", saved %s" % save_path
-                except Exception as se:  # noqa: BLE001
-                    save_note = ", save failed %r" % se
-            elapsed = time.time() - t0
-            payload = {
-                "origin": g.origin, "res": g.res, "occ": g.occ, "dist": g.dist, "near": g.near,
-                "normal": g.normal, "linear": g.linear, "cellpt": g.cellpt,
-                "thick_tables": tw, "elapsed": elapsed, "save_note": save_note,
-            }
-            conn.send(("ok", payload))
+            # Support both tagged ("build"|"match"|"extend", args) and legacy 5-tuple build requests
+            if isinstance(req, tuple) and len(req) == 2 and isinstance(req[0], str):
+                op, args = req
+            else:
+                op, args = "build", req
+
+            if op == "build":
+                pts_f32, poses_f64, res, min_hits, save_path = args
+                t0 = time.time()
+                g = GridMap.build(pts_f32.astype(float), res=res, min_hits=min_hits)
+                tw = _thick_wall_tables(g)
+                save_note = ""
+                if save_path:
+                    try:
+                        save_note = _atomic_save_grid(g, save_path, poses=poses_f64, rmax=11.5)
+                    except Exception as se:  # noqa: BLE001
+                        save_note = ", save failed %r" % se
+                elapsed = time.time() - t0
+                ex = {"poses": poses_f64, "rmax": np.array(11.5)}
+                conn.send(("ok", _grid_to_payload(g, tw, elapsed, save_note=save_note, extra=ex)))
+            elif op == "match":
+                res_pl = _worker_match_candidates(*args)
+                conn.send(("ok", res_pl))
+            elif op == "extend":
+                res_pl = _worker_extend_grid(*args)
+                conn.send(("ok", res_pl))
+            else:
+                conn.send(("err", "unknown_op:%s" % op))
         except Exception as e:  # noqa: BLE001
             try:
                 conn.send(("err", repr(e)))
@@ -225,7 +551,7 @@ def _self_map_worker_main(conn):
 
 
 class _SelfMapWorker(object):
-    """Pre-rclpy background process handle for off-GIL SelfMap builds (Python 3.6-safe)."""
+    """Pre-rclpy background process handle for off-GIL SelfMap / Auto-Map operations (Python 3.6-safe)."""
 
     def __init__(self):
         self._pconn, cconn = multiprocessing.Pipe()
@@ -244,23 +570,53 @@ class _SelfMapWorker(object):
     def alive(self):
         return bool(self._ready and self._proc is not None and self._proc.is_alive())
 
-    def build_grid(self, pts_f32, poses_f64, res=0.05, min_hits=2, save_path=None, timeout=30.0):
-        """Run GridMap.build + _thick_wall_tables + optional save off-GIL. Returns (g, elapsed, save_note)."""
-        from scan_loc import GridMap
+    def _call(self, op, args, timeout=30.0):
         with self._lock:
             if not self.alive():
                 raise RuntimeError("self-map worker not alive")
-            self._pconn.send((pts_f32, poses_f64, float(res), int(min_hits), save_path))
+            self._pconn.send((op, args))
             if not self._pconn.poll(timeout):
-                raise RuntimeError("self-map worker timeout after %.1f s" % timeout)
+                raise RuntimeError("self-map worker timeout (%s) after %.1f s" % (op, timeout))
             tag, res_obj = self._pconn.recv()
             if tag != "ok":
-                raise RuntimeError("self-map worker error: %s" % res_obj)
-            g = GridMap(res_obj["origin"], res_obj["res"], res_obj["occ"], res_obj["dist"],
-                        res_obj["near"], res_obj["normal"], res_obj["linear"], cellpt=res_obj["cellpt"])
-            g._thick_tables = res_obj["thick_tables"]
-            g.extra = {"poses": poses_f64, "rmax": np.array(11.5)}
-            return g, float(res_obj["elapsed"]), str(res_obj["save_note"])
+                raise RuntimeError("self-map worker error (%s): %s" % (op, res_obj))
+            return res_obj
+
+    def build_grid(self, pts_f32, poses_f64, res=0.05, min_hits=2, save_path=None, timeout=30.0):
+        """Run GridMap.build + _thick_wall_tables + optional atomic save off-GIL. Returns (g, elapsed, save_note)."""
+        res_obj = self._call("build", (pts_f32, poses_f64, float(res), int(min_hits), save_path), timeout=timeout)
+        g = _payload_to_grid(res_obj, poses_f64=poses_f64)
+        return g, float(res_obj["elapsed"]), str(res_obj["save_note"])
+
+    def match_candidates(self, map_paths, scans_body, ekf_poses, min_inl=0.78, min_pts=24,
+                         max_res_m=0.06, min_agree=3, timeout=45.0):
+        """Off-GIL multi-orientation search + multi-scan consensus across saved candidate maps."""
+        res_obj = self._call(
+            "match",
+            (list(map_paths), [np.asarray(s, dtype=np.float32) for s in scans_body],
+             np.asarray(ekf_poses, dtype=np.float64), float(min_inl), int(min_pts),
+             float(max_res_m), int(min_agree)),
+            timeout=timeout,
+        )
+        if not res_obj.get("matched"):
+            return res_obj, None
+        g = _payload_to_grid(res_obj)
+        return res_obj, g
+
+    def extend_grid(self, old_pts_f32, new_pts_f32, poses_f64, res=0.05, min_hits=2,
+                    save_path=None, orig_occ_count=0, rmax=11.5, timeout=30.0):
+        """Off-GIL online map extension + sanity checks + atomic save."""
+        res_obj = self._call(
+            "extend",
+            (np.asarray(old_pts_f32, dtype=np.float32), np.asarray(new_pts_f32, dtype=np.float32),
+             np.asarray(poses_f64, dtype=np.float64) if poses_f64 is not None else np.zeros((0, 4)),
+             float(res), int(min_hits), save_path, int(orig_occ_count), float(rmax)),
+            timeout=timeout,
+        )
+        if not res_obj.get("ok"):
+            return res_obj, None
+        g = _payload_to_grid(res_obj, poses_f64=poses_f64)
+        return res_obj, g
 
     def close(self):
         try:
@@ -492,8 +848,7 @@ class SelfMap(object):
                 g.extra = {"poses": poses_arr, "rmax": np.array(11.5)}
                 if save_path:
                     try:
-                        g.save(save_path, poses=poses_arr, rmax=np.array(11.5))
-                        save_note = ", saved %s" % save_path
+                        save_note = _atomic_save_grid(g, save_path, poses=poses_arr, rmax=11.5)
                     except Exception as se:  # noqa: BLE001
                         save_note = ", save failed %r" % se
                 elapsed = time.time() - t0
@@ -548,6 +903,291 @@ class SelfMap(object):
         span = (self.poses[-1][0] - self.poses[0][0]) if self.poses else 0.0
         return {"state": self.state, "scans": len(self.poses), "span_s": round(span, 1), "builds": self.builds,
                 "info": self.info}
+
+
+class AutoMap(object):
+    """Automatic lidar map selection, fallback SelfMap creation, and safe online map extension (2026-12-16).
+
+    Modes:
+      - 'auto': scan saved *.npz maps in map_dir (capped by recency/size), verify multi-scan EKF-motion
+        consensus off-GIL via _SelfMapWorker; adopt matching map + extend online atomically when visiting new
+        areas; if no map matches, fall back to building a fresh SelfMap saved as auto_map_YYYYMMDD_HHMMSS.npz
+        in map_dir so the next flight in the same room locks onto it automatically.
+      - 'manual': use the user-chosen .npz map as read-only reference.
+      - 'none': skip saved-map search; build a fresh SelfMap if --self-map > 0, else VIO only.
+    Python 3.6 compatible, zero main-thread blocking."""
+
+    def __init__(self, mode="auto", map_dir="", manual_path="", max_candidates=8,
+                 probe_scans=4, probe_dt=0.4, min_inl=0.78, min_pts=24, max_res_m=0.06, min_agree=3,
+                 extend_period_s=15.0, extend_min_scans=15, extend_min_novel_pts=80, max_search_attempts=2):
+        self.mode = str(mode)
+        self.map_dir = str(map_dir or "")
+        self.max_candidates = int(max_candidates)
+        self.probe_scans = int(probe_scans)
+        self.probe_dt = float(probe_dt)
+        self.min_inl = float(min_inl)
+        self.min_pts = int(min_pts)
+        self.max_res_m = float(max_res_m)
+        self.min_agree = int(min_agree)
+        self.extend_period_s = float(extend_period_s)
+        self.extend_min_scans = int(extend_min_scans)
+        self.extend_min_novel_pts = int(extend_min_novel_pts)
+        self.max_search_attempts = int(max_search_attempts)
+
+        self.candidates = discover_candidate_maps(self.map_dir, max_candidates=self.max_candidates) \
+            if self.mode == "auto" else []
+        self.candidates_checked = 0
+        self.match_score = None
+        self.updates = 0
+        self.active_map_path = manual_path if self.mode == "manual" else ""
+        self.active_map = os.path.basename(self.active_map_path) if self.active_map_path else None
+        self.info = ""
+
+        # Probe buffer for candidate matching
+        self._probes = []        # list of (t, L_f32, (mx, my, myaw))
+        self._last_probe_t = -1e18
+        self._last_search_t = -1e18
+        self._last_search_xy = None
+        self._search_attempts = 0
+        self.searching_bg = False
+        self.map_to_ekf_hint = None  # (pose0_map, ekf0_map) for immediate local ICP lock after adopt
+
+        # Online map extension state (only active in mode == "auto" once matched or freshly built)
+        self._ext_pts = []
+        self._ext_poses = []
+        self._ext_scans = 0
+        self._ext_novel_pts = 0
+        self._last_extend_t = None
+        self.updating_bg = False
+        self._rmax = 11.5
+
+        if self.mode == "manual":
+            self.status = "matched"
+            self.info = "manual map %s" % (self.active_map or "?")
+        elif self.mode == "none":
+            self.status = "building"
+            self.info = "saved-map search off (self-map only)"
+        elif self.candidates:
+            self.status = "searching"
+            self.info = "waiting for %d probe scans (%d saved map%s)" % (
+                self.probe_scans, len(self.candidates), "" if len(self.candidates) == 1 else "s")
+        else:
+            self.status = "building"
+            self.info = "no saved maps in %s; building new map" % (self.map_dir or "(none)")
+
+    def add_probe(self, t, L, ek):
+        """Buffer well-spaced steady levelled lidar scans for off-GIL candidate matching."""
+        if self.mode != "auto" or self.status != "searching" or self.searching_bg:
+            return False
+        if ek is None or len(L) < self.min_pts:
+            return False
+        tilt = math.degrees(math.hypot(ek[6], ek[7]))
+        if tilt > 12.0:
+            return False
+        if (t - self._last_probe_t) < self.probe_dt:
+            return False
+        mx, my, myaw = float(ek[0]), -float(ek[1]), -float(ek[8])
+        self._probes.append((float(t), np.asarray(L, dtype=np.float32), (mx, my, myaw)))
+        if len(self._probes) > self.probe_scans:
+            self._probes.pop(0)
+        self._last_probe_t = float(t)
+        return True
+
+    def probe_ready(self, t):
+        if self.mode != "auto" or self.status != "searching" or self.searching_bg:
+            return False
+        if not self.candidates or len(self._probes) < self.probe_scans:
+            return False
+        if self._search_attempts >= self.max_search_attempts:
+            return False
+        if self._search_attempts > 0:
+            # Retry only after >= 10 s OR >= 1.5 m movement from the failed search spot
+            p_now = self._probes[-1][2]
+            moved = (math.hypot(p_now[0] - self._last_search_xy[0], p_now[1] - self._last_search_xy[1])
+                     if self._last_search_xy is not None else 0.0)
+            if (t - self._last_search_t) < 10.0 and moved < 1.5:
+                return False
+        return True
+
+    def run_match(self, worker=None):
+        """Run off-GIL candidate matching on buffered probe scans. Returns (matched, gmap, res_obj)."""
+        if not self._probes or not self.candidates:
+            self.status = "building"
+            return False, None, {"matched": False, "candidates_checked": 0}
+        scans = [p[1] for p in self._probes]
+        ekfs = [p[2] for p in self._probes]
+        t_ref = self._probes[-1][0]
+        xy_ref = self._probes[-1][2][:2]
+        self._search_attempts += 1
+        self._last_search_t = t_ref
+        self._last_search_xy = xy_ref
+        try:
+            if worker is not None and worker.alive():
+                res_obj, g = worker.match_candidates(
+                    self.candidates, scans, ekfs,
+                    min_inl=self.min_inl, min_pts=self.min_pts,
+                    max_res_m=self.max_res_m, min_agree=self.min_agree,
+                )
+            else:
+                res_obj = _worker_match_candidates(
+                    self.candidates, scans, ekfs,
+                    min_inl=self.min_inl, min_pts=self.min_pts,
+                    max_res_m=self.max_res_m, min_agree=self.min_agree,
+                )
+                g = _payload_to_grid(res_obj) if res_obj.get("matched") else None
+        except Exception as e:  # noqa: BLE001
+            self.info = "match error: %r" % e
+            if self._search_attempts >= self.max_search_attempts:
+                self.status = "building"
+            return False, None, {"matched": False, "error": repr(e)}
+
+        self.candidates_checked = max(self.candidates_checked, int(res_obj.get("candidates_checked", 0)))
+        if res_obj.get("matched") and g is not None:
+            self.active_map_path = str(res_obj["path"])
+            self.active_map = os.path.basename(self.active_map_path)
+            self.match_score = float(res_obj.get("match_score", 0.0))
+            self._rmax = float(res_obj.get("rmax", 11.5))
+            self.map_to_ekf_hint = (tuple(res_obj["pose0"]), tuple(res_obj["ekf0"]))
+            self.status = "matched"
+            self.info = "matched %s (inl %.2f, res %.1f cm, %d/%d scans, %.1f s)" % (
+                self.active_map, self.match_score, 100.0 * float(res_obj.get("mean_res_m", 0.0)),
+                int(res_obj.get("n_agree", 0)), len(scans), float(res_obj.get("elapsed", 0.0)))
+            self._probes = []
+            return True, g, res_obj
+
+        if self._search_attempts >= self.max_search_attempts:
+            self.status = "building"
+            self.info = "no match in %d map(s) (%.1f s); building new map" % (
+                self.candidates_checked, float(res_obj.get("elapsed", 0.0)))
+        else:
+            self.info = "no match yet (%d map(s), %.1f s); will retry or build" % (
+                self.candidates_checked, float(res_obj.get("elapsed", 0.0)))
+        return False, None, res_obj
+
+    def prior_from_hint(self, ek):
+        """Compute initial map pose prior from matched (pose0, ekf0) + current EKF tuple ek."""
+        if self.map_to_ekf_hint is None or ek is None:
+            return None
+        p0, e0 = self.map_to_ekf_hint
+        dyaw = wrap_pi(float(p0[2]) - float(e0[2]))
+        c, s = math.cos(dyaw), math.sin(dyaw)
+        tx = float(p0[0]) - (c * float(e0[0]) - s * float(e0[1]))
+        ty = float(p0[1]) - (s * float(e0[0]) + c * float(e0[1]))
+        ex, ey, eyaw = float(ek[0]), -float(ek[1]), -float(ek[8])
+        return (c * ex - s * ey + tx, s * ex + c * ey + ty, wrap_pi(eyaw + dyaw))
+
+    def new_save_path(self, fallback_dir=""):
+        """Canonical save path for a newly built AutoMap so the next flight finds it in map_dir."""
+        d = self.map_dir or fallback_dir
+        if not d:
+            return None
+        return os.path.join(d, "auto_map_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
+
+    def on_self_map_built(self, save_path, gmap):
+        if save_path:
+            self.active_map_path = save_path
+            self.active_map = os.path.basename(save_path)
+        self.status = "ready"
+        self.info = "built %s (%d occ)" % (self.active_map or "in-memory", int(gmap.occ.sum()))
+
+    def record_fix(self, t, L, pose_map, prior_ekf, status, rank, inl, speed, tilt_deg, gmap):
+        """Gate and buffer a strongly-locked rank-3 scan for safe online map extension.
+        Returns True when an off-GIL map update should be triggered."""
+        if self.mode != "auto" or self.status not in ("matched", "ready") or self.updating_bg:
+            return False
+        if gmap is None or not self.active_map_path:
+            return False
+        # Strict pose-quality gate: reject bad/diverged ICP fixes before they can ever enter the map
+        if status not in ("ok", "hover") or rank != 3 or inl < self.min_inl or len(L) < self.min_pts:
+            return False
+        if not (math.isfinite(speed) and speed <= 0.8 and math.isfinite(tilt_deg) and tilt_deg <= 10.0):
+            return False
+        if prior_ekf is not None:
+            dxy = math.hypot(float(pose_map[0]) - float(prior_ekf[0]), float(pose_map[1]) - float(prior_ekf[1]))
+            da = abs(wrap_pi(float(pose_map[2]) - float(prior_ekf[2])))
+            if dxy > 0.30 or da > math.radians(6.0):
+                return False
+        c, s = math.cos(float(pose_map[2])), math.sin(float(pose_map[2]))
+        W = np.empty((len(L), 2), dtype=np.float32)
+        W[:, 0] = c * L[:, 0] - s * L[:, 1] + float(pose_map[0])
+        W[:, 1] = s * L[:, 0] + c * L[:, 1] + float(pose_map[1])
+        ok, d, _, _, _ = gmap.lookup(W.astype(np.float64))
+        novel = int(np.sum((~ok) | (d > 0.15)))
+        self._ext_pts.append(W)
+        self._ext_poses.append((float(t), float(pose_map[0]), float(pose_map[1]), float(pose_map[2])))
+        self._ext_scans += 1
+        self._ext_novel_pts += novel
+        if self._last_extend_t is None:
+            self._last_extend_t = float(t)
+        due_time = (float(t) - self._last_extend_t) >= self.extend_period_s
+        enough_novel = self._ext_novel_pts >= self.extend_min_novel_pts
+        return bool(due_time and self._ext_scans >= self.extend_min_scans and enough_novel)
+
+    def run_extend(self, t, gmap, worker=None):
+        """Merge buffered novel scans into gmap off-GIL, run sanity checks, and save atomically."""
+        if not self._ext_pts or gmap is None:
+            return False, None, "nothing_to_extend"
+        prev_status = self.status
+        self.status = "updating"
+        old_pts = _extract_grid_occ_points(gmap)
+        orig_occ = int(gmap.occ.sum())
+        new_pts = np.concatenate(self._ext_pts, axis=0)
+        old_poses = (gmap.extra or {}).get("poses")
+        new_poses = np.asarray(self._ext_poses, dtype=np.float64)
+        if old_poses is not None and len(old_poses) > 0:
+            op = np.asarray(old_poses, dtype=np.float64)
+            if op.ndim == 2 and op.shape[1] == 4:
+                all_poses = np.concatenate([op, new_poses], axis=0)
+            else:
+                all_poses = new_poses
+        else:
+            all_poses = new_poses
+        # Cap saved pose history to <= 2000 rows so .npz stays compact
+        if len(all_poses) > 2000:
+            step = max(1, len(all_poses) // 2000)
+            all_poses = all_poses[::step]
+        try:
+            if worker is not None and worker.alive():
+                res_obj, g_new = worker.extend_grid(
+                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
+                    save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
+                )
+            else:
+                res_obj = _worker_extend_grid(
+                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
+                    save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
+                )
+                g_new = _payload_to_grid(res_obj, poses_f64=all_poses) if res_obj.get("ok") else None
+        except Exception as e:  # noqa: BLE001
+            self.status = prev_status
+            self.info = "update error: %r" % e
+            self._ext_pts, self._ext_poses, self._ext_scans, self._ext_novel_pts = [], [], 0, 0
+            self._last_extend_t = float(t)
+            return False, None, repr(e)
+
+        self._ext_pts, self._ext_poses, self._ext_scans, self._ext_novel_pts = [], [], 0, 0
+        self._last_extend_t = float(t)
+        self.status = prev_status
+        if res_obj.get("ok") and g_new is not None:
+            self.updates += 1
+            self.info = "updated %s #%d (%d -> %d occ, %.1f s)" % (
+                self.active_map or "?", self.updates, orig_occ, int(g_new.occ.sum()),
+                float(res_obj.get("elapsed", 0.0)))
+            return True, g_new, self.info
+        reason = str(res_obj.get("reason") or "rejected")
+        self.info = "update skipped (%s)" % reason
+        return False, None, reason
+
+    def status_dict(self):
+        return {
+            "mode": self.mode,
+            "status": self.status,
+            "active_map": self.active_map,
+            "candidates_checked": int(self.candidates_checked),
+            "match_score": round(self.match_score, 3) if self.match_score is not None else None,
+            "updates": int(self.updates),
+            "info": self.info,
+        }
 
 
 class AsyncLogWriter(object):
@@ -2043,7 +2683,12 @@ class PositionSupervisor(object):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lidar-map", default="", help="scan_loc.py GridMap .npz (omit for VIO-only)")
+    ap.add_argument("--lidar-map", default=None,
+                    help="scan_loc.py GridMap .npz, 'auto' (default: auto-match/build/extend in --map-dir), or 'none' (self-map only)")
+    ap.add_argument("--map-dir", default="",
+                    help="directory of saved *.npz maps for --lidar-map auto (default: /data if present else dirname(--log))")
+    ap.add_argument("--auto-map-max-candidates", type=int, default=8,
+                    help="max saved *.npz maps checked in --lidar-map auto (newest first)")
     ap.add_argument("--map-init", type=float, nargs=3, default=None,
                     help="initial map pose x y yaw_deg (default: poses[0] in map or 0 0 0)")
     ap.add_argument("--lidar-mount", type=float, nargs=3, default=[0.0, 0.0, 0.23],
@@ -2142,19 +2787,54 @@ def main():
                     help="m/s, the same gate while landing below 0.35 m (log145: there the EKF drifts, not the camera)")
     a = ap.parse_args()
 
-    # Fork the low-priority SelfMap worker process BEFORE importing/initializing rclpy or CycloneDDS
+    # Resolve Auto-Map vs manual vs none mode before forking _SelfMapWorker
+    cli_lmap = a.lidar_map  # None when omitted (e.g. vio_bench.sh default), else explicit string
+    raw_lmap = "auto" if cli_lmap is None else str(cli_lmap).strip()
+    if a.no_lidar:
+        auto_mode = "none"
+        manual_map_path = ""
+    elif raw_lmap in ("none", "/data/none", ""):
+        auto_mode = "none"
+        manual_map_path = ""
+    elif raw_lmap in ("auto", "/data/auto"):
+        auto_mode = "auto"
+        manual_map_path = ""
+        # When launched via vio_bench.sh without --lidar-map (cli_lmap is None), respect explicit "none" pick
+        # written by bench_ctl.py in /data/.vio_args.json (while explicit --lidar-map auto always forces auto).
+        if cli_lmap is None and not a.map_dir and os.path.isfile("/data/.vio_args.json"):
+            try:
+                with open("/data/.vio_args.json") as _vf:
+                    _va = json.load(_vf)
+                if str(_va.get("lidar_map") or "").strip().lower() == "none":
+                    auto_mode = "none"
+            except (OSError, ValueError):
+                pass
+    else:
+        auto_mode = "manual"
+        manual_map_path = raw_lmap
+
+    map_dir = str(a.map_dir or "").strip()
+    if not map_dir:
+        if raw_lmap == "/data/auto" or (a.log and os.path.abspath(a.log).startswith("/data/")):
+            map_dir = "/data"
+        elif a.log:
+            map_dir = os.path.dirname(os.path.abspath(a.log))
+        elif os.path.isdir("/data"):
+            map_dir = "/data"
+
+    # Fork the low-priority SelfMap/Auto-Map worker process BEFORE importing/initializing rclpy or CycloneDDS
     # so the process is still single-threaded (POSIX-safe) and cv2 is pre-imported off-GIL before arming.
     self_map_worker = None
-    if not a.lidar_map and not a.no_lidar and a.self_map > 0 and not a.no_self_map_proc:
+    if not a.no_lidar and not a.no_self_map_proc and (auto_mode == "auto" or (auto_mode == "none" and a.self_map > 0)):
         try:
             self_map_worker = _SelfMapWorker()
             if self_map_worker.alive():
-                print("pos_supervisor: self-map off-GIL worker ready (nice 10, cv2 pre-warmed)", flush=True)
+                print("pos_supervisor: off-GIL map worker ready (nice 10, cv2 pre-warmed)", flush=True)
             else:
                 self_map_worker.close()
                 self_map_worker = None
         except Exception as e:  # noqa: BLE001
-            print("pos_supervisor: self-map worker fallback to thread (%s)" % e, flush=True)
+            print("pos_supervisor: map worker fallback to thread (%s)" % e, flush=True)
             self_map_worker = None
 
     import rclpy
@@ -2188,16 +2868,29 @@ def main():
 
     gmap = None
     self_map = None
+    auto_map = AutoMap(
+        mode=("none" if a.no_lidar else auto_mode),
+        map_dir=map_dir,
+        manual_path=manual_map_path,
+        max_candidates=a.auto_map_max_candidates,
+        extend_period_s=max(5.0, float(a.self_map_grow)) if a.self_map_grow > 0 else 1e9,
+    )
+    if a.no_lidar:
+        auto_map.status = "disabled"
+        auto_map.info = "lidar disabled"
     map_init = (0.0, 0.0, 0.0)
     r_max_scan = 11.5
-    if not a.no_lidar and (a.lidar_map or a.self_map > 0):
+    if not a.no_lidar and (manual_map_path or auto_mode == "auto" or a.self_map > 0):
         from scan_loc import GridMap, icp, level_scan, map_rmax, search
-    if not a.lidar_map and not a.no_lidar and a.self_map > 0:
+    if not manual_map_path and not a.no_lidar and a.self_map > 0:
         self_map = SelfMap(seconds=a.self_map, max_seconds=max(a.self_map_max, a.self_map), grow_s=a.self_map_grow)
-        print("pos_supervisor: no lidar map: building one in flight from %.0f s of steady hover (--self-map)"
-              % a.self_map, flush=True)
-    if a.lidar_map and not a.no_lidar:
-        gmap = GridMap.load(a.lidar_map)
+        if auto_mode == "auto":
+            print("pos_supervisor: auto-map active (%s; fallback self-map %.0f s)" % (auto_map.info, a.self_map), flush=True)
+        else:
+            print("pos_supervisor: no lidar map: building one in flight from %.0f s of steady hover (--self-map)"
+                  % a.self_map, flush=True)
+    if manual_map_path and not a.no_lidar:
+        gmap = GridMap.load(manual_map_path)
         r_max_scan = float(a.lidar_rmax) if a.lidar_rmax is not None else map_rmax(gmap)
         if a.map_init is not None:
             map_init = (a.map_init[0], a.map_init[1], math.radians(a.map_init[2]))
@@ -2205,9 +2898,10 @@ def main():
             p0 = gmap.extra["poses"][0]
             map_init = (float(p0[1]), float(p0[2]), float(p0[3]))
         print("pos_supervisor: map %s (%dx%d, %d occ, rmax %.1f m, init %.2f %.2f %.1f deg)" % (
-            a.lidar_map, gmap.nx, gmap.ny, int(gmap.occ.sum()), r_max_scan,
+            manual_map_path, gmap.nx, gmap.ny, int(gmap.occ.sum()), r_max_scan,
             map_init[0], map_init[1], math.degrees(map_init[2])), flush=True)
 
+    lidar_enabled = (not a.no_lidar) and (gmap is not None or self_map is not None or auto_mode == "auto")
     log_f = None
     lidar_log = None
     scan_log = None
@@ -2217,7 +2911,7 @@ def main():
         lpath = os.path.join(a.log, "pos_supervisor_%s.csv" % ts_tag)
         log_f = AsyncLogWriter(lpath, PositionSupervisor.LOG_HEADER)
         print("pos_supervisor: logging %s (async)" % lpath, flush=True)
-        if gmap is not None or self_map is not None:
+        if lidar_enabled:
             lidar_lpath = os.path.join(a.log, "pos_lidar_%s.csv" % ts_tag)
             lidar_log = AsyncLogWriter(lidar_lpath, PositionSupervisor.LIDAR_LOG_HEADER)
             if a.scan_snap_s > 0.0:
@@ -2265,7 +2959,7 @@ def main():
         vio_q_recover=a.q_recover,
         vio_q_hold=a.q_hold,
         allow_vio=not a.no_vio,
-        allow_lidar=(gmap is not None or self_map is not None),
+        allow_lidar=lidar_enabled,
         log=log_f,
     )
 
@@ -2548,17 +3242,49 @@ def main():
             newest_scan["data"] = (t, np.array(m.ranges, float), float(m.angle_min), float(m.angle_increment))
         scan_wake.set()
 
-    mapst = {"gmap": gmap}
+    mapst = {"gmap": gmap, "rmax": r_max_scan, "self_map_active": (self_map is not None)}
+
+    def match_auto_map():
+        try:
+            matched, g, _res = auto_map.run_match(worker=self_map_worker)
+            if matched and g is not None:
+                if getattr(g, "_thick_tables", None) is None:
+                    _thick_wall_tables_of(g)
+                with lock:
+                    mapst["gmap"] = g
+                    mapst["rmax"] = float(a.lidar_rmax) if a.lidar_rmax is not None else auto_map._rmax
+                    mapst["self_map_active"] = False
+            print("pos_supervisor: auto-map %s: %s" % (auto_map.status, auto_map.info), flush=True)
+        finally:
+            auto_map.searching_bg = False
+
+    def extend_auto_map(t, g_cur):
+        try:
+            ok_e, g_new, msg_e = auto_map.run_extend(t, g_cur, worker=self_map_worker)
+            if ok_e and g_new is not None:
+                if getattr(g_new, "_thick_tables", None) is None:
+                    _thick_wall_tables_of(g_new)
+                with lock:
+                    mapst["gmap"] = g_new
+            print("pos_supervisor: auto-map extend: %s" % msg_e, flush=True)
+        finally:
+            auto_map.updating_bg = False
 
     def build_self_map():
-        save_path = (os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
-                     if a.log else None)
+        if auto_map.mode == "auto":
+            save_path = auto_map.new_save_path(a.log)
+            auto_map.status = "building"
+        else:
+            save_path = (os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
+                         if a.log else None)
         g = self_map.build(worker=self_map_worker, save_path=save_path)
         if g is not None:
             if getattr(g, "_thick_tables", None) is None:
                 _thick_wall_tables_of(g)
             with lock:
                 mapst["gmap"] = g
+            if auto_map.mode == "auto":
+                auto_map.on_self_map_built(save_path, g)
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
@@ -2593,26 +3319,41 @@ def main():
             t_scan, ranges, angle_min, angle_inc = sc
             with lock:
                 gmap = mapst["gmap"]
+                r_max_cur = mapst["rmax"]
+                sm_active = mapst.get("self_map_active", False)
             if gmap is None:
-                # --self-map: collect steady-hover scans until there are enough, then build in another thread
+                # Auto-Map search & parallel SelfMap collection (zero wasted time if no saved map matches)
                 with lock:
                     ek = sup.ekf_at(t_scan)
-                if ek is None or self_map is None or self_map.state != "collecting" or ek[9] < a.lidar_min_height:
+                if ek is None or ek[9] < a.lidar_min_height:
                     continue
                 L, _ = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
-                                  rmin=rmin_scan, rmax=r_max_scan, height=ek[9])
-                self_map.add(t_scan, L, ek)
-                if self_map.ready(t_scan):
-                    self_map.state = "building"
-                    threading.Thread(target=build_self_map, daemon=True).start()
+                                  rmin=rmin_scan, rmax=r_max_cur, height=ek[9])
+                if auto_map.mode == "auto" and auto_map.status == "searching" and not auto_map.searching_bg:
+                    auto_map.add_probe(t_scan, L, ek)
+                    if auto_map.probe_ready(t_scan):
+                        auto_map.searching_bg = True
+                        threading.Thread(target=match_auto_map, daemon=True).start()
+                if self_map is not None and sm_active and self_map.state == "collecting":
+                    self_map.add(t_scan, L, ek)
+                    auto_waiting_first = (auto_map.mode == "auto" and auto_map.status == "searching"
+                                          and auto_map._search_attempts == 0)
+                    if self_map.ready(t_scan) and not auto_map.searching_bg and not auto_waiting_first:
+                        self_map.state = "building"
+                        if auto_map.mode == "auto":
+                            auto_map.status = "building"
+                        threading.Thread(target=build_self_map, daemon=True).start()
                 continue
             with lock:
                 init = map_init
-                if self_map is not None:
+                ek0 = sup.ekf_at(t_scan)
+                if auto_map.map_to_ekf_hint is not None and ek0 is not None:
+                    h_init = auto_map.prior_from_hint(ek0)
+                    if h_init is not None:
+                        init = h_init
+                elif self_map is not None and sm_active and ek0 is not None:
                     # map drawn in the EKF frame: the matching prior is the EKF pose itself
-                    ek0 = sup.ekf_at(t_scan)
-                    if ek0 is not None:
-                        init = (ek0[0], -ek0[1], -ek0[8])
+                    init = (ek0[0], -ek0[1], -ek0[8])
                 prior, need_search, ek = sup.map_prior_from_ekf(t_scan, default_init=init)
                 has_map = (sup.map_to_ekf is not None)
                 relock_min_pts = sup.lidar_relock_min_pts
@@ -2626,7 +3367,7 @@ def main():
             w_now = time.monotonic()
             # FRD roll/pitch -> FLU levelling: roll same sign, pitch negated
             L, _ = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
-                              rmin=rmin_scan, rmax=r_max_scan, height=hagl)
+                              rmin=rmin_scan, rmax=r_max_cur, height=hagl)
             n_raw = len(L)
             prior_ekf = prior.copy()
             prior_icp = prior.copy()
@@ -2717,7 +3458,15 @@ def main():
                 relock_hint = (np.array(fix["pose"], dtype=float), np.array(prior_ekf, dtype=float), w_now)
             elif status in ("relock", "ok", "init"):
                 relock_hint = None
-            if (self_map is not None and fix is not None and not mapst.get("rebuilding")
+            if (auto_map.mode == "auto" and fix is not None and auto_map.active_map_path
+                    and not auto_map.updating_bg):
+                spd_xy = math.hypot(ek[3], ek[4])
+                tilt_d = math.degrees(math.hypot(ek[6], ek[7]))
+                if auto_map.record_fix(t_scan, L, fix["pose"], prior_ekf, status, fix["rank"], fix["inl"],
+                                       spd_xy, tilt_d, gmap):
+                    auto_map.updating_bg = True
+                    threading.Thread(target=extend_auto_map, args=(t_scan, gmap), daemon=True).start()
+            elif (self_map is not None and sm_active and fix is not None and not mapst.get("rebuilding")
                     and self_map.grow(t_scan, L, fix["pose"], status, fix["rank"], fix["inl"])):
                 mapst["rebuilding"] = True
                 threading.Thread(target=rebuild_self_map, args=(t_scan,), daemon=True).start()
@@ -2979,7 +3728,7 @@ def main():
                         sup.on_features(k, cloud_count(b), n)
                 subscribe(PointCloud2, a.points_prefix + kind, _on_feat, 1, raw=True, keep_all=False)
 
-    if gmap is not None or self_map is not None:
+    if lidar_enabled:
         node.create_subscription(LaserScan, a.scan_topic, on_scan, qos_profile_sensor_data)
         threading.Thread(target=lidar_worker, daemon=True).start()
 
@@ -3051,6 +3800,7 @@ def main():
         }
         if self_map is not None:
             o["self_map"] = self_map.status()
+        o["auto_map"] = auto_map.status_dict()
         if vs is not None:
             o["vio_q"] = vs["q"]
             o["vio_why"] = vs["why"] or ""
