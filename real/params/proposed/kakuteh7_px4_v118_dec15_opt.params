@@ -1,27 +1,31 @@
-# PROPOSED, NOT APPLIED TO PHYSICAL FC (2026-12-16, from Dec 14-15 Kakute H7 PX4 v1.18 logs).
+# PROPOSED, NOT APPLIED TO PHYSICAL FC (2026-12-16, from Dec 14-16 Kakute H7 PX4 v1.18 logs).
 # Verify in Gazebo Harmonic + PX4 v1.18 SITL before ever applying to the drone (docs/gotchas.md).
 #
-# Evidence (fc_20261215/log13_20000101_070700.ulg vs fc_20261214/sess229_log100.ulg):
-# 1. FC CPU load jumped from 60.2 % med / 70.4 % max (sess229) to 72.2 % med / 75.3 % p95 / 79.1 % max (log13)
-#    after enabling BDShot300 (PWM_MAIN_TIM0/1 = -7, DSHOT_BIDIR_EDT = 1). Cause: IMU_GYRO_DNF_EN = 3 enabled
-#    BOTH bit 0 (ESC RPM dynamic notch) AND bit 1 (FFT dynamic notch) while IMU_GYRO_FFT_EN = 1 kept running
-#    the 512-point gyro FFT simultaneously. With valid BDShot300 RPMs on all 4 motors (6000-6300 rpm hover,
-#    matching the 100-109 Hz 1P FFT peak in log13), setting IMU_GYRO_DNF_EN = 1 and IMU_GYRO_FFT_EN = 0 keeps
-#    the exact RPM harmonic notch while freeing ~10-12 % FC CPU headroom.
+# Evidence (fc_20261215/log13, fc_20261216/log17 vs fc_20261214/sess229):
+# 1. IMU_GYRO_DNF_EN = 1, IMU_GYRO_FFT_EN = 0:
+#    FC CPU load jumped from 60.2 % med / 70.4 % max (sess229) to 72.2 % med / 75.3 % p95 / 79.1 % max
+#    (log13) and 72.2 % med / 75.2 % p95 / 78.0 % max (log17) after enabling BDShot300 (PWM_MAIN_TIM0/1 = -7,
+#    DSHOT_BIDIR_EDT = 1). Cause: IMU_GYRO_DNF_EN = 3 enabled BOTH bit 0 (ESC RPM dynamic notch) AND bit 1
+#    (FFT dynamic notch) while IMU_GYRO_FFT_EN = 1 kept running the 512-point gyro FFT simultaneously.
+#    With valid BDShot300 RPMs on all 4 motors (6000-6300 rpm hover, matching the 100-109 Hz 1P FFT peak),
+#    setting IMU_GYRO_DNF_EN = 1 and IMU_GYRO_FFT_EN = 0 keeps the exact RPM harmonic notch while freeing
+#    ~10-12 % FC CPU headroom.
+# 2. BAT1_I_FILT = 0.5 s (PX4 v1.18 analog_battery.cpp:102-109, 100 Hz ADC loop, range 0.0-5.0 s, default 0.0):
+#    In log17 (2026-12-16, patched AM32 ESCs, BAT1_A_PER_V = 84.0, BAT_V_OFFS_CURR = 0.100, BAT1_CAPACITY = 3300),
+#    average current & coulomb counting were accurate (current_average_a = 20.47 A med, 1,468-1,486 mAh in 262-266 s),
+#    but with BAT1_I_FILT = 0.0 raw battery_status.current_a swung -2.67..+58.00 A (std 12.75 A, p95 42.24 A).
+#    Offline AlphaFilter replay on log17's 5 Hz samples shows tau = 0.5 s cuts noise with -0.01 A bias (< 0.05 %);
+#    at PX4's actual 100 Hz ADC rate (SAMPLE_FREQUENCY_HZ = 100), tau = 0.5 s suppresses PWM/ADC ripple ~4.5x further
+#    to ~1.3 A std while keeping fast 0.5 s response for R_int estimation and telemetry.
 #
-# NOT included here (hardware calibration needed first):
-# - BAT1_A_PER_V: still 19.8 (old ESC scale) in log13 -> read 7.0 A med (689 mAh) vs 20.9-21.4 A (1447-1747 mAh)
-#   in log0/sess229 (~3x too low), inflating battery_status.remaining to 50 % when voltage sagged to 14.14 V
-#   (3.54 V/cell). Measure true hover/bench current with a clamp meter to set BAT1_A_PER_V (~60 A/V expected),
-#   or use real/params/proposed/kakuteh7_px4_bat_interim_no_current.params (voltage-only) until calibrated.
-# - AM32 v2.22 EDT temp/voltage drift (log13): ESC_V climbed +38..+41 % (16.5 -> 21.0 V on a discharging 14.7 V
-#   4S pack, corr=0.77-0.86 with reported ESC_T, AM32 Issue #376 on AT32F421). Not a PX4 param issue; fixed in
-#   ESC firmware (real/firmware/am32_micoair_f421/) and cross-checked in pos_supervisor.py / flight_console.py.
-#
-# Already verified active on FC in log13 (no change needed):
+# Already verified active on FC in log17 (2026-12-16, no change needed):
+#   BAT1_A_PER_V 84.0, BAT_V_OFFS_CURR 0.100, BAT1_CAPACITY 3300,
 #   COM_OF_LOSS_T 1.0, COM_OBL_RC_ACT 0, MAN_OVERRIDE_SPD 1.0, CP_DIST 0.7,
 #   EKF2_HGT_REF 2, EKF2_RNG_CTRL 2, EKF2_BARO_CTRL 1, EKF2_EV_CTRL 13.
+#   Patched AM32 v2.22 ESCs (real/firmware/am32_micoair_f421/, commit fbc961d) verified in log17:
+#   0 PX4 thermal warnings (vs 38 in log13), clean uniform +41..+44 C rise (max 75-89 C), 0.00 V / 0.0 A.
 #
 # Vehicle-Id Component-Id Name Value Type
 1	1	IMU_GYRO_DNF_EN	1	6
 1	1	IMU_GYRO_FFT_EN	0	6
+1	1	BAT1_I_FILT	0.5	9

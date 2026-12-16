@@ -1147,10 +1147,30 @@ class Main(QtWidgets.QWidget):
         self.update_buttons()
 
     # ---------- live HUD + in-place check-table updates
+    @staticmethod
+    def _bat_current_str(bat, armed=False):
+        """Format battery current cleanly: prefer pos_supervisor's 1 s EMA (current_filt_a) to avoid
+        raw ADC ripple (log17: -2.7..+58 A when BAT1_I_FILT=0). While armed, also show PX4's 50 s
+        current_average_a (ignored while disarmed because PX4 resets it to BAT_AVRG_CURRENT=22.5 A)."""
+        cf = bat.get("current_filt_a")
+        ca = bat.get("current_average_a")
+        cr = bat.get("current_a")
+        cur = cf if (cf is not None and math.isfinite(cf) and cf >= 0) else (
+            ca if (armed and ca is not None and math.isfinite(ca) and ca >= 0) else (
+                cr if (cr is not None and math.isfinite(cr) and cr >= 0) else None))
+        if cur is None:
+            return "- A"
+        s = "%.2f A" % cur
+        if armed and ca is not None and math.isfinite(ca) and ca > 0 and cur is not ca:
+            s += " (avg %.1f A)" % ca
+        return s
+
     def _update_fc_hud(self, v, running):
         L = self.lbl
         fc = (v or {}).get("fc") or {}
         v_fresh = bool(v and v.get("age", 99) < 3.5)
+        st_tmp = fc.get("status") if v_fresh else None
+        armed_now = bool(st_tmp and st_tmp.get("age", 99) <= 3.5 and st_tmp.get("arming_state") == 2)
 
         # 1. Battery row
         bat = fc.get("battery") if v_fresh else None
@@ -1158,8 +1178,7 @@ class Main(QtWidgets.QWidget):
             vv = float(bat["voltage_v"])
             cells = max(1, int(bat.get("cell_count") or 4))
             per = vv / cells
-            cur = bat.get("current_a")
-            cur_s = "%.2f A" % cur if cur is not None and cur >= 0 else "- A"
+            cur_s = self._bat_current_str(bat, armed=armed_now)
             rem = bat.get("remaining")
             if rem is not None and rem >= 0:
                 pct = rem if rem > 1.05 else rem * 100.0
@@ -1401,8 +1420,9 @@ class Main(QtWidgets.QWidget):
                     lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.7 else "fail")
                     rem = bat.get("remaining")
                     pct_s = (", %.0f %%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
-                    updates["Battery"] = (lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
-                        bat["voltage_v"], per, cells, bat.get("current_a") or float("nan"), pct_s))
+                    armed_tbl = bool(st_fc and st_fc.get("age", 99) <= 3.5 and st_fc.get("arming_state") == 2)
+                    updates["Battery"] = (lvl, "%.2f V = %.2f V/cell (%dS), %s%s" % (
+                        bat["voltage_v"], per, cells, self._bat_current_str(bat, armed=armed_tbl), pct_s))
             rng = fc.get("rng")
             ekf = fc.get("ekf") or {}
             if rng:

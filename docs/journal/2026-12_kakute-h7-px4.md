@@ -1345,3 +1345,40 @@ Only 3 ULogs were airborne; the other 8 (`log139`, `log144-149`, `sess228`) were
     7 days (`Dec 9 -> Dec 16`) stalled `belly-cam.service`'s `gst-launch-1.0` (`belly_20261216_115013_0000.mkv` stuck at
     `0 B`) while `systemctl` stayed `active (running)`. Added `belly_mkv_health()` to `bench_ctl.py` checks (`WARN` if
     newest `.mkv` is `0 B` for `>= 5 s` or unchanged for `>= 10 s`).
+
+## 2026-12-16 12:08: `log17` (`sess240`) real-flight baseline on patched AM32 v2.22 ESCs & `BAT1_I_FILT` current ripple analysis
+
+Real `4.44 min` armed (`262.3 s` airborne, `266.3 s` armed) baseline flight on the patched AM32 v2.22 ESCs (`fbc961d`) with
+the **pre-optimization** Jetson stack (`data_bench/fclog/fc_20261216/log17_20000101_070604.ulg`, `34.0 MB`, `58` SD dropouts
+totalling `7,463 ms`; console `data_bench/flight_sessions/20261216_120847/console.jsonl`):
+
+| Metric | `log13` (`2026-12-15`, stock AM32 2.22) | `log17` (`2026-12-16`, patched AM32 `fbc961d`) |
+|---|---|---|
+| Airborne / outcome | `324.5 s` / clean `AUTO_LAND` | `262.3 s` (`266.3 s` armed) / clean `AUTO_LAND` |
+| PX4 `High ESC temperature` warns | **`38`** | **`0`** |
+| ESC temps (min -> end, max) | `33–45 -> 97–111 C` (bimodal `22–33 C` p2p) | **`M1 45->86 (89), M2 38->82 (84), M3 30->73 (75), M4 42->85 (87) C`** (`+41..+44 C` uniform, max step `3–4 C`) |
+| ESC EDT voltage / current / `dErr_air` | `19.75–21.00 V` (`1.34–1.44x`), `78–102 A` | **`0.00 V`, `0.0 A`, `dErr_air = [0, 0, 2, 0]`** |
+| Motors mean `[M1..M4]` / yaw trim | `[0.428, 0.432, 0.427, 0.427]` / `+0.0014` | `[0.437, 0.437, 0.418, 0.416]` / `+0.0100` (`max_tilt = 9.2 deg`, `0` clips) |
+| Battery params / current / mAh | `BAT1_A_PER_V=19.8`, `7.0 A` (`616 mAh`) | `BAT1_A_PER_V=84.0, V_OFFS=0.100, I_FILT=0.0` -> **`I_avg = 20.47 A` med** (`1,468–1,486 mAh`), raw `I` **`-2.67..+58.00 A` (`std 12.75 A`)** |
+| EV max gap / air resets (`xy/vxy/z/vz/hdg`) | `967 ms` (`117.3 s`) / `1 / 0 / 0 / 0 / 0` | **`1,796 ms` (`121.9 s`, Build #1)** / `6 / 0 / 0 / 0 / 0` (old stack: 4/4 flights!) |
+| Obstacles / height hold | `9.7 Hz` (max `244 ms`) / `|hagl-rng| 0.041 m` | `9.7 Hz` (max `215 ms`, `0` >300 ms) / `|hagl-rng| 0.041 m` (`0` z resets) |
+| FC CPU (`med / p95 / max`) | `72.2 / 75.3 / 79.1 %` (`DNF=3 + FFT=1`) | `72.2 / 75.2 / 78.0 %` (`DNF=3 + FFT=1`) |
+
+**Key findings & fixes added (`pos_supervisor.py`, `flight_console.py`, `preflight.py`, `kakuteh7_px4_v118_dec15_opt.params`):**
+- **Patched AM32 real-flight confirmation**: eliminated all `38` false thermal alarms, bimodal `22–33 C` jitter, and fake
+  `21 V` / `102 A` EDT readings; `flight_report.py` classifies `log17` ESCs as `OK` (`max 89.0 C`).
+- **Raw battery current ripple (`BAT1_I_FILT = 0.0`)**: with `BAT1_A_PER_V = 84.0` and `BAT_V_OFFS_CURR = 0.100`, PX4's
+  `current_average_a` (`tau = 50 s`, armed-only) was rock-steady (`20.47 A` med, `std 0.16 A`, `1,468–1,486 mAh`), but
+  raw `current_a` swung `-2.67..+58.00 A` (`std 12.75 A`, `p95 42.24 A`) on the dashboard. Note: while disarmed, PX4
+  resets `current_average_a` to `BAT_AVRG_CURRENT` (`22.50 A` vs real `2.13 A` pre-arm in `log17`), so it must NEVER be
+  displayed disarmed.
+  - **FC param (`real/params/proposed/kakuteh7_px4_v118_dec15_opt.params`)**: added **`BAT1_I_FILT 0.5`** (`s`, verified in
+    `~/src/px4_v118_test/src/modules/battery_status/{module.yaml:71,analog_battery.cpp:102-109,battery_status.cpp:107}`,
+    `100 Hz` ADC `AlphaFilter`, range `0.0–5.0 s`). Offline replay on `log17`'s decimated `5 Hz` samples gives `std 12.75 -> 5.28 A`
+    with `-0.01 A` bias (`< 0.05 %`); at PX4's `100 Hz` ADC loop rate, white/PWM ripple drops ~4.5x further (`~1.3 A` std).
+  - **Jetson & Console (`pos_supervisor.py`, `flight_console.py`, `preflight.py`)**: `pos_supervisor.py` now extracts
+    `current_average_a` and computes an unbiased `1.0 s` EMA `current_filt_a` (works both disarmed and armed); `flight_console.py`
+    displays `current_filt_a` (plus `(avg XX.X A)` while armed only, never the stale `22.5 A` disarmed reset).
+- **4/4 flights on the old Jetson stack hit the SelfMap Build #1 freeze (`1,796 ms` at `121.9 s` -> `xy_reset`)** and
+  `50` lidar<->VIO re-anchors / `33.8 %` moving `belly_vel` `tracking weak` — all targeted by our new stack (`_SelfMapWorker`,
+  `lidar_drop_grace_s`, `belly_vel` fixes), not yet synced/flown on the real drone.

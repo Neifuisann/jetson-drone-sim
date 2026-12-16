@@ -787,8 +787,9 @@ def fc_dds_checks():
         per = bat["voltage_v"] / cells
         lvl = OK if per >= 3.85 else (WARN if per >= 3.7 else FAIL)
         rem = bat.get("remaining")
+        cur_d = bat.get("current_filt_a") if bat.get("current_filt_a") is not None else bat.get("current_a")
         out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
-            bat["voltage_v"], per, cells, bat.get("current_a") or float("nan"),
+            bat["voltage_v"], per, cells, cur_d if cur_d is not None else float("nan"),
             ", %.0f %%" % (rem * 100) if rem is not None and rem >= 0 else "")))
     att = v.get("att_deg")
     if att:

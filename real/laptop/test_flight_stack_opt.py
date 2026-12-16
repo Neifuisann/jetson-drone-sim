@@ -359,6 +359,25 @@ class TestPositionSupervisorAndLandAndEsc(unittest.TestCase):
         self.assertEqual(r_pat["max_c"], 45.0)
         self.assertEqual(r_pat["volts_v"], [None, None, None, None])
 
+    def test_smooth_battery_current_suppresses_log17_ripple_without_bias(self):
+        import pos_supervisor as ps
+        rng = np.random.default_rng(17)
+        # Synthetic log17-like 5 Hz current noise (mean 20.25 A, std 12.75 A, occasional negative spikes)
+        raw = 20.25 + rng.normal(0.0, 12.75, size=500)
+        filt = None
+        out = []
+        for x in raw:
+            filt = ps.smooth_battery_current(filt, float(x), dt=0.2, tau=1.0)
+            out.append(filt)
+        arr = np.asarray(out[30:])
+        self.assertLess(float(np.std(arr)), 5.0, "EMA did not suppress ripple enough")
+        self.assertAlmostEqual(float(np.mean(arr)), float(np.mean(raw[30:])), delta=0.6)
+        # Disarmed low current settles cleanly around 2.1 A (no stale 22.5 A jump)
+        filt_pre = None
+        for _ in range(25):
+            filt_pre = ps.smooth_battery_current(filt_pre, 2.1, dt=0.2, tau=1.0)
+        self.assertAlmostEqual(filt_pre, 2.1, delta=0.05)
+
 
 class TestBellyVel(unittest.TestCase):
     def _make_calib(self, td):
@@ -731,6 +750,15 @@ try:
     assert "3.55/c" in b_txt, f"bad battery text: {b_txt}"
     assert b_lvl == "fail", f"expected fail for 3.55 V/c armed, got {b_lvl}"
 
+    # Verify _bat_current_str: disarmed MUST ignore stale 22.5 A current_average_a and use current_filt_a;
+    # armed shows current_filt_a + (avg 20.5 A)
+    bat_dis = {"current_a": 7.9, "current_filt_a": 2.13, "current_average_a": 22.5}
+    s_dis = win._bat_current_str(bat_dis, armed=False)
+    assert s_dis == "2.13 A", f"disarmed current should not show stale 22.5 A avg: {s_dis}"
+    bat_air = {"current_a": 54.0, "current_filt_a": 20.34, "current_average_a": 20.47}
+    s_air = win._bat_current_str(bat_air, armed=True)
+    assert "20.34 A" in s_air and "avg 20.5 A" in s_air, f"armed current formatting bad: {s_air}"
+
     e_txt, e_lvl, e_alm = win._esc_hud(fc_suspect)
     assert e_txt == "ESC 111C?" and e_lvl == "info" and e_alm is None, f"AM32 drift bad: {e_txt} {e_lvl} {e_alm}"
 
@@ -810,6 +838,17 @@ class TestRealFlightReports(unittest.TestCase):
         self.assertTrue(r13["esc"]["edt_suspect"])
         self.assertGreaterEqual(r13["cpu"]["load_p95_pct"], 75.0)
         self.assertLess(r13["battery"]["hover_i_med_a"], 10.0)
+
+        # 4) log17 (2026-12-16): patched AM32 ESCs clean (OK, 89 C, 0.00 V), old stack Build #1 1796 ms gap
+        p17 = os.path.join(self.DATA_ROOT, "fclog/fc_20261216/log17_20000101_070604.ulg")
+        c17 = os.path.join(self.DATA_ROOT, "flight_sessions/20261216_120847/console.jsonl")
+        if os.path.exists(p17):
+            r17 = fr.analyze_flight(p17, c17 if os.path.exists(c17) else None)
+            self.assertEqual(r17["esc"]["verdict"], "OK")
+            self.assertFalse(r17["esc"]["edt_suspect"])
+            self.assertAlmostEqual(r17["esc"]["max_temp_c"], 89.0, delta=0.5)
+            self.assertGreater(r17["ev"]["max_gap_ms"], 1700.0)
+            self.assertGreaterEqual(r17["cpu"]["load_p95_pct"], 75.0)
 
 
 if __name__ == "__main__":

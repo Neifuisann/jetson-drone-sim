@@ -241,11 +241,12 @@ Full forensics in [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-p
   (adds `/fmu/out/esc_status` at `rate_limit: 2.`, checked with `git apply --check`; not compiled/flashed yet).
   Console and `pos_supervisor.py` cross-check `esc_voltage` against `battery_status.voltage_v` so drifted readings
   never trigger false red alarms.
-- **Current scale (`BAT1_A_PER_V = 19.8` in `log13`)**: read `7.0 A` hover (`616 mAh`, `remaining = 50 %` at `3.54 V/cell`)
-  vs true `20.9–21.4 A` (`1,430–1,724 mAh` in `log0`/`sess229`). Measure with a bench clamp meter (~`59–61 A/V` expected)
-  before updating `BAT1_A_PER_V`; console now always shows `V/cell` directly (`3.70` warn / `3.60 V/cell` fail armed).
-- **Motor 2 cutout in `log0` (`323.76 s`)**: asymmetric motor saturation (`M2 = 1.00, M1 = 0.00`), current drop
-  `26.7 -> 2.5 A`, `-52.7 deg` roll, impact `az = -23.94 m/s^2`. New MicoAir 70A ESC in `log13` flew `324.5 s` with
-  balanced motors `[0.428, 0.432, 0.427, 0.427]` and yaw trim `+0.0014` (vs `-0.0453` in `sess229`).
-- **Not verified yet on physical hardware**: `kakuteh7_px4_v118_dec15_opt.params`, `uxrce_esc_status_v1.18.0.patch`,
-  `BAT1_A_PER_V` clamp-meter value, and live Jetson Nano timing of `_SelfMapWorker`.
+- **Current scale & filter (`BAT1_A_PER_V`, `BAT1_I_FILT`)**: calibrated on `2026-12-16` (`log17`: `BAT1_A_PER_V = 84.0`,
+  `BAT_V_OFFS_CURR = 0.100`, `BAT1_CAPACITY = 3300` -> `current_average_a = 20.47 A` med, `1,468–1,486 mAh` in `262–266 s`),
+  but `BAT1_I_FILT = 0.0` left raw `current_a` swinging `-2.67..+58.00 A` (`std 12.75 A`). Added `BAT1_I_FILT 0.5` (`100 Hz`
+  ADC `AlphaFilter`, `< 0.05 %` bias) to `kakuteh7_px4_v118_dec15_opt.params` and `1.0 s` EMA `current_filt_a` in
+  `pos_supervisor.py` / `flight_console.py`. Console always shows `V/cell` directly (`3.70` warn / `3.60 V/cell` fail armed).
+- **AM32 patched ESCs verified in real flight (`log17`, 2026-12-16)**: `0` PX4 thermal warnings (vs `38` in `log13`), clean
+  uniform `+41..+44 C` rise (`max 75–89 C`), `0.00 V / 0.0 A`, `dErr_air = [0, 0, 2, 0]`.
+- **Not verified yet on physical hardware**: `kakuteh7_px4_v118_dec15_opt.params` (`IMU_GYRO_DNF_EN=1`, `IMU_GYRO_FFT_EN=0`,
+  `BAT1_I_FILT=0.5`), `uxrce_esc_status_v1.18.0.patch`, and live Jetson Nano flight with `_SelfMapWorker` / updated console.

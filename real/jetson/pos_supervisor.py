@@ -363,6 +363,24 @@ def parse_esc_status(msg, bat_v=None):
     }
 
 
+def smooth_battery_current(prev_filt, cur_raw, dt, tau=1.0):
+    """Unbiased 1st-order EMA for noisy battery_status.current_a (log17: BAT1_I_FILT=0 swung -2.7..+58 A,
+    std 12.8 A around true 20.3 A). Works both disarmed and armed (unlike PX4 current_average_a, which stays
+    pinned to BAT_AVRG_CURRENT=22.5 A while disarmed)."""
+    if cur_raw is None:
+        return prev_filt
+    try:
+        x = float(cur_raw)
+    except (TypeError, ValueError):
+        return prev_filt
+    if not math.isfinite(x):
+        return prev_filt
+    if prev_filt is None or not math.isfinite(prev_filt) or dt is None or dt <= 0.0 or dt > 5.0:
+        return x
+    a = float(dt) / (float(tau) + float(dt))
+    return float(prev_filt) + a * (x - float(prev_filt))
+
+
 def eval_land_state(st, fcs, sup_, now_w=None):
     """-> (landing hold, belly ground gate, zero velocity).
     Hold = armed and (Land mode below 0.5 m, ground contact / landed below 0.5 m after airborne,
@@ -2853,6 +2871,8 @@ def main():
     # avoids deserializing Python ROS messages at full PX4 rate on the single-threaded Nano executor)
     bad = {}
 
+    bat_i_state = [None, None]  # [filt_a, last_mono]
+
     def keep(key, cls, fields=None, true_bools=False):
         last_w = [0.0]
 
@@ -2876,15 +2896,24 @@ def main():
                 d["set"] = [f for f, ty in m.get_fields_and_field_types().items()
                             if ty == "boolean" and getattr(m, f)]
             for f in fields or ():
+                if not hasattr(m, f):
+                    continue
                 v = getattr(m, f)
                 if isinstance(v, bool):
                     d[f] = bool(v)
                 elif isinstance(v, float):
-                    d[f] = round(float(v), 3)
+                    d[f] = round(float(v), 3) if math.isfinite(v) else None
                 elif isinstance(v, int):
                     d[f] = int(v)
                 else:
                     d[f] = v
+            if key == "battery":
+                dt_b = (w_now - bat_i_state[1]) if bat_i_state[1] is not None else None
+                bat_i_state[1] = w_now
+                filt = smooth_battery_current(bat_i_state[0], d.get("current_a"), dt_b, tau=1.0)
+                bat_i_state[0] = filt
+                if filt is not None and math.isfinite(filt):
+                    d["current_filt_a"] = round(max(0.0, filt), 2)
             fcs[key] = d
         return cb
 
@@ -2892,7 +2921,7 @@ def main():
             ("status", "VehicleStatus", ("vehicle_status", "vehicle_status_v1"),
              ("arming_state", "nav_state", "pre_flight_checks_pass", "failsafe", "usb_connected"), False),
             ("battery", "BatteryStatus", ("battery_status", "battery_status_v1"),
-             ("connected", "voltage_v", "current_a", "remaining", "cell_count", "warning"), False),
+             ("connected", "voltage_v", "current_a", "current_average_a", "remaining", "cell_count", "warning"), False),
             ("ekf", "EstimatorStatusFlags", ("estimator_status_flags",),
              ("cs_tilt_align", "cs_yaw_align", "cs_ev_pos", "cs_ev_yaw", "cs_ev_vel", "cs_ev_hgt", "cs_baro_hgt",
               "cs_rng_hgt", "cs_opt_flow", "cs_baro_fault", "cs_rng_fault", "cs_rng_stuck", "cs_vehicle_at_rest",
