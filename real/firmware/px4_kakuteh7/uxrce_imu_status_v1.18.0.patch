@@ -1,0 +1,47 @@
+From: imu-health <noreply@local>
+Date: Wed, 16 Dec 2026 07:00:00 +0000
+Subject: [PATCH] kakuteh7: export vehicle_imu_status instances 0 and 1 over uXRCE-DDS
+
+On the Kakute H7 (SENS_IMU_MODE=1, EKF2_MULTI_IMU=0/1), PX4 uses ICM-42688-P
+for primary gyro (instance 0, 8 kHz) and BMI088 for primary accel (instance 1,
+400 Hz), leaving ICM-42688-P accel and BMI088 gyro idle.
+
+Exporting both uORB instances of vehicle_imu_status at 10 Hz (~2.64 KB/s total
+at 132 B CDR each, <1.4% of the 2 Mbps TELEM2 link) publishes:
+  - /fmu/out/vehicle_imu_status0  (ICM-42688-P: vib, 8 kHz var_accel, clips, mean_gyro/accel)
+  - /fmu/out/vehicle_imu_status1  (BMI088: damped accel reference + redundant gyro)
+
+PX4's generate_dds_topics.py natively maps `instance: N` onto
+orb_subscribe_multi(ORB_ID(vehicle_imu_status), N) and distinct DDS topic IDs
+(296 + N * ORB_TOPICS_COUNT = 296 and 628, well below max_id 2047).
+---
+ src/modules/uxrce_dds_client/dds_topics.yaml | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index 8227564..b4f8c1d 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -66,6 +66,20 @@ publications:
+     type: px4_msgs::msg::VehicleAcceleration
+     rate_limit: 250.
+ 
++  # Dual-IMU health monitor (real/jetson/imu_health.py, docs/dual-imu-health.md):
++  # instance 0 = ICM-42688-P (8 kHz wideband accel + primary gyro),
++  # instance 1 = BMI088 (400 Hz damped primary accel + redundant gyro).
++  # Matches VehicleIMU kIMUStatusPublishingInterval = 100 ms (~2.6 KB/s total on TELEM2).
++  - topic: /fmu/out/vehicle_imu_status
++    type: px4_msgs::msg::VehicleImuStatus
++    instance: 0
++    rate_limit: 10.
++
++  - topic: /fmu/out/vehicle_imu_status
++    type: px4_msgs::msg::VehicleImuStatus
++    instance: 1
++    rate_limit: 10.
++
+   - topic: /fmu/out/vehicle_land_detected
+     type: px4_msgs::msg::VehicleLandDetected
+     rate_limit: 5.
+-- 
+2.43.0
