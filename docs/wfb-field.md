@@ -24,7 +24,8 @@ starts any Jetson service that is down, starts the laptop end (laptop sudo passw
 
 The same by hand, at the desk with the cable in:
 
-1. Jetson services are installed and enabled at boot (`wfb-link`, `belly-cam`, `bench-ctl`;
+1. Jetson services are installed and enabled at boot (`belly-cam`, `bench-ctl`, and `wfb-link` only in wfb mode:
+   the radio is the Jetson's Wi-Fi AP by default since 2026-12-09, below;
    `sudo bash ~/drone_ws/scripts/install_wfb.sh`, once). Check them with `ssh jetson systemctl status wfb-link belly-cam bench-ctl`.
 2. Laptop end: starts by itself when the radio is plugged in (or is in at boot) once
    `sudo real/laptop/install_wfb_gs_autostart.sh` has run (2026-12-03; a udev rule on the radio's driver

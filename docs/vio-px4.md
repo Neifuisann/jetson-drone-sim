@@ -1,9 +1,11 @@
 # VIO into PX4 EKF2 (Kakute H7 drone)
 
-How OpenVINS reaches the Kakute H7's EKF2 on PX4 v1.17 as external vision (EV). The ArduPilot version
+How OpenVINS reaches the Kakute H7's EKF2 as external vision (EV); written on PX4 v1.17, the FC runs v1.18.0 since
+2026-12-08 (the EV messages did not change, [px4-v1.18-migration.md](px4-v1.18-migration.md) 4.4). The ArduPilot version
 is [vio-flow-fusion.md](vio-flow-fusion.md) (`vio_mavlink.py`). State: built and tested in PX4 SITL on
-2026-12-02 ([journal](journal/2026-12_sensor-fusion.md)). On the drone: FC side flashed and set up
-2026-12-02 (DDS link on TEL1), Jetson side in `vio_bench.sh --px4`; waiting for the USB-TTL adapter.
+2026-12-02 ([journal](journal/2026-12_sensor-fusion.md)). On the drone: DDS link on TEL1 through a USB-TTL adapter
+("The link" below), Jetson side in `vio_bench.sh --px4` / `--to-fc`; flown with EV fusion since 2026-12-02 (log67),
+on v1.18 from log127 (2026-12-08).
 
 ## How it works
 
@@ -201,8 +203,9 @@ correcting drift slowly:
   1.38 m slide. Pending lidar corrections are not paid during the hold: moving the EKF in the last 0.5 m would move
   the drone off the spot the pilot chose. Open-loop replay of `log145` (FC logged EKF, Jetson bag VIO, belly tracker
   CSV): belly velocity sent on 17 of 26 ticks after touchdown at -0.12 to 0.00 m/s (old: 0), and the published
-  position held at the latch for 1.6 s until the open-loop EKF ran 0.6 m past it. Not flown.
-- **Parked hold, zero velocity, and tipped-over crash latch (2026-12-12, updated 2026-12-16)**: the landing hold ended at disarm. In `log146`
+  position held at the latch for 1.6 s until the open-loop EKF ran 0.6 m past it. First flown in `log146` (2026-12-12
+  evening): it held the lead to 0.6 m while the EKF slid 1.35 m, which led to the parked hold below.
+- **Parked hold, zero velocity, and tipped-over crash latch (2026-12-12 evening, updated 2026-12-16)**: the landing hold ended at disarm. In `log146`
   the EKF slid 1.35 m on the floor after touchdown (velocity up to 0.78 m/s from 235.2 s, flow rejected, belly velocity
   blocked below its 0.12 m floor while the EKF height read 0.05-0.13 m, belly video 0.01 m/s), the hold could only
   lead it by 0.6 m, and after disarm VIO re-anchored onto the slid EKF. The 16 deg yaw change on the floor was real
@@ -340,7 +343,9 @@ present, else OpenCV (`_Cv2Ndimage`; the Jetson container has `cv2 4.5.0` and no
 (`_NumpyNdimage`). On the Nano with VIO running, a log140-sized map (555 x 479 cells) took `4.9-5.7 s` with numpy
 and `0.7-1.4 s` with OpenCV (2026-12-12; the first build includes the `cv2` import). The log140 replay through the
 360 deg turn: fixes `0.05 m` median with scipy, `0.07 m` OpenCV, `0.12 m` numpy, all against `0.26 m` for the EKF.
-Synced to the Jetson 2026-12-12; the boot VIO starts without a map (console pick "none"). Not flown yet.
+Synced to the Jetson 2026-12-12; the boot VIO starts without a map (console pick "none"). First flown in `log142`
+(2026-12-12): built 27 s after takeoff, then mostly `bad_fix` because the lidar saw only 2-33 points per turn at
+1.15-1.35 m height in that room (journal `2026-12_kakute-h7-px4.md` "log142").
 
 ## Belly camera velocity (2026-12-12)
 
@@ -376,7 +381,8 @@ a body-frame velocity to the `/fmu/in/vehicle_visual_odometry` message it alread
 - **Status 2026-12-12**: EKF fuses it on the bench (`cs_ev_vel` true with `cs_opt_flow` true). Props-off hand-move
   test at ~1 m (15:50, FC on battery, `real/laptop/belly_vel_check.py`): slope vs EKF +1.03 forward / +1.00 right,
   corr 0.90 / 0.84, extra delay +0.02 / -0.03 s (so `--belly-lat 0.06` stands), error median 0.034 m/s, 2 of 633
-  outputs beyond the 0.4 m/s gate. Directions right; turned ON (flag file removed). Not flown yet.
+  outputs beyond the 0.4 m/s gate. Directions right; turned ON (flag file removed). First flown in `log145`
+  (2026-12-12 evening): sent 52 % of the time, error against the EKF median 0.079 m/s (journal "log145").
   A first try at 15:46 was void: the FC had no power (USB pulled), so no gyro or EKF to compare.
 - Logs: `~/drone_ws/data/vio_px4/belly_vel_<t>.csv` (8 Hz outputs and why), `..._frames.csv` (per frame),
   `~/drone_ws/data/belly_flow/` (tracker), `/run/lock/belly_flow.json` (tracker fps, inliers, ms).

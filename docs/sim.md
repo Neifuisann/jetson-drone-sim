@@ -217,8 +217,10 @@ By hand, after `scripts/sim.sh` and `scripts/bridge.sh`: `scripts/vio.sh` runs O
 
 ## Kakute H7 stage (`kakute_quad`, airframe 4052)
 
-The drone as it flies since 2026-11-25: Kakute H7 on PX4 v1.17.0 with our patches, MTF-01P flow
-and rangefinder, no GPS, no compass, no cameras. Use it to test PX4 changes for that drone before
+The drone as it flew from 2026-11-25: Kakute H7 on PX4 v1.17.0 with our patches, MTF-01P flow
+and rangefinder, no GPS, no compass, no cameras. The real drone has run PX4 v1.18.0 since 2026-12-08 with a
+PB04 flow sensor, GPS on TEL3 and the Jetson feeding EKF2; this stage stays on the v1.17.0 SITL tree
+([px4-v1.18-migration.md](px4-v1.18-migration.md), section 2 last row). Use it to test PX4 changes for that drone before
 they fly ([kakute-h7-improvements.md](kakute-h7-improvements.md)).
 
 | Real drone | In the sim |

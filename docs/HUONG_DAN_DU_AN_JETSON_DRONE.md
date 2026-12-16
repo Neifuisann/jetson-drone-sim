@@ -1,6 +1,6 @@
 # TÀI LIỆU HƯỚNG DẪN TOÀN DIỆN HỆ THỐNG JETSON DRONE
 
-**Phiên bản tài liệu:** 2026-12-07  
+**Phiên bản tài liệu:** 2026-12-07 (một số dòng về FC cập nhật 2026-12-13)  
 **Phạm vi:** Hướng dẫn chi tiết kiến trúc, đấu nối phần cứng, cấu hình mạng, cài đặt phần mềm, hiệu chuẩn cảm biến, quy trình kiểm thử (test), vận hành thực địa, mô phỏng, điều hướng tự hành và xử lý sự cố cho toàn bộ dự án Quadcopter Companion Computer (Jetson Nano + RealSense D430 + YDLIDAR S2 Pro + Holybro Kakute H7 / MicoAir FC).
 
 > **CẢNH BÁO AN TOÀN QUAN TRỌNG (ĐỌC TRƯỚC KHI THAO TÁC):**
@@ -8,6 +8,13 @@
 > 2. **Trạng thái phần cứng (2026-12-04):** Motor 1 (trước-phải) đã từng tự ngắt giữa chuyến bay 2 lần (`log67` BLHeli_S và `log82`/`sess163` Bluejay sau 4,4 phút hover, dòng tụt `7,5 A -> 0 A` trong `80 ms`). **Tuyệt đối không bay thật** trước khi cô lập và khắc phục dứt điểm lỗi phần cứng kênh Motor 1 (ESC 4-in-1 kênh 1, mối hàn pha, giắc cắm hoặc motor).
 > 3. **Không bao giờ đổi tham số FC** mà không sao lưu trước (`real/params/fc_backup/`). Sau mọi lần thay đổi tham số PX4 v1.17.0, **luôn reboot FC** và kiểm tra điện áp pin sống (`battery_status`) trước khi arm (tránh lỗi `DynamicSparseLayer`).
 > 4. **Quyền `sudo` yêu cầu mật khẩu** trên cả Laptop, Jetson Nano và Raspberry Pi 5. Không chạy `pkill -f <tên>` khi `<tên>` xuất hiện trong chính dòng lệnh SSH/bash (sẽ tự giết shell); luôn dùng `pgrep -f "[x]yz" | xargs -r kill` hoặc dùng PID chính xác (`systemctl show -p MainPID --value <unit>`).
+
+> **Cập nhật 2026-12-13 (sau phiên bản 2026-12-07 của tài liệu này):**
+> - Kakute H7 chạy **PX4 v1.18.0** + các patch đã port từ 2026-12-08 (ảnh đang nạp: `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4`, nạp 2026-12-12). Chi tiết: `real/firmware/px4_kakuteh7/README.md`, `docs/px4-v1.18-migration.md`. SITL trên laptop vẫn là v1.17.0.
+> - ESC: DShot300 một chiều (`PWM_MAIN_TIM0/1 -4`) từ 2026-12-09 20:49; v1.18 không còn `DSHOT_BIDIR_EN`. BDShot300 + EDT đã làm motor 2 ngắt 3 lần (`log128`, `log131`, `log134`) nên đang tắt (`docs/kakute-h7.md`).
+> - 3-motor FTC **đang tắt** (`FT_3MOT_EN 0`) từ 2026-12-11 (`docs/3motor-emergency-landing.md`).
+> - Wi-Fi: từ 2026-12-09 Jetson tự phát AP 5 GHz `DroneJetson5G` tại `10.43.0.1` (mặc định khi khởi động); wfb-ng chỉ chạy sau `sudo bash ~/drone_ws/scripts/wifi_mode.sh wfb` (`docs/systems.md`, `docs/wfb-field.md`).
+> - Các phần dưới đây nói "PX4 v1.17.0 đang nạp" là trạng thái của 2026-12-07.
 
 ---
 
@@ -38,7 +45,7 @@ Cốt lõi của hệ thống trên máy bay:
 - **Máy tính đồng hành:** NVIDIA Jetson Nano 4 GB (A02 carrier, L4T R32.7.1 / Ubuntu 18.04, ROS 2 Humble chạy trong Docker).
 - **Cảm biến thị giác & độ sâu:** Intel RealSense D430 (cặp IR stereo `640×480` + bản đồ độ sâu chiếu chấm luân phiên `30 fps -> 15 Hz IR sạch + 15 Hz depth`).
 - **Cảm biến quét 2D:** YDLIDAR S2 Pro (`360°`, `6 Hz`, `rmax 11,5 m`) dùng cho cả định vị bám bản đồ (ICP) và tránh vật cản.
-- **Bộ điều khiển bay (FC) chính:** Holybro Kakute H7 v1.5 chạy PX4 `v1.17.0` tùy biến, gắn thêm IMU ngoài BMI088 (I2C1) và cảm biến quang lưu + dTOF PB04 (UART6).
+- **Bộ điều khiển bay (FC) chính:** Holybro Kakute H7 v1.5 chạy PX4 `v1.18.0` tùy biến (từ 2026-12-08; trước đó `v1.17.0`), gắn thêm IMU ngoài BMI088 (I2C1) và cảm biến quang lưu + dTOF PB04 (UART6).
 - **Truyền thông với FC:** Cầu nối tốc độ cao uXRCE-DDS qua cổng TELEM1 (`921600 baud`) dùng bộ chuyển USB-TTL 3,3 V (CP2102).
 - **Truyền hình & điều khiển thực địa:** Liên kết WFB-NG (`5825 MHz`) hoặc Hotspot 5 GHz trực tiếp từ Laptop (`DroneLink5G`), truyền video H.264 phần cứng từ Camera bụng (`1280×720 @ 30 fps`) và IR trái (`640×480 @ 15 fps`) cùng HUD trạng thái `5 Hz`.
 
@@ -75,9 +82,9 @@ Cốt lõi của hệ thống trên máy bay:
 | Tên gọi | Phần cứng | Hệ điều hành / Firmware | Đường dẫn thiết bị / Cách truy cập |
 |---|---|---|---|
 | **Laptop** | Máy phát triển (`~/Desktop/jetson`) | Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic, PX4 v1.17 SITL, Docker (`kalibr` Noetic) | Cục bộ (`source scripts/env.sh` cho ROS) |
-| **Jetson** | Jetson Nano 4 GB (Maxwell), carrier A02 | L4T R32.7.1 / JetPack 4.6.1 / Ubuntu 18.04, Python 3.6; ROS 2 Humble **chỉ trong Docker** | `ssh jetson` (USB `192.168.55.1`), WFB `10.5.0.2`, AP `10.42.0.x` |
+| **Jetson** | Jetson Nano 4 GB (Maxwell), carrier A02 | L4T R32.7.1 / JetPack 4.6.1 / Ubuntu 18.04, Python 3.6; ROS 2 Humble **chỉ trong Docker** | `ssh jetson` (USB `192.168.55.1`), AP riêng của Jetson `10.43.0.1` (mặc định từ 2026-12-09), WFB `10.5.0.2` (chế độ wfb), AP laptop `10.42.0.x` |
 | **Bench (Bàn thử)** | Jetson + RealSense D430 + Omnibus F4 Pro (USB) + 2 mạch buck | ArduPilot 4.8.0 (MPU6000) | `/dev/serial/by-id/usb-ArduPilot_omnibusf4pro_*` (trên Jetson) |
-| **Kakute H7 (FC chính)** | Holybro Kakute H7 v1.5 + BMI088 + PB04 + M10 GPS | PX4 v1.17.0 tùy biến (+ 3-motor FTC) | `/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00` (BL: `usb-ArduPilot_KakuteH7-BL_*`) |
+| **Kakute H7 (FC chính)** | Holybro Kakute H7 v1.5 + BMI088 + PB04 + M10 GPS | PX4 v1.18.0 tùy biến từ 2026-12-08 (3-motor FTC có trong firmware, đang tắt) | `/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00` (BL: `usb-ArduPilot_KakuteH7-BL_*`) |
 | **ArduPilot Drone** | MicoAir743v2 + MTF-01P (UART1) | ArduCopter 4.8.0 (`2959cdfa` + patch `FLOW_OPTIONS 2`, không baro) | `/dev/serial/by-id/usb-ArduPilot_MicoAir743v2_*` (nạp qua SWD) |
 | **PX4 Drone (cũ)** | MicoAir H743 V3DUAL (BMI088 + ICM-42688P), dual GPS, flow | PX4 1.18 beta (`v3b-handoff`) | Chỉ phân tích log trong `~/Documents/log_bay` |
 | **Raspberry Pi 5** | Pi 5 + Camera Module 3 | Debian 13 (`libcamera 0.8`, `picamera2 0.3.37`) | `ssh duonganthinh@10.42.0.27` (Ethernet), stream `http://10.42.0.27:8000/` |
@@ -412,7 +419,7 @@ PX4 Collision Prevention (`CP_DIST = 0,7 m`, `CP_GUIDE_ANG = 0`, `CP_DELAY = 0,2
 - **USB App:** `/dev/serial/by-id/usb-Holybro_PX4_KakuteH7_0-if00`
 - **USB Bootloader (giữ nguyên ArduPilot BL):** `usb-ArduPilot_KakuteH7-BL_3A001D000251333338333038-if00` (Board ID `1048`)
 - **Giới hạn Flash:** `1.703.936 B` (1.792 KB). Bản firmware PX4 tùy biến hiện tại đã cắt các module cánh bằng/VTOL/gimbal nên dung lượng đạt `1.623.256 B` (`88,46%`).
-- **Firmware đang nạp (2026-12-07):** `real/firmware/px4_kakuteh7/px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4` (bản dự phòng trước 3-motor: `..._20261202.px4`).
+- **Firmware đang nạp (2026-12-07; từ 2026-12-08 là bản PX4 v1.18.0, xem `real/firmware/px4_kakuteh7/README.md`):** `real/firmware/px4_kakuteh7/px4_v1.17.0_d6f12ad_kakuteh7_rngmax_tel3_pb04_u1dma_3mot_20261207.px4` (bản dự phòng trước 3-motor: `..._20261202.px4`).
 
 **Bản đồ Đấu nối Cổng UART / I2C / SPI / Motor trên Kakute H7:**
 
@@ -427,7 +434,7 @@ PX4 Collision Prevention (`CP_DIST = 0,7 m`, `CP_GUIDE_ANG = 0`, `CP_DELAY = 0,2
 | **SPI4** | **IMU nội ICM-42688P** (id `2490402`) | Dùng làm **Gyro chính** cho vòng rate (`792 Hz`, `IMU_GYRO_RATEMAX 800`, có DMA) |
 | **I2C1** (`i2cdetect -b 1`) | `0x19` BMI088 Accel (`6953225`), `0x69` BMI088 Gyro (`6711561`), `0x2C` QMC5883P, `0x76` Baro | BMI088 khởi động qua `rc.board_sensors` với `-R 2` (YAW_90: mặt chip lên, Y hướng mũi, X sang phải), ODR `400 Hz`, dùng làm **Accel chính** cho EKF |
 | **SPI1** | Thẻ MicroSD (`101,2 KB/s` TB, không DMA) | Ghi log 56 topic (`69,3 KiB/s`, `0` dropout): `/fs/microsd/etc/logging/logger_topics.txt` |
-| **TIM3 (1–2), TIM2 (3–4)** | **ESC 4-in-1 Bluejay `0.21.0`** (`24 kHz`, DShot300) | **BẮT BUỘC `DSHOT_BIDIR_EN 0`** (driver STM32 PX4 v1.17 chỉ hỗ trợ Bidir trên 1 timer; bật `1` sẽ làm liệt motor 3 & 4). Chiều quay: 1 trước-phải CCW, 2 sau-phải CW, 3 sau-trái CCW, 4 trước-trái CW |
+| **TIM3 (1–2), TIM2 (3–4)** | **ESC 4-in-1 Bluejay `0.21.0`** (`24 kHz`, DShot300) | **BẮT BUỘC `DSHOT_BIDIR_EN 0`** (driver STM32 PX4 v1.17 chỉ hỗ trợ Bidir trên 1 timer; bật `1` sẽ làm liệt motor 3 & 4). Chiều quay (PX4 Quad X): 1 trước-phải CCW, 2 sau-trái CCW, 3 trước-trái CW, 4 sau-phải CW |
 
 **Nạp Firmware PX4 & Cấu hình ESC Bluejay (vì PX4 không có ESC passthrough):**
 ```bash
@@ -847,7 +854,7 @@ ssh jetson 'cd ~/drone_ws/scripts && python3 rl_shadow.py --bench --policy rl_po
 | Trễ ghi trạng thái/gián đoạn `> 1 s` mỗi `~37 s` khi quay bag | Ghi file JSON trạng thái sống đồng bộ vào `/data/` (thẻ SD) | Đã chuyển sang RAM `/dev/shm/drone_vio/` + ghi CSV bất đồng bộ |
 | EKF2 reset XY liên tục khi chuyển `vio -> holdover` | Trộn `timestamp_sample` có trễ và không trễ vượt `400 ms` | Dùng `pos_supervisor.py` (lan truyền mọi nguồn về `now`, phát đều `10 Hz`) |
 | `EKF2_HGT_REF=0` trôi độ cao `-2,9 m` theo nhiệt; `HGT_REF=2` gây reset Z | `HGT_REF=0` đóng băng `baro_bias`; `HGT_REF=2` cần `RNG_CTRL=2` | Áp dụng `kakuteh7_px4_rng_hgt_ref.params` (`HGT_REF 2`, `RNG_CTRL 2`, `BARO_CTRL 1`) |
-| Motor 3 & 4 không quay trên Kakute H7 sau khi bật Bidir DShot | Driver STM32 PX4 v1.17 chỉ hỗ trợ Bidir trên 1 timer (motor trải trên TIM2 & TIM3) | Giữ `DSHOT_BIDIR_EN = 0` |
+| Motor 3 & 4 không quay trên Kakute H7 sau khi bật Bidir DShot | Driver STM32 PX4 v1.17 chỉ hỗ trợ Bidir trên 1 timer (motor trải trên TIM2 & TIM3) | Trên v1.17: giữ `DSHOT_BIDIR_EN = 0`. Trên v1.18 (đang nạp): giữ `PWM_MAIN_TIM0/1 -4` (DShot300 một chiều) |
 | `battery_status` bị đứng im sau khi sửa tham số PX4 v1.17 | Lỗi `DynamicSparseLayer` ghi đè slot `BAT1_*` khi đang chạy | Luôn **reboot FC** sau mọi lần đổi tham số và kiểm tra điện áp sống |
 | Không thấy topic `/fmu/*` trên Jetson dù DDS đã nối | Thiếu `UXRCE_DDS_PTCFG 1` hoặc quá 10 participant CycloneDDS | Đặt `UXRCE_DDS_PTCFG 1` trên FC; `MaxAutoParticipantIndex 32` trong `CYCLONEDDS_URI` |
 | YDLIDAR nhận toàn gói lỗi hoặc byte `2A 55` thay vì `AA 55` | Thiếu dây GND xoắn đôi về pin 9; `/dev/ttyTHS1` khởi động ở 7-bit | Xoắn đôi GND pin 9 với TX pin 10; chạy `stty -F /dev/ttyTHS1 115200 cs8 raw` |
