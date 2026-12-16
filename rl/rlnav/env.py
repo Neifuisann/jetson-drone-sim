@@ -44,8 +44,11 @@ A_LEAN = G * math.tan(math.radians(30))
 FC = dict(kp=2.3657, ki=2.3923, tau=0.369, acc=2.4397, jerk=5.6935, delay=0.0267, tilt_deg=30.0)
 # Kakute H7 T810 PX4 parameters flown in log85_20000101_070920.ulg (2026-12-04):
 # MPC_XY_VEL_P_ACC=1.8, MPC_XY_VEL_I_ACC=0.4, MPC_ACC_HOR=1.5, MPC_JERK_AUTO=2.0, MPC_TILTMAX_AIR=15 deg
-FC_PX4 = dict(kp=1.80, ki=0.40, tau=0.24, acc=1.50, jerk=2.00, delay=0.033, tilt_deg=15.0)
-FC_PRESETS = {"ap": FC, "px4": FC_PX4}
+FC_PX4 = dict(kp=1.80, ki=0.40, tau=0.24, acc=1.50, jerk=2.00, delay=0.033, tilt_deg=15.0, c_drag=0.0)
+# Dec 14-15 Kakute H7 / PX4 v1.18 real-flight GPU SysID (rl/colab_sysid.py on log0, sess229, log13; 875.9 s air):
+# Pooled T4 CUDA fit (rl/sysid_kakute_h7_20261215.json): 2.83x lower held-out log13 velocity RMS vs FC_PX4 (0.0381 vs 0.1080 m/s)
+FC_PX4_REAL = dict(kp=2.2339, ki=0.1738, tau=0.1263, acc=1.9077, jerk=8.00, delay=0.0395, tilt_deg=15.0, c_drag=0.2345)
+FC_PRESETS = {"ap": FC, "px4": FC_PX4, "px4_real": FC_PX4_REAL}
 
 
 class Cfg(object):
@@ -101,7 +104,7 @@ class NavEnv(object):
         self.yaw, self.yaw_obs_err, self.drift_rate, self.drift_dir = z1(), z1(), z1(), z1()
         self.kp, self.ki, self.tau, self.acc, self.jerk = z1(), z1(), z1(), z1(), z1()
         self.a_lean = torch.full((N,), A_LEAN, device=d)
-        self.mass, self.cd, self.gust_sig, self.vmax = z1(), z1(), z1(), z1()
+        self.mass, self.cd, self.c_drag_lin, self.gust_sig, self.vmax = z1(), z1(), z1(), z1(), z1()
         self.hole_p, self.speck_p, self.lidar_acc = z1(), z1(), z1()
         self.lat = torch.zeros(N, dtype=torch.long, device=d)
         self.lidar_on = torch.zeros(N, dtype=torch.bool, device=d)
@@ -194,6 +197,8 @@ class NavEnv(object):
             f_delay = f["delay"]
         self.mass[idx] = _u(n, c.mass_lo, c.mass_hi, d)
         self.cd[idx] = _u(n, 0.02, 0.05, d)
+        cd_lin = float(c.fc.get("c_drag", 0.0)) if c.fc_preset != "mixed" else 0.0
+        self.c_drag_lin[idx] = cd_lin * _u(n, max(0.0, 1 - r), 1 + r, d)
         wmag = _u(n, 0, c.wind_hi, d) * (torch.rand(n, device=d) < c.wind_p).float() * D
         wdir = _u(n, -math.pi, math.pi, d)
         self.wind[idx] = torch.stack([wmag * torch.cos(wdir), wmag * torch.sin(wdir)], 1)
@@ -406,7 +411,7 @@ class NavEnv(object):
             a_cmd = a_cmd * torch.clamp(self.a_lean[:, None] / acn.clamp(min=1e-9), max=1.0)
             self.aa = self.aa + (a_cmd - self.aa) * (DTS / self.tau)[:, None]
             air = self.wind - self.v
-            drag = (self.cd / self.mass)[:, None] * air.norm(dim=1, keepdim=True) * air
+            drag = (self.cd / self.mass)[:, None] * air.norm(dim=1, keepdim=True) * air + self.c_drag_lin[:, None] * air
             self.gust = self.gust - self.gust * (DTS / 1.5) + self.gust_sig[:, None] * math.sqrt(2 * DTS / 1.5) * torch.randn(N, 2, device=d)
             self.v = self.v + (self.aa + drag + self.gust) * DTS
             self.p = self.p + self.v * DTS

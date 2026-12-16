@@ -8,7 +8,30 @@ sim (`rl/`), checked in the ArduPilot + Gazebo + OpenVINS loop (`sim/ap/p2p_test
 and packaged for the Jetson in **shadow mode only** (it logs what it would command, sends
 nothing). Dated runs: [journal/2026-11_rl-policy.md](journal/2026-11_rl-policy.md).
 
-**Status (2026-12-05):** the shipped policy (`real/jetson/rl_policy.npz`, `352,772` B, SHA256
+**Status (2026-12-16 — General-Purpose Kakute H7 / PX4 v1.18 Colab GPU Release):**
+- **New general-purpose policy (`rl/general_nav_policy.npz`, `352,850` B, SHA256
+  `c20aa62a4f213079e868e5a95014a9a660d672ac319fde316b7488934052828d`)**: trained from scratch (`90M`
+  steps on Colab Tesla `T4`, `0.55 CU`) on `6,000` 100%-BFS-solvable general-purpose layouts
+  (`rl/rlnav/general_layouts.py`: `room_clutter`, `multi_room`, `u_trap_detour`, `corridor_bend`,
+  `rth_return`; **`0%` Bang-C contest**) calibrated to Dec 14–15 real Kakute H7 / PX4 v1.18 System
+  ID (`FC_PX4_REAL`, `rl/sysid_kakute_h7_20261215.json`, `2.83x` lower velocity RMS than `FC_PX4`).
+- On `n=200` held-out general-purpose layouts (`EVAL_SEED=9999`, real Kakute H7 dynamics):
+  - Raw policy (`v1_lidar`): **`80.0%` success / `6.5%` crash** (`rth_return` **`95.0% / 0.0%`**,
+    `multi_room` **`95.0% / 2.5%`**, `u_trap_detour` **`95.0% / 2.5%`**, `room_clutter` `80.0% / 17.5%`).
+  - Heavy drift (`v1_drift`, `0.80 m` initial bias + `6%` drift): **`79.5%` success / `6.5%` crash**
+    (zero degradation under heavy VIO drift!). `v07_rth` (`0.7 m/s` + heavy drift): **`77.0% / 6.5%`**.
+  - With `real/jetson/rl_policy_np.SafetyShield` (swept-capsule corridor braking + tangent-preserving
+    pushback, tuned via 360k-flight CUDA MC opt `rl/mc_opt_rth_mission_20261216.json`): **`0.0%` crash**
+    on `v1_lidar` (`0/200`) and `v1_drift` (`0/200`) with `minclr p10 = 0.465–0.474 m`!
+  - Pure-NumPy timing (`rl_shadow.py --bench` on laptop): forward pass **`0.136 ms` med / `0.217 ms` p99**,
+    full `GeneralNavController.step_exec(obs)` (matching `offboard_exec.py` `#8` contract + `SafetyShield`)
+    **`0.244 ms` med / `0.413 ms` p99**; torch-vs-numpy parity `max_err = 5.36e-7`.
+- Full 4-job Colab GPU report (SysID, 10,800-frame A3 pad stress-test, 360k-flight MC opt, general RL nav):
+  [journal/2026-12_colab-gpu-opt.md](journal/2026-12_colab-gpu-opt.md). **Not verified yet**: live Jetson
+  Nano ARM64 timing/shadow test and Gazebo Harmonic + PX4 v1.18 SITL closed-loop benchmark of
+  `rl/general_nav_policy.npz`.
+
+**Legacy contest baseline (2026-12-05, archived):** the older shipped policy (`real/jetson/rl_policy.npz`, `352,772` B, SHA256
 `612408f557f10b1d9f4d405aba90a27e60099423163f100baaf8244341266c63`) is **`301M`** (`rl-nav-px4-c2`
 `best_v1_lidar_policy.npz` from Kaggle T4). On `n=100` held-out layouts (`EVAL_SEED=999`): `std v1_lidar`
 `0.85 / 0.11 / 0.04` (`0.67/0.28` at `2 m/s`), **`px4_drift v1_lidar` `0.76 / 0.18 / 0.06`** (up from
@@ -242,8 +265,19 @@ Next, if this goes on:
      `481M` (`rl-nav-px4-c3`) regressed to `0.073 m` at `building_3` and `1.240 m` landing error and was rejected.
      Breaking `< 10 %` crash on `px4_drift` requires temporal memory / scan-matching beyond `OBS_DIM=81` (plus `5 %`
      `layouts.py:248-255` geometry floor). Colab remained HTTP `503` blocked (`2500.00` units untouched).
-- Still open: Jetson Nano live timing/shadow test with `301M` `rl_policy.npz`, gates/pads from visual detection
-  instead of course coordinates, and tethered test after reviewing `--px4` shadow logs.
+- **Done in code (2026-12-16, Colab Pro Tesla `T4`, [journal/2026-12_colab-gpu-opt.md](journal/2026-12_colab-gpu-opt.md)):**
+  1. **Real Kakute H7 / PX4 v1.18 GPU SysID (`rl/colab_sysid.py`, `rl/sysid_kakute_h7_20261215.json`)**:
+     wired `FC_PX4_REAL` (`kp=2.23, ki=0.17, tau=0.126 s, acc=1.91, jerk=8.0, delay=0.040 s, c_drag=0.235, tilt=15 deg`)
+     into `rl/rlnav/env.py` (`2.83x` lower held-out `log13` RMS than `FC_PX4`: `0.0381` vs `0.1080 m/s`).
+  2. **General-purpose non-competition RL + `SafetyShield` + `GeneralNavController`**:
+     `rl/rlnav/general_layouts.py` (100% BFS-solvable, `0%` Bang-C), `rl/colab_general_nav.py`, and
+     `real/jetson/rl_policy_np.py` (`SafetyShield`, `GeneralNavController.step_exec(obs)` matching `offboard_exec.py`).
+  3. **Multi-script Colab runner (`rl/colab_run.py`)**: strict GPU validation (`T4|L4|G4|A100|H100|auto`),
+     stdin Python `colab exec --timeout 0`, signal trap + `finally: colab stop` + `colab sessions` leak check,
+     plus `rl/colab_mc_opt.py` (360k-flight CUDA CMA-ES) and `rl/colab_pad_stress.py` (10,800-frame A3 pad stress-test).
+- **Still open:** live Jetson Nano ARM64 timing/shadow test of `rl/general_nav_policy.npz`, Gazebo Harmonic +
+  PX4 v1.18 SITL closed-loop comparison (`GeneralNavController` vs deterministic `mission_nav.py` / `rth.py`),
+  and tethered test after reviewing `--px4` shadow logs.
 
 ### Jetson
 

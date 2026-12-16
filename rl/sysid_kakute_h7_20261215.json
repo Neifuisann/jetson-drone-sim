@@ -1,0 +1,325 @@
+{
+  "date": "2026-12-16",
+  "device": "cuda (Tesla T4)",
+  "wall_s": 625.46,
+  "flights": [
+    "log0_20000101_070532.ulg",
+    "sess229_log100.ulg",
+    "log13_20000101_070700.ulg"
+  ],
+  "train_flights": [
+    "log0_20000101_070532.ulg",
+    "sess229_log100.ulg"
+  ],
+  "val_flights": [
+    "log13_20000101_070700.ulg"
+  ],
+  "attitude_rp_1st_order": {
+    "tau_s": 0.0981,
+    "delay_s": 0.1193,
+    "rms": 0.0022,
+    "raw_unlagged_rms": 0.0169,
+    "tau_top10_range": [
+      0.0981,
+      0.0983
+    ],
+    "delay_top10_range": [
+      0.1192,
+      0.1193
+    ],
+    "per_flight_rms": [
+      0.0024,
+      0.0021,
+      0.0022
+    ]
+  },
+  "vel_xy_1st_order_from_vel_sp": {
+    "tau_s": 0.0397,
+    "delay_s": 0.1282,
+    "rms": 0.0363,
+    "raw_unlagged_rms": 0.0493,
+    "tau_top10_range": [
+      0.0397,
+      0.0688
+    ],
+    "delay_top10_range": [
+      0.1011,
+      0.1282
+    ],
+    "per_flight_rms": [
+      0.0394,
+      0.0321,
+      0.0373
+    ]
+  },
+  "vel_xy_1st_order_from_traj_sp": {
+    "tau_s": 0.0426,
+    "delay_s": 0.1206,
+    "rms": 0.0365,
+    "raw_unlagged_rms": 0.0486,
+    "tau_top10_range": [
+      0.0426,
+      0.0672
+    ],
+    "delay_top10_range": [
+      0.0976,
+      0.1206
+    ],
+    "per_flight_rms": [
+      0.0393,
+      0.0345,
+      0.036
+    ]
+  },
+  "vel_z_1st_order": {
+    "tau_s": 0.0431,
+    "delay_s": 0.0655,
+    "rms": 0.0166,
+    "raw_unlagged_rms": 0.0178,
+    "tau_top10_range": [
+      0.0431,
+      0.0522
+    ],
+    "delay_top10_range": [
+      0.0556,
+      0.0655
+    ],
+    "per_flight_rms": [
+      0.0187,
+      0.0154,
+      0.0158
+    ]
+  },
+  "aero_drag": {
+    "tilt_gain_kg": 0.8036,
+    "c_drag_lin_free_s1": 0.1374,
+    "c_drag_lin_fixed_kg1_s1": 0.1709,
+    "c_drag_quad_m1": 0.223,
+    "accel_rms_nodrag_mps2": 0.1226,
+    "accel_rms_lin_drag_mps2": 0.1186,
+    "accel_rms_free_kg_mps2": 0.1064,
+    "n_samples": 16908
+  },
+  "px4_cascade_cv": {
+    "kp": 2.2917,
+    "ki": 0.1418,
+    "tau": 0.1245,
+    "acc": 2.0222,
+    "jerk": 11.1465,
+    "delay": 0.0397,
+    "c_drag": 0.232,
+    "tilt_deg": 15.0,
+    "rms_train_mps": 0.035,
+    "rms_val_mps": 0.0381,
+    "rms_env_fc_px4_train_mps": 0.0965,
+    "rms_env_fc_px4_val_mps": 0.108,
+    "per_flight_rms_mps": [
+      0.0392,
+      0.0311,
+      0.0381
+    ],
+    "per_flight_env_fc_px4_rms_mps": [
+      0.1033,
+      0.0905,
+      0.108
+    ],
+    "n_windows": 64
+  },
+  "px4_cascade_pooled": {
+    "kp": 2.2339,
+    "ki": 0.1738,
+    "tau": 0.1263,
+    "acc": 1.9077,
+    "jerk": 11.2378,
+    "delay": 0.0395,
+    "c_drag": 0.2345,
+    "tilt_deg": 15.0,
+    "rms_train_mps": 0.0355,
+    "rms_val_mps": 0.0372,
+    "rms_env_fc_px4_train_mps": 0.101,
+    "rms_env_fc_px4_val_mps": 0.108,
+    "per_flight_rms_mps": [
+      0.0386,
+      0.0306,
+      0.0372
+    ],
+    "per_flight_env_fc_px4_rms_mps": [
+      0.1033,
+      0.0905,
+      0.108
+    ],
+    "n_windows": 103
+  },
+  "battery_hover": {
+    "per_flight": {
+      "log0_20000101_070532.ulg": {
+        "v_pre_v": 16.632,
+        "v_hover_start_v": 16.077,
+        "v_hover_end_v": 14.853,
+        "v_min_v": 14.205,
+        "v_min_per_cell_v": 3.551,
+        "init_sag_v": 0.554,
+        "slope_v_per_min": -0.316,
+        "curr_med_a": 20.95,
+        "r_int_ohm_if_cal": 0.0281,
+        "hover_thrust_med": 0.4288,
+        "bat1_a_per_v_param": 19.799999237060547
+      },
+      "sess229_log100.ulg": {
+        "v_pre_v": 16.728,
+        "v_hover_start_v": 16.098,
+        "v_hover_end_v": 14.605,
+        "v_min_v": 14.125,
+        "v_min_per_cell_v": 3.531,
+        "init_sag_v": 0.629,
+        "slope_v_per_min": -0.2968,
+        "curr_med_a": 21.38,
+        "r_int_ohm_if_cal": 0.0308,
+        "hover_thrust_med": 0.4305,
+        "bat1_a_per_v_param": 19.799999237060547
+      },
+      "log13_20000101_070700.ulg": {
+        "v_pre_v": 16.674,
+        "v_hover_start_v": 15.965,
+        "v_hover_end_v": 14.677,
+        "v_min_v": 14.244,
+        "v_min_per_cell_v": 3.561,
+        "init_sag_v": 0.709,
+        "slope_v_per_min": -0.2829,
+        "curr_med_a": 7.07,
+        "r_int_ohm_if_cal": null,
+        "hover_thrust_med": 0.4282,
+        "bat1_a_per_v_param": 19.799999237060547
+      }
+    },
+    "hover_thrust_model": {
+      "formula": "u_hover(V) = a / V + b",
+      "a": 6.6863,
+      "b": -0.0115,
+      "rms": 0.0058,
+      "u_hover_at_16.0V": 0.4064,
+      "u_hover_at_14.4V_3.60Vcell": 0.4529,
+      "thrust_to_weight_at_16.0V": 2.46,
+      "thrust_to_weight_at_14.4V": 2.21
+    },
+    "r_int_ohm_mean": 0.0294,
+    "hover_slope_v_per_min_mean": -0.2986,
+    "est_time_to_3p60Vcell_min": 5.63,
+    "est_time_to_3p50Vcell_min": 6.97,
+    "log13_est_current_scale_ratio": 2.99,
+    "log13_est_true_bat1_a_per_v": 59.3
+  },
+  "esc_edt_diagnostic": {
+    "source": "log13_20000101_070700.ulg",
+    "warning": "AM32 2.22 EDT ADC/VREF telemetry drift suspected (pack hover ~21 A = ~5.3 A/motor on 70A ESC, and esc_voltage drifted UP 16.5->21.8 V while battery discharged). Do NOT use as physical thermal model or default RTH gate.",
+    "motors": {
+      "M1": {
+        "t_start_c": 45.0,
+        "t_peak_reported_c": 111.0,
+        "u_hover_med": 0.429
+      },
+      "M2": {
+        "t_start_c": 39.0,
+        "t_peak_reported_c": 103.0,
+        "u_hover_med": 0.434
+      },
+      "M3": {
+        "t_start_c": 33.0,
+        "t_peak_reported_c": 97.0,
+        "u_hover_med": 0.425
+      },
+      "M4": {
+        "t_start_c": 41.0,
+        "t_peak_reported_c": 106.0,
+        "u_hover_med": 0.426
+      }
+    }
+  },
+  "sensor_stats": {
+    "log0_20000101_070532.ulg": {
+      "ev_pos_fused_pct": 89.43,
+      "ev_pos_rej_pct": 10.23,
+      "ev_pos_innov_med_m": 0.1285,
+      "ev_pos_innov_p95_m": 4.9437,
+      "ev_pos_delay_med_ms": 198.7,
+      "ev_pos_delay_p95_ms": 203.1,
+      "ev_vel_innov_rms_mps": 0.0546,
+      "ev_vel_fused_pct": 100.0,
+      "vo_pos_finite_pct": 89.77,
+      "vo_q_lt50_pct": 0.0,
+      "vo_q_med": 100.0,
+      "vo_rate_hz": 10.0,
+      "vo_max_gap_ms": 1119.7,
+      "flow_fused_pct": 98.11,
+      "flow_innov_std_rads": 0.1518,
+      "rng_rate_hz": 49.5,
+      "rng_diff_std_m": 0.0013,
+      "rng_jumps_gt10cm": 0,
+      "path_flown_m": 44.83,
+      "airborne_s": 254.8,
+      "clean_fit_s": 243.9,
+      "trimmed_crash": true
+    },
+    "sess229_log100.ulg": {
+      "ev_pos_fused_pct": 99.93,
+      "ev_pos_rej_pct": 0.0,
+      "ev_pos_innov_med_m": 0.1319,
+      "ev_pos_innov_p95_m": 0.2439,
+      "ev_pos_delay_med_ms": 198.4,
+      "ev_pos_delay_p95_ms": 203.1,
+      "ev_vel_innov_rms_mps": 0.049,
+      "ev_vel_fused_pct": 100.0,
+      "vo_pos_finite_pct": 100.0,
+      "vo_q_lt50_pct": 0.0,
+      "vo_q_med": 100.0,
+      "vo_rate_hz": 10.01,
+      "vo_max_gap_ms": 2013.8,
+      "flow_fused_pct": 98.55,
+      "flow_innov_std_rads": 0.1333,
+      "rng_rate_hz": 49.6,
+      "rng_diff_std_m": 0.0013,
+      "rng_jumps_gt10cm": 0,
+      "path_flown_m": 52.23,
+      "airborne_s": 296.6,
+      "clean_fit_s": 290.6,
+      "trimmed_crash": false
+    },
+    "log13_20000101_070700.ulg": {
+      "ev_pos_fused_pct": 99.94,
+      "ev_pos_rej_pct": 0.0,
+      "ev_pos_innov_med_m": 0.1013,
+      "ev_pos_innov_p95_m": 0.2309,
+      "ev_pos_delay_med_ms": 198.9,
+      "ev_pos_delay_p95_ms": 203.7,
+      "ev_vel_innov_rms_mps": 0.049,
+      "ev_vel_fused_pct": 100.0,
+      "vo_pos_finite_pct": 100.0,
+      "vo_q_lt50_pct": 0.0,
+      "vo_q_med": 100.0,
+      "vo_rate_hz": 10.0,
+      "vo_max_gap_ms": 967.1,
+      "flow_fused_pct": 99.03,
+      "flow_innov_std_rads": 0.1312,
+      "rng_rate_hz": 49.5,
+      "rng_diff_std_m": 0.0013,
+      "rng_jumps_gt10cm": 0,
+      "path_flown_m": 63.77,
+      "airborne_s": 324.5,
+      "clean_fit_s": 318.5,
+      "trimmed_crash": false
+    }
+  },
+  "recommended_fc_px4_real": {
+    "kp": 2.2339,
+    "ki": 0.1738,
+    "tau": 0.1263,
+    "acc": 1.9077,
+    "jerk": 11.2378,
+    "delay": 0.0395,
+    "c_drag": 0.2345,
+    "tilt_deg": 15.0,
+    "kinematic_vel_tau_s": 0.0397,
+    "kinematic_vel_delay_s": 0.1282,
+    "kinematic_vz_tau_s": 0.0431
+  }
+}
