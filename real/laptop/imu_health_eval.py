@@ -37,6 +37,7 @@ from imu_health import (  # noqa: E402
     DualImuHealthConfig,
     DualImuHealthMonitor,
     ImuStatusSample,
+    extrapolate_px4_time,
     write_state_atomic,
 )
 
@@ -440,6 +441,45 @@ def run_synthetic_injections(log17_events, log142_events):
     r8 = replay_events(log17_events, swap_slots=True)
     ok8 = r8["non_ok_count"] == 0 and abs(r8["med_air_icm_vib"] - 1.534) < 0.05
     results.append(("auto_route_swapped_log17", ok8, "non_ok=%d med_icm=%.3f" % (r8["non_ok_count"], r8["med_air_icm_vib"]), r8))
+
+    # 9. Simultaneous dual-IMU stream dropout while armed (monotonic wall-clock extrapolation)
+    mon_drop = DualImuHealthMonitor()
+    armed_d, landed_d = False, True
+    last_t = 0.0
+    for ev in log17_events:
+        t_s, prio, kind, payload = ev
+        if t_s > 200.0:
+            break
+        if prio == 0:
+            if kind == "armed":
+                armed_d = payload
+            else:
+                landed_d = payload
+            mon_drop.set_flight_state(armed_d, landed_d, t_s)
+        elif prio == 2:
+            mon_drop.update_imu(kind, payload)
+            last_t = t_s
+    st_before = mon_drop.step(last_t)
+    t_extrap = extrapolate_px4_time(last_t, 100.0, 101.5)
+    st_after = mon_drop.step(t_extrap)
+    ok9 = (
+        st_before["dual_imu_ok"] is True
+        and st_before["recommend_action"] == "ok"
+        and abs(t_extrap - (last_t + 1.5)) < 1e-6
+        and st_after["dual_imu_ok"] is False
+        and st_after["icm_age_s"] >= 1.4
+        and st_after["bmi_age_s"] >= 1.4
+        and st_after["recommend_action"] == "warn_inspect"
+        and "dual_imu_stale" in st_after["reason"]
+    )
+    results.append((
+        "dual_stream_dropout_log17",
+        ok9,
+        "ages=(%.2f,%.2f) act=%s reason=%s" % (
+            st_after["icm_age_s"], st_after["bmi_age_s"], st_after["recommend_action"], st_after["reason"]
+        ),
+        {"step_p99_ms": st_after["step_ms"]},
+    ))
 
     return results
 

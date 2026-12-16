@@ -234,6 +234,7 @@ def run_ros_worker(args):
             self.fault_gyro_bias = np.zeros(3, dtype=np.float64)
             self.fault_gyro_frozen = False
             self.frozen_gyro_val = None
+            self.fault_dual_dropout = False
             self.fault_impact_once = False
 
             # Flight test state machine
@@ -310,7 +311,7 @@ def run_ros_worker(args):
             self.pub_cmd.publish(m)
 
         def _publish_dual_imu_status(self):
-            if self.px4_ts_us <= 0:
+            if self.px4_ts_us <= 0 or self.fault_dual_dropout:
                 return
             ts_us = self._now_us()
             airborne = self.armed and not self.landed
@@ -610,12 +611,33 @@ def run_ros_worker(args):
             elif self.phase == "flt_gyro_recover":
                 if st is not None and st.get("gyro_status") == "ok" and st.get("recommend_action") == "ok":
                     self.fault_events["gyro_recover_s"] = round(elapsed, 2)
+                    # Start Phase 2b-1.5: simultaneous dual-IMU stream dropout check
+                    self.fault_dual_dropout = True
+                    self._set_phase("flt_dual_dropout")
+                elif elapsed > 12.0:
+                    self._fail("flt_gyro_recover timeout: st=%s" % (st,))
+
+            elif self.phase == "flt_dual_dropout":
+                if (
+                    st is not None
+                    and st.get("dual_imu_ok") is False
+                    and st.get("recommend_action") == "warn_inspect"
+                    and "dual_imu_stale" in str(st.get("reason", ""))
+                ):
+                    self.fault_events["dual_dropout_lat_s"] = round(elapsed, 2)
+                    self.fault_dual_dropout = False
+                    self._set_phase("flt_dual_dropout_recover")
+                elif elapsed > 4.0:
+                    self._fail("flt_dual_dropout did not trigger stale alarm: st=%s" % (st,))
+
+            elif self.phase == "flt_dual_dropout_recover":
+                if st is not None and st.get("dual_imu_ok") is True and st.get("recommend_action") == "ok":
                     # Start Phase 2b-2: gyro freeze during live yaw oscillation!
                     self.fault_gyro_frozen = True
                     self.sp_yaw = 0.8
                     self._set_phase("flt_gyro_freeze")
-                elif elapsed > 12.0:
-                    self._fail("flt_gyro_recover timeout: st=%s" % (st,))
+                elif elapsed > 4.0:
+                    self._fail("flt_dual_dropout_recover timeout: st=%s" % (st,))
 
             elif self.phase == "flt_gyro_freeze":
                 self.sp_yaw = 0.8 * math.sin(elapsed * 1.5)
@@ -972,7 +994,7 @@ def main(argv=None):
         )
         print(
             "  Flight B (faults) : bl=%.2f | vib_warn=%.2fs vib_crit=%.2fs rec=%.2fs | "
-            "gyro_warn=%.2fs gyro_fault=%.2fs rec=%.2fs freeze=%.2fs | impact=%.3fs (imp=%.1f clips=%s)"
+            "gyro_warn=%.2fs gyro_fault=%.2fs rec=%.2fs dropout=%.2fs freeze=%.2fs | impact=%.3fs (imp=%.1f clips=%s)"
             % (
                 fe.get("baseline_m_s2", -1.0),
                 fe.get("vib_warn_lat_s", -1.0),
@@ -981,6 +1003,7 @@ def main(argv=None):
                 fe.get("gyro_warn_lat_s", -1.0),
                 fe.get("gyro_fault_lat_s", -1.0),
                 fe.get("gyro_recover_s", -1.0),
+                fe.get("dual_dropout_lat_s", -1.0),
                 fe.get("gyro_freeze_lat_s", -1.0),
                 fe.get("impact_lat_s", -1.0),
                 fe.get("impact_impulse_m_s2", -1.0),

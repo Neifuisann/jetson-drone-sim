@@ -66,8 +66,9 @@ Evaluated via `python3 real/laptop/imu_health_eval.py --repeats 2` (both status-
 | `hf_bearing_ratio_log17` (`ratio = 8.6`, `icm = 3.0`) | `3.63 s` / `3.63 s` | `ok -> warn_inspect` | `0.021 / 0.022` |
 | `gyro_bias_step_log17` (`+0.20` -> `+0.42 rad/s`) | `2.62 s` warn / `2.64 s` fault | `ok -> warn_inspect -> rth_now` | `0.022 / 0.021` |
 | `gyro_freeze_log17` (constant `mean_gyro`, `var=0`) | `2.62 s` / `2.62 s` | `ok -> rth_now` | `0.023 / 0.025` |
-| `collision_impulse_log17` (`std=58.3`, `12` clips) | `0.000 s` (same sample) | `ok -> abort_mission` | `0.020 / 0.022` |
-| `auto_route_swapped_log17` (slot 0/1 swapped) | `0` false alarms (`med=1.534`) | `ok` | `0.020 / 0.021` |
+| `collision_impulse_log17` (`std=58.3`, `12` clips) | `0.000 s` (same sample) | `ok -> abort_mission` | `0.017 / 0.022` |
+| `auto_route_swapped_log17` (slot 0/1 swapped) | `0` false alarms (`med=1.534`) | `ok` | `0.019 / 0.021` |
+| `dual_stream_dropout_log17` (both IMUs frozen `+1.5 s` via `extrapolate_px4_time`) | `ages=(1.50, 1.58 s)` | `ok -> warn_inspect` (`dual_imu_stale`) | `0.005 / 0.005` |
 
 ## 2026-12-16 — Phase 2: Firmware Patch, CPU Optimization & Live PX4 v1.18 Gazebo SITL
 
@@ -93,11 +94,12 @@ Evaluated via `python3 real/laptop/imu_health_eval.py --repeats 2` (both status-
 | Stock v1.18 DDS exports `vehicle_imu_status` (`px4.log`) | `False` | `False` |
 | `uxrce_imu_status_v1.18.0.patch` `git apply --check` | `True` | `True` |
 | Zero UDP `5600`/`5601` sockets (`ss -u -n -a`) | `True` | `True` |
-| Flight A (nominal takeoff + `2 m` wp + `90°` yaw + return + smooth land) | `alt=2.42 m`, `wp_x=2.14 m`, `191` samples, **`0` false alarms** | `alt=2.41 m`, `wp_x=2.14 m`, `191` samples, **`0` false alarms** |
-| Flight B hover baseline lock (`vib_baseline_m_s2`) | `1.45 m/s²` | `1.44 m/s²` |
-| Prop damage `warn -> warn_inspect` / `critical -> rth_now` / recovery `-> ok` | `3.60 s` / `2.60 s` / `6.50 s` | `3.60 s` / `2.60 s` / `6.50 s` |
-| Gyro drift `+0.22` `warn` / `+0.42` `fault` / recovery `-> ok` | `2.50 s` / `2.40 s` / `5.60 s` | `2.50 s` / `2.40 s` / `5.60 s` |
+| Flight A (nominal takeoff + `2 m` wp + `90°` yaw + return + smooth land) | `alt=2.42 m`, `wp_x=2.15 m`, `189` samples, **`0` false alarms** | `alt=2.42 m`, `wp_x=2.16 m`, `190` samples, **`0` false alarms** |
+| Flight B hover baseline lock (`vib_baseline_m_s2`) | `1.45 m/s²` | `1.45 m/s²` |
+| Prop damage `warn -> warn_inspect` / `critical -> rth_now` / recovery `-> ok` | `3.60 s` / `2.70 s` / `6.60 s` | `3.60 s` / `2.70 s` / `6.60 s` |
+| Gyro drift `+0.22` `warn` / `+0.42` `fault` / recovery `-> ok` | `2.40 s` / `2.40 s` / `5.70 s` | `2.60 s` / `2.50 s` / `5.60 s` |
+| Simultaneous dual-IMU stream dropout (`dual_imu_stale -> warn_inspect`) & recovery | `1.10 s` / `0.20 s` | `1.10 s` / `0.20 s` |
 | Gyro freeze during live yaw oscillation (`gyro_frozen -> rth_now`) | `1.70 s` | `1.70 s` |
 | Hard collision impulse (`impact_detected -> abort_mission`) | **`0.199 s`** (`55.0 m/s²`, `45` clips) | **`0.199 s`** (`55.0 m/s²`, `45` clips) |
-| Live `imu_health.py` step CPU (`raw_cdr=True` + atomic `/dev/shm` JSON) | `med=0.0350 ms`, `p99=0.0642 ms` | `med=0.0454 ms`, `p99=0.0995 ms` |
-| Total wall time / Verdict | `73.1 s` / **PASS** | `73.2 s` / **PASS** |
+| Live `imu_health.py` step CPU (`raw_cdr=True` + atomic `/dev/shm` JSON) | `med=0.0213 ms`, `p99=0.0371 ms` | `med=0.0151 ms`, `p99=0.0260 ms` |
+| Total wall time / Verdict | `75.1 s` / **PASS** | `75.3 s` / **PASS** |

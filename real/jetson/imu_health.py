@@ -380,11 +380,14 @@ class DualImuHealthMonitor(object):
             self._cal_locked = False
         self._armed = armed_b
         self._landed = landed_b
-        if t_s is not None and armed_b and not landed_b:
+        if t_s is not None:
             t_f = float(t_s)
-            if self._takeoff_t is None:
-                self._takeoff_t = t_f
-            self._last_airborne_t = t_f
+            if self._first_sample_t is None:
+                self._first_sample_t = t_f
+            if armed_b and not landed_b:
+                if self._takeoff_t is None:
+                    self._takeoff_t = t_f
+                self._last_airborne_t = t_f
 
     def update_highrate_accel(self, t_s, ax, ay, az):
         """Optional high-rate (50-250 Hz) primary accel peak excess tracker."""
@@ -1118,6 +1121,13 @@ def sample_from_ros_msg(msg):
     )
 
 
+def extrapolate_px4_time(last_rx_ts_s, last_rx_wall, now_wall):
+    """Advance PX4 timestamp via host monotonic wall clock so dual-IMU dropout ages out."""
+    if last_rx_ts_s is None or last_rx_wall is None:
+        return None
+    return float(last_rx_ts_s) + max(0.0, float(now_wall) - float(last_rx_wall))
+
+
 def _px4_topic_variants(base, msg_cls):
     """Return unversioned + versioned PX4 DDS topic names matching msg_cls.MESSAGE_VERSION."""
     ver = int(getattr(msg_cls, "MESSAGE_VERSION", 0))
@@ -1153,6 +1163,8 @@ def run_ros_node(args):
             self.state_file = args.state_file
             self._armed = False
             self._landed = True
+            self._last_rx_ts_s = None
+            self._last_rx_wall = None
             self._cdr = VehicleImuStatusCdrParser(VehicleImuStatus) if not args.no_raw_cdr else None
             self._last_action = "ok"
 
@@ -1180,32 +1192,54 @@ def run_ros_node(args):
                 % (t0, t1, self.state_file, args.rate, self._cdr is not None)
             )
 
+        def _note_rx_ts(self, ts_s):
+            if ts_s > 0.0:
+                t_f = float(ts_s)
+                if (
+                    self._last_rx_ts_s is None
+                    or t_f >= self._last_rx_ts_s
+                    or (self._last_rx_ts_s - t_f) > 5.0
+                ):
+                    self._last_rx_ts_s = t_f
+                    self._last_rx_wall = time.monotonic()
+
         def _on_raw(self, slot, raw_bytes):
             if len(raw_bytes) < self._cdr.min_len:
                 return
-            self.mon.update_imu(slot, self._cdr.unpack(raw_bytes))
+            sample = self._cdr.unpack(raw_bytes)
+            self._note_rx_ts(sample.timestamp_s)
+            self.mon.update_imu(slot, sample)
 
         def _on_msg(self, slot, msg):
-            self.mon.update_imu(slot, sample_from_ros_msg(msg))
+            sample = sample_from_ros_msg(msg)
+            self._note_rx_ts(sample.timestamp_s)
+            self.mon.update_imu(slot, sample)
 
         def _on_status(self, msg):
+            ts_s = float(msg.timestamp) * 1e-6
+            self._note_rx_ts(ts_s)
             self._armed = int(msg.arming_state) == int(VehicleStatus.ARMING_STATE_ARMED)
-            self.mon.set_flight_state(self._armed, self._landed, float(msg.timestamp) * 1e-6)
+            self.mon.set_flight_state(self._armed, self._landed, ts_s)
 
         def _on_land(self, msg):
+            ts_s = float(msg.timestamp) * 1e-6
+            self._note_rx_ts(ts_s)
             self._landed = bool(msg.landed)
-            self.mon.set_flight_state(self._armed, self._landed, float(msg.timestamp) * 1e-6)
+            self.mon.set_flight_state(self._armed, self._landed, ts_s)
 
         def _on_accel(self, msg):
+            ts_s = float(msg.timestamp) * 1e-6
+            self._note_rx_ts(ts_s)
             self.mon.update_highrate_accel(
-                float(msg.timestamp) * 1e-6,
+                ts_s,
                 float(msg.xyz[0]),
                 float(msg.xyz[1]),
                 float(msg.xyz[2]),
             )
 
         def _on_timer(self):
-            st = self.mon.step()
+            t_now = extrapolate_px4_time(self._last_rx_ts_s, self._last_rx_wall, time.monotonic())
+            st = self.mon.step(t_now)
             write_state_atomic(st, self.state_file)
             act = st["recommend_action"]
             if act != self._last_action:
