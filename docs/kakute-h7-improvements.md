@@ -224,3 +224,29 @@ at +14.5 % and 0.84-0.85 -> 0.43-0.44 m at +30 %, back 3.5 -> 2.0 s. Faster hove
 `estimator_event_flags` is re-published every 1.0 s with the last flags still set. Counting its
 `reset_*` fields gives 38-146 fake resets per flight; the real count (`information_event_changes`,
 or the `*_reset_counter` fields of `vehicle_local_position`) was 1-4.
+
+## 10. Dec 14–15 PX4 v1.18 + MicoAir 70A AM32 findings (2026-12-16; proposed files, not applied)
+
+Full forensics in [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-px4.md) (2026-12-16) and
+[journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) (2026-12-16); run
+`python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>` after every flight.
+
+- **FC CPU load (`72.2 %` med / `75.3 %` p95 / `79.1 %` max in `log13`, vs `59.9–60.2 %` med in `log0`/`sess229`)**:
+  `IMU_GYRO_DNF_EN = 3` (ESC RPM + FFT) ran `IMU_GYRO_FFT_EN = 1` alongside active BDShot RPM telemetry.
+  Prepared `real/params/proposed/kakuteh7_px4_v118_dec15_opt.params` (`IMU_GYRO_DNF_EN 1`, `IMU_GYRO_FFT_EN 0`);
+  pending PX4 v1.18 SITL check before applying to the FC.
+- **AM32 v2.22 EDT "111 C" reading (`log13`)**: confirmed as **AM32 Issue #376** (`AT32F421` ADC/VREF drift: `ESC_V`
+  rose to `19.75–21.00 V` = `1.34–1.44x` FC `14.66 V` while raw `ESC_T` hit `97–111 C`, `corr = 0.77–0.86`), not
+  MOSFET overheating. Live DDS ESC monitoring requires `real/firmware/px4_kakuteh7/uxrce_esc_status_v1.18.0.patch`
+  (adds `/fmu/out/esc_status` at `rate_limit: 2.`, checked with `git apply --check`; not compiled/flashed yet).
+  Console and `pos_supervisor.py` cross-check `esc_voltage` against `battery_status.voltage_v` so drifted readings
+  never trigger false red alarms.
+- **Current scale & filter (`BAT1_A_PER_V`, `BAT1_I_FILT`)**: calibrated on `2026-12-16` (`log17`: `BAT1_A_PER_V = 84.0`,
+  `BAT_V_OFFS_CURR = 0.100`, `BAT1_CAPACITY = 3300` -> `current_average_a = 20.47 A` med, `1,468–1,486 mAh` in `262–266 s`),
+  but `BAT1_I_FILT = 0.0` left raw `current_a` swinging `-2.67..+58.00 A` (`std 12.75 A`). Added `BAT1_I_FILT 0.5` (`100 Hz`
+  ADC `AlphaFilter`, `< 0.05 %` bias) to `kakuteh7_px4_v118_dec15_opt.params` and `1.0 s` EMA `current_filt_a` in
+  `pos_supervisor.py` / `flight_console.py`. Console always shows `V/cell` directly (`3.70` warn / `3.60 V/cell` fail armed).
+- **AM32 patched ESCs verified in real flight (`log17`, 2026-12-16)**: `0` PX4 thermal warnings (vs `38` in `log13`), clean
+  uniform `+41..+44 C` rise (`max 75–89 C`), `0.00 V / 0.0 A`, `dErr_air = [0, 0, 2, 0]`.
+- **Not verified yet on physical hardware**: `kakuteh7_px4_v118_dec15_opt.params` (`IMU_GYRO_DNF_EN=1`, `IMU_GYRO_FFT_EN=0`,
+  `BAT1_I_FILT=0.5`), `uxrce_esc_status_v1.18.0.patch`, and live Jetson Nano flight with `_SelfMapWorker` / updated console.

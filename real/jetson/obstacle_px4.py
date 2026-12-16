@@ -179,7 +179,13 @@ class ObstacleFilter:
             self.last_yaw = float(yaw_rad)
         if t is not None and math.isfinite(t):
             t_val = float(t)
-            dt = max(0.0, min(t_val - self.last_t, 0.5)) if self.last_t is not None else 0.0
+            if self.last_t is not None and t_val < self.last_t - 0.5:
+                # Backward clock jump (e.g., Jetson clock sync while running): rebase held timestamps so
+                # hold_exp = (t_val - self.ts) >= hold_s never freezes stale obstacles indefinitely.
+                self.ts[:] = t_val
+                dt = 0.0
+            else:
+                dt = max(0.0, min(t_val - self.last_t, 0.5)) if self.last_t is not None else 0.0
             self.last_t = t_val
             self._last_mono = None
         else:
@@ -226,12 +232,28 @@ class ObstacleFilter:
 def write_state(path, st, bins, lidar_ok, depth_ok):
     """Small JSON for bench_ctl.py (5 Hz); never let a full disk or a race stop the obstacle feed."""
     now = time.time()
-    win = min(2.0, max(now - st["t0"], 0.2))
+    now_m = time.monotonic()
+    win = min(2.0, max(now_m - st["t0"], 0.2))
     for k in ("h_state", "h_lidar", "h_depth_in", "h_depth"):
         dq = st[k]
-        while dq and now - dq[0] > 2.0:
+        while dq and now_m - dq[0] > 2.0:
             dq.popleft()
-    o = {"t": now, "bins": [int(v) for v in bins], "inc_deg": INC, "lidar": lidar_ok, "depth": depth_ok,
+    gaps = st.get("h_gaps")
+    if gaps is not None:
+        while gaps and now_m - gaps[0][0] > 10.0:
+            gaps.popleft()
+        max_gap_ms = round(max((g[1] for g in gaps), default=0.0) * 1e3, 1)
+    else:
+        max_gap_ms = None
+    bins_i = [int(v) for v in bins]
+    min_cm = None
+    min_deg = None
+    for idx, val in enumerate(bins_i):
+        if 0 < val < UNKNOWN and (min_cm is None or val < min_cm):
+            min_cm = val
+            min_deg = int(round(idx * INC))
+    o = {"t": now, "bins": bins_i, "inc_deg": INC, "lidar": lidar_ok, "depth": depth_ok,
+         "min_cm": min_cm, "min_deg": min_deg, "max_gap_ms": max_gap_ms,
          "rate_hz": round(len(st["h_state"]) / win, 1),
          "lidar_hz": round(len(st["h_lidar"]) / win, 1),
          "depth_in_hz": round(len(st["h_depth_in"]) / win, 1),
@@ -315,9 +337,11 @@ def main():
           "prev_depth": None, "prev_depth_yaw": None, "t_depth": -1e9, "t_pub": -1e9, "n": 0,
           "off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18,
           "t_att_w": -1e9, "t_lpos_w": -1e9,
-          "t_state": -1e9, "t_prev": -1e9, "prev_b64": None, "last_bins": None, "t0": time.time(),
+          "t_state": -1e9, "t_prev": -1e9, "prev_b64": None, "last_bins": None, "t0": time.monotonic(),
+          "last_pub_m": None,
           "h_state": collections.deque(maxlen=400), "h_lidar": collections.deque(maxlen=400),
-          "h_depth_in": collections.deque(maxlen=400), "h_depth": collections.deque(maxlen=400)}
+          "h_depth_in": collections.deque(maxlen=400), "h_depth": collections.deque(maxlen=400),
+          "h_gaps": collections.deque(maxlen=400)}
     filt = ObstacleFilter(max_cm=800, alpha=a.obs_alpha, hold_s=a.obs_hold,
                           release_cms=a.obs_release * 100.0) if (a.obs_hold > 0.0 or a.obs_alpha < 1.0) else None
     if not a.no_depth:
@@ -354,7 +378,7 @@ def main():
             st["hagl"] = tup[16]
 
     def on_scan(m):
-        st["h_lidar"].append(time.time())
+        st["h_lidar"].append(time.monotonic())
         # FRD roll/pitch -> FLU for the levelling: roll same sign, pitch opposite (nose up positive in FLU y)
         st["lidar"] = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
                                  st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, kth=a.lidar_kth)
@@ -362,7 +386,7 @@ def main():
         publish()
 
     def on_depth(raw):
-        st["h_depth_in"].append(time.time())
+        st["h_depth_in"].append(time.monotonic())
         t = now_s()
         want_proc = (t - st["t_depth"] >= 1.0 / a.depth_rate)
         want_prev = bool(a.state_file and t - st["t_prev"] >= 0.10)
@@ -401,7 +425,7 @@ def main():
         st["prev_depth"] = raw_bins
         st["prev_depth_yaw"] = st["yaw"]
         st["t_depth"] = t
-        st["h_depth"].append(time.time())
+        st["h_depth"].append(time.monotonic())
         publish()
 
     def publish():
@@ -429,9 +453,12 @@ def main():
         pub.publish(msg)
         first = st["last_bins"] is None
         w_now = time.monotonic()
+        if st["last_pub_m"] is not None:
+            st["h_gaps"].append((w_now, max(0.0, w_now - st["last_pub_m"])))
+        st["last_pub_m"] = w_now
         st["t_pub"] = t
         st["n"] += 1
-        st["h_state"].append(time.time())
+        st["h_state"].append(w_now)
         st["last_bins"] = msg.distances
         if a.state_file and (first or w_now - st["t_state"] >= 0.09):
             st["t_state"] = w_now

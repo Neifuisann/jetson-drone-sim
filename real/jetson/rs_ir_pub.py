@@ -140,10 +140,88 @@ def roi_stats(img, roi):
     """Subsampled ROI (median p50, saturated fraction >= 250, full-image mean)."""
     x0, y0, x1, y1 = roi
     sub = img[y0:y1:4, x0:x1:4]
-    p50 = float(np.median(sub))
-    sat = float((sub >= 250).mean())
-    mean = float(img[::4, ::4].mean())
+    tot = int(sub.size)
+    if tot == 0:
+        return float("nan"), 0.0, float(img[::4, ::4].mean()) if img.size else float("nan")
+    if sub.dtype == np.uint8:
+        # Exact uint8 histogram median + sat in one O(N) C pass (2.3x faster than float64 np.median)
+        hist = np.bincount(sub.ravel(), minlength=256)
+        csum = np.cumsum(hist)
+        mid = tot // 2
+        if tot & 1:
+            p50 = float(np.searchsorted(csum, mid + 1))
+        else:
+            p50 = 0.5 * (float(np.searchsorted(csum, mid)) + float(np.searchsorted(csum, mid + 1)))
+        sat = float(int(hist[250:].sum())) / float(tot)
+    else:
+        p50 = float(np.median(sub))
+        sat = float((sub >= 250).mean())
+    if cv2 is not None:
+        mean = float(cv2.mean(img[::4, ::4])[0])
+    else:
+        mean = float(img[::4, ::4].mean())
     return p50, sat, mean
+
+
+class _ImageBuf(object):
+    """Pre-allocated sensor_msgs/Image + backing array('B') + NumPy view.
+
+    Reusing one Image per stream eliminates per-frame >128 KB mmap/munmap page faults on Jetson Nano
+    and lets ToneMapper write straight into Image.data without a final full-frame copy. Safe with
+    rclpy because Publisher.publish() copies out synchronously before returning."""
+
+    def __init__(self, img_cls, width, height, frame_id, encoding, bpp):
+        self._img_cls = img_cls
+        self.frame_id = frame_id
+        self.encoding = encoding
+        self.width = self.height = self.bpp = 0
+        self.msg = None
+        self._arr = None
+        self.mv = None
+        self.view = None
+        self._alloc(width, height, bpp)
+
+    def _alloc(self, width, height, bpp):
+        self.width, self.height, self.bpp = int(width), int(height), int(bpp)
+        m = self._img_cls()
+        m.header.frame_id = self.frame_id
+        m.height = self.height
+        m.width = self.width
+        m.encoding = self.encoding
+        m.step = self.width * self.bpp
+        m.data = array.array("B", b"\x00" * (self.width * self.height * self.bpp))
+        # Always bind views to m.data (not the temporary array passed in): ROS 2 Jazzy's setter copies
+        # into a new array('B') when _check_fields=False, while Humble stores it directly.
+        buf = m.data
+        self.msg = m
+        self._arr = buf
+        self.mv = memoryview(buf)
+        dt = np.uint16 if self.bpp == 2 else np.uint8
+        self.view = np.frombuffer(buf, dtype=dt).reshape((self.height, self.width))
+
+    def ensure(self, width, height, bpp=None):
+        b = self.bpp if bpp is None else int(bpp)
+        if int(width) != self.width or int(height) != self.height or b != self.bpp:
+            self._alloc(width, height, b)
+        return self.view
+
+    def stamp(self, t):
+        sec = int(t)
+        self.msg.header.stamp.sec = sec
+        self.msg.header.stamp.nanosec = int((t - sec) * 1e9)
+        return self.msg
+
+    def fill_from(self, src_buf, t, width=None, height=None):
+        if width is not None and height is not None:
+            self.ensure(width, height)
+        try:
+            src_mv = memoryview(src_buf).cast("B")
+        except TypeError:
+            src_mv = memoryview(np.ascontiguousarray(src_buf)).cast("B")
+        if len(src_mv) != len(self.mv):
+            src_mv = memoryview(np.ascontiguousarray(src_buf)).cast("B")
+        self.mv[:] = src_mv
+        return self.stamp(t)
 
 
 class ToneMapper:
@@ -173,7 +251,10 @@ class ToneMapper:
             raise ValueError("ToneMapper alpha must be finite and in [0, 1] (got %r)" % (self.alpha,))
         self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip, tileGridSize=(8, 8)) if (
             cv2 is not None and self.clahe_clip > 0.0) else None
-        self._glare_k = np.ones((7, 7), np.uint8)
+        self._glare_k = (cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+                         if cv2 is not None else np.ones((7, 7), np.uint8))
+        self._buf_lut = None
+        self._buf_glare = None
         self.log_ref = None
         self._v = np.arange(256, dtype=np.float32)
         self._denom = max(math.log1p(self.c * self.headroom), 1e-6)
@@ -220,35 +301,57 @@ class ToneMapper:
         return np.clip(np.rint(y * 255.0), 0.0, 255.0).astype(np.uint8)
 
     @staticmethod
-    def apply(img_u8, lut):
+    def apply(img_u8, lut, dst=None):
         if cv2 is not None:
+            if dst is not None and dst.shape == img_u8.shape and dst.dtype == np.uint8:
+                cv2.LUT(img_u8, lut, dst=dst)
+                return dst
             return cv2.LUT(img_u8, lut)
-        return lut[img_u8]
+        out = lut[img_u8]
+        if dst is not None and dst.shape == out.shape and dst.dtype == out.dtype:
+            np.copyto(dst, out)
+            return dst
+        return out
 
-    def process(self, img_u8, lut):
-        out = self.apply(img_u8, lut)
-        if self._clahe is not None:
-            out = self._clahe.apply(out)
-        if self.glare_thr > 0.0 and int(img_u8.max()) >= self.glare_thr:
+    def process(self, img_u8, lut, dst=None):
+        if cv2 is not None:
+            shape = img_u8.shape
+            use_dst = (dst is not None and dst.shape == shape and dst.dtype == np.uint8)
+            out = dst if use_dst else np.empty(shape, dtype=np.uint8)
+            if self._clahe is not None:
+                if self._buf_lut is None or self._buf_lut.shape != shape:
+                    self._buf_lut = np.empty(shape, dtype=np.uint8)
+                cv2.LUT(img_u8, lut, dst=self._buf_lut)
+                self._clahe.apply(self._buf_lut, dst=out)
+            else:
+                cv2.LUT(img_u8, lut, dst=out)
+            if 0.0 < self.glare_thr <= 255.0:
+                if self._buf_glare is None or self._buf_glare.shape != shape:
+                    self._buf_glare = np.empty(shape, dtype=np.uint8)
+                # uint8 >= glare_thr  <=>  uint8 > ceil(glare_thr) - 1 (exact match, SIMD NEON)
+                thr = float(int(math.ceil(self.glare_thr)) - 1)
+                cv2.threshold(img_u8, thr, 255, cv2.THRESH_BINARY, dst=self._buf_glare)
+                n_glare = cv2.countNonZero(self._buf_glare)
+                if 0 < n_glare < int(0.25 * img_u8.size):
+                    # Tight glare bbox + 12 px pad: bit-for-bit identical to full-frame dilate + boxFilter
+                    h, w = shape[:2]
+                    x, y, bw, bh = cv2.boundingRect(self._buf_glare)
+                    y0 = max(0, y - 12)
+                    y1 = min(h, y + bh + 12)
+                    x0 = max(0, x - 12)
+                    x1 = min(w, x + bw + 12)
+                    mask = cv2.dilate(self._buf_glare[y0:y1, x0:x1], self._glare_k)
+                    o_roi = out[y0:y1, x0:x1]
+                    _, clamped = cv2.threshold(o_roi, 200, 200, cv2.THRESH_TRUNC)
+                    soft = cv2.boxFilter(clamped, -1, (15, 15))
+                    np.copyto(o_roi, soft, where=mask > 0)
+            return out
+        out = self.apply(img_u8, lut, dst=dst)
+        if 0.0 < self.glare_thr <= 255.0 and int(img_u8.max()) >= self.glare_thr:
             glare = img_u8 >= self.glare_thr
             n_glare = int(np.count_nonzero(glare))
             if 0 < n_glare < int(0.25 * img_u8.size):
-                if cv2 is not None:
-                    # Run dilate(9x9, r=4) + boxFilter(15x15, r=7) only on tight glare bbox + 12 px pad:
-                    # bit-for-bit identical to full-frame filtering, 2.7x faster on indoor lamp frames.
-                    h, w = img_u8.shape[:2]
-                    ys = np.flatnonzero(glare.any(axis=1))
-                    xs = np.flatnonzero(glare.any(axis=0))
-                    y0 = max(0, int(ys[0]) - 12)
-                    y1 = min(h, int(ys[-1]) + 13)
-                    x0 = max(0, int(xs[0]) - 12)
-                    x1 = min(w, int(xs[-1]) + 13)
-                    mask = cv2.dilate(glare[y0:y1, x0:x1].astype(np.uint8), self._glare_k) > 0
-                    o_roi = out[y0:y1, x0:x1]
-                    soft = cv2.boxFilter(np.minimum(o_roi, np.uint8(200)), -1, (15, 15))
-                    np.copyto(o_roi, soft, where=mask)
-                else:
-                    out = np.where(glare, np.minimum(out, np.uint8(200)), out)
+                np.copyto(out, np.minimum(out, np.uint8(200)), where=glare)
         return out
 
 
@@ -744,7 +847,12 @@ def main():
                          "the measured rotation of the bench (ROTATIONS_FLU)")
     ap.add_argument("--timeshift", type=float, default=0.0,
                     help="s, written as timeshift_cam_imu (t_imu = t_cam + shift) with --write-calib")
+    ap.add_argument("--cv-threads", type=int, default=1,
+                    help="OpenCV worker threads (default 1: avoids 4-core spin-wait oversubscription on Jetson Nano; "
+                         "0 = OpenCV default)")
     a = ap.parse_args()
+    if cv2 is not None and a.cv_threads > 0:
+        cv2.setNumThreads(a.cv_threads)
     if a.stereo_sgbm:
         if not a.depth:
             sys.exit("--stereo-sgbm requires depth (drop --no-depth)")
@@ -811,39 +919,14 @@ def main():
     pub_d = node.create_publisher(Image, "/camera/depth/image_rect_raw", 5) if a.depth else None
     pub_e = node.create_publisher(Vector3Stamped, "/camera/infra1/exposure", 5)
 
-    def msg_arr(arr, t, frame_id, encoding, bpp):
-        m = Image()
-        sec = int(t)
-        m.header.stamp.sec = sec
-        m.header.stamp.nanosec = int((t - sec) * 1e9)
-        m.header.frame_id = frame_id
-        m.height, m.width = int(arr.shape[0]), int(arr.shape[1])
-        m.encoding = encoding
-        m.step = int(arr.shape[1]) * bpp
-        buf = array.array("B")
-        buf.frombytes(memoryview(arr).cast("B"))
-        m.data = buf
-        return m
-
-    def msg(fr, t, frame_id, encoding, bpp, lut=None):
-        if lut is not None:
-            raw = np.asanyarray(fr.get_data())
-            mapped = tone.process(raw, lut) if tone is not None else ToneMapper.apply(raw, lut)
-            return msg_arr(mapped, t, frame_id, encoding, bpp)
-        m = Image()
-        sec = int(t)
-        m.header.stamp.sec = sec
-        m.header.stamp.nanosec = int((t - sec) * 1e9)
-        m.header.frame_id = frame_id
-        m.height, m.width = intr.height, intr.width
-        m.encoding = encoding
-        m.step = intr.width * bpp
-        # array('B') goes straight to the C buffer; bytes makes Humble's setter check
-        # every element in Python (2 Hz, 460 ms lag at 640x480).
-        buf = array.array("B")
-        buf.frombytes(memoryview(fr.get_data()).cast("B"))  # depth exposes uint16
-        m.data = buf
-        return m
+    # Pre-allocated ROS Image messages (zero per-frame >128 KB mmap/munmap page faults on Jetson Nano).
+    # m_d_alt is owned exclusively by the main capture thread; m_ir1/m_ir2/m_d_w/em_msg by ir_worker.
+    m_ir1 = _ImageBuf(Image, intr.width, intr.height, "camera_infra1_optical_frame", "mono8", 1)
+    m_ir2 = _ImageBuf(Image, intr.width, intr.height, "camera_infra2_optical_frame", "mono8", 1)
+    m_d_alt = _ImageBuf(Image, intr.width, intr.height, "camera_infra1_optical_frame", "16UC1", 2) if pub_d else None
+    m_d_w = _ImageBuf(Image, intr.width, intr.height, "camera_infra1_optical_frame", "16UC1", 2) if pub_d else None
+    em_msg = Vector3Stamped()
+    em_msg.header.frame_id = "camera_infra1_optical_frame"
 
     # health, reported every 5 s: drops = gaps in the camera's own frame counter (made by the
     # camera, lost on USB/in the driver), split = left/right from different exposures (skipped)
@@ -864,7 +947,16 @@ def main():
 
     # Decouple clean-IR tone-mapping + ROS publishing onto a 1-slot worker thread so 30 fps
     # wait_for_frames() never misses the next 33.3 ms dotted depth frame while ToneMapper runs.
+    # 3-slot pre-allocated buffer pool (1 filled by main, 1 queued, 1 processed by worker) avoids
+    # per-frame >128 KB mmap/munmap page faults while guaranteeing zero shared-buffer races.
     ir_cond = threading.Condition()
+    free_slots = [
+        [np.empty((intr.height, intr.width), dtype=np.uint8),
+         np.empty((intr.height, intr.width), dtype=np.uint8),
+         (np.empty((intr.height, intr.width), dtype=np.uint16)
+          if (pub_d is not None and not a.alternate and not a.stereo_sgbm) else None)]
+        for _ in range(3)
+    ]
     ir_q = {"item": None, "stop": False, "overrun": 0,
             "n_pub": 0, "n_depth_w": 0, "exp_sum": 0.0, "gain_sum": 0.0, "mean_sum": 0.0, "last_t": 0.0}
 
@@ -876,30 +968,37 @@ def main():
                 if ir_q["stop"]:
                     return
                 item, ir_q["item"] = ir_q["item"], None
-            if not rclpy.ok():
-                return
-            img1_c, img2_c, t_c, exp_c, gain_c, mean_c, lut_c, d_arr_c, t_d_c = item
+            slot, has_d, t_c, exp_c, gain_c, mean_c, lut_c, t_d_c = item
             try:
+                if not rclpy.ok():
+                    return
+                img1_c, img2_c, d_arr_c = slot[0], slot[1], (slot[2] if has_d else None)
                 if lut_c is not None:
-                    m1_arr = tone.process(img1_c, lut_c) if tone is not None else ToneMapper.apply(img1_c, lut_c)
-                    m2_arr = tone.process(img2_c, lut_c) if tone is not None else ToneMapper.apply(img2_c, lut_c)
+                    v1 = m_ir1.ensure(img1_c.shape[1], img1_c.shape[0])
+                    v2 = m_ir2.ensure(img2_c.shape[1], img2_c.shape[0])
+                    if tone is not None:
+                        tone.process(img1_c, lut_c, dst=v1)
+                        tone.process(img2_c, lut_c, dst=v2)
+                    else:
+                        ToneMapper.apply(img1_c, lut_c, dst=v1)
+                        ToneMapper.apply(img2_c, lut_c, dst=v2)
+                    pubs[0].publish(m_ir1.stamp(t_c))
+                    pubs[1].publish(m_ir2.stamp(t_c))
                 else:
-                    m1_arr, m2_arr = img1_c, img2_c
-                pubs[0].publish(msg_arr(m1_arr, t_c, "camera_infra1_optical_frame", "mono8", 1))
-                pubs[1].publish(msg_arr(m2_arr, t_c, "camera_infra2_optical_frame", "mono8", 1))
-                em = Vector3Stamped()
-                em.header.stamp.sec = int(t_c)
-                em.header.stamp.nanosec = int((t_c - int(t_c)) * 1e9)
-                em.header.frame_id = "camera_infra1_optical_frame"
-                em.vector.x, em.vector.y, em.vector.z = exp_c, gain_c, mean_c
-                pub_e.publish(em)
+                    pubs[0].publish(m_ir1.fill_from(img1_c, t_c, img1_c.shape[1], img1_c.shape[0]))
+                    pubs[1].publish(m_ir2.fill_from(img2_c, t_c, img2_c.shape[1], img2_c.shape[0]))
+                sec_e = int(t_c)
+                em_msg.header.stamp.sec = sec_e
+                em_msg.header.stamp.nanosec = int((t_c - sec_e) * 1e9)
+                em_msg.vector.x, em_msg.vector.y, em_msg.vector.z = exp_c, gain_c, mean_c
+                pub_e.publish(em_msg)
                 nd_inc = 0
                 if a.stereo_sgbm and pub_d is not None:
                     du, _ = passive_stereo_depth(img1_c, img2_c, fx=intr.fx, baseline=cam.baseline)
-                    pub_d.publish(msg_arr(du, t_c, "camera_infra1_optical_frame", "16UC1", 2))
+                    pub_d.publish(m_d_w.fill_from(du, t_c, du.shape[1], du.shape[0]))
                     nd_inc = 1
                 elif d_arr_c is not None and pub_d is not None:
-                    pub_d.publish(msg_arr(d_arr_c, t_d_c, "camera_infra1_optical_frame", "16UC1", 2))
+                    pub_d.publish(m_d_w.fill_from(d_arr_c, t_d_c, d_arr_c.shape[1], d_arr_c.shape[0]))
                     nd_inc = 1
                 with ir_cond:
                     ir_q["n_pub"] += 1
@@ -911,6 +1010,9 @@ def main():
             except Exception:
                 if rclpy.ok():
                     raise
+            finally:
+                with ir_cond:
+                    free_slots.append(slot)
 
     ir_thread = threading.Thread(target=ir_worker, daemon=True)
     ir_thread.start()
@@ -940,7 +1042,8 @@ def main():
                     "missing" if m is None else "does not alternate"), flush=True)
             m = fr.get_frame_number() % 2
         if fd:
-            fill = float((np.asanyarray(fd.get_data())[::8, ::8] > 0).mean()) * 100
+            sub_d = np.asanyarray(fd.get_data())[::8, ::8]
+            fill = float(np.count_nonzero(sub_d)) * (100.0 / float(max(1, sub_d.size)))
             e = alt["fill"][m]
             alt["fill"][m] = fill if e is None else 0.9 * e + 0.1 * fill
             alt["nfill"][m] += 1
@@ -1029,8 +1132,8 @@ def main():
                 fd = fs.get_depth_frame()
                 if dotted(f1, fd, in_write=in_write):
                     if fd and rclpy.ok():
-                        pub_d.publish(msg(fd, fd.get_timestamp() * 1e-3 - half if gt else t,
-                                          "camera_infra1_optical_frame", "16UC1", 2))
+                        pub_d.publish(m_d_alt.fill_from(fd.get_data(), fd.get_timestamp() * 1e-3 - half if gt else t,
+                                                        intr.width, intr.height))
                         n_depth += 1
                     alt["nd"] += 1
                     continue
@@ -1040,24 +1143,43 @@ def main():
                     continue
                 alt["nc"] += 1
                 last_clean_t = t
-            img1 = np.array(f1.get_data(), copy=True)
-            img2 = np.array(f2.get_data(), copy=True)
-            d_arr, t_d = None, t
+            with ir_cond:
+                slot = free_slots.pop() if free_slots else [
+                    np.empty((intr.height, intr.width), dtype=np.uint8),
+                    np.empty((intr.height, intr.width), dtype=np.uint8),
+                    None,
+                ]
+            r1 = np.asanyarray(f1.get_data())
+            r2 = np.asanyarray(f2.get_data())
+            if slot[0].shape != r1.shape:
+                slot[0] = np.empty(r1.shape, dtype=r1.dtype)
+            if slot[1].shape != r2.shape:
+                slot[1] = np.empty(r2.shape, dtype=r2.dtype)
+            np.copyto(slot[0], r1)
+            np.copyto(slot[1], r2)
+            has_d, t_d = False, t
             if pub_d is not None and not a.alternate and not a.stereo_sgbm:
                 fd = fs.get_depth_frame()
                 if fd:  # depth is in the left IR camera's frame (D4xx), 1 mm per unit, same exposure
-                    d_arr = np.array(fd.get_data(), copy=True)
+                    rd = np.asanyarray(fd.get_data())
+                    if slot[2] is None or slot[2].shape != rd.shape:
+                        slot[2] = np.empty(rd.shape, dtype=rd.dtype)
+                    np.copyto(slot[2], rd)
+                    has_d = True
                     t_d = fd.get_timestamp() * 1e-3 - half if gt else t
-            p50_roi, sat_roi, mean = roi_stats(img1, cam.roi)
+            p50_roi, sat_roi, mean = roi_stats(slot[0], cam.roi)
             if cam.ae is not None and not in_write:
                 cam.ae.update(p50_roi, sat_roi, exp_us, gain)
             lut = tone.lut(p50_roi, exp_us, gain, have_md=have_md) if tone is not None else None
             if not rclpy.ok():
+                with ir_cond:
+                    free_slots.append(slot)
                 break
             with ir_cond:
                 if ir_q["item"] is not None:
+                    free_slots.append(ir_q["item"][0])
                     ir_q["overrun"] += 1
-                ir_q["item"] = (img1, img2, t, exp_us, gain, mean, lut, d_arr, t_d)
+                ir_q["item"] = (slot, has_d, t, exp_us, gain, mean, lut, t_d)
                 ir_cond.notify()
             if now - t_print >= 5:
                 with ir_cond:

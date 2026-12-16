@@ -505,7 +505,8 @@ def fc_checks(fc, log=None):
         load = ss.load / 10.0
         out.append(check(G, "FC CPU load", OK if load < 70 else WARN, "%.0f %%" % load))
     p = fc.params(list(CRITICAL) + ["EKF2_EV_CTRL", "BAT1_N_CELLS", "RC_MAP_KILL_SW", "RC_KILLSWITCH_TH",
-                                    "DSHOT_BIDIR_EN", "CA_R0_SLEW", "CP_DIST"])
+                                    "DSHOT_BIDIR_EN", "DSHOT_BIDIR_EDT", "BAT1_A_PER_V",
+                                    "IMU_GYRO_DNF_EN", "IMU_GYRO_FFT_EN", "CA_R0_SLEW", "CP_DIST"])
     if log:
         log.write("fc_params", p)
     bat = fc.last.get("BATTERY_STATUS")
@@ -523,16 +524,30 @@ def fc_checks(fc, log=None):
             cur = bat.current_battery / 100.0 if bat.current_battery >= 0 else float("nan")
             out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
                 v, per, cells, cur, "" if per < 4.25 else " (above 4.25 V/cell: BAT1_N_CELLS wrong?)")))
+    bat_v_fc = v if (bat is not None and "v" in locals() and v is not None) else None
     ei = fc.last.get("_esc_info")
+    es_m = fc.last.get("_esc_status") or {}
     if ei is not None and ei["count"] > 0:
         n_esc = min(ei["count"], 4)
         online_n = sum(1 for k in range(n_esc) if ei["online"] & (1 << k))
         temps = [t for t in ei["temp_c"][:n_esc] if t is not None and t > 0]
         fail_n = sum(1 for f in ei["fail"][:n_esc] if f)
-        lvl = FAIL if (online_n < 4 or fail_n > 0 or (temps and max(temps) >= 85)) else (
-            WARN if (temps and max(temps) >= 70) else OK)
+        esc_vs = [x for x in (es_m.get("volt") or [])[:n_esc] if x is not None and math.isfinite(x) and x > 1.0]
+        edt_suspect = bool(bat_v_fc and bat_v_fc > 5.0 and esc_vs
+                           and any(abs(ev - bat_v_fc) > 1.5 or abs(ev / bat_v_fc - 1.0) > 0.10 for ev in esc_vs))
+        if online_n < 4 or fail_n > 0:
+            lvl = FAIL
+        elif edt_suspect:
+            lvl = INFO
+        elif temps and max(temps) >= 100:
+            lvl = FAIL
+        elif temps and max(temps) >= 90:
+            lvl = WARN
+        else:
+            lvl = OK
         t_str = "/".join("%.0f" % t for t in ei["temp_c"][:n_esc] if t is not None and t > 0) or "?"
-        out.append(check(G, "ESCs (BDShot)", lvl, "%d/4 online, temp %s C, fail %d" % (online_n, t_str, fail_n)))
+        note = " (AM32 EDT drift suspect: ESC V %.1f vs FC %.1f V)" % (max(esc_vs), bat_v_fc) if edt_suspect else ""
+        out.append(check(G, "ESCs (BDShot)", lvl, "%d/4 online, temp %s C, fail %d%s" % (online_n, t_str, fail_n, note)))
     att = fc.last.get("ATTITUDE")
     if att is not None:
         r, pi = math.degrees(att.roll), math.degrees(att.pitch)
@@ -595,6 +610,14 @@ def fc_checks(fc, log=None):
     if p.get("CP_DIST") and p["CP_DIST"] > 0:
         out.append(check(G, "Collision prevention", INFO, "CP_DIST %.2f m: PX4 will not move sideways without "
                          "obstacle data (Jetson must run in flight mode)" % p["CP_DIST"]))
+    if p.get("IMU_GYRO_DNF_EN") == 3 and p.get("IMU_GYRO_FFT_EN") == 1:
+        out.append(check(G, "Param IMU_GYRO_DNF_EN", WARN,
+                         "3 + IMU_GYRO_FFT_EN=1 runs BOTH RPM and 512-pt FFT notches (log13 FC CPU 72-79%%); "
+                         "see real/params/proposed/kakuteh7_px4_v118_dec15_opt.params"))
+    if p.get("DSHOT_BIDIR_EDT") == 1 and p.get("BAT1_A_PER_V") is not None and abs(float(p["BAT1_A_PER_V"]) - 19.8) < 0.5:
+        out.append(check(G, "Param BAT1_A_PER_V", WARN,
+                         "19.8 (old ESC scale) with BDShot EDT ESC: log13 read 7 A vs ~21 A real (remaining %% inflated); "
+                         "calibrate with clamp meter or use voltage-only battery params"))
     out.append(motor_test_check())
     save_usb_snapshot([c for c in out if c["name"].startswith(SNAP_PREFIXES)], p)
     return out
@@ -620,10 +643,10 @@ SNAP_PREFIXES = ("Param ", "EKF2_EV_CTRL", "Profile ")
 SNAP_MAX_H = 48
 NAV_STATES = {0: "Manual", 1: "Altitude", 2: "Position", 3: "Mission", 4: "Hold", 5: "Return", 10: "Acro",
               12: "Descend", 13: "Termination", 14: "Offboard", 15: "Stabilized", 17: "Takeoff", 18: "Land"}
-# failsafe_flags that are normal on this drone (no GPS lock indoors, no GCS on MAVLink, no mission)
+# failsafe_flags that are normal on this drone (no GPS lock indoors, no GCS on MAVLink, no mission, no Remote ID)
 FS_NORMAL = {"gcs_connection_lost", "home_position_invalid", "global_position_invalid",
              "global_position_invalid_relaxed", "auto_mission_missing", "offboard_control_signal_lost",
-             "position_accuracy_low"}
+             "position_accuracy_low", "remote_id_unhealthy"}
 FS_FAIL = {"fd_critical_failure", "fd_esc_arming_failure", "fd_imbalanced_prop", "fd_motor_failure",
            "battery_unhealthy", "attitude_invalid", "angular_velocity_invalid", "manual_control_signal_lost",
            "local_altitude_invalid"}
@@ -656,10 +679,49 @@ def belly_check(v, fl):
     why = b.get("why", "")
     if tr and (tr.get("age", 0) > 3 or tr.get("fps", 0) < 8):
         return check(G, "Belly camera flow", WARN, "tracker not running (belly_cam.sh BELLY_FLOW=1?)%s" % trk)
-    if why == "ok" or why.startswith("height"):
-        return check(G, "Belly camera flow", OK, "%s (sends above 0.3 m), %d sent%s" % (
-            "sending" if why == "ok" else "waiting: " + why, b.get("sent", 0), trk))
+    if why in ("ok", "ok ground") or why.startswith("height"):
+        return check(G, "Belly camera flow", OK, "%s (sends above 0.12 m), %d sent%s" % (
+            "sending" if why.startswith("ok") else "waiting: " + why, b.get("sent", 0), trk))
     return check(G, "Belly camera flow", WARN, "%s%s" % (why, trk))
+
+
+def esc_dds_check(fc):
+    """Live ESC telemetry over DDS (requires PX4 v1.18 uxrce_esc_status patch).
+    Cross-checks AM32 EDT ADC/VREF drift (edt_suspect) so drifted readings show INFO, never false FAIL."""
+    G = "fc"
+    esc = (fc or {}).get("esc")
+    if not esc or esc.get("age", 99.0) > 5.0:
+        return check(G, "ESCs (DDS)", INFO,
+                     "no /fmu/out/esc_status over DDS (stock PX4 v1.18 omits it; see uxrce_esc_status_v1.18.0.patch)")
+    temps = esc.get("temps_c") or []
+    t_str = "/".join(("%.0f" % t) if t is not None else "-" for t in temps[:4]) or "?"
+    max_c = esc.get("max_c")
+    if esc.get("edt_suspect"):
+        ratio = esc.get("edt_v_ratio")
+        r_s = (" (ESC/FC V %.2fx)" % ratio) if ratio is not None else ""
+        return check(G, "ESCs (DDS)", INFO,
+                     "AM32 EDT drift suspect%s: raw %s C unreliable (AM32 Issue #376)" % (r_s, t_str))
+    if max_c is None:
+        return check(G, "ESCs (DDS)", INFO, "online mask 0x%x, no temperature telemetry" % int(esc.get("online") or 0))
+    lvl = FAIL if max_c >= 100.0 else (WARN if max_c >= 90.0 else OK)
+    return check(G, "ESCs (DDS)", lvl, "temp %s C (max %.0f C)" % (t_str, max_c))
+
+
+def offboard_dds_check(fl):
+    """Autonomy / Offboard executive status from /dev/shm/drone_vio/.offboard.json (if running)."""
+    ob = (fl or {}).get("offboard")
+    if not ob or ob.get("age", 99.0) > 3.0:
+        return check("jetson", "Offboard / Autonomy", INFO, "offboard_node not running (manual flight only)")
+    st = str(ob.get("state") or "?")
+    dry = " [DRY-RUN]" if ob.get("dry_run") else ""
+    rdy = ob.get("ready") or {}
+    fails = rdy.get("failures") or []
+    if st == "FAULT":
+        return check("jetson", "Offboard / Autonomy", WARN, "%s%s: %s" % (st, dry, ob.get("last_reason") or "fault"))
+    if rdy.get("ok"):
+        return check("jetson", "Offboard / Autonomy", OK, "%s%s, ready" % (st, dry))
+    return check("jetson", "Offboard / Autonomy", INFO, "%s%s, waiting: %s" % (
+        st, dry, ", ".join(str(x) for x in fails[:4]) or "preconditions"))
 
 
 def usb_snapshot_checks():
@@ -725,8 +787,9 @@ def fc_dds_checks():
         per = bat["voltage_v"] / cells
         lvl = OK if per >= 3.85 else (WARN if per >= 3.7 else FAIL)
         rem = bat.get("remaining")
+        cur_d = bat.get("current_filt_a") if bat.get("current_filt_a") is not None else bat.get("current_a")
         out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
-            bat["voltage_v"], per, cells, bat.get("current_a") or float("nan"),
+            bat["voltage_v"], per, cells, cur_d if cur_d is not None else float("nan"),
             ", %.0f %%" % (rem * 100) if rem is not None and rem >= 0 else "")))
     att = v.get("att_deg")
     if att:
@@ -757,6 +820,8 @@ def fc_dds_checks():
             out.append(check(G, "EKF2_EV_CTRL", FAIL, "EKF fuses EV velocity but pos_supervisor sends no belly "
                              "velocity: an old VIO publisher? (log67 crash trigger)", "apply_profile"))
     out.append(belly_check(v, fl))
+    out.append(esc_dds_check(fc))
+    out.append(offboard_dds_check(fl))
     rc = fc.get("rc")
     if not rc or rc["age"] > 1.5 or not rc.get("valid"):
         out.append(check(G, "RC link", FAIL, "no manual_control_setpoint%s: transmitter on? ELRS bound?" % (
@@ -905,9 +970,9 @@ FIXES = {
     "jetson_clock": ("Set the Jetson clock + services (field_start.sh)", lambda log=None: in_terminal(
         os.path.join(REPO, "real/laptop/field_start.sh") + " --no-gui", "Jetson clock")),
     "sync": ("Copy this repo's Jetson scripts (sync.sh) + restart bench_ctl", lambda log=None: fix_sync()),
-    "start_vio": ("Start VIO in flight mode (--px4 --lidar)", lambda log=None: (lambda r: (r.get("ok"), r.get("msg")))(
-        http_post("/apply", {"mode": "flight", "lidar": True, "exposure": 0, "gain": 160, "depth": True,
-                             "alternate": VIO_ALTERNATE}))),
+    "start_vio": ("Start VIO in flight mode (--px4 --lidar, auto-map)", lambda log=None: (lambda r: (r.get("ok"), r.get("msg")))(
+        http_post("/apply", {"mode": "flight", "lidar": True, "lidar_map": "auto", "exposure": 0, "gain": 160,
+                             "depth": True, "alternate": VIO_ALTERNATE}))),
     "apply_profile": ("Back up FC params, then apply " + os.path.basename(PROFILE), fix_apply_profile),
     "motortest": ("Motor test (props OFF): flight_console.py or `preflight.py motortest`",
                   lambda log=None: (False, "run it from the console's Motor test button or `preflight.py motortest` (props off)")),
@@ -915,15 +980,67 @@ FIXES = {
 
 
 # ---------------------------------------------------------------- motor test
+def evaluate_motor_test_results(res, accepted_val=0):
+    """Evaluate per-motor results from motor_test().
+    When BDShot eRPM is present on all motors, gate pass on ok_ack + healthy symmetric RPM (>= 500, within
+    +-25% of median) without failing on unloaded current delta_a (which swings negative on a shared Jetson
+    battery rail or uncalibrated BAT1_A_PER_V — seen 2026-12-16 on patched AM32 ESCs: M1 3600 rpm -4.52 A).
+    When eRPM is absent (non-BDShot ESCs), fall back to requiring delta_a >= 0.08 A."""
+    rpm_vals = [r["rpm"] for r in res if r.get("rpm") is not None]
+    has_rpm = len(rpm_vals) == len(res) and len(res) > 0
+    med_all = sorted(rpm_vals)[len(rpm_vals) // 2] if has_rpm else 0
+    for r in res:
+        ok_ack = bool(r.get("ok_ack")) if "ok_ack" in r else (
+            bool(r.get("ack")) and all(a == accepted_val for a in r["ack"]))
+        if has_rpm:
+            rpm_ok = r["rpm"] >= 500 and abs(r["rpm"] - med_all) <= max(250, 0.25 * med_all)
+            r["rpm_ok"] = rpm_ok
+            r["pass"] = bool(ok_ack and rpm_ok)
+        else:
+            d = r.get("delta_a")
+            d_ok = (d is not None and math.isfinite(d) and d >= 0.08)
+            r["pass"] = bool(ok_ack and d_ok)
+        r.pop("ok_ack", None)
+
+    passed = all(r["pass"] for r in res)
+
+    def _tag(r):
+        if r["pass"]:
+            return ""
+        if not r.get("ack"):
+            return " BAD(no ack)"
+        if any(a != accepted_val for a in r["ack"]):
+            return " BAD(ack=%s)" % r["ack"][0]
+        if has_rpm and not r.get("rpm_ok", True):
+            return " BAD(rpm)"
+        return " BAD"
+
+    def _fmt(r):
+        d = r.get("delta_a")
+        d_s = ("%+.2f A" % d) if (d is not None and math.isfinite(d)) else "? A"
+        if r.get("rpm") is not None:
+            t_s = (", %.0fC" % r["temp_c"]) if r.get("temp_c") is not None else ""
+            return "M%d %d rpm (%s%s)%s" % (r["motor"], r["rpm"], d_s, t_s, _tag(r))
+        return "M%d %s%s" % (r["motor"], d_s, _tag(r))
+
+    summary = ", ".join(_fmt(r) for r in res)
+    return passed, summary
+
+
 def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
-    """Props OFF. Spins motor 1..4 one at a time with MAV_CMD_ACTUATOR_TEST and measures the battery current
-    rise. A dead ESC channel, open phase or stalled motor draws ~nothing (log67 motor 1: 0.67 A total at
-    full command). Pass: every motor adds >= 0.08 A over the 1 s idle baseline before it."""
+    """Props OFF. Spins motor 1..4 one at a time with MAV_CMD_ACTUATOR_TEST and measures eRPM (BDShot)
+    and battery current rise. When all 4 ESCs report eRPM, pass requires accepted ACK + symmetric RPM
+    (>= 500, +-25%); otherwise falls back to >= 0.08 A current rise over the 1 s idle baseline."""
     L = fc.mavutil.mavlink
     if fc.m.armed:
         return {"pass": False, "summary": "FC armed"}
     fc.request_rates()
     res = []
+
+    def _drain():
+        # Flush buffered MAVLink packets so previous motor/Jetson spikes do not bias the 1 s baseline
+        while fc.m.recv_match(blocking=False) is not None:
+            pass
 
     def current(secs_):
         vals = []
@@ -935,6 +1052,7 @@ def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
         return sorted(vals)[len(vals) // 2] if vals else float("nan")
 
     for i in range(4):
+        _drain()
         base = current(1.0)
         say("motor %d" % (i + 1))
         acks = []
@@ -969,45 +1087,18 @@ def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
         d = on - base
         rpm_med = int(sorted(rpms)[len(rpms) // 2]) if rpms else None
         ok_ack = bool(acks) and all(a == L.MAV_RESULT_ACCEPTED for a in acks)
-        res.append({"motor": i + 1, "base_a": round(base, 3), "on_a": round(on, 3), "delta_a": round(d, 3),
-                    "rpm": rpm_med, "temp_c": temp_c, "ack": acks[:3], "ok_ack": ok_ack,
-                    "pass": ok_ack and d >= 0.08})
+        res.append({"motor": i + 1,
+                    "base_a": round(base, 3) if math.isfinite(base) else None,
+                    "on_a": round(on, 3) if math.isfinite(on) else None,
+                    "delta_a": round(d, 3) if math.isfinite(d) else float("nan"),
+                    "rpm": rpm_med, "temp_c": temp_c, "ack": acks[:3], "ok_ack": ok_ack})
         time.sleep(0.8)
 
-    # When BDShot RPM telemetry is present, require healthy RPM (>= 500) and +-25% symmetry across all 4 motors
-    rpm_vals = [r["rpm"] for r in res if r["rpm"] is not None]
-    has_rpm = len(rpm_vals) == 4
-    med_all = sorted(rpm_vals)[2] if has_rpm else 0
-    for r in res:
-        if has_rpm:
-            rpm_ok = r["rpm"] >= 500 and abs(r["rpm"] - med_all) <= max(250, 0.25 * med_all)
-            r["rpm_ok"] = rpm_ok
-            r["pass"] = r["ok_ack"] and rpm_ok and r["delta_a"] >= 0.05
-        r.pop("ok_ack", None)
-
-    passed = all(r["pass"] for r in res)
-
-    def _tag(r):
-        if r["pass"]:
-            return ""
-        if not r["ack"]:
-            return " BAD(no ack)"
-        if any(a != L.MAV_RESULT_ACCEPTED for a in r["ack"]):
-            return " BAD(ack=%s)" % r["ack"][0]
-        if has_rpm and not r.get("rpm_ok", True):
-            return " BAD(rpm)"
-        return " BAD"
-
-    def _fmt(r):
-        if r["rpm"] is not None:
-            t_s = (", %.0fC" % r["temp_c"]) if r["temp_c"] is not None else ""
-            return "M%d %d rpm (%+.2f A%s)%s" % (r["motor"], r["rpm"], r["delta_a"], t_s, _tag(r))
-        return "M%d %+.2f A%s" % (r["motor"], r["delta_a"], _tag(r))
-
-    summary = ", ".join(_fmt(r) for r in res)
+    passed, summary = evaluate_motor_test_results(res, accepted_val=L.MAV_RESULT_ACCEPTED)
     out = {"t": time.time(), "pass": passed, "summary": summary, "value": value, "motors": res}
     os.makedirs(log_dir, exist_ok=True)
-    json.dump(out, open(os.path.join(log_dir, "motor_test_%s.json" % time.strftime("%H%M%S")), "w"), indent=1)
+    with open(os.path.join(log_dir, "motor_test_%s.json" % time.strftime("%H%M%S")), "w") as fp:
+        json.dump(out, fp, indent=1)
     return out
 
 

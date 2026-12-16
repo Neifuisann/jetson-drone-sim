@@ -30,6 +30,7 @@ confirmation; parameter fixes dump a backup to real/params/fc_backup first.
 import base64
 import collections
 import html
+import json
 import math
 import os
 import shlex
@@ -50,7 +51,7 @@ REPO = pf.REPO
 LEVEL_COL = {"ok": "#43a047", "warn": "#fb8c00", "fail": "#e53935", "info": "#0288d1"}
 UNKNOWN = 65535
 ALT_DEFAULT = pf.VIO_ALTERNATE  # "dots" checkbox; preflight.py's "Start VIO" fix uses the same (docs/flight-console.md)
-DEFAULT_LIDAR_MAP = "hall_flight_map_20261205_r11.npz"
+DEFAULT_LIDAR_MAP = "auto"
 
 
 def _pill(text, bg, fg="#ffffff", bold=True):
@@ -251,6 +252,8 @@ class MapModel:
 
     def __init__(self):
         self.ekf, self.vio, self.ov = [], [], []
+        self.waypoints = []   # [(n, e), ...] NED mission waypoints from /flight.offboard.mission
+        self.active_wp_idx = None
         self.pos = None       # (n, e) EKF
         self.frozen = False   # True from touchdown until take-off: pos (and the home distance) stop at touchdown
         self.yaw_deg = None   # NED yaw, clockwise from north
@@ -275,7 +278,7 @@ class MapModel:
 
     def paint(self, g, r, big):
         g.fillRect(r, QtGui.QColor("#0f1317"))
-        pts = self.ekf + self.vio + self.ov
+        pts = self.ekf + self.vio + self.ov + self.waypoints
         if self.pos:
             pts = pts + [self.pos]
         if self.home:
@@ -307,6 +310,22 @@ class MapModel:
             if len(lst) >= 2:
                 g.setPen(QtGui.QPen(QtGui.QColor(col), wd))
                 g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in lst]))
+        if self.waypoints:
+            if len(self.waypoints) >= 2:
+                g.setPen(QtGui.QPen(QtGui.QColor(C_GREEN), 1.8 if big else 1.2, QtCore.Qt.DashLine))
+                g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in self.waypoints]))
+            wrad = 9 if big else 6
+            for wi, (wn, we) in enumerate(self.waypoints):
+                wp = m(wn, we)
+                is_cur = (self.active_wp_idx == wi)
+                g.setPen(QtGui.QPen(QtGui.QColor("#ffffff" if is_cur else C_GREEN), 2 if is_cur else 1.5))
+                g.setBrush(QtGui.QColor(C_GREEN) if is_cur else QtGui.QColor(16, 42, 24, 210))
+                g.drawEllipse(wp, wrad, wrad)
+                if big:
+                    _font(g, wrad * 1.2, True)
+                    g.setPen(QtGui.QColor("#000000" if is_cur else "#ffffff"))
+                    g.drawText(QtCore.QRectF(wp.x() - wrad, wp.y() - wrad, 2 * wrad, 2 * wrad),
+                               QtCore.Qt.AlignCenter, str(wi + 1))
         # EKF origin (where the FC's EKF started)
         o = m(0, 0)
         g.setPen(QtGui.QPen(QtGui.QColor("#5f6b78"), 1))
@@ -527,6 +546,8 @@ class Main(QtWidgets.QWidget):
         self._t_table = 0.0
         self._armed_prev = None
         self._airborne = False   # _update_touchdown
+        self._esc_warn_spoken = None  # "warn" | "crit" | None (avoid repeating speech)
+        self._staged_mission = None
         self.hud = {}
 
         # --- models drawn by the stage
@@ -546,7 +567,10 @@ class Main(QtWidgets.QWidget):
             ("video", "Belly / IR video"),
             ("jet", "Jetson"),
             ("bat", "Battery"),
+            ("esc", "ESCs"),
             ("fc_state", "FC state / RC"),
+            ("autonomy", "Autonomy"),
+            ("auto_map", "Lidar map"),
             ("vio", "OpenVINS"),
             ("fc", "VIO -> FC"),
             ("ekf", "EKF / attitude"),
@@ -634,8 +658,10 @@ class Main(QtWidgets.QWidget):
         self.lidar_map_lbl = QtWidgets.QLabel("Map:")
         self.lidar_map = QtWidgets.QComboBox()
         self.lidar_map.setMinimumWidth(160)
-        self.lidar_map.setToolTip("2D lidar GridMap (.npz in ~/drone_ws/data on the Jetson) for scan-to-map localisation")
-        self.lidar_map.addItem("none")
+        self.lidar_map.setToolTip(
+            "2D lidar GridMap (.npz in ~/drone_ws/data): 'auto' matches saved maps or builds & updates one automatically; "
+            "'none' skips saved-map matching (fresh SelfMap only); or pick a specific .npz")
+        self.lidar_map.addItems(["auto", "none"])
         self.lidar_map.activated.connect(self._on_map_activated)
         self.lidar.toggled.connect(self.lidar_map.setEnabled)
         g2 = QtWidgets.QGridLayout()
@@ -677,10 +703,29 @@ class Main(QtWidgets.QWidget):
         hint.setStyleSheet("color:%s" % C_DIM)
         g4.addWidget(hint, 1)
 
+        g5 = QtWidgets.QGridLayout()
+        self.aut_lbl = QtWidgets.QLabel("offboard_node offline (manual flight)")
+        self.aut_lbl.setWordWrap(True)
+        self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+        g5.addWidget(self.aut_lbl, 0, 0, 1, 3)
+        g5.addWidget(btn("rth_go", "Start RTH", self.do_rth_start,
+                         "Start autonomous Return-to-Home via offboard_node (:14680); pilot override cancels"), 1, 0)
+        g5.addWidget(btn("rth_stop", "Cancel RTH/Mis", self.do_autonomy_cancel,
+                         "Immediately cancel active RTH or Mission and return to Position"), 1, 1)
+        g5.addWidget(btn("mis_load", "Load Mission", self.do_mission_load,
+                         "Load a mission JSON file and stage via POST /mission/upload"), 1, 2)
+        g5.addWidget(btn("mis_go", "Start Mission", self.do_mission_start,
+                         "Start staged autonomous mission via POST /mission/start (never arms FC)"), 2, 0)
+        g5.addWidget(btn("mis_pause", "Pause", self.do_mission_pause,
+                         "Hold current position (POST /mission/pause)"), 2, 1)
+        g5.addWidget(btn("mis_resume", "Resume", self.do_mission_resume,
+                         "Resume paused mission (POST /mission/resume)"), 2, 2)
+        self.b["rth_stop"].setStyleSheet("color:#ff9f0a;font-weight:bold")
+
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
-        self.log.setFixedHeight(96)
+        self.log.setFixedHeight(84)
 
         side = QtWidgets.QWidget()
         side.setMinimumWidth(500)
@@ -695,6 +740,7 @@ class Main(QtWidgets.QWidget):
         sv.addWidget(self.tabs, 1)
         sv.addWidget(group("Link / Jetson / FC", g1))
         sv.addWidget(group("VIO", g2))
+        sv.addWidget(group("Autonomy (RTH / Mission)", g5))
         sv.addWidget(group("Flight log", g3))
         sv.addWidget(group("Map", g4))
         sv.addWidget(self.log)
@@ -766,9 +812,9 @@ class Main(QtWidgets.QWidget):
     def _sync_lidar_maps(self, st):
         maps = [str(m).strip() for m in (st.get("lidar_maps") or []) if str(m).strip()]
         active_map = str((st.get("vio_args") or {}).get("lidar_map") or "").strip()
-        if active_map and active_map not in maps and active_map != "none":
+        if active_map and active_map not in maps and active_map not in ("auto", "none"):
             maps.append(active_map)
-        items = ["none"] + [m for m in maps if m != "none"]
+        items = ["auto", "none"] + [m for m in maps if m not in ("auto", "none")]
         if items != self._maps_seen:
             cur = self.lidar_map.currentText()
             self._maps_seen = list(items)
@@ -778,13 +824,12 @@ class Main(QtWidgets.QWidget):
             if self._map_user_picked and cur in items:
                 pick = cur
             elif st.get("vio_running"):
-                # show what the running VIO uses, "none" included: showing the default map here hid that
-                # VIO had been restarted at boot without one (2026-12-08)
-                pick = active_map if active_map in items else "none"
+                # show what the running VIO uses ("auto", "none", or saved map)
+                pick = active_map if active_map in items else ("auto" if active_map == "" else "none")
             elif DEFAULT_LIDAR_MAP in items:
                 pick = DEFAULT_LIDAR_MAP
             else:
-                pick = "none"
+                pick = "auto"
             self.lidar_map.setCurrentIndex(items.index(pick))
             self.lidar_map.blockSignals(False)
 
@@ -838,6 +883,16 @@ class Main(QtWidgets.QWidget):
         self.b["fclog"].setEnabled(os.path.exists(pf.FC_USB))
         self.b["motor"].setEnabled(os.path.exists(pf.FC_USB))
         self.b["shutdown"].setEnabled(up)
+        ob = (self.fl or {}).get("offboard")
+        ob_up = bool(up and ob and ob.get("age", 99.0) < 3.5)
+        ob_state = str((ob or {}).get("state") or "")
+        ob_active = ob_state in ("ENTERING", "ACTIVE_MISSION", "ACTIVE_RTH", "HOLDING", "LANDING")
+        self.b["rth_go"].setEnabled(ob_up and ob_state != "ACTIVE_RTH")
+        self.b["rth_stop"].setEnabled(ob_up and ob_active)
+        self.b["mis_load"].setEnabled(ob_up)
+        self.b["mis_go"].setEnabled(ob_up and ob_state in ("IDLE", "CANCELLED", "HOLDING"))
+        self.b["mis_pause"].setEnabled(ob_up and ob_state == "ACTIVE_MISSION")
+        self.b["mis_resume"].setEnabled(ob_up and ob_state == "HOLDING")
 
     # ---------- checks + fixes
     def do_checks(self):
@@ -945,7 +1000,12 @@ class Main(QtWidgets.QWidget):
                 "Restart VIO", "VIO is running. Restart it in flight mode? (OpenVINS starts over: drone still on the ground)"):
             return
         sel_map = self.lidar_map.currentText().strip()
-        lmap = "" if (not self.lidar.isChecked() or sel_map in ("", "none")) else sel_map
+        if not self.lidar.isChecked():
+            lmap = "none"
+        elif sel_map in ("", "auto"):
+            lmap = "auto"
+        else:
+            lmap = sel_map
         o = {
             "mode": "flight",
             "lidar": self.lidar.isChecked(),
@@ -1015,6 +1075,66 @@ class Main(QtWidgets.QWidget):
         self.run_bg("stop flight log", lambda: (lambda r: (r.get("ok"), r.get("msg")))(
             self.link.post("/rec_stop", {}) if self.link.base else pf.http_post("/rec_stop", {})))
 
+    # ---------- Autonomy (RTH / Mission) actions -> bench_ctl.py -> offboard_node.py (:14680)
+    def _post_jetson(self, path, payload, timeout=5.0):
+        return self.link.post(path, payload, timeout=timeout) if self.link.base else pf.http_post(path, payload, timeout=timeout)
+
+    def do_rth_start(self):
+        ob = (self.fl or {}).get("offboard") or {}
+        dry = " (DRY-RUN)" if ob.get("dry_run") else ""
+        if not self.confirm("Start RTH%s" % dry,
+                            "Command Return-to-Home%s?\n\nRequires airborne Position mode, sticks centred, "
+                            "and SB middle. Moving sticks or flipping SB cancels immediately." % dry):
+            return
+        say("Starting return to home.")
+        self.run_bg("start RTH", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson("/rth/start", {"height_m": 1.05, "use_breadcrumbs": True})))
+
+    def do_autonomy_cancel(self):
+        ob = (self.fl or {}).get("offboard") or {}
+        path = "/rth/cancel" if ob.get("active_mode") == "rth" or ob.get("state") == "ACTIVE_RTH" else "/mission/cancel"
+        say("Cancelling autonomy.")
+        self.run_bg("cancel autonomy", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson(path, {})))
+
+    def do_mission_load(self):
+        start_dir = os.path.join(REPO, "sim", "missions")
+        if not os.path.isdir(start_dir):
+            start_dir = REPO
+        fname, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select Mission JSON", start_dir, "Mission JSON (*.json);;All files (*)")
+        if not fname:
+            return
+        try:
+            with open(fname) as f:
+                mission = json.load(f)
+        except (OSError, ValueError) as e:
+            self.msg("load mission failed: %s" % e)
+            return
+        self._staged_mission = mission
+        self.run_bg("upload mission", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson("/mission/upload", {"mission": mission})))
+
+    def do_mission_start(self):
+        ob = (self.fl or {}).get("offboard") or {}
+        dry = " (DRY-RUN)" if ob.get("dry_run") else ""
+        if not self.confirm("Start Mission%s" % dry,
+                            "Start staged autonomous mission%s?\n\nNever arms FC. Pilot sticks or SB switch "
+                            "cancel immediately." % dry):
+            return
+        payload = {"mission": self._staged_mission} if self._staged_mission is not None else {}
+        say("Starting mission.")
+        self.run_bg("start mission", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson("/mission/start", payload)))
+
+    def do_mission_pause(self):
+        self.run_bg("pause mission", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson("/mission/pause", {})))
+
+    def do_mission_resume(self):
+        self.run_bg("resume mission", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+            self._post_jetson("/mission/resume", {})))
+
     def do_copy(self):
         name = (self.rec().get("last") or {}).get("name")
         if not name:
@@ -1034,10 +1154,30 @@ class Main(QtWidgets.QWidget):
         self.update_buttons()
 
     # ---------- live HUD + in-place check-table updates
+    @staticmethod
+    def _bat_current_str(bat, armed=False):
+        """Format battery current cleanly: prefer pos_supervisor's 1 s EMA (current_filt_a) to avoid
+        raw ADC ripple (log17: -2.7..+58 A when BAT1_I_FILT=0). While armed, also show PX4's 50 s
+        current_average_a (ignored while disarmed because PX4 resets it to BAT_AVRG_CURRENT=22.5 A)."""
+        cf = bat.get("current_filt_a")
+        ca = bat.get("current_average_a")
+        cr = bat.get("current_a")
+        cur = cf if (cf is not None and math.isfinite(cf) and cf >= 0) else (
+            ca if (armed and ca is not None and math.isfinite(ca) and ca >= 0) else (
+                cr if (cr is not None and math.isfinite(cr) and cr >= 0) else None))
+        if cur is None:
+            return "- A"
+        s = "%.2f A" % cur
+        if armed and ca is not None and math.isfinite(ca) and ca > 0 and cur is not ca:
+            s += " (avg %.1f A)" % ca
+        return s
+
     def _update_fc_hud(self, v, running):
         L = self.lbl
         fc = (v or {}).get("fc") or {}
         v_fresh = bool(v and v.get("age", 99) < 3.5)
+        st_tmp = fc.get("status") if v_fresh else None
+        armed_now = bool(st_tmp and st_tmp.get("age", 99) <= 3.5 and st_tmp.get("arming_state") == 2)
 
         # 1. Battery row
         bat = fc.get("battery") if v_fresh else None
@@ -1045,8 +1185,7 @@ class Main(QtWidgets.QWidget):
             vv = float(bat["voltage_v"])
             cells = max(1, int(bat.get("cell_count") or 4))
             per = vv / cells
-            cur = bat.get("current_a")
-            cur_s = "%.2f A" % cur if cur is not None and cur >= 0 else "- A"
+            cur_s = self._bat_current_str(bat, armed=armed_now)
             rem = bat.get("remaining")
             if rem is not None and rem >= 0:
                 pct = rem if rem > 1.05 else rem * 100.0
@@ -1090,7 +1229,8 @@ class Main(QtWidgets.QWidget):
                 _pill("EV yaw", "#2e7d32") if ekf.get("cs_ev_yaw") else _pill("EV yaw:off", "#ef6c00"),
             ]
             if ekf.get("cs_ev_vel"):
-                f_badges.append(_pill("EV vel!", "#d32f2f"))
+                belly_on = bool((v.get("belly") or {}).get("on"))
+                f_badges.append(_pill("belly vel", "#2e7d32") if belly_on else _pill("EV vel!", "#d32f2f"))
             src = v.get("source")
             if src is not None:
                 src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "vio": "#2e7d32",
@@ -1112,6 +1252,96 @@ class Main(QtWidgets.QWidget):
             L["fc_state"].setText(_pill("NO FC DDS", "#d32f2f") + " waiting for vehicle_status on TEL1")
         else:
             L["fc_state"].setText(html.escape("waiting for VIO / DDS" if running else "-"))
+
+        # 3. ESC thermal / RPM row (cross-checked for AM32 EDT ADC/VREF drift)
+        esc = fc.get("esc") if v_fresh else None
+        if esc and esc.get("age", 99.0) < 5.0:
+            temps = esc.get("temps_c") or []
+            rpms = esc.get("rpms") or []
+            parts = []
+            for idx in range(min(4, max(len(temps), len(rpms)))):
+                tc = ("%.0fC" % temps[idx]) if (idx < len(temps) and temps[idx] is not None) else "-"
+                rm = ("%d" % rpms[idx]) if (idx < len(rpms) and rpms[idx]) else "0"
+                parts.append("M%d %s/%s" % (idx + 1, tc, rm))
+            if esc.get("edt_suspect"):
+                ratio = esc.get("edt_v_ratio")
+                r_s = (" V=%.2fx" % ratio) if ratio is not None else ""
+                L["esc"].setText("%s  [AM32 EDT drift suspect%s: temp unreliable]" % ("  ".join(parts), r_s))
+                L["esc"].setStyleSheet("color:#0288d1")
+            else:
+                mc = esc.get("max_c")
+                L["esc"].setText("  ".join(parts) + ("  (max %.0f C)" % mc if mc is not None else ""))
+                L["esc"].setStyleSheet("color:#e53935" if (mc is not None and mc >= 100) else (
+                    "color:#fb8c00" if (mc is not None and mc >= 90) else "color:#43a047"))
+        else:
+            L["esc"].setText("no /fmu/out/esc_status over DDS" if v_fresh else "-")
+            L["esc"].setStyleSheet("")
+
+        # 4. Autonomy / Offboard row + side panel label
+        ob = (self.fl or {}).get("offboard")
+        if ob and ob.get("age", 99.0) < 3.5:
+            ost = str(ob.get("state") or "IDLE")
+            dry_s = " [DRY-RUN]" if ob.get("dry_run") else ""
+            rdy = ob.get("ready") or {}
+            fails = rdy.get("failures") or []
+            mis = ob.get("mission") or {}
+            rth = ob.get("rth") or {}
+            detail = ""
+            if ost == "ACTIVE_RTH":
+                detail = " | RTH %s (%.1f m%s)" % (
+                    rth.get("phase") or "?", float(rth.get("home_dist_m") or 0.0),
+                    ", pad" if rth.get("pad_locked") else "")
+            elif ost in ("ACTIVE_MISSION", "HOLDING"):
+                detail = " | %s %s/%s (%s)" % (
+                    mis.get("name") or "mission", int(mis.get("task_idx") or 0) + 1,
+                    int(mis.get("task_count") or 0), mis.get("phase") or "-")
+            elif not rdy.get("ok") and fails:
+                detail = " | wait: " + ", ".join(str(x) for x in fails[:3])
+            txt = "%s%s%s" % (ost, dry_s, detail)
+            col = "#e53935" if ost == "FAULT" else (
+                "#0a84ff" if ost in ("ACTIVE_MISSION", "ACTIVE_RTH", "ENTERING", "LANDING") else (
+                    "#fb8c00" if ost == "HOLDING" else ("#43a047" if rdy.get("ok") else C_DIM)))
+            L["autonomy"].setText(txt)
+            L["autonomy"].setStyleSheet("color:%s" % col)
+            self.aut_lbl.setText(txt)
+            self.aut_lbl.setStyleSheet("color:%s;font-weight:bold" % col)
+        else:
+            L["autonomy"].setText("offboard_node offline")
+            L["autonomy"].setStyleSheet("")
+            self.aut_lbl.setText("offboard_node offline (manual flight)")
+            self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+
+        # 5. Auto-Map / Lidar map status row
+        am = (v or {}).get("auto_map") if v_fresh else None
+        if am:
+            am_mode = str(am.get("mode") or "auto")
+            am_st = str(am.get("status") or "?")
+            am_name = am.get("active_map")
+            sc = am.get("match_score")
+            upd = int(am.get("updates") or 0)
+            chk = int(am.get("candidates_checked") or 0)
+            bits = ["%s: %s" % (am_mode, am_st)]
+            if am_name:
+                bits.append(am_name)
+            if sc is not None:
+                bits.append("inl %.0f%%" % (100.0 * float(sc)))
+            if upd > 0:
+                bits.append("+%d upd" % upd)
+            elif am_st == "searching" and chk > 0:
+                bits.append("checked %d" % chk)
+            L["auto_map"].setText(" | ".join(bits))
+            L["auto_map"].setStyleSheet(
+                "color:#43a047" if am_st in ("matched", "ready") else (
+                    "color:#0a84ff" if am_st == "updating" else (
+                        "color:#fb8c00" if am_st in ("searching", "building") else "")))
+        elif v_fresh and (v or {}).get("self_map"):
+            sm = v["self_map"]
+            L["auto_map"].setText("self-map: %s (%d scans, %d builds)" % (
+                sm.get("state", "?"), sm.get("scans", 0), sm.get("builds", 0)))
+            L["auto_map"].setStyleSheet("color:#43a047" if sm.get("state") == "ready" else "color:#fb8c00")
+        else:
+            L["auto_map"].setText("-" if not running else "waiting for lidar map state")
+            L["auto_map"].setStyleSheet("")
 
     def _refresh_live_table(self, fl):
         """Update live telemetry check rows in-place without resetting static USB parameter check rows."""
@@ -1229,8 +1459,9 @@ class Main(QtWidgets.QWidget):
                     lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.7 else "fail")
                     rem = bat.get("remaining")
                     pct_s = (", %.0f %%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
-                    updates["Battery"] = (lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
-                        bat["voltage_v"], per, cells, bat.get("current_a") or float("nan"), pct_s))
+                    armed_tbl = bool(st_fc and st_fc.get("age", 99) <= 3.5 and st_fc.get("arming_state") == 2)
+                    updates["Battery"] = (lvl, "%.2f V = %.2f V/cell (%dS), %s%s" % (
+                        bat["voltage_v"], per, cells, self._bat_current_str(bat, armed=armed_tbl), pct_s))
             rng = fc.get("rng")
             ekf = fc.get("ekf") or {}
             if rng:
@@ -1265,6 +1496,10 @@ class Main(QtWidgets.QWidget):
                 )
             bc = pf.belly_check(v, self.fl)
             updates[bc["name"]] = (bc["level"], bc["detail"])
+            ec = pf.esc_dds_check(fc)
+            updates[ec["name"]] = (ec["level"], ec["detail"])
+            oc = pf.offboard_dds_check(self.fl)
+            updates[oc["name"]] = (oc["level"], oc["detail"])
             rc = fc.get("rc")
             if rc is not None:
                 if rc.get("age", 99) > 1.5 or not rc.get("valid"):
@@ -1452,6 +1687,17 @@ class Main(QtWidgets.QWidget):
                 L["obs"].setText("no obstacle state")
                 L["obs"].setStyleSheet("color:#e53935" if running else "")
 
+        ob = fl.get("offboard")
+        if ob and ob.get("age", 99.0) < 3.5:
+            mis = ob.get("mission") or {}
+            wps = mis.get("waypoints_ned") or []
+            self.map.waypoints = [(float(p[0]), float(p[1])) for p in wps if isinstance(p, (list, tuple)) and len(p) >= 2]
+            tidx = mis.get("task_idx")
+            self.map.active_wp_idx = int(tidx) if (tidx is not None and ob.get("state") == "ACTIVE_MISSION") else None
+        else:
+            self.map.waypoints = []
+            self.map.active_wp_idx = None
+
         if now_m - self._t_table >= 0.5:  # resizeRowToContents is the costly part: 2 Hz
             self._t_table = now_m
             self._refresh_live_table(fl)
@@ -1462,6 +1708,14 @@ class Main(QtWidgets.QWidget):
             slim = dict(fl)
             if slim.get("obstacles"):
                 slim["obstacles"] = {k: v for k, v in slim["obstacles"].items() if k != "depth_img"}
+            slim["link"] = {"name": self.link.name, "rtt_ms": round((self.link.rtt or 0.0) * 1000.0, 1)}
+            slim["video"] = {
+                "belly_fps": round(self.belly.fps(), 1), "belly_stalls": self.belly.gaps(),
+                "ir_fps": round(self.ir.fps(), 1), "ir_stalls": self.ir.gaps(),
+            }
+            if fl.get("jetson_clock_s") is not None:
+                slim["jetson_clock_skew_s"] = round(now - float(fl["jetson_clock_s"]), 2)
+            slim["warnings"] = [t for t, _lvl in self._warnings()]
             self.slog.write("flight", slim)
         self.stage.update()
 
@@ -1533,6 +1787,12 @@ class Main(QtWidgets.QWidget):
             self.msg("set home: no EKF position (VIO / DDS not running)")
             return
         self._set_home(v["ekf_pos"], "set by hand %s" % time.strftime("%H:%M:%S"))
+        ob = (self.fl or {}).get("offboard")
+        if ob and ob.get("age", 99.0) < 3.5:
+            pos = v["ekf_pos"]
+            att = v.get("att_deg") or [0.0, 0.0, 0.0]
+            payload = {"n": float(pos[0]), "e": float(pos[1]), "d": float(pos[2]), "yaw": math.radians(float(att[2]))}
+            threading.Thread(target=lambda: self._post_jetson("/home/set", payload, timeout=2.0), daemon=True).start()
 
     # ---------- painting (called by Stage.paintEvent)
     def _fresh(self):
@@ -1544,8 +1804,10 @@ class Main(QtWidgets.QWidget):
         stf = fc.get("status") or {}
         return v, fc, (stf if stf.get("age", 99) <= 3.5 else {})
 
-    def _battery(self, fc):
-        """(text, level) for the battery, or None when there is no FC battery state."""
+    def _battery(self, fc, armed=False):
+        """(text, level) for the battery, or None when there is no FC battery state.
+        Always displays V/cell so an uncalibrated BAT1_A_PER_V (log13: remaining=50% at 3.54 V/cell)
+        cannot mask real voltage sag."""
         bat = fc.get("battery")
         if not bat or bat.get("age", 99) > 5.0:
             return None
@@ -1553,10 +1815,36 @@ class Main(QtWidgets.QWidget):
             return "NO BATT", "fail"
         cells = max(1, int(bat.get("cell_count") or 4))
         per = bat["voltage_v"] / cells
-        rem = bat.get("remaining")
-        pct = (" %.0f%%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
-        lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.70 else "fail")
-        return "%.1f V%s" % (bat["voltage_v"], pct), lvl
+        # Under hover load (0.6 V sag in Dec 14-15 logs), warn at 3.70 V/cell, fail at 3.60 V/cell armed (3.70 disarmed)
+        fail_thr = 3.60 if armed else 3.70
+        warn_thr = 3.70 if armed else 3.85
+        lvl = "ok" if per >= warn_thr else ("warn" if per >= fail_thr else "fail")
+        return "%.1fV (%.2f/c)" % (bat["voltage_v"], per), lvl
+
+    def _esc_hud(self, fc):
+        """(topbar_text, level, warn_banner_or_None) for ESC thermal telemetry.
+        If AM32 EDT ADC/VREF drift is detected (edt_suspect), returns info/suspect with NO false alarm."""
+        esc = (fc or {}).get("esc")
+        if not esc or esc.get("age", 99.0) > 5.0:
+            return None
+        mc = esc.get("max_c")
+        if mc is None:
+            return None
+        if esc.get("edt_suspect"):
+            return "ESC %.0fC?" % mc, "info", None
+        if mc >= 100.0:
+            if self._esc_warn_spoken != "crit":
+                self._esc_warn_spoken = "crit"
+                say("E S C temperature critical.")
+            return "ESC %.0fC" % mc, "fail", ("ESC HOT %.0f C" % mc, "fail")
+        if mc >= 90.0:
+            if self._esc_warn_spoken is None:
+                self._esc_warn_spoken = "warn"
+                say("E S C temperature high.")
+            return "ESC %.0fC" % mc, "warn", ("ESC %.0f C" % mc, "warn")
+        if mc < 82.0:
+            self._esc_warn_spoken = None
+        return "ESC %.0fC" % mc, "ok", None
 
     def _warnings(self):
         if self.st is None:
@@ -1569,11 +1857,14 @@ class Main(QtWidgets.QWidget):
         if running and v and not stf:
             w.append(("NO FC TELEMETRY", "fail"))
         if stf:
-            b = self._battery(fc)
+            b = self._battery(fc, armed=armed)
             if b and b[0] == "NO BATT":
                 w.append(("NO BATTERY", "fail" if armed else "warn"))
             elif b and b[1] == "fail":
                 w.append(("BATTERY LOW", "fail"))
+            eh = self._esc_hud(fc)
+            if eh and eh[2] is not None:
+                w.append(eh[2])
             rc = fc.get("rc")
             if not rc or rc.get("age", 99) > 1.5 or not rc.get("valid"):
                 w.append(("RC LOST", "fail"))
@@ -1586,6 +1877,8 @@ class Main(QtWidgets.QWidget):
             w.append(("NO OBSTACLE DATA", "warn"))
         if not self.belly.active(2.0):
             w.append(("BELLY VIDEO LOST", "warn"))
+        if fl.get("jetson_clock_s") is not None and abs(time.time() - float(fl["jetson_clock_s"])) > 5.0:
+            w.append(("JETSON CLOCK OFF", "warn"))
         t = (self.st.get("sys") or {}).get("temp_c") or 0
         if t >= 75:
             w.append(("JETSON %.0f C" % t, "fail" if t >= 85 else "warn"))
@@ -1653,11 +1946,50 @@ class Main(QtWidgets.QWidget):
             vt, vc = ("READY  %d warn" % nw) if nw else "READY", "#b35c00" if nw else "#1f7a3a"
         rr = _chip(g, x + 6, y, vt, vc, px=14, h=h)
         stage.hits.append((rr, lambda: self.tabs.setCurrentIndex(0)))
+        x = rr.right() + 8
+        ob = (self.fl or {}).get("offboard")
+        if ob and ob.get("age", 99.0) < 3.5:
+            ost = str(ob.get("state") or "IDLE")
+            if ost in ("ENTERING", "ACTIVE_MISSION", "ACTIVE_RTH", "HOLDING", "LANDING", "FAULT"):
+                dry_t = " DRY" if ob.get("dry_run") else ""
+                if ost == "ACTIVE_RTH":
+                    ot = "RTH: %s%s" % ((ob.get("rth") or {}).get("phase") or "active", dry_t)
+                elif ost == "ACTIVE_MISSION":
+                    mis = ob.get("mission") or {}
+                    ot = "MIS %d/%d%s" % (int(mis.get("task_idx") or 0) + 1, int(mis.get("task_count") or 0), dry_t)
+                else:
+                    ot = "%s%s" % (ost, dry_t)
+                oc = C_RED if ost == "FAULT" else (C_ORANGE if ost == "HOLDING" else C_BLUE)
+                rr = _chip(g, x, y, ot, oc, px=14, h=h)
+                x = rr.right() + 8
+
+        if v:
+            am = v.get("auto_map")
+            if am and am.get("status") not in (None, "disabled"):
+                am_st = str(am.get("status"))
+                am_name = am.get("active_map")
+                upd = int(am.get("updates") or 0)
+                if am_st in ("matched", "ready"):
+                    short = (am_name[:-4] if am_name and am_name.endswith(".npz") else (am_name or am_st))
+                    if len(short) > 16:
+                        short = short[:15] + ".."
+                    mt = "MAP %s%s" % (short, (" +%d" % upd) if upd else "")
+                    mc = "#1f7a3a"
+                elif am_st == "updating":
+                    mt, mc = "MAP UPDATING", C_BLUE
+                else:
+                    mt, mc = "MAP %s" % am_st.upper(), "#b35c00"
+                rr = _chip(g, x, y, mt, mc, px=13, h=h)
+                x = rr.right() + 8
 
         # right side, right to left
         items = []
-        b = self._battery(fc) if fc else None
+        armed = bool(stf and stf.get("arming_state") == 2)
+        b = self._battery(fc, armed=armed) if fc else None
         items.append(("BATT " + b[0], b[1]) if b else ("BATT -", "dim"))
+        eh = self._esc_hud(fc) if fc else None
+        if eh:
+            items.append((eh[0], eh[1]))
         if self.st is None:
             items.append(("LINK down", "fail"))
         else:
@@ -1684,7 +2016,7 @@ class Main(QtWidgets.QWidget):
             col = LVL_HUD[lvl]
             fm = _font(g, 14, True)
             w = fm.horizontalAdvance(t)
-            if xr - w - 22 < x + 280:
+            if xr - w - 22 < x + 12:
                 break
             g.setPen(QtCore.Qt.NoPen)
             g.setBrush(QtGui.QColor(col))

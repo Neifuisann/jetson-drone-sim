@@ -1,0 +1,17 @@
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index 1234567..89abcdef 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -22,6 +22,12 @@ publications:
+     type: px4_msgs::msg::BatteryStatus
+     rate_limit: 1.
+ 
++  # ESC RPM / temperature / EDT voltage telemetry for Jetson pos_supervisor.py & flight_console.py
++  # (~0.4 kB/s at 2 Hz on 921600 baud TEL1; cross-checked against battery_status for AM32 EDT drift).
++  - topic: /fmu/out/esc_status
++    type: px4_msgs::msg::EscStatus
++    rate_limit: 2.
++
+   - topic: /fmu/out/collision_constraints
+     type: px4_msgs::msg::CollisionConstraints
+     rate_limit: 50.

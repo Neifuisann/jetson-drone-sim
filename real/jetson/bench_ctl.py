@@ -21,8 +21,11 @@ the Jetson's own AP DroneJetson5G (10.43.0.0/24, wifi_mode.sh ap), localhost, an
                           + "alternate": bool (default true when depth is on) -> rs_ir_pub.py --alternate
                           (30 fps, dots on every other frame for depth, clean tone-mapped IR for VIO; USB 3);
                           false passes --no-alternate (passive 15 fps)
-  GET  /flight            vio_px4.py + obstacle_px4.py state files (VIO quality, EKF position, attitude,
-                          obstacle bins, 80x60 depth preview), each with its age, for flight_console.py
+  GET  /flight            vio_px4.py + obstacle_px4.py + offboard_node.py state files (VIO quality, EKF position,
+                          attitude, obstacle bins, 80x60 depth preview, offboard/mission/RTH state), each with age
+  POST /mission/{upload,start,pause,resume,cancel}
+  POST /rth/{start,cancel}
+  POST /home/set          proxy to local offboard_node.py HTTP IPC (http://127.0.0.1:14680); never arms FC
   GET  /checks            Jetson-side pre-flight checks [{name, level ok|warn|fail|info, detail, fix}]
                           (real/laptop/preflight.py adds the laptop, link and FC checks)
   POST /vio_stop          also writes /run/lock/vio_user_stop: vio_autostart.py (vio-autostart.service)
@@ -54,6 +57,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -67,6 +71,11 @@ APPLY_MARK = "/run/lock/vio_apply_t"  # touched when an /apply begins: vio_autos
 # which restarted a stopped VIO on 2026-12-08
 CONTAINER = "drone-ros-vio"
 VIEW = "http://127.0.0.1:8091"
+OFFBOARD_URL = os.environ.get("OFFBOARD_IPC_URL", "http://127.0.0.1:14680")
+OFFBOARD_PATHS = (
+    "/mission/upload", "/mission/start", "/mission/pause", "/mission/resume", "/mission/cancel",
+    "/rth/start", "/rth/cancel", "/home/set",
+)
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
           "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
 ALLOWED = ("10.5.0.", "192.168.55.", "10.42.0.", "10.43.0.", "127.")
@@ -191,13 +200,16 @@ def d430_usb_speed():
     for n in names:
         d = os.path.join(root, n)
         try:
-            vid = open(os.path.join(d, "idVendor")).read().strip().lower()
+            with open(os.path.join(d, "idVendor")) as fp:
+                vid = fp.read().strip().lower()
             if vid != "8086":
                 continue
-            pid = open(os.path.join(d, "idProduct")).read().strip().lower()
+            with open(os.path.join(d, "idProduct")) as fp:
+                pid = fp.read().strip().lower()
             if not (pid.startswith("0ad") or pid.startswith("0b0")):
                 continue
-            spd = open(os.path.join(d, "speed")).read().strip()
+            with open(os.path.join(d, "speed")) as fp:
+                spd = fp.read().strip()
             return int(float(spd))
         except (OSError, ValueError):
             continue
@@ -647,9 +659,39 @@ class _Dead:
 
 def read_json(path):
     try:
-        return json.load(open(path))
+        with open(path) as fp:
+            return json.load(fp)
     except (OSError, ValueError):
         return None
+
+
+def resolve_lidar_map(req, data_dir=None):
+    """Resolve requested lidar_map to ('auto' | 'none' | '<existing>.npz', None) or (None, err_msg).
+
+    vio_autostart.py sends {"lidar_map": "", "autostart": True} on boot whenever .lidar_map_pick is missing
+    or holds a non-file token such as "auto" or "none". Consult .lidar_map_pick in that case so headless boot
+    preserves explicit "none" opt-out and defaults to "auto" (Auto-Map) otherwise. Legacy non-autostart
+    callers omitting lidar_map or sending "" also get "auto"; explicit "none" disables saved-map search.
+    """
+    ddir = DATA if data_dir is None else data_dir
+    raw_lmap = req.get("lidar_map", "auto")
+    lmap = str("auto" if raw_lmap is None else raw_lmap).strip()
+    if lmap == "":
+        if req.get("autostart"):
+            pick_path = os.path.join(ddir, ".lidar_map_pick")
+            try:
+                with open(pick_path) as pf:
+                    picked = str((json.load(pf) or {}).get("lidar_map") or "").strip().lower()
+                if picked == "none":
+                    return "none", None
+            except (OSError, ValueError):
+                pass
+        return "auto", None
+    if lmap.lower() in ("auto", "none"):
+        return lmap.lower(), None
+    if os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(ddir, lmap)):
+        return None, "bad lidar_map: %s" % lmap
+    return lmap, None
 
 
 class Vio:
@@ -668,6 +710,9 @@ class Vio:
         mode = req.get("mode", "bench")
         if mode not in ("bench", "flight"):
             return False, "bad mode"
+        lmap, lerr = resolve_lidar_map(req)
+        if lerr is not None:
+            return False, lerr
         depth = bool(req.get("depth", True))
         alt = bool(req.get("alternate", True)) and depth
         rs = "--exposure %d --gain %d" % (exp, gain) if exp else "--exposure 0"
@@ -689,27 +734,24 @@ class Vio:
                 if not container_running():
                     break
                 time.sleep(0.5)
-            lmap = str(req.get("lidar_map", "") or "").strip()
-            if lmap.lower() == "none":
-                lmap = ""
-            if lmap and (os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(DATA, lmap))):
-                return False, "bad lidar_map: %s" % lmap
             args = {"exposure": exp, "gain": gain, "calib": calib, "rs": rs, "t": time.time(), "mode": mode,
                     "lidar": bool(req.get("lidar", True)), "alternate": alt,
                     "supervisor": bool(req.get("supervisor", mode == "flight")),
                     "lidar_map": lmap}
-            json.dump(args, open(os.path.join(DATA, ".vio_args.json"), "w"))
+            with open(os.path.join(DATA, ".vio_args.json"), "w") as _af:
+                json.dump(args, _af)
             if not req.get("autostart"):
-                # a person's map pick (console / GUI, "none" included) survives reboots: vio_autostart.py
-                # starts the boot VIO with it. Its own /apply (autostart: true) must not overwrite it: on
-                # 2026-12-08 a mapless boot start wrote lidar_map "" here and every later boot kept "" too.
+                # a person's map pick (console / GUI, "auto" / "none" included) survives reboots: vio_autostart.py
+                # starts the boot VIO with it. Its own /apply (autostart: true) must not overwrite it.
                 with open(os.path.join(DATA, ".lidar_map_pick"), "w") as f:
                     json.dump({"lidar_map": lmap, "t": time.time()}, f)
             # vio_view's reset at 30 m from the start would cut a 100 m field walk: off here; the
             # 5 m/s speed reset stays (walking is ~1.5 m/s)
             if mode == "flight":
-                # the drone: --px4 picks the drone's own Kalibr + IMU files, obstacles on, 2.5 m/s VIO reset
-                m_arg = (" --lidar-map '%s'" % lmap) if (lmap and args["lidar"]) else ""
+                # the drone: --px4 picks the drone's own Kalibr + IMU files, obstacles on, 2.5 m/s VIO reset.
+                # Only pass --lidar-map to vio_bench.sh for an explicit saved .npz file (vio_bench.sh checks -f);
+                # when lmap is "auto" or "none", pos_supervisor.py reads .vio_args.json and runs Auto-Map / SelfMap.
+                m_arg = (" --lidar-map '%s'" % lmap) if (lmap not in ("", "auto", "none") and args["lidar"]) else ""
                 cmd = ("./vio_bench.sh --px4%s%s%s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
                        % (" --lidar" if args["lidar"] else "", " --supervisor" if args["supervisor"] else "", m_arg, rs))
             else:
@@ -802,10 +844,11 @@ def system():
 
 
 def lidar_maps():
-    """Available scan_loc .npz maps in ~/drone_ws/data, sorted by name."""
+    """Available scan_loc .npz maps in ~/drone_ws/data, sorted by name (excludes hidden/temp atomic saves)."""
     try:
         return sorted(n for n in os.listdir(DATA)
-                      if n.endswith(".npz") and os.path.isfile(os.path.join(DATA, n)))
+                      if not n.startswith(".") and n.endswith(".npz") and not n.endswith(".tmp.npz")
+                      and os.path.isfile(os.path.join(DATA, n)))
     except OSError:
         return []
 
@@ -947,6 +990,39 @@ def belly_running():
     return rc == 0
 
 
+def belly_mkv_health(belly_dir=None, now=None, zero_age_s=5.0, stale_s=10.0):
+    """Detect stalled belly-cam.service gst-launch-1.0 after a large clock jump (2026-12-16: jumping
+    Jetson clock +7 days left belly_*.mkv stuck at 0 B while systemctl still showed active/running).
+    Returns (level, detail)."""
+    d = belly_dir if belly_dir is not None else os.path.join(DATA, "belly")
+    if not os.path.isdir(d):
+        return "ok", "running"
+    newest = None
+    try:
+        for fn in os.listdir(d):
+            if not (fn.startswith("belly_") and fn.endswith(".mkv")):
+                continue
+            p = os.path.join(d, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if newest is None or st.st_mtime > newest[1]:
+                newest = (fn, st.st_mtime, st.st_size)
+    except OSError:
+        return "ok", "running"
+    if newest is None:
+        return "ok", "running"
+    fn, mt, sz = newest
+    t_now = time.time() if now is None else float(now)
+    age = t_now - mt
+    if sz == 0 and age >= zero_age_s:
+        return "warn", "stalled: %s stuck at 0 B for %.0f s (clock jump? restart belly-cam)" % (fn, age)
+    if age >= stale_s:
+        return "warn", "stalled: %s unchanged for %.0f s (clock jump? restart belly-cam)" % (fn, age)
+    return "ok", "running (%s, %.1f MB)" % (fn, sz / 1e6)
+
+
 def wifi_power_save():
     rc, out = sh(["iw", "dev", WIFI_IF, "get", "power_save"], timeout=3)
     if rc != 0:
@@ -973,11 +1049,38 @@ def flight_state():
     if bf:
         bf["age"] = round(time.time() - bf.get("t", 0), 2)
     return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
+            "offboard": state_file(".offboard.json"),
             "belly_flow": bf,
+            "jetson_clock_s": round(time.time(), 3),
             "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": st["running"],
             "cam": {"pub_hz": ch["pub_hz"], "stalls": ch["stalls"], "usb": ch["usb"],
                     "usb2_fallback": ch["usb2_fallback"], "initialised": ch["initialised"],
                     "ov_alive": ch["ov_alive"]}}
+
+
+def proxy_offboard(path, req, timeout=3.0, base_url=None):
+    """Forward Mission / RTH / Home IPC requests to local offboard_node.py (:14680). Never arms FC."""
+    url = (base_url or OFFBOARD_URL).rstrip("/") + path
+    body = json.dumps(req if isinstance(req, dict) else {}).encode("utf-8")
+    r = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try:
+                obj = json.loads(raw) if raw else {"ok": True, "msg": "ok", "state": "OK"}
+            except ValueError:
+                obj = {"ok": True, "msg": raw[:200], "state": "OK"}
+            return int(getattr(resp, "status", 200)), obj
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", "replace")
+            obj = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            obj = {"ok": False, "msg": raw[:200] or str(e), "state": "ERROR"}
+        return int(e.code), obj
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 503, {"ok": False, "msg": "offboard_node not reachable (%s)" % e, "state": "OFFLINE"}
 
 
 def eval_vio_check(v, ch):
@@ -1107,7 +1210,11 @@ def checks():
                 why.append("wlan0 power_save ON")
             add("Jetson link", "warn", "%s — use the Jetson's 5 GHz AP (DroneJetson5G) for direct 1-hop flight" % "; ".join(why),
                 "wifi_ap")
-    add("Belly camera encoder", "ok" if st_info["belly"] else "warn", "running" if st_info["belly"] else "not running")
+    if st_info["belly"]:
+        blvl, bdet = belly_mkv_health()
+        add("Belly camera encoder", blvl, bdet, "jetson_services" if blvl != "ok" else None)
+    else:
+        add("Belly camera encoder", "warn", "not running", "jetson_services")
     running = st_info["running"]
     args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
     flight = running and args.get("mode") == "flight"
@@ -1119,10 +1226,20 @@ def checks():
         return out
     add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
                                                                       "on" if args.get("lidar") else "off"))
-    if args.get("supervisor") and args.get("lidar") and not args.get("lidar_map"):
-        # 2026-12-08 19:27 flight: VIO restarted at boot without a map, so position hold rested on VIO alone
-        add("Lidar map", "warn", "none loaded: position hold rests on VIO alone (drops out in fast yaw). "
-            "Pick the map and Start VIO", "start_vio")
+    if args.get("supervisor") and args.get("lidar"):
+        v_map = state_file(".vio_px4.json") or {}
+        am = v_map.get("auto_map") if v_map.get("age", 99) <= 5 else None
+        if am:
+            ast = str(am.get("status") or "?")
+            am_mode = str(am.get("mode") or "auto")
+            am_name = am.get("active_map")
+            sc_s = (" (%.0f%%)" % (100.0 * am["match_score"])) if am.get("match_score") is not None else ""
+            up_s = (", +%d" % am["updates"]) if am.get("updates") else ""
+            lvl_m = "ok" if ast in ("matched", "ready") else "info"
+            add("Lidar map", lvl_m, "%s: %s%s%s%s" % (
+                am_mode, ast, (" " + am_name) if am_name else "", sc_s, up_s))
+        elif args.get("lidar_map") in ("", "auto", "none", None):
+            add("Lidar map", "info", "auto-map mode (auto-matches saved maps or builds & saves a new one)")
     ag = agent_state()
     add("uXRCE-DDS agent session", "ok" if ag["session"] else "fail",
         ("session with the FC, %d recent error lines" % ag["errors"]) if ag["session"] else
@@ -1276,6 +1393,10 @@ def make_handler(rec, vio):
                 ok, msg = rec.stop("button")
             elif path == "/shutdown":
                 self.reply(vio.shutdown(rec))
+                return
+            elif path in OFFBOARD_PATHS:
+                code, obj = proxy_offboard(path, req)
+                self.reply(obj, code=code)
                 return
             else:
                 self.reply({"ok": False, "error": "not found"}, code=404)
