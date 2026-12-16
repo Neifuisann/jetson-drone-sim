@@ -90,9 +90,15 @@ def test(img, size):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--test', action='store_true')
+    ap.add_argument('--generate', action='store_true',
+                    help='Regenerate sim/rth/pad_{A3,A4}.{pdf,png} even if present')
     args = ap.parse_args()
     cv2.setNumThreads(1)
     for size in SIZES:
-        image = artwork(size)
+        png = OUT / ('pad_' + size + '.png')
+        if args.generate or not args.test or not png.exists():
+            image = artwork(size)
+        else:
+            image = cv2.imread(str(png), 0)
         if args.test:
             test(image, size)
