@@ -1,0 +1,178 @@
+{
+  "date": "2026-12-16",
+  "device": "cuda (Tesla T4)",
+  "wall_min": 28.41,
+  "total_steps": 90177536,
+  "best_steps": 90177536,
+  "best_score": 0.74,
+  "fc": {
+    "kp": 2.2339,
+    "ki": 0.1738,
+    "tau": 0.1263,
+    "acc": 1.9077,
+    "jerk": 8.5,
+    "delay": 0.0395,
+    "tilt_deg": 15.0,
+    "c_drag": 0.2345,
+    "sysid_source": "/content/rl_work/src/sysid_kakute_h7_20261215.json"
+  },
+  "best_eval": {
+    "v1_lidar": {
+      "success": 0.8,
+      "crash": 0.065,
+      "timeout": 0.135,
+      "minclr_med_success": 0.5014834254980087,
+      "minclr_p10_success": 0.18428950309753417,
+      "by_family": {
+        "room_clutter": {
+          "n": 40,
+          "success": 0.8,
+          "crash": 0.175
+        },
+        "multi_room": {
+          "n": 40,
+          "success": 0.95,
+          "crash": 0.025
+        },
+        "u_trap_detour": {
+          "n": 40,
+          "success": 0.95,
+          "crash": 0.025
+        },
+        "corridor_bend": {
+          "n": 40,
+          "success": 0.35,
+          "crash": 0.1
+        },
+        "rth_return": {
+          "n": 40,
+          "success": 0.95,
+          "crash": 0.0
+        }
+      }
+    },
+    "v1_lidar_shielded": {
+      "success": 0.625,
+      "crash": 0.0,
+      "timeout": 0.375,
+      "minclr_med_success": 0.6505653858184814,
+      "minclr_p10_success": 0.47409501671791077
+    },
+    "v1_drift": {
+      "success": 0.795,
+      "crash": 0.065,
+      "timeout": 0.14,
+      "minclr_med_success": 0.44675663113594055,
+      "minclr_p10_success": 0.14996097683906556,
+      "by_family": {
+        "room_clutter": {
+          "n": 40,
+          "success": 0.875,
+          "crash": 0.125
+        },
+        "multi_room": {
+          "n": 40,
+          "success": 0.95,
+          "crash": 0.025
+        },
+        "u_trap_detour": {
+          "n": 40,
+          "success": 0.925,
+          "crash": 0.025
+        },
+        "corridor_bend": {
+          "n": 40,
+          "success": 0.3,
+          "crash": 0.125
+        },
+        "rth_return": {
+          "n": 40,
+          "success": 0.925,
+          "crash": 0.025
+        }
+      }
+    },
+    "v1_drift_shielded": {
+      "success": 0.61,
+      "crash": 0.0,
+      "timeout": 0.39,
+      "minclr_med_success": 0.5759775042533875,
+      "minclr_p10_success": 0.4645298480987549
+    },
+    "v07_rth": {
+      "success": 0.77,
+      "crash": 0.065,
+      "timeout": 0.165,
+      "minclr_med_success": 0.4529787302017212,
+      "minclr_p10_success": 0.08910226523876191,
+      "by_family": {
+        "room_clutter": {
+          "n": 40,
+          "success": 0.925,
+          "crash": 0.075
+        },
+        "multi_room": {
+          "n": 40,
+          "success": 0.95,
+          "crash": 0.025
+        },
+        "u_trap_detour": {
+          "n": 40,
+          "success": 0.85,
+          "crash": 0.05
+        },
+        "corridor_bend": {
+          "n": 40,
+          "success": 0.2,
+          "crash": 0.15
+        },
+        "rth_return": {
+          "n": 40,
+          "success": 0.925,
+          "crash": 0.025
+        }
+      }
+    },
+    "v07_rth_shielded": {
+      "success": 0.64,
+      "crash": 0.005,
+      "timeout": 0.355,
+      "minclr_med_success": 0.5654439330101013,
+      "minclr_p10_success": 0.4219697773456573
+    },
+    "v1_depth": {
+      "success": 0.355,
+      "crash": 0.41,
+      "timeout": 0.235,
+      "minclr_med_success": 0.3288016617298126,
+      "minclr_p10_success": 0.09639662504196167,
+      "by_family": {
+        "room_clutter": {
+          "n": 40,
+          "success": 0.5,
+          "crash": 0.425
+        },
+        "multi_room": {
+          "n": 40,
+          "success": 0.5,
+          "crash": 0.325
+        },
+        "u_trap_detour": {
+          "n": 40,
+          "success": 0.425,
+          "crash": 0.2
+        },
+        "corridor_bend": {
+          "n": 40,
+          "success": 0.05,
+          "crash": 0.725
+        },
+        "rth_return": {
+          "n": 40,
+          "success": 0.3,
+          "crash": 0.375
+        }
+      }
+    }
+  }
+}

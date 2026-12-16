@@ -1,0 +1,1310 @@
+{
+  "date": "2026-12-16",
+  "device": "cuda (Tesla T4)",
+  "wall_s": 949.4,
+  "total_training_rollouts": 196608,
+  "eval_worlds_per_seed": 10240,
+  "physics": {
+    "kp": 2.2339,
+    "ki": 0.1738,
+    "tau": 0.1263,
+    "acc": 1.9077,
+    "jerk": 11.2378,
+    "delay": 0.0395,
+    "c_drag": 0.2345,
+    "tilt_deg": 15.0,
+    "kinematic_vel_tau_s": 0.0397,
+    "kinematic_vel_delay_s": 0.1282,
+    "source": "/content/rl_work/src/sysid_kakute_h7_20261215.json"
+  },
+  "heldout_results": {
+    "baseline_rth_1m_sidestep": {
+      "params": {
+        "hard_standoff_m": 1.2,
+        "soft_inflation_m": 1.8,
+        "cruise_speed_mps": 0.55,
+        "detour_speed_mps": 0.35,
+        "brake_gain_s1": 0.85,
+        "corridor_half_deg": 23.0,
+        "repulse_speed_mps": 0.12,
+        "gap_clearance_m": 1.2,
+        "goal_align_weight": 0.8,
+        "commit_s": 2.0
+      },
+      "yaw_rate_max_rads": 0.244,
+      "baseline_mode": true,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 8.54,
+          "contact_pct": 0.0,
+          "held_pct": 91.46,
+          "timeout_pct": 0.0,
+          "clr_med_m": 0.751,
+          "clr_p10_m": 0.677,
+          "clr_p01_m": 0.512,
+          "clr_worst_m": 0.038,
+          "time_med_success_s": 14.43,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 1.17,
+              "contact_pct": 0.0,
+              "held_pct": 98.83,
+              "clr_p10_m": 0.687,
+              "clr_min_m": 0.286,
+              "time_med_s": 16.6
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 0.0,
+              "contact_pct": 0.0,
+              "held_pct": 100.0,
+              "clr_p10_m": 0.697,
+              "clr_min_m": 0.216,
+              "time_med_s": 15.8
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 12.6,
+              "contact_pct": 0.0,
+              "held_pct": 87.4,
+              "clr_p10_m": 0.671,
+              "clr_min_m": 0.18,
+              "time_med_s": 12.95
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 0.0,
+              "contact_pct": 0.0,
+              "held_pct": 100.0,
+              "clr_p10_m": 0.644,
+              "clr_min_m": 0.191,
+              "time_med_s": 13.6
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 37.46,
+              "contact_pct": 0.0,
+              "held_pct": 62.54,
+              "clr_p10_m": 0.685,
+              "clr_min_m": 0.038,
+              "time_med_s": 14.4
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 0.0,
+              "contact_pct": 0.0,
+              "held_pct": 100.0,
+              "clr_p10_m": 0.705,
+              "clr_min_m": 0.057,
+              "time_med_s": 14.4
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 8.48,
+          "contact_pct": 0.0,
+          "held_pct": 91.51,
+          "timeout_pct": 0.01,
+          "clr_med_m": 0.751,
+          "clr_p10_m": 0.677,
+          "clr_p01_m": 0.508,
+          "clr_worst_m": 0.104,
+          "time_med_success_s": 14.73,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 1.11,
+              "contact_pct": 0.0,
+              "held_pct": 98.83,
+              "clr_p10_m": 0.682,
+              "clr_min_m": 0.242,
+              "time_med_s": 16.8
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 0.06,
+              "contact_pct": 0.0,
+              "held_pct": 99.94,
+              "clr_p10_m": 0.696,
+              "clr_min_m": 0.223,
+              "time_med_s": 15.95
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 12.42,
+              "contact_pct": 0.0,
+              "held_pct": 87.58,
+              "clr_p10_m": 0.664,
+              "clr_min_m": 0.203,
+              "time_med_s": 13.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 0.0,
+              "contact_pct": 0.0,
+              "held_pct": 100.0,
+              "clr_p10_m": 0.645,
+              "clr_min_m": 0.104,
+              "time_med_s": 13.4
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 37.28,
+              "contact_pct": 0.0,
+              "held_pct": 62.72,
+              "clr_p10_m": 0.684,
+              "clr_min_m": 0.25,
+              "time_med_s": 14.6
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 0.0,
+              "contact_pct": 0.0,
+              "held_pct": 100.0,
+              "clr_p10_m": 0.701,
+              "clr_min_m": 0.353,
+              "time_med_s": 14.4
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 8.51,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.06,
+      "worst_clr_p10_m": 0.677,
+      "worst_clr_p01_m": 0.508
+    },
+    "rth_polar_gap_unoptimized": {
+      "params": {
+        "hard_standoff_m": 1.2,
+        "soft_inflation_m": 1.8,
+        "cruise_speed_mps": 0.55,
+        "detour_speed_mps": 0.35,
+        "brake_gain_s1": 0.85,
+        "corridor_half_deg": 23.0,
+        "repulse_speed_mps": 0.12,
+        "gap_clearance_m": 1.2,
+        "goal_align_weight": 0.8,
+        "commit_s": 2.0
+      },
+      "yaw_rate_max_rads": 0.244,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 54.85,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 45.15,
+          "clr_med_m": 0.727,
+          "clr_p10_m": 0.667,
+          "clr_p01_m": 0.562,
+          "clr_worst_m": 0.279,
+          "time_med_success_s": 25.6,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 97.01,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.679,
+              "clr_min_m": 0.48,
+              "time_med_s": 24.65
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 46.4,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.678,
+              "clr_min_m": 0.453,
+              "time_med_s": 80.0
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 31.93,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.658,
+              "clr_min_m": 0.413,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 80.67,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.649,
+              "clr_min_m": 0.279,
+              "time_med_s": 32.95
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 71.1,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.676,
+              "clr_min_m": 0.486,
+              "time_med_s": 19.03
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 1.99,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.67,
+              "clr_min_m": 0.489,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 54.95,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 45.05,
+          "clr_med_m": 0.727,
+          "clr_p10_m": 0.667,
+          "clr_p01_m": 0.558,
+          "clr_worst_m": 0.275,
+          "time_med_success_s": 25.75,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 97.77,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.679,
+              "clr_min_m": 0.275,
+              "time_med_s": 24.75
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 45.93,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.674,
+              "clr_min_m": 0.455,
+              "time_med_s": 80.0
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 32.22,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.658,
+              "clr_min_m": 0.449,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 77.97,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.648,
+              "clr_min_m": 0.31,
+              "time_med_s": 33.75
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 73.21,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.676,
+              "clr_min_m": 0.436,
+              "time_med_s": 19.55
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 2.58,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.67,
+              "clr_min_m": 0.406,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 54.9,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.1,
+      "worst_clr_p10_m": 0.667,
+      "worst_clr_p01_m": 0.558
+    },
+    "rth_safe_conservative": {
+      "params": {
+        "hard_standoff_m": 1.1975,
+        "soft_inflation_m": 1.8567,
+        "cruise_speed_mps": 0.6175,
+        "detour_speed_mps": 0.5316,
+        "brake_gain_s1": 0.9735,
+        "corridor_half_deg": 22.5512,
+        "repulse_speed_mps": 0.2,
+        "gap_clearance_m": 1.2155,
+        "goal_align_weight": 0.7763,
+        "commit_s": 2.9306
+      },
+      "yaw_rate_max_rads": 0.244,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 56.73,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 43.27,
+          "clr_med_m": 0.745,
+          "clr_p10_m": 0.694,
+          "clr_p01_m": 0.632,
+          "clr_worst_m": 0.28,
+          "time_med_success_s": 17.3,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 98.89,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.717,
+              "clr_min_m": 0.612,
+              "time_med_s": 16.0
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 52.26,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.702,
+              "clr_min_m": 0.537,
+              "time_med_s": 49.9
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 29.99,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.683,
+              "clr_min_m": 0.564,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 83.19,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.685,
+              "clr_min_m": 0.28,
+              "time_med_s": 21.15
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 72.1,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.695,
+              "clr_min_m": 0.58,
+              "time_med_s": 13.93
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 3.93,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.69,
+              "clr_min_m": 0.582,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 57.13,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 42.87,
+          "clr_med_m": 0.745,
+          "clr_p10_m": 0.694,
+          "clr_p01_m": 0.631,
+          "clr_worst_m": 0.31,
+          "time_med_success_s": 17.45,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.18,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.715,
+              "clr_min_m": 0.475,
+              "time_med_s": 16.25
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 53.49,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.698,
+              "clr_min_m": 0.609,
+              "time_med_s": 47.55
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 29.82,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.681,
+              "clr_min_m": 0.543,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 81.02,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.684,
+              "clr_min_m": 0.31,
+              "time_med_s": 21.25
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 74.21,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.699,
+              "clr_min_m": 0.554,
+              "time_med_s": 14.0
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 5.04,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.692,
+              "clr_min_m": 0.585,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 56.93,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.4,
+      "worst_clr_p10_m": 0.694,
+      "worst_clr_p01_m": 0.631
+    },
+    "rth_safe_balanced": {
+      "params": {
+        "hard_standoff_m": 1.1946,
+        "soft_inflation_m": 1.8886,
+        "cruise_speed_mps": 0.5627,
+        "detour_speed_mps": 0.4617,
+        "brake_gain_s1": 0.8905,
+        "corridor_half_deg": 23.6945,
+        "repulse_speed_mps": 0.2025,
+        "gap_clearance_m": 1.1764,
+        "goal_align_weight": 0.8975,
+        "commit_s": 3.6223
+      },
+      "yaw_rate_max_rads": 0.244,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 60.21,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 39.79,
+          "clr_med_m": 0.717,
+          "clr_p10_m": 0.67,
+          "clr_p01_m": 0.614,
+          "clr_worst_m": 0.28,
+          "time_med_success_s": 23.8,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 98.83,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.685,
+              "clr_min_m": 0.548,
+              "time_med_s": 21.95
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 59.05,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.677,
+              "clr_min_m": 0.578,
+              "time_med_s": 57.25
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 36.73,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.663,
+              "clr_min_m": 0.554,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 86.23,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.661,
+              "clr_min_m": 0.28,
+              "time_med_s": 29.6
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 76.03,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.673,
+              "clr_min_m": 0.523,
+              "time_med_s": 16.83
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 4.4,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.669,
+              "clr_min_m": 0.585,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 60.4,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 39.6,
+          "clr_med_m": 0.716,
+          "clr_p10_m": 0.669,
+          "clr_p01_m": 0.615,
+          "clr_worst_m": 0.31,
+          "time_med_success_s": 23.9,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.36,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.683,
+              "clr_min_m": 0.431,
+              "time_med_s": 22.05
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 59.81,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.676,
+              "clr_min_m": 0.549,
+              "time_med_s": 56.35
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 37.55,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.658,
+              "clr_min_m": 0.527,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 84.01,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.66,
+              "clr_min_m": 0.31,
+              "time_med_s": 29.95
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 75.85,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.673,
+              "clr_min_m": 0.573,
+              "time_med_s": 17.0
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 5.8,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.67,
+              "clr_min_m": 0.588,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 60.3,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.19,
+      "worst_clr_p10_m": 0.669,
+      "worst_clr_p01_m": 0.614
+    },
+    "rth_safe_fast": {
+      "params": {
+        "hard_standoff_m": 1.1975,
+        "soft_inflation_m": 1.8567,
+        "cruise_speed_mps": 0.6175,
+        "detour_speed_mps": 0.5316,
+        "brake_gain_s1": 0.9735,
+        "corridor_half_deg": 22.5512,
+        "repulse_speed_mps": 0.2,
+        "gap_clearance_m": 1.2155,
+        "goal_align_weight": 0.7763,
+        "commit_s": 2.9306
+      },
+      "yaw_rate_max_rads": 0.244,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 56.87,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 43.13,
+          "clr_med_m": 0.745,
+          "clr_p10_m": 0.693,
+          "clr_p01_m": 0.629,
+          "clr_worst_m": 0.28,
+          "time_med_success_s": 17.35,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 98.83,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.716,
+              "clr_min_m": 0.616,
+              "time_med_s": 16.0
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 52.72,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.702,
+              "clr_min_m": 0.532,
+              "time_med_s": 49.1
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 29.88,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.686,
+              "clr_min_m": 0.551,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 83.19,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.685,
+              "clr_min_m": 0.28,
+              "time_med_s": 21.15
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 72.27,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.698,
+              "clr_min_m": 0.562,
+              "time_med_s": 13.9
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 4.28,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.689,
+              "clr_min_m": 0.582,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 57.17,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 42.83,
+          "clr_med_m": 0.744,
+          "clr_p10_m": 0.692,
+          "clr_p01_m": 0.627,
+          "clr_worst_m": 0.31,
+          "time_med_success_s": 17.5,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.24,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.715,
+              "clr_min_m": 0.476,
+              "time_med_s": 16.2
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 54.48,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.7,
+              "clr_min_m": 0.553,
+              "time_med_s": 47.6
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 29.76,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.677,
+              "clr_min_m": 0.521,
+              "time_med_s": 80.0
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 80.9,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.682,
+              "clr_min_m": 0.31,
+              "time_med_s": 21.25
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 73.74,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.699,
+              "clr_min_m": 0.594,
+              "time_med_s": 13.95
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 4.87,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.689,
+              "clr_min_m": 0.56,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 57.02,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.3,
+      "worst_clr_p10_m": 0.692,
+      "worst_clr_p01_m": 0.627
+    },
+    "mission_agile_conservative": {
+      "params": {
+        "hard_standoff_m": 0.9362,
+        "soft_inflation_m": 1.6007,
+        "cruise_speed_mps": 0.672,
+        "detour_speed_mps": 0.6572,
+        "brake_gain_s1": 0.798,
+        "corridor_half_deg": 20.725,
+        "repulse_speed_mps": 0.2133,
+        "gap_clearance_m": 0.9943,
+        "goal_align_weight": 0.8144,
+        "commit_s": 2.1651
+      },
+      "yaw_rate_max_rads": 0.349,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 78.96,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 21.04,
+          "clr_med_m": 0.546,
+          "clr_p10_m": 0.482,
+          "clr_p01_m": 0.408,
+          "clr_worst_m": 0.275,
+          "time_med_success_s": 13.7,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.94,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.508,
+              "clr_min_m": 0.374,
+              "time_med_s": 12.4
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 82.95,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.496,
+              "clr_min_m": 0.338,
+              "time_med_s": 22.4
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 83.01,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.477,
+              "clr_min_m": 0.328,
+              "time_med_s": 11.05
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 99.3,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.479,
+              "clr_min_m": 0.275,
+              "time_med_s": 17.05
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 93.43,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.495,
+              "clr_min_m": 0.346,
+              "time_med_s": 11.0
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 15.12,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.456,
+              "clr_min_m": 0.329,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 78.92,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 21.08,
+          "clr_med_m": 0.546,
+          "clr_p10_m": 0.48,
+          "clr_p01_m": 0.402,
+          "clr_worst_m": 0.31,
+          "time_med_success_s": 13.75,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.94,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.505,
+              "clr_min_m": 0.373,
+              "time_med_s": 12.5
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 82.72,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.492,
+              "clr_min_m": 0.352,
+              "time_med_s": 22.95
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 82.13,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.472,
+              "clr_min_m": 0.347,
+              "time_med_s": 11.15
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 98.95,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.475,
+              "clr_min_m": 0.31,
+              "time_med_s": 17.05
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 92.97,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.495,
+              "clr_min_m": 0.322,
+              "time_med_s": 11.02
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 16.76,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.455,
+              "clr_min_m": 0.329,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 78.94,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.04,
+      "worst_clr_p10_m": 0.48,
+      "worst_clr_p01_m": 0.402
+    },
+    "mission_agile_balanced": {
+      "params": {
+        "hard_standoff_m": 0.9028,
+        "soft_inflation_m": 1.6347,
+        "cruise_speed_mps": 0.6772,
+        "detour_speed_mps": 0.658,
+        "brake_gain_s1": 0.5285,
+        "corridor_half_deg": 24.7919,
+        "repulse_speed_mps": 0.2178,
+        "gap_clearance_m": 0.9487,
+        "goal_align_weight": 0.515,
+        "commit_s": 2.5515
+      },
+      "yaw_rate_max_rads": 0.349,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 82.02,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 17.98,
+          "clr_med_m": 0.508,
+          "clr_p10_m": 0.45,
+          "clr_p01_m": 0.395,
+          "clr_worst_m": 0.28,
+          "time_med_success_s": 13.35,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.94,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.465,
+              "clr_min_m": 0.365,
+              "time_med_s": 12.2
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 85.65,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.454,
+              "clr_min_m": 0.33,
+              "time_med_s": 19.1
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 93.26,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.459,
+              "clr_min_m": 0.356,
+              "time_med_s": 10.7
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 99.88,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.447,
+              "clr_min_m": 0.28,
+              "time_med_s": 16.95
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 95.96,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.463,
+              "clr_min_m": 0.346,
+              "time_med_s": 10.8
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 17.41,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.434,
+              "clr_min_m": 0.318,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 82.1,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 17.9,
+          "clr_med_m": 0.508,
+          "clr_p10_m": 0.45,
+          "clr_p01_m": 0.388,
+          "clr_worst_m": 0.259,
+          "time_med_success_s": 13.35,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 100.0,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.461,
+              "clr_min_m": 0.319,
+              "time_med_s": 12.4
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 84.77,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.453,
+              "clr_min_m": 0.282,
+              "time_med_s": 18.95
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 93.26,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.456,
+              "clr_min_m": 0.307,
+              "time_med_s": 10.7
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 99.82,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.447,
+              "clr_min_m": 0.308,
+              "time_med_s": 17.0
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 96.07,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.463,
+              "clr_min_m": 0.259,
+              "time_med_s": 10.9
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 18.64,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.434,
+              "clr_min_m": 0.302,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 82.06,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.08,
+      "worst_clr_p10_m": 0.45,
+      "worst_clr_p01_m": 0.388
+    },
+    "mission_agile_fast": {
+      "params": {
+        "hard_standoff_m": 0.8835,
+        "soft_inflation_m": 1.1776,
+        "cruise_speed_mps": 0.718,
+        "detour_speed_mps": 0.6679,
+        "brake_gain_s1": 0.7585,
+        "corridor_half_deg": 28.4656,
+        "repulse_speed_mps": 0.245,
+        "gap_clearance_m": 0.9368,
+        "goal_align_weight": 0.5276,
+        "commit_s": 2.7224
+      },
+      "yaw_rate_max_rads": 0.349,
+      "baseline_mode": false,
+      "seeds": [
+        {
+          "seed": 9001,
+          "n_worlds": 10240,
+          "success_pct": 82.8,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 17.2,
+          "clr_med_m": 0.496,
+          "clr_p10_m": 0.434,
+          "clr_p01_m": 0.366,
+          "clr_worst_m": 0.261,
+          "time_med_success_s": 12.95,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 99.94,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.453,
+              "clr_min_m": 0.354,
+              "time_med_s": 11.9
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 86.88,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.444,
+              "clr_min_m": 0.298,
+              "time_med_s": 18.45
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 95.55,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.449,
+              "clr_min_m": 0.33,
+              "time_med_s": 10.15
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 99.94,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.429,
+              "clr_min_m": 0.273,
+              "time_med_s": 16.5
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 96.37,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.45,
+              "clr_min_m": 0.261,
+              "time_med_s": 10.45
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 18.11,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.406,
+              "clr_min_m": 0.314,
+              "time_med_s": 80.0
+            }
+          }
+        },
+        {
+          "seed": 9002,
+          "n_worlds": 10240,
+          "success_pct": 82.95,
+          "contact_pct": 0.0,
+          "held_pct": 0.0,
+          "timeout_pct": 17.05,
+          "clr_med_m": 0.497,
+          "clr_p10_m": 0.435,
+          "clr_p01_m": 0.363,
+          "clr_worst_m": 0.166,
+          "time_med_success_s": 13.02,
+          "per_topology": {
+            "pillar_block": {
+              "n": 1707,
+              "success_pct": 100.0,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.448,
+              "clr_min_m": 0.329,
+              "time_med_s": 12.1
+            },
+            "partition_wall": {
+              "n": 1707,
+              "success_pct": 85.76,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.441,
+              "clr_min_m": 0.283,
+              "time_med_s": 18.15
+            },
+            "narrow_corridor": {
+              "n": 1707,
+              "success_pct": 95.66,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.451,
+              "clr_min_m": 0.188,
+              "time_med_s": 10.15
+            },
+            "u_trap": {
+              "n": 1707,
+              "success_pct": 100.0,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.432,
+              "clr_min_m": 0.295,
+              "time_med_s": 16.5
+            },
+            "cluttered_room": {
+              "n": 1706,
+              "success_pct": 96.37,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.447,
+              "clr_min_m": 0.166,
+              "time_med_s": 10.45
+            },
+            "multi_wp_route": {
+              "n": 1706,
+              "success_pct": 19.87,
+              "contact_pct": 0.0,
+              "held_pct": 0.0,
+              "clr_p10_m": 0.414,
+              "clr_min_m": 0.241,
+              "time_med_s": 80.0
+            }
+          }
+        }
+      ],
+      "mean_success_pct": 82.88,
+      "mean_contact_pct": 0.0,
+      "spread_success_pct": 0.15,
+      "worst_clr_p10_m": 0.434,
+      "worst_clr_p01_m": 0.363
+    }
+  }
+}
