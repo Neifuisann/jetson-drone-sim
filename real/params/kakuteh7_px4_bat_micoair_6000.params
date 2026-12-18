@@ -1,0 +1,20 @@
+# 2026-12-15: FC current calibration for the MicoAir 70A AM32 4-in-1 CURR output, and the 4S 6000 mAh pack.
+#
+# Old scale BAT1_A_PER_V 19.8 was for the J-H-30 board (charger-checked 2026-12-07, kakuteh7_px4_bat_cal.params).
+# With it the MicoAir sense read 7.0 A median in hover on sess236/log100 (2026-12-15 18:37) and 2.4 A disarmed.
+# Method (no charger number for this flight): log134 (2026-12-09, BDShot RPM + the charger-checked 19.8 scale, 81 s
+# clean hover, 261-338 W) gives electrical power P = 0.329 W x sum(rpm/1000)^3 + 8.6 W (avionics), +-5 % rms. Hover RPM
+# in sess236 is in the same range (sum 871-974 vs 864-917), so P ~ 311 W, mean 20.5 A airborne. Mean sense voltage
+# 0.360 V airborne vs 0.125 V disarmed (0.7 A avionics assumed):
+#   BAT1_A_PER_V = (20.5 - 0.7) / (0.360 - 0.125) = 84 A/V (76-93 for +-10 % power), BAT_V_OFFS_CURR = 0.117 V.
+# MicoAir spec 10.2 mV/A = 98 A/V. Cross-check: take-off sag 0.61 V for 18.5 A -> pack R 0.033 ohm (plausible).
+# Capacity: 6000 mAh nominal minus 15 % margin (the 5200 mAh pack gave ~4500 usable = 87 %). LOW/CRIT/EMERG thresholds
+# unchanged (0.15 / 0.07 Land / 0.03). Confirm with a charger refill: mAh put back vs the FC's mAh at unplug.
+# Offset set to 0.100 V, not 0.117: at 18:59 (Jetson on, pack 15.1 V) the sense was 0.107 V, 0.018 V below its
+# pre-flight 0.125 V, so the zero drifts ~1.5 A. 0.100 V gives ~0.6-2.1 A disarmed (Jetson on) and reads hover ~21.8 A,
+# +6 % over the RPM estimate (errs toward early low-battery warnings).
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261215_1859_pre_bat_micoair.params
+1	1	BAT1_A_PER_V	84.0	9
+1	1	BAT_V_OFFS_CURR	0.100	9
+1	1	BAT1_CAPACITY	5100.0	9
+1	1	BAT_AVRG_CURRENT	20.5	9

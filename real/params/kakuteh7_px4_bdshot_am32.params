@@ -1,0 +1,17 @@
+# 2026-12-15: MicoAir 70A 4-in-1 (AM32, target F4A_4IN1_F421, MCU AT32F421) replaces the J-H-30 Bluejay board.
+# Bidirectional DShot300 + Extended DShot Telemetry (EDT) on both motor timers (TIM3 = outputs 1-2, TIM2 = 3-4).
+# PX4 v1.18 runs BDShot on both timers (v1.17 could not). Serial ESC telemetry stays off (rc.board_extras does not
+# start it), so RPM, temperature, voltage and current all come over BDShot/EDT.
+# Needs AM32 >= 2.21 on the ESC: 2.19 reads the board NTC on PA6 with the MCU-sensor formula (90-176 C at room
+# temperature, AM32 issue #479); 2.21+ reports the AT32 die sensor instead. On 2.21+ EDT current is wrong (PA6 read
+# as current, ~85 A per ESC at rest): ignore esc_current, battery current comes from the FC ADC.
+# IMU_GYRO_DNF_EN 3 = ESC-RPM notch (bit 0, needs BDShot) + FFT notch (bit 1). It was 2 on one-way DShot300.
+# COM_ARM_CHK_ESCS 1: refuse arming unless all 4 ESCs report over BDShot (catches a dead signal wire on the ground).
+# Before flight: props-off bench run, `dshot status` errors ~0 on all 4 channels (motor 2 stopped on BDShot in
+# 2026-12-08/09 with the old ESC). Revert file: kakuteh7_px4_dshot300.params.
+1	1	PWM_MAIN_TIM0	-7	6
+1	1	PWM_MAIN_TIM1	-7	6
+1	1	DSHOT_BIDIR_EDT	1	6
+1	1	DSHOT_ESC_TYPE	1	6
+1	1	IMU_GYRO_DNF_EN	3	6
+1	1	COM_ARM_CHK_ESCS	1	6

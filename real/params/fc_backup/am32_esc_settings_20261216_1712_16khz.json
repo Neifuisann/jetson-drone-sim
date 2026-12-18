@@ -1,0 +1,66 @@
+{
+  "esc_1": {
+    "hex": "0104010216a006000a640064000002ffff0000000100001f1064160e000005008e788032003200000f0a0aff66060001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff2020202020202020",
+    "decoded": {
+      "dir_reversed": 0,
+      "comp_pwm": 1,
+      "variable_pwm": 0,
+      "variable_pwm_str": "fixed",
+      "pwm_frequency_khz": 16,
+      "advance_level": 31,
+      "advance_deg": 19.69,
+      "auto_advance": 1,
+      "motor_poles": 14,
+      "temp_limit_c": 255,
+      "fw_name": "F4A_4IN1_F421"
+    }
+  },
+  "esc_2": {
+    "hex": "0104010216a006000a640064000002ffff0000000100001f1064160e000005008f798032003200000f0a0aff66060001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff2020202020202020",
+    "decoded": {
+      "dir_reversed": 0,
+      "comp_pwm": 1,
+      "variable_pwm": 0,
+      "variable_pwm_str": "fixed",
+      "pwm_frequency_khz": 16,
+      "advance_level": 31,
+      "advance_deg": 19.69,
+      "auto_advance": 1,
+      "motor_poles": 14,
+      "temp_limit_c": 255,
+      "fw_name": "F4A_4IN1_F421"
+    }
+  },
+  "esc_3": {
+    "hex": "0104010216a006000a640064000002ffff0100000100001f1064160e000005008f798032003200000f0a0aff66060001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff2020202020202020",
+    "decoded": {
+      "dir_reversed": 1,
+      "comp_pwm": 1,
+      "variable_pwm": 0,
+      "variable_pwm_str": "fixed",
+      "pwm_frequency_khz": 16,
+      "advance_level": 31,
+      "advance_deg": 19.69,
+      "auto_advance": 1,
+      "motor_poles": 14,
+      "temp_limit_c": 255,
+      "fw_name": "F4A_4IN1_F421"
+    }
+  },
+  "esc_4": {
+    "hex": "0104010216a006000a640064000002ffff0000000100001f1064160e00000500907a8032003200000f0a0aff66060001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff2020202020202020",
+    "decoded": {
+      "dir_reversed": 0,
+      "comp_pwm": 1,
+      "variable_pwm": 0,
+      "variable_pwm_str": "fixed",
+      "pwm_frequency_khz": 16,
+      "advance_level": 31,
+      "advance_deg": 19.69,
+      "auto_advance": 1,
+      "motor_poles": 14,
+      "temp_limit_c": 255,
+      "fw_name": "F4A_4IN1_F421"
+    }
+  }
+}
