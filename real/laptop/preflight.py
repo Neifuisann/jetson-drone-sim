@@ -44,6 +44,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -57,6 +58,8 @@ PROFILE = os.path.join(REPO, "real", "params", "kakuteh7_px4_smooth_move.params"
 SYNCED = [("real/jetson/%s" % f, "scripts/%s" % f) for f in (
     "px4_cdr.py", "vio_px4.py", "pos_supervisor.py", "obstacle_px4.py", "vio_mavlink.py", "depth_obstacle.py",
     "vio_view.py", "rs_ir_pub.py", "ydlidar_s2.py", "lidar_loc.py", "bench_ctl.py", "ir_tap.py",
+    "belly_flow.py", "belly_vel.py", "belly_calib.json", "imu_health.py", "vio_autostart.py",
+    "rth.py", "pad.py", "offboard_exec.py", "mission_nav.py", "offboard_node.py",
     "belly_cam.sh", "wfb_drone.sh", "wifi_mode.sh", "wifi_cap.sh", "wifi_watchdog.sh")] + [
     ("scripts/px4_imu_to_ros.py", "scripts/px4_imu_to_ros.py"), ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
     ("real/jetson/vio_bench.sh", "vio_bench.sh"),
@@ -68,6 +71,10 @@ CRITICAL = {
     "SENS_FLOW_ROT": (0, "fail", "PB04 in BAMU mode: 4 doubles rotation into fake velocity"),
     "EKF2_BARO_CTRL": (1, "fail", "rangefinder-only height with EV never lands (SITL)"),
     "EKF2_EV_QMIN": (50, "warn", "vio_px4.py quality scale: < 50 = not usable"),
+    "EKF2_OF_N_MIN": (0.30, "warn", "log25: de-weight MTF-01 optical flow over smooth/shiny floors"),
+    "EKF2_OF_N_MAX": (0.50, "warn", "log25: de-weight MTF-01 optical flow max noise"),
+    "EKF2_OF_GATE": (1.5, "warn", "log25: tighten optical flow outlier gate"),
+    "COM_FLTMODE2": (1, "warn", "Altitude on CH6 Slot 2 for SA emergency override"),
     "UXRCE_DDS_CFG": (101, "fail", "DDS client on TEL1 (Jetson link)"),
     "SER_TEL1_BAUD": (921600, "fail", "TEL1 baud for the DDS link"),
     "UXRCE_DDS_PTCFG": (1, "fail", "localhost-only ROS nodes on the Jetson need it"),
@@ -75,6 +82,22 @@ CRITICAL = {
     "COM_MOT_TEST_EN": (1, "warn", "needed for the motor test"),
 }
 OK, WARN, FAIL, INFO = "ok", "warn", "fail", "info"
+
+
+def _num(v, default=None):
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _age(d, default=99.0):
+    if not isinstance(d, dict):
+        return default
+    return _num(d.get("age"), default)
 
 
 def check(group, name, level, detail, fix=None):
@@ -119,6 +142,23 @@ def http_post(path, obj, timeout=40.0):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            raw = ""
+            try:
+                raw = e.read().decode("utf-8", "replace")
+                parsed = json.loads(raw) if raw else None
+                if isinstance(parsed, dict):
+                    parsed.setdefault("ok", False)
+                    parsed.setdefault("msg", "HTTP %d" % e.code)
+                    return parsed
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    e.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"ok": False, "msg": raw[:200] or ("HTTP %d" % e.code)}
         except (socket.timeout, OSError, ValueError):
             continue
     return {"ok": False, "msg": "Jetson not reachable (cable 192.168.55.1 / radio 10.5.0.2 / Jetson AP 10.43.0.1 / laptop AP 10.42.0.x / Wi-Fi %s)" % (
@@ -175,9 +215,11 @@ def gnome_settings_pids():
             if not name.isdigit():
                 continue
             try:
-                if open("/proc/%s/comm" % name).read().strip() != "gnome-control-c":
-                    continue
-                cmd = open("/proc/%s/cmdline" % name, "rb").read().split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                with open("/proc/%s/comm" % name) as fp_c:
+                    if fp_c.read().strip() != "gnome-control-c":
+                        continue
+                with open("/proc/%s/cmdline" % name, "rb") as fp_cmd:
+                    cmd = fp_cmd.read().split(b"\x00", 1)[0].decode("utf-8", "ignore")
                 if os.path.basename(cmd) == "gnome-control-center":
                     pids.append(int(name))
             except OSError:
@@ -195,7 +237,8 @@ def laptop_checks():
     out = []
     pid = None
     try:
-        pid = int(open("/run/wfb-gs/supervisor.pid").read().strip())
+        with open("/run/wfb-gs/supervisor.pid") as fp_pid:
+            pid = int(fp_pid.read().strip())
         sup = os.path.exists("/proc/%d" % pid)  # root process: os.kill(pid, 0) would say EPERM
     except (OSError, ValueError):
         sup = False
@@ -250,11 +293,12 @@ def laptop_checks():
 
     out.append(check("link", "Laptop wfb-ng end", OK, "supervisor pid %s" % pid))
     try:
-        last = open("/run/wfb-gs/supervisor.log").read().splitlines()[-1]
+        with open("/run/wfb-gs/supervisor.log") as fp_log:
+            last = fp_log.read().splitlines()[-1]
     except (OSError, IndexError):
         last = ""
     if "no RTL8812 card" in last:
-        out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it or switch to 5 GHz Hotspot", "wifi_ap"))
+        out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it or join the Jetson's 5 GHz AP DroneJetson5G", "wifi_ap"))
     try:
         from bench_gui import wfb_local
         v = wfb_local("video_rx")
@@ -462,9 +506,58 @@ class Fc:
                 out[n] = None
         return out
 
+    def autopilot_version(self, timeout=1.0):
+        av = self.last.get("AUTOPILOT_VERSION")
+        if av is not None:
+            return av
+        L = self.mavutil.mavlink
+        try:
+            self.m.mav.command_long_send(self.m.target_system, 1, L.MAV_CMD_REQUEST_MESSAGE, 0,
+                                         L.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0)
+            av = self.m.recv_match(type="AUTOPILOT_VERSION", blocking=True, timeout=timeout)
+            if av is not None:
+                self.last["AUTOPILOT_VERSION"] = av
+        except Exception:  # noqa: BLE001
+            return None
+        return av
+
     def armed(self):
         hb = self.last.get("HEARTBEAT")
         return bool(hb and hb.base_mode & self.mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+
+
+def _px4_version(av):
+    """Return (major, minor, patch) from a MAVLink AUTOPILOT_VERSION message, or (0, 0, 0)."""
+    if av is None:
+        return (0, 0, 0)
+    v = getattr(av, "flight_sw_version", None)
+    if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+        return (0, 0, 0)
+    return ((v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF)
+
+
+def _backup_filename(av, ts=None):
+    """Build USB param backup filename matching fc_backup naming (e.g. kakuteh7_px4_1180_YYYYMMDD_HHMM.params)."""
+    ts = ts or time.strftime("%Y%m%d_%H%M")
+    maj, min_, pat = _px4_version(av)
+    tag = "%d%02d%d_" % (maj, min_, pat) if maj > 0 else ""
+    return "kakuteh7_px4_%s%s.params" % (tag, ts)
+
+
+def _fc_check_param_names(px4_ver):
+    """Return FC param names to query in fc_checks(), skipping params removed in PX4 v1.18 (4.5 s timeout each)."""
+    v118_or_newer = px4_ver >= (1, 18)
+    v117_or_older = (0, 0) < px4_ver < (1, 18)
+    names = [n for n in CRITICAL if not (v118_or_newer and n == "COM_MOT_TEST_EN")]
+    extra = ["EKF2_EV_CTRL", "BAT1_N_CELLS", "RC_MAP_KILL_SW", "RC_KILLSWITCH_TH",
+             "DSHOT_TEL_CFG", "BAT1_A_PER_V",
+             "IMU_GYRO_DNF_EN", "IMU_GYRO_FFT_EN", "CA_R0_SLEW", "CP_DIST"]
+    if v117_or_older:
+        extra.append("DSHOT_BIDIR_EN")
+    else:
+        # PX4 v1.18 removed DSHOT_BIDIR_EN (BDShot uses negative PWM_MAIN_TIM* + DSHOT_BIDIR_EDT)
+        extra.append("DSHOT_BIDIR_EDT")
+    return names + extra
 
 
 PX4_MODES = {1: "Manual", 2: "Altitude", 3: "Position", 4: "Auto", 5: "Acro", 6: "Offboard", 7: "Stabilized"}
@@ -480,10 +573,11 @@ def fc_checks(fc, log=None):
     fc.pump(3.0)
     hb = fc.last.get("HEARTBEAT")
     av = fc.last.get("AUTOPILOT_VERSION")
+    maj, min_, pat = _px4_version(av)
+    px4_ver = (maj, min_)
     ver = ""
-    if av is not None:
-        v = av.flight_sw_version
-        ver = "PX4 %d.%d.%d git %s" % (v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF,
+    if av is not None and maj > 0:
+        ver = "PX4 %d.%d.%d git %s" % (maj, min_, pat,
                                        bytes(reversed(list(av.flight_custom_version))).hex()[:7] if av.flight_custom_version else "?")
     out.append(check(G, "FC link", OK, "%s on %s" % (ver or "PX4", fc.port)))
     out.append(check(G, "FC disarmed", OK if not fc.armed() else FAIL, "armed!" if fc.armed() else "disarmed"))
@@ -503,10 +597,9 @@ def fc_checks(fc, log=None):
                          "FAIL%s" % ((": " + "; ".join(texts[-3:])) if texts else
                                                      " (reasons: the other FAIL lines; QGC lists all)")))
         load = ss.load / 10.0
-        out.append(check(G, "FC CPU load", OK if load < 70 else WARN, "%.0f %%" % load))
-    p = fc.params(list(CRITICAL) + ["EKF2_EV_CTRL", "BAT1_N_CELLS", "RC_MAP_KILL_SW", "RC_KILLSWITCH_TH",
-                                    "DSHOT_BIDIR_EN", "DSHOT_BIDIR_EDT", "BAT1_A_PER_V",
-                                    "IMU_GYRO_DNF_EN", "IMU_GYRO_FFT_EN", "CA_R0_SLEW", "CP_DIST"])
+        out.append(check(G, "FC CPU load", OK if load < 70 else WARN,
+                         "%.0f %%%s" % (load, "" if load < 70 else " (enable SPI1 DMA for SD offload; keep IMU_GYRO_FFT_EN=1)")))
+    p = fc.params(_fc_check_param_names(px4_ver))
     if log:
         log.write("fc_params", p)
     bat = fc.last.get("BATTERY_STATUS")
@@ -586,19 +679,18 @@ def fc_checks(fc, log=None):
             norm = (raw - 1500) / 500.0
             on = norm > th if th >= 0 else norm < th
             out.append(check(G, "Kill switch (ch%d)" % ks, FAIL if on else OK, "%d us = %s" % (raw, "KILL ON" if on else "off")))
-    px4_ver = ((av.flight_sw_version >> 24) & 0xFF, (av.flight_sw_version >> 16) & 0xFF) if av is not None else (0, 0)
     for n, (want, lvl, why) in CRITICAL.items():
         got = p.get(n)
         if got is None:
             if n == "COM_MOT_TEST_EN" and px4_ver >= (1, 18):
                 continue  # removed in PX4 v1.18 (actuator test always allowed when disarmed + safety off)
             out.append(check(G, "Param " + n, WARN, "could not read"))
-        elif abs(float(got) - want) > 1e-6:
+        elif abs(float(got) - want) > 1e-4:
             out.append(check(G, "Param " + n, lvl, "%s, want %s: %s" % (got, want, why)))
     ev = p.get("EKF2_EV_CTRL")
     if ev is not None and int(ev) & 4:
-        out.append(check(G, "EKF2_EV_CTRL", INFO, "%d: EV velocity = belly camera (pos_supervisor never sends VIO "
-                         "velocity; log67 reset paths guarded in belly_vel.py). Off: ~/drone_ws/data/.belly_vel = 0 "
+        out.append(check(G, "EKF2_EV_CTRL", INFO, "%d: EV velocity = belly camera + OpenVINS fallback (log25; "
+                         "log67 reset paths guarded in belly_vel.py & pos_supervisor.py). Off: ~/drone_ws/data/.belly_vel = 0 "
                          "or EKF2_EV_CTRL 9" % ev))
     prof = read_params_file(PROFILE)
     if prof:
@@ -610,10 +702,20 @@ def fc_checks(fc, log=None):
     if p.get("CP_DIST") and p["CP_DIST"] > 0:
         out.append(check(G, "Collision prevention", INFO, "CP_DIST %.2f m: PX4 will not move sideways without "
                          "obstacle data (Jetson must run in flight mode)" % p["CP_DIST"]))
-    if p.get("IMU_GYRO_DNF_EN") == 3 and p.get("IMU_GYRO_FFT_EN") == 1:
-        out.append(check(G, "Param IMU_GYRO_DNF_EN", WARN,
-                         "3 + IMU_GYRO_FFT_EN=1 runs BOTH RPM and 512-pt FFT notches (log13 FC CPU 72-79%%); "
-                         "see real/params/proposed/kakuteh7_px4_v118_dec15_opt.params"))
+    fft_en = _num(p.get("IMU_GYRO_FFT_EN"))
+    dnf_en = _num(p.get("IMU_GYRO_DNF_EN"))
+    fft_off = (fft_en is not None and int(round(fft_en)) == 0)
+    dnf_no_fft = (dnf_en is not None and not (int(round(dnf_en)) & 2))
+    if fft_off or dnf_no_fft:
+        out.append(check(G, "Param IMU_GYRO_FFT_EN", WARN,
+                         "IMU_GYRO_FFT_EN=%s, IMU_GYRO_DNF_EN=%s: FFT dynamic notch OFF excites Tarot T810 "
+                         "41-46 / 61-67 Hz frame modes (log19/20: 3.8x motor chatter, 4.2x ICM42688P vib for only "
+                         "2.0%% CPU saved); keep IMU_GYRO_FFT_EN=1 and IMU_GYRO_DNF_EN=3 (or 2), and use SPI1 DMA "
+                         "for FC CPU relief" % (p.get("IMU_GYRO_FFT_EN"), p.get("IMU_GYRO_DNF_EN"))))
+    elif fft_en is not None and int(round(fft_en)) == 1 and dnf_en is not None and (int(round(dnf_en)) & 2):
+        out.append(check(G, "Param IMU_GYRO_FFT_EN", INFO,
+                         "1 + IMU_GYRO_DNF_EN=%d: FFT dynamic notch active for Tarot T810 41-46 / 61-67 Hz "
+                         "frame modes (do NOT disable FFT; use SPI1 DMA for FC CPU relief)" % int(round(dnf_en))))
     if p.get("DSHOT_BIDIR_EDT") == 1 and p.get("BAT1_A_PER_V") is not None and abs(float(p["BAT1_A_PER_V"]) - 19.8) < 0.5:
         out.append(check(G, "Param BAT1_A_PER_V", WARN,
                          "19.8 (old ESC scale) with BDShot EDT ESC: log13 read 7 A vs ~21 A real (remaining %% inflated); "
@@ -665,57 +767,65 @@ def save_usb_snapshot(checks, params):
 def belly_check(v, fl):
     """Belly-camera velocity (docs/vio-px4.md "Belly camera velocity"): tracker running, supervisor state."""
     G = "fc"
-    b = (v or {}).get("belly")
-    tr = (fl or {}).get("belly_flow") or {}
-    if not b:
+    b = (v or {}).get("belly") if isinstance(v, dict) else None
+    tr = (fl or {}).get("belly_flow") if isinstance(fl, dict) else None
+    tr = tr if isinstance(tr, dict) else {}
+    if not isinstance(b, dict) or not b:
         return check(G, "Belly camera flow", WARN, "no belly state from pos_supervisor.py (old version on the Jetson, "
                      "or no belly_calib.json): the FC flies on PB04 + VIO/lidar only")
     trk = ""
     if tr:
-        trk = ", tracker %.0f fps, %.0f %% tracked, %.0f inliers" % (tr.get("fps", 0), 100 * tr.get("tracked", 0),
-                                                                     tr.get("nin_med", 0))
+        fps_v = _num(tr.get("fps"), 0.0)
+        trk_v = _num(tr.get("tracked"), 0.0)
+        nin_v = _num(tr.get("nin_med"), 0.0)
+        trk = ", tracker %.0f fps, %.0f %% tracked, %.0f inliers" % (fps_v, 100.0 * trk_v, nin_v)
     if not b.get("on"):
         return check(G, "Belly camera flow", INFO, "OFF (~/drone_ws/data/.belly_vel = 0)%s" % trk)
-    why = b.get("why", "")
-    if tr and (tr.get("age", 0) > 3 or tr.get("fps", 0) < 8):
+    why = str(b.get("why") or "")
+    if tr and (_age(tr, 0.0) > 3 or _num(tr.get("fps"), 0.0) < 8):
         return check(G, "Belly camera flow", WARN, "tracker not running (belly_cam.sh BELLY_FLOW=1?)%s" % trk)
-    if why in ("ok", "ok ground") or why.startswith("height"):
+    sent_n = int(_num(b.get("sent"), 0))
+    if why == "ok" or why.startswith("ok ") or why.startswith("height"):
         return check(G, "Belly camera flow", OK, "%s (sends above 0.12 m), %d sent%s" % (
-            "sending" if why.startswith("ok") else "waiting: " + why, b.get("sent", 0), trk))
-    return check(G, "Belly camera flow", WARN, "%s%s" % (why, trk))
+            "sending" if why.startswith("ok") else "waiting: " + why, sent_n, trk))
+    return check(G, "Belly camera flow", WARN, "%s%s" % (why or "inactive", trk))
 
 
 def esc_dds_check(fc):
     """Live ESC telemetry over DDS (requires PX4 v1.18 uxrce_esc_status patch).
     Cross-checks AM32 EDT ADC/VREF drift (edt_suspect) so drifted readings show INFO, never false FAIL."""
     G = "fc"
-    esc = (fc or {}).get("esc")
-    if not esc or esc.get("age", 99.0) > 5.0:
+    esc = (fc or {}).get("esc") if isinstance(fc, dict) else None
+    if not isinstance(esc, dict) or not esc or _age(esc, 99.0) > 5.0:
         return check(G, "ESCs (DDS)", INFO,
                      "no /fmu/out/esc_status over DDS (stock PX4 v1.18 omits it; see uxrce_esc_status_v1.18.0.patch)")
-    temps = esc.get("temps_c") or []
-    t_str = "/".join(("%.0f" % t) if t is not None else "-" for t in temps[:4]) or "?"
-    max_c = esc.get("max_c")
+    temps = esc.get("temps_c") if isinstance(esc.get("temps_c"), (list, tuple)) else []
+    t_str = "/".join(("%.0f" % tv) if tv is not None else "-" for tv in (_num(t) for t in temps[:4])) or "?"
+    raw_mc = esc.get("max_c")
+    max_c = _num(raw_mc)
     if esc.get("edt_suspect"):
-        ratio = esc.get("edt_v_ratio")
+        ratio = _num(esc.get("edt_v_ratio"))
         r_s = (" (ESC/FC V %.2fx)" % ratio) if ratio is not None else ""
         return check(G, "ESCs (DDS)", INFO,
                      "AM32 EDT drift suspect%s: raw %s C unreliable (AM32 Issue #376)" % (r_s, t_str))
     if max_c is None:
-        return check(G, "ESCs (DDS)", INFO, "online mask 0x%x, no temperature telemetry" % int(esc.get("online") or 0))
+        online_m = int(_num(esc.get("online"), 0))
+        if raw_mc is not None:
+            return check(G, "ESCs (DDS)", WARN, "online mask 0x%x, non-finite temperature telemetry (%r)" % (online_m, raw_mc))
+        return check(G, "ESCs (DDS)", INFO, "online mask 0x%x, no temperature telemetry" % online_m)
     lvl = FAIL if max_c >= 100.0 else (WARN if max_c >= 90.0 else OK)
     return check(G, "ESCs (DDS)", lvl, "temp %s C (max %.0f C)" % (t_str, max_c))
 
 
 def offboard_dds_check(fl):
     """Autonomy / Offboard executive status from /dev/shm/drone_vio/.offboard.json (if running)."""
-    ob = (fl or {}).get("offboard")
-    if not ob or ob.get("age", 99.0) > 3.0:
+    ob = (fl or {}).get("offboard") if isinstance(fl, dict) else None
+    if not isinstance(ob, dict) or not ob or _age(ob, 99.0) > 3.0:
         return check("jetson", "Offboard / Autonomy", INFO, "offboard_node not running (manual flight only)")
     st = str(ob.get("state") or "?")
     dry = " [DRY-RUN]" if ob.get("dry_run") else ""
-    rdy = ob.get("ready") or {}
-    fails = rdy.get("failures") or []
+    rdy = ob.get("ready") if isinstance(ob.get("ready"), dict) else {}
+    fails = rdy.get("failures") if isinstance(rdy.get("failures"), (list, tuple)) else []
     if st == "FAULT":
         return check("jetson", "Offboard / Autonomy", WARN, "%s%s: %s" % (st, dry, ob.get("last_reason") or "fault"))
     if rdy.get("ok"):
@@ -747,30 +857,32 @@ def usb_snapshot_checks():
 def fc_dds_checks():
     G = "fc"
     fl, _ = http_get("/flight")
-    v = (fl or {}).get("vio_px4") or {}
-    fc = v.get("fc") or {}
+    fl = fl if isinstance(fl, dict) else {}
+    v = fl.get("vio_px4") if isinstance(fl.get("vio_px4"), dict) else {}
+    fc = v.get("fc") if isinstance(v.get("fc"), dict) else {}
     out = []
-    if not (fl or {}).get("running") or not v or v.get("age", 1e9) > 5:  # age: Jetson clock vs Jetson clock
+    if not fl.get("running") or not v or _age(v, 1e9) > 5:  # age: Jetson clock vs Jetson clock
         out.append(check(G, "FC link (DDS via the Jetson)", INFO, "read once VIO runs: drone still, Start VIO, "
                          "then Run checks again (the FC's USB-C is not on this laptop)"))
         return out + usb_snapshot_checks() + [motor_test_check()]
-    st = fc.get("status")
-    if not st or st["age"] > 3:
+    st = fc.get("status") if isinstance(fc.get("status"), dict) else None
+    st_age = _age(st, 99.0) if st else 99.0
+    if not st or st_age > 3:
         out.append(check(G, "FC link (DDS via the Jetson)", FAIL, "VIO runs but no vehicle_status from the FC%s: "
                          "uXRCE-DDS session line above; FC powered?" % (
-                             "" if not st else " for %.0f s" % st["age"])))
+                             "" if not st else " for %.0f s" % st_age)))
         return out + usb_snapshot_checks() + [motor_test_check()]
     out.append(check(G, "FC link (DDS via the Jetson)", OK, "vehicle_status %.1f s old%s" % (
-        st["age"], ", FC USB connected (CBRK_USB_CHK)" if st.get("usb_connected") else "")))
-    armed = st["arming_state"] == 2
+        st_age, ", FC USB connected (CBRK_USB_CHK)" if st.get("usb_connected") else "")))
+    armed = st.get("arming_state") == 2
     out.append(check(G, "FC disarmed", FAIL if armed else OK, "armed!" if armed else "disarmed"))
-    nav = st["nav_state"]
+    nav = st.get("nav_state")
     out.append(check(G, "Flight mode", OK if nav == 2 else WARN, "%s%s" % (
         NAV_STATES.get(nav, str(nav)), "" if nav == 2 else " (take off in Position)")))
-    fs = fc.get("failsafe")
-    fs_set = [f for f in (fs or {}).get("set", []) if not f.startswith("mode_req_")]
+    fs = fc.get("failsafe") if isinstance(fc.get("failsafe"), dict) else None
+    fs_set = [f for f in ((fs or {}).get("set") or []) if isinstance(f, str) and not f.startswith("mode_req_")]
     odd = [f for f in fs_set if f not in FS_NORMAL]
-    if st["pre_flight_checks_pass"]:
+    if st.get("pre_flight_checks_pass"):
         out.append(check(G, "PX4 pre-arm checks", OK, "pass"))
     else:
         out.append(check(G, "PX4 pre-arm checks", FAIL, "FAIL%s" % (
@@ -780,56 +892,71 @@ def fc_dds_checks():
         lvl = FAIL if any(f in FS_FAIL for f in odd) else (WARN if odd else OK)
         out.append(check(G, "FC failsafe flags", lvl, ", ".join(odd) if odd else "none%s" % (
             " (normal here: %s)" % ", ".join(f for f in fs_set) if fs_set else "")))
-    bat = fc.get("battery")
-    if not bat or not bat.get("connected") or not bat.get("voltage_v"):
+    bat = fc.get("battery") if isinstance(fc.get("battery"), dict) else None
+    bat_v = _num(bat.get("voltage_v")) if bat else None
+    if not bat or not bat.get("connected") or bat_v is None or bat_v <= 0.0:
         out.append(check(G, "Battery", FAIL, "no battery voltage (flight battery not connected?)"))
     else:
-        cells = bat.get("cell_count") or 4
-        per = bat["voltage_v"] / cells
+        cells = max(1, int(_num(bat.get("cell_count"), 4)))
+        per = bat_v / cells
         lvl = OK if per >= 3.85 else (WARN if per >= 3.7 else FAIL)
-        rem = bat.get("remaining")
-        cur_d = bat.get("current_filt_a") if bat.get("current_filt_a") is not None else bat.get("current_a")
+        rem = _num(bat.get("remaining"))
+        cur_d = _num(bat.get("current_filt_a"))
+        if cur_d is None:
+            cur_d = _num(bat.get("current_a"))
         out.append(check(G, "Battery", lvl, "%.2f V = %.2f V/cell (%dS), %.2f A%s" % (
-            bat["voltage_v"], per, cells, cur_d if cur_d is not None else float("nan"),
+            bat_v, per, cells, cur_d if cur_d is not None else float("nan"),
             ", %.0f %%" % (rem * 100) if rem is not None and rem >= 0 else "")))
     att = v.get("att_deg")
-    if att:
-        out.append(check(G, "Level on the ground", OK if max(abs(att[0]), abs(att[1])) < 5 else WARN,
-                         "roll %+.1f, pitch %+.1f deg" % (att[0], att[1])))
-    ekf = fc.get("ekf") or {}
-    rng = fc.get("rng") or {}
+    if isinstance(att, (list, tuple)) and len(att) >= 2:
+        ar, ap_ = _num(att[0]), _num(att[1])
+        if ar is not None and ap_ is not None:
+            out.append(check(G, "Level on the ground", OK if max(abs(ar), abs(ap_)) < 5 else WARN,
+                             "roll %+.1f, pitch %+.1f deg" % (ar, ap_)))
+    ekf = fc.get("ekf") if isinstance(fc.get("ekf"), dict) else {}
+    rng = fc.get("rng") if isinstance(fc.get("rng"), dict) else {}
     if rng:
-        ok_r = rng.get("dist_bottom_valid") and ekf.get("cs_rng_hgt", True) is not False and not ekf.get("cs_rng_fault")
-        out.append(check(G, "Rangefinder (PB04)", OK if ok_r else WARN, "EKF distance to ground %.2f m, %s%s" % (
-            rng.get("dist_bottom", float("nan")), "valid" if rng.get("dist_bottom_valid") else "NOT valid",
+        db_val = _num(rng.get("dist_bottom"))
+        ok_r = (bool(rng.get("dist_bottom_valid")) and db_val is not None
+                and ekf.get("cs_rng_hgt", True) is not False and not ekf.get("cs_rng_fault"))
+        db_s = "%.2f m" % db_val if db_val is not None else "nan"
+        out.append(check(G, "Rangefinder (PB04)", OK if ok_r else WARN, "EKF distance to ground %s, %s%s" % (
+            db_s, "valid" if rng.get("dist_bottom_valid") else "NOT valid",
             ", fault" if ekf.get("cs_rng_fault") or ekf.get("cs_rng_stuck") else "")))
     if ekf:
         faults = [n for n in ("cs_baro_fault", "cs_rng_fault", "cs_rng_stuck", "fs_bad_acc_vertical",
                               "fs_bad_acc_clipping") if ekf.get(n)]
-        aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("belly vel", "cs_ev_vel"),
+        vel_src = v.get("vel_src")
+        ev_vel_lbl = "VIO vel" if vel_src == "vio" else ("zero vel" if vel_src == "zero" else "belly vel")
+        aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), (ev_vel_lbl, "cs_ev_vel"),
                               ("flow", "cs_opt_flow"), ("range hgt", "cs_rng_hgt"), ("baro hgt", "cs_baro_hgt"))
                if ekf.get(k)]
         # no compass on this drone: yaw aligns from VIO yaw, so before VIO is fused only tilt must be aligned
         tilt, yaw = ekf.get("cs_tilt_align"), ekf.get("cs_yaw_align")
         lvl = FAIL if faults or not tilt else (OK if ekf.get("cs_ev_pos") and yaw else WARN)
-        out.append(check(G, "EKF2 solution", lvl, "%s; fusing %s%s" % (
+        pois_s = "; EKF vel suspect" if v.get("ekf_vel_suspect") else ""
+        out.append(check(G, "EKF2 solution", lvl, "%s; fusing %s%s%s" % (
             "tilt + yaw aligned" if tilt and yaw else ("tilt NOT aligned" if not tilt else "yaw not aligned (waits for VIO yaw)"),
             ", ".join(aid) or "nothing",
             ("; faults " + ", ".join(faults)) if faults else ("" if ekf.get("cs_ev_pos") else
-                                                             " (no VIO position yet: OpenVINS initialised? quality >= 50?)"))))
-        if ekf.get("cs_ev_vel") and not v.get("belly"):
+                                                             " (no VIO position yet: OpenVINS initialised? quality >= 50?)"),
+            pois_s)))
+        is_sup = v.get("source") is not None
+        if ekf.get("cs_ev_vel") and not v.get("belly") and vel_src not in ("vio", "zero") and not is_sup:
             out.append(check(G, "EKF2_EV_CTRL", FAIL, "EKF fuses EV velocity but pos_supervisor sends no belly "
                              "velocity: an old VIO publisher? (log67 crash trigger)", "apply_profile"))
     out.append(belly_check(v, fl))
     out.append(esc_dds_check(fc))
     out.append(offboard_dds_check(fl))
-    rc = fc.get("rc")
-    if not rc or rc["age"] > 1.5 or not rc.get("valid"):
+    rc = fc.get("rc") if isinstance(fc.get("rc"), dict) else None
+    rc_age = _age(rc, 99.0) if rc else 99.0
+    if not rc or rc_age > 1.5 or not rc.get("valid"):
         out.append(check(G, "RC link", FAIL, "no manual_control_setpoint%s: transmitter on? ELRS bound?" % (
-            "" if not rc else " for %.0f s" % rc["age"])))
+            "" if not rc else " for %.0f s" % rc_age)))
     else:
+        thr_v = _num(rc.get("throttle"), 0.0)
         out.append(check(G, "RC link", OK, "sticks arriving (source %s), throttle %+.2f" % (
-            rc.get("data_source"), rc.get("throttle") or 0)))
+            rc.get("data_source"), thr_v)))
     out.append(check(G, "Kill switch", INFO, "not on the DDS link: flip it once and check QGC / the motors stay off"))
     return out + usb_snapshot_checks() + [motor_test_check()]
 
@@ -841,12 +968,13 @@ def fmt(v):
 def read_params_file(path):
     out = {}
     try:
-        for line in open(path):
-            if line.startswith("#") or not line.strip():
-                continue
-            p = line.split()
-            if len(p) >= 4:
-                out[p[2]] = float(p[3])
+        with open(path) as fh:
+            for line in fh:
+                if line.startswith("#") or not line.strip():
+                    continue
+                p = line.split()
+                if len(p) >= 4:
+                    out[p[2]] = float(p[3])
     except OSError:
         return {}
     return out
@@ -923,7 +1051,8 @@ def fix_apply_profile(log=None):
     try:
         if fc.m.armed:
             return False, "FC is armed"
-        out = os.path.join(REPO, "real", "params", "fc_backup", "kakuteh7_px4_1170_%s.params" % time.strftime("%Y%m%d_%H%M"))
+        av = fc.autopilot_version(timeout=1.0)
+        out = os.path.join(REPO, "real", "params", "fc_backup", _backup_filename(av))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             try:
@@ -962,11 +1091,10 @@ FIXES = {
     "close_settings": ("Close GNOME Settings (stops 62-channel Wi-Fi scans every 15 s)", fix_close_settings),
     "wfb_gs": ("Start the laptop radio end (sudo)", lambda log=None: in_terminal(
         "sudo %s start" % os.path.join(REPO, "real/laptop/wfb_gs.sh"), "wfb-ng laptop end")),
-    # wifi_ap.sh auto: join the Jetson's AP DroneJetson5G when in view, else start the laptop AP DroneLink5G
-    "wifi_ap": ("Join the Jetson's 5 GHz AP (else laptop AP)", lambda log=None: in_terminal(
-        "%s auto || sudo %s start" % (os.path.join(REPO, "real/laptop/wifi_ap.sh"),
-                                      os.path.join(REPO, "real/laptop/wifi_ap.sh")),
-        "5 GHz Wi-Fi link")),
+    # wifi_ap.sh join: join the Jetson's 5 GHz AP DroneJetson5G only (never start a laptop DroneLink5G hotspot)
+    "wifi_ap": ("Join the Jetson's 5 GHz AP (DroneJetson5G)", lambda log=None: in_terminal(
+        "%s join" % os.path.join(REPO, "real/laptop/wifi_ap.sh"),
+        "5 GHz Wi-Fi (DroneJetson5G)")),
     "jetson_services": ("Start Jetson services (sudo on the Jetson)", lambda log=None: in_terminal(
         "ssh -t jetson 'sudo systemctl start wfb-link belly-cam bench-ctl'", "Jetson services")),
     "jetson_clock": ("Set the Jetson clock + services (field_start.sh)", lambda log=None: in_terminal(

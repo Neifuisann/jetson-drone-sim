@@ -7,6 +7,8 @@
 #   scripts/sim.sh x500_lidar_2d      quad with a 360-degree 2D lidar (like the YDLidar)
 #   scripts/sim.sh x500_full --world indoor
 #                                     all of the above on one quad, in the indoor test room
+#   scripts/sim.sh x500_full_pitch11 --world indoor_white_floor --no-gcs --headless
+#                                     D430 pitched down 11 deg variant (Mode 5 realism)
 #   scripts/sim.sh x500 --headless    no window (faster; use for automated tests)
 #   scripts/sim.sh x500 --no-gcs      allow arming without QGroundControl connected
 #   scripts/sim.sh x500_full --vibration real
@@ -30,6 +32,15 @@
 #   GZ_PARTITION=px4_sitl_11  isolated Gazebo Harmonic transport partition
 #   UXRCE_PORT=8899           MicroXRCEAgent UDP port (8888 + 11, matched via PX4_UXRCE_DDS_PORT)
 #   PX4_INSTANCE=0            PX4 instance id (0 keeps Gazebo model name *_0 for Pusher)
+#
+# External build / zero-write staging overrides (100% backward compatible when unset):
+#   PX4_BUILD_DIR             PX4 SITL build dir (default: $ROOT/PX4-Autopilot/build/px4_sitl_default).
+#                             When set to an external dir (e.g. /dev/shm/px4_v118_build), sim.sh stages
+#                             stock + worktree models/worlds/airframes in /dev/shm/px4_sitl_stage_${GZ_PARTITION}
+#                             and cleans it up on EXIT (zero writes outside worktree and /dev/shm).
+#   PX4_SRC_DIR               PX4 source tree for test_data & Tools/simulation/gz (auto-detected if unset)
+#   INSTALL_DIR               MicroXRCEAgent install root (default: $ROOT/install)
+#   PX4_STAGE=1               force /dev/shm staging even when using the default PX4_BUILD_DIR
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -85,26 +96,60 @@ while [[ $# -gt 0 ]]; do
 			shift ;;
 		gz_*) MODEL="$arg" ;;
 		x500*) MODEL="gz_$arg" ;;
-		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|sess014|strong|none] [--baro real|none]" >&2; exit 1 ;;
+		*) echo "usage: $0 [x500|x500_flow|x500_depth|x500_lidar_2d|x500_full|x500_full_pitch11|gz_<model>] [--world <name>] [--headless] [--no-gcs] [--vibration real|sess014|strong|none] [--baro real|none]" >&2; exit 1 ;;
 	esac
 done
 
 # PX4 and its Gazebo plugins are built against the system Gazebo in /usr. If this shell has ROS
 # sourced, drop the ROS paths so the copy of Gazebo bundled with ROS is not picked up instead.
-strip_ros() { printf '%s' "${1:-}" | tr ':' '\n' | { grep -v -e '^/opt/ros/' -e "^$ROOT/ros2_ws/" || true; } | paste -sd: -; }
+_ROS2_WS_CLEAN="${ROS2_WS_DIR:-$ROOT/ros2_ws}"
+_PX4_OVL_CLEAN="${PX4_MSGS_OVERLAY:-}"
+[[ -n "$_PX4_OVL_CLEAN" && -f "$_PX4_OVL_CLEAN" ]] && _PX4_OVL_CLEAN="$(dirname "$_PX4_OVL_CLEAN")"
+strip_ros() {
+	local grep_args=(-v -e '^/opt/ros/' -e "^$ROOT/ros2_ws/")
+	[[ -n "$_ROS2_WS_CLEAN" ]] && grep_args+=(-e "^$_ROS2_WS_CLEAN/")
+	[[ -n "$_PX4_OVL_CLEAN" ]] && grep_args+=(-e "^$_PX4_OVL_CLEAN")
+	printf '%s' "${1:-}" | tr ':' '\n' | { grep "${grep_args[@]}" || true; } | paste -sd: -
+}
 PATH="$(strip_ros "$PATH")"
 LD_LIBRARY_PATH="$(strip_ros "${LD_LIBRARY_PATH:-}")"
 export PATH LD_LIBRARY_PATH
 unset ROS_DISTRO AMENT_PREFIX_PATH CMAKE_PREFIX_PATH COLCON_PREFIX_PATH PYTHONPATH GZ_CONFIG_PATH
 
-AGENT="$ROOT/install/agent/bin/MicroXRCEAgent"
-[[ -x "$AGENT" ]] || { echo "DDS agent not built at $AGENT" >&2; exit 1; }
-mkdir -p "$ROOT/logs"
+INSTALL_DIR="${INSTALL_DIR:-$ROOT/install}"
+AGENT="$INSTALL_DIR/agent/bin/MicroXRCEAgent"
+[[ -x "$AGENT" ]] || { echo "DDS agent not built at $AGENT (set INSTALL_DIR to override)" >&2; exit 1; }
+LOG_DIR="${LOG_DIR:-$ROOT/logs}"
+mkdir -p "$LOG_DIR"
+
+DEFAULT_PX4_BUILD="$ROOT/PX4-Autopilot/build/px4_sitl_default"
+PX4_BUILD="${PX4_BUILD_DIR:-$DEFAULT_PX4_BUILD}"
+PX4_BIN="$PX4_BUILD/bin"
+[[ -x "$PX4_BIN/px4" ]] || { echo "PX4 SITL binary not found at $PX4_BIN/px4 (set PX4_BUILD_DIR to override)" >&2; exit 1; }
+
+# Resolve PX4 source dir (for test_data and stock Tools/simulation/gz models/worlds)
+if [[ -z "${PX4_SRC_DIR:-}" ]]; then
+	if [[ -d "$ROOT/PX4-Autopilot/test_data" ]]; then
+		PX4_SRC_DIR="$ROOT/PX4-Autopilot"
+	elif [[ -f "$PX4_BUILD/rootfs/gz_env.sh" ]]; then
+		_gz_m="$(sed -n 's/^export PX4_GZ_MODELS=//p' "$PX4_BUILD/rootfs/gz_env.sh" | head -1)"
+		if [[ -n "$_gz_m" && "$_gz_m" == */Tools/simulation/gz/models ]]; then
+			PX4_SRC_DIR="${_gz_m%/Tools/simulation/gz/models}"
+		fi
+	fi
+fi
+if [[ -z "${PX4_SRC_DIR:-}" ]]; then
+	if [[ -d "$HOME/src/px4_v118_test/test_data" ]]; then
+		PX4_SRC_DIR="$HOME/src/px4_v118_test"
+	else
+		PX4_SRC_DIR="$ROOT/PX4-Autopilot"
+	fi
+fi
 
 AGENT_PID=""
 PARAM_PID=""
 PX4_PID=""
-PX4_BIN="$ROOT/PX4-Autopilot/build/px4_sitl_default/bin"
+STAGE_DIR=""
 kill_gz_partition() {
 	local pid
 	for pid in $(pgrep -f "[g]z sim" || true); do
@@ -145,9 +190,105 @@ cleanup() {
 		fi
 	done
 	kill_gz_partition
+	if [[ -n "$STAGE_DIR" && "$STAGE_DIR" == /dev/shm/px4_sitl_stage_* ]]; then
+		rm -rf "$STAGE_DIR"
+	fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+
+# Stage external /dev/shm PX4 builds cleanly with worktree models, worlds, and airframes
+USE_STAGE="${PX4_STAGE:-0}"
+if [[ "$PX4_BUILD" != "$DEFAULT_PX4_BUILD" ]]; then
+	USE_STAGE=1
+fi
+if [[ "$USE_STAGE" == 1 ]]; then
+	STAGE_DIR="/dev/shm/px4_sitl_stage_${GZ_PARTITION}"
+	rm -rf "$STAGE_DIR"
+	mkdir -p "$STAGE_DIR/models" "$STAGE_DIR/worlds" "$STAGE_DIR/etc/init.d-posix/airframes" "$STAGE_DIR/rootfs"
+	if [[ -d "$PX4_SRC_DIR/Tools/simulation/gz/models" ]]; then
+		for item in "$PX4_SRC_DIR/Tools/simulation/gz/models"/*; do
+			if [[ -e "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/models/$(basename "$item")"; fi
+		done
+	fi
+	if [[ -d "$ROOT/sim/models" ]]; then
+		for item in "$ROOT/sim/models"/*; do
+			if [[ -e "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/models/$(basename "$item")"; fi
+		done
+	fi
+	if [[ -d "$PX4_SRC_DIR/Tools/simulation/gz/worlds" ]]; then
+		for item in "$PX4_SRC_DIR/Tools/simulation/gz/worlds"/*; do
+			if [[ -e "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/worlds/$(basename "$item")"; fi
+		done
+	fi
+	if [[ -d "$ROOT/sim/worlds" ]]; then
+		for item in "$ROOT/sim/worlds"/*.sdf; do
+			if [[ -e "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/worlds/$(basename "$item")"; fi
+		done
+	fi
+	for item in "$PX4_BUILD/etc"/*; do
+		if [[ -e "$item" && "$(basename "$item")" != "init.d-posix" ]]; then
+			ln -sfn "$item" "$STAGE_DIR/etc/$(basename "$item")"
+		fi
+	done
+	for item in "$PX4_BUILD/etc/init.d-posix"/*; do
+		if [[ -e "$item" && "$(basename "$item")" != "airframes" ]]; then
+			ln -sfn "$item" "$STAGE_DIR/etc/init.d-posix/$(basename "$item")"
+		fi
+	done
+	for item in "$PX4_BUILD/etc/init.d-posix/airframes"/*; do
+		if [[ -e "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/etc/init.d-posix/airframes/$(basename "$item")"; fi
+	done
+	if [[ -d "$ROOT/sim/airframes" ]]; then
+		for item in "$ROOT/sim/airframes"/*; do
+			if [[ -f "$item" ]]; then ln -sfn "$item" "$STAGE_DIR/etc/init.d-posix/airframes/$(basename "$item")"; fi
+		done
+	fi
+	GZ_SRV_CFG="${PX4_GZ_SERVER_CONFIG:-}"
+	if [[ -z "$GZ_SRV_CFG" ]]; then
+		if [[ -f "/dev/shm/px4_v118_server_nogst.config" ]]; then
+			GZ_SRV_CFG="/dev/shm/px4_v118_server_nogst.config"
+		else
+			_RAW_SRV_CFG=""
+			if [[ -f "$PX4_SRC_DIR/src/modules/simulation/gz_bridge/server.config" ]]; then
+				_RAW_SRV_CFG="$PX4_SRC_DIR/src/modules/simulation/gz_bridge/server.config"
+			elif [[ -f "$PX4_SRC_DIR/Tools/simulation/gz/server.config" ]]; then
+				_RAW_SRV_CFG="$PX4_SRC_DIR/Tools/simulation/gz/server.config"
+			fi
+			if [[ -n "$_RAW_SRV_CFG" ]]; then
+				GZ_SRV_CFG="$STAGE_DIR/rootfs/server_nogst.config"
+				python3 - "$_RAW_SRV_CFG" "$GZ_SRV_CFG" <<'PY'
+import sys, xml.etree.ElementTree as ET
+src_p, dst_p = sys.argv[1], sys.argv[2]
+tree = ET.parse(src_p)
+plugins = tree.getroot().find('plugins')
+if plugins is not None:
+    for p in list(plugins):
+        if 'GstCamera' in (p.attrib.get('filename', '') + p.attrib.get('name', '')):
+            plugins.remove(p)
+tree.write(dst_p)
+PY
+			fi
+		fi
+	fi
+	cat > "$STAGE_DIR/rootfs/gz_env.sh" <<EOF
+#!/usr/bin/env bash
+export PX4_GZ_MODELS="$STAGE_DIR/models"
+export PX4_GZ_WORLDS="$STAGE_DIR/worlds"
+export PX4_GZ_PLUGINS="$PX4_BUILD/src/modules/simulation/gz_plugins"
+export PX4_GZ_SERVER_CONFIG="$GZ_SRV_CFG"
+export GZ_SIM_RESOURCE_PATH="\${GZ_SIM_RESOURCE_PATH:+\$GZ_SIM_RESOURCE_PATH:}\$PX4_GZ_MODELS:\$PX4_GZ_WORLDS"
+export GZ_SIM_SYSTEM_PLUGIN_PATH="\${GZ_SIM_SYSTEM_PLUGIN_PATH:+\$GZ_SIM_SYSTEM_PLUGIN_PATH:}\$PX4_GZ_PLUGINS"
+if [ -n "\$PX4_GZ_SERVER_CONFIG" ]; then
+	export GZ_SIM_SERVER_CONFIG_PATH="\$PX4_GZ_SERVER_CONFIG"
+fi
+EOF
+	PX4_ETC="$STAGE_DIR/etc"
+	PX4_ROOTFS="$STAGE_DIR/rootfs"
+else
+	PX4_ETC="$PX4_BUILD/etc"
+	PX4_ROOTFS="$PX4_BUILD/rootfs"
+fi
 
 # Apply the ground-station and vibration settings once PX4 is up. They are set on every start (both ways) because
 # PX4 saves parameter changes between runs. An environment override (PX4_PARAM_...) does not
@@ -178,19 +319,18 @@ PARAM_PID=$!
 if pgrep -f "[M]icroXRCEAgent udp4 -p ${UXRCE_PORT}( |$)" >/dev/null; then
 	echo "[sim] DDS agent already running on UDP port $UXRCE_PORT, reusing it"
 else
-	LD_LIBRARY_PATH="$ROOT/install/agent/lib:$LD_LIBRARY_PATH" "$AGENT" udp4 -p "$UXRCE_PORT" > "$ROOT/logs/agent.log" 2>&1 &
+	LD_LIBRARY_PATH="$INSTALL_DIR/agent/lib:${LD_LIBRARY_PATH:-}" "$AGENT" udp4 -p "$UXRCE_PORT" > "$LOG_DIR/agent.log" 2>&1 &
 	AGENT_PID=$!
-	echo "[sim] DDS agent started on UDP port $UXRCE_PORT (log: logs/agent.log)"
+	echo "[sim] DDS agent started on UDP port $UXRCE_PORT (log: $LOG_DIR/agent.log)"
 fi
 
-PX4_BUILD="$ROOT/PX4-Autopilot/build/px4_sitl_default"
 if [[ "$PX4_INSTANCE" == 0 ]]; then
-	PX4_WD="$PX4_BUILD/rootfs"
+	PX4_WD="$PX4_ROOTFS"
 else
-	PX4_WD="$PX4_BUILD/rootfs/$PX4_INSTANCE"
+	PX4_WD="$PX4_ROOTFS/$PX4_INSTANCE"
 fi
 mkdir -p "$PX4_WD/log" "$PX4_WD/eeprom"
-echo "[sim] starting PX4 SITL (instance=$PX4_INSTANCE, model=$MODEL, world=${PX4_GZ_WORLD:-default}, GZ_PARTITION=$GZ_PARTITION, ROS_DOMAIN_ID=$ROS_DOMAIN_ID, UXRCE_PORT=$UXRCE_PORT)"
-PX4_SIM_MODEL="$MODEL" "$PX4_BIN/px4" -i "$PX4_INSTANCE" -s "etc/init.d-posix/rcS" -w "$PX4_WD" -t "$ROOT/PX4-Autopilot/test_data" "$PX4_BUILD/etc" <&0 &
+echo "[sim] starting PX4 SITL (instance=$PX4_INSTANCE, model=$MODEL, world=${PX4_GZ_WORLD:-default}, build=$PX4_BUILD, stage=${STAGE_DIR:-none}, GZ_PARTITION=$GZ_PARTITION, ROS_DOMAIN_ID=$ROS_DOMAIN_ID, UXRCE_PORT=$UXRCE_PORT)"
+PATH="$PX4_BIN:$PATH" PX4_SIM_MODEL="$MODEL" "$PX4_BIN/px4" -i "$PX4_INSTANCE" -s "etc/init.d-posix/rcS" -w "$PX4_WD" -t "$PX4_SRC_DIR/test_data" "$PX4_ETC" <&0 &
 PX4_PID=$!
 wait "$PX4_PID"

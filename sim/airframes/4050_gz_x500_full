@@ -68,6 +68,32 @@ param set-default EKF2_OF_POS_X -0.10
 param set-default EKF2_RNG_POS_X -0.10
 param set-default MPC_ALT_MODE 2
 
+# MTF-01P optical flow sensor limits (matches 4052_gz_kakute_quad and real MTF-01P datasheet).
+param set-default SENS_FLOW_MINHGT 0.08
+param set-default SENS_FLOW_MAXHGT 8
+param set-default SENS_FLOW_MAXR 8
+param set-default SENS_FLOW_RATE 70
+
+# MTF-01P optical flow realism defaults in PX4's gz_bridge (added by
+# sim/patches/px4-gz_bridge-vibration.patch; -s keeps unpatched PX4 v1.18 builds silent):
+#   SIM_OF_GYRO  0       no sensor-side gyro integral in flow msg (real MTF-01P uses FC gyro via EKF2_OF_GYR_SRC 0)
+#   SIM_OF_IDLY  20      ms image lag added in gz_bridge (~16 ms Gazebo/bridge baseline -> ~32 ms total; real 28-38 ms)
+#   SIM_OF_GDLY  0       ms gyro integral lag (only used when SIM_OF_GYRO=1)
+#   SIM_OF_QUANT 0.00213 rad/count quantisation per 20 ms frame (0.107 rad/s per count at 50 Hz, sess140 log101)
+#   SIM_OF_NOISE 0.075   rad/s white noise sigma (lifts clean Gazebo ~0.05 rad/s to real ~0.09 rad/s hover sigma)
+#   SIM_OF_SCALE 1.11    raw MTF-01P scale factor (~1.12x on Flight 1); paired with SENS_FLOW_SCALE 0.90 ONLY when
+#                        SIM_OF_SCALE exists so unpatched v1.18 SITL stays at 1.0x scale.
+# EKF2_OF_* (CTRL, N_MIN, N_MAX, GATE, QMIN) stay as PX4 defaults here so vio_px4_test.sh --px4-params overrides them cleanly.
+param set-default -s SIM_OF_GYRO 0
+param set-default -s SIM_OF_IDLY 20
+param set-default -s SIM_OF_GDLY 0
+param set-default -s SIM_OF_QUANT 0.00213
+param set-default -s SIM_OF_NOISE 0.075
+if param set-default -s SIM_OF_SCALE 1.11
+then
+	param set-default SENS_FLOW_SCALE 0.90
+fi
+
 # Sim only: leave PX4's DDS timestamps on PX4 (= simulation) time. With the default (1) the DDS
 # client moves them onto the agent's wall clock, which runs away from the cameras' /clock
 # whenever the sim is not exactly real time (indoor_1k runs at ~0.25x), and VIO on the

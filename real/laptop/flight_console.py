@@ -54,6 +54,51 @@ ALT_DEFAULT = pf.VIO_ALTERNATE  # "dots" checkbox; preflight.py's "Start VIO" fi
 DEFAULT_LIDAR_MAP = "auto"
 
 
+def _num(v, default=None):
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _age(d, default=99.0):
+    if not isinstance(d, dict):
+        return default
+    return _num(d.get("age"), default)
+
+
+def _xy(seq):
+    if isinstance(seq, (list, tuple)) and len(seq) >= 2:
+        a, b = _num(seq[0]), _num(seq[1])
+        if a is not None and b is not None:
+            return (a, b)
+    return None
+
+
+def _xyz(seq):
+    if isinstance(seq, (list, tuple)) and len(seq) >= 3:
+        a, b, c = _num(seq[0]), _num(seq[1]), _num(seq[2])
+        if a is not None and b is not None and c is not None:
+            return (a, b, c)
+    return None
+
+
+def _sanitize_bins(raw_bins):
+    if not isinstance(raw_bins, (list, tuple)) or len(raw_bins) == 0:
+        return None
+    out = []
+    for b in raw_bins:
+        v = _num(b)
+        if v is None or v < 0:
+            out.append(UNKNOWN)
+        else:
+            out.append(min(UNKNOWN, int(round(v))))
+    return out
+
+
 def _pill(text, bg, fg="#ffffff", bold=True):
     wt = "font-weight:bold;" if bold else ""
     return '<span style="background-color:%s;color:%s;%s">&nbsp;%s&nbsp;</span>' % (
@@ -70,7 +115,7 @@ def wfb_sup_running(pid_path="/run/wfb-gs/supervisor.pid"):
         return False
 
 
-def wifi_ap_active(conn_name="DroneLink5G", ifname="wlp1s0"):
+def wifi_ap_active(conn_name="DroneJetson5G", ifname=None):
     """True when NetworkManager reports `conn_name` activated on `ifname`."""
     try:
         p = subprocess.run(
@@ -265,57 +310,85 @@ class MapModel:
 
     @staticmethod
     def _push(lst, p):
-        if not lst or math.hypot(p[0] - lst[-1][0], p[1] - lst[-1][1]) > 0.02:
-            lst.append(p)
+        xy = _xy(p)
+        if xy is None:
+            return
+        if not lst or math.hypot(xy[0] - lst[-1][0], xy[1] - lst[-1][1]) > 0.02:
+            lst.append(xy)
             del lst[:-6000]
 
     def add(self, ekf, vio):
-        if ekf and not self.frozen:
-            self._push(self.ekf, (ekf[0], ekf[1]))
-            self.pos = (ekf[0], ekf[1])
-        if vio:
-            self._push(self.vio, (vio[0], vio[1]))
+        ekf_xy = _xy(ekf)
+        if ekf_xy is not None and not self.frozen:
+            self._push(self.ekf, ekf_xy)
+            self.pos = ekf_xy
+        vio_xy = _xy(vio)
+        if vio_xy is not None:
+            self._push(self.vio, vio_xy)
 
     def paint(self, g, r, big):
         g.fillRect(r, QtGui.QColor("#0f1317"))
-        pts = self.ekf + self.vio + self.ov + self.waypoints
-        if self.pos:
-            pts = pts + [self.pos]
-        if self.home:
-            pts = pts + [(self.home[0], self.home[1])]
+        if r.width() <= 1.0 or r.height() <= 1.0:
+            return
+        ekf_pts = [xy for xy in (_xy(p) for p in self.ekf) if xy is not None]
+        vio_pts = [xy for xy in (_xy(p) for p in self.vio) if xy is not None]
+        ov_pts = [xy for xy in (_xy(p) for p in self.ov) if xy is not None]
+        wp_pts = [xy for xy in (_xy(p) for p in self.waypoints) if xy is not None]
+        pos_xy = _xy(self.pos)
+        home_xy = _xy(self.home)
+        pts = ekf_pts + vio_pts + ov_pts + wp_pts
+        if pos_xy is not None:
+            pts = pts + [pos_xy]
+        if home_xy is not None:
+            pts = pts + [home_xy]
         if not pts:
             pts = [(0.0, 0.0)]
         ns, es = [p[0] for p in pts], [p[1] for p in pts]
         span = max(max(ns) - min(ns), max(es) - min(es), 3.0 if big else 2.0) * 1.25
+        if not math.isfinite(span) or span <= 1e-6:
+            span = 3.0 if big else 2.0
         cn, ce = (max(ns) + min(ns)) / 2.0, (max(es) + min(es)) / 2.0
         s = min(r.width(), r.height()) / span
+        if not math.isfinite(s) or s <= 1e-12:
+            return
         cx, cy = r.center().x(), r.center().y()
 
         def m(n, e):
             return QtCore.QPointF(cx + (e - ce) * s, cy - (n - cn) * s)
 
-        step = next(v for v in (0.25, 0.5, 1, 2, 5, 10, 20, 50, 100) if v * s >= (60 if big else 34))
+        min_px = 60 if big else 34
+        step = next((v for v in (0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000) if v * s >= min_px), None)
+        if step is None:
+            raw_step = min_px / s
+            p10 = 10.0 ** math.floor(math.log10(max(raw_step, 1e-6)))
+            step = next((mul * p10 for mul in (1.0, 2.0, 5.0, 10.0) if mul * p10 >= raw_step), 10.0 * p10)
         g.setPen(QtGui.QPen(QtGui.QColor("#1f262e"), 1))
         e = math.floor((ce - r.width() / 2.0 / s) / step) * step
-        while e < ce + r.width() / 2.0 / s:
+        e_max = ce + r.width() / 2.0 / s
+        for _ in range(256):
+            if e >= e_max:
+                break
             x = m(0, e).x()
             g.drawLine(QtCore.QPointF(x, r.top()), QtCore.QPointF(x, r.bottom()))
             e += step
         n = math.floor((cn - r.height() / 2.0 / s) / step) * step
-        while n < cn + r.height() / 2.0 / s:
+        n_max = cn + r.height() / 2.0 / s
+        for _ in range(256):
+            if n >= n_max:
+                break
             y = m(n, 0).y()
             g.drawLine(QtCore.QPointF(r.left(), y), QtCore.QPointF(r.right(), y))
             n += step
-        for lst, col, wd in ((self.ov, "#55606e", 2), (self.vio, "#6b7785", 1.5), (self.ekf, "#4fc3f7", 2.2)):
+        for lst, col, wd in ((ov_pts, "#55606e", 2), (vio_pts, "#6b7785", 1.5), (ekf_pts, "#4fc3f7", 2.2)):
             if len(lst) >= 2:
                 g.setPen(QtGui.QPen(QtGui.QColor(col), wd))
                 g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in lst]))
-        if self.waypoints:
-            if len(self.waypoints) >= 2:
+        if wp_pts:
+            if len(wp_pts) >= 2:
                 g.setPen(QtGui.QPen(QtGui.QColor(C_GREEN), 1.8 if big else 1.2, QtCore.Qt.DashLine))
-                g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in self.waypoints]))
+                g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in wp_pts]))
             wrad = 9 if big else 6
-            for wi, (wn, we) in enumerate(self.waypoints):
+            for wi, (wn, we) in enumerate(wp_pts):
                 wp = m(wn, we)
                 is_cur = (self.active_wp_idx == wi)
                 g.setPen(QtGui.QPen(QtGui.QColor("#ffffff" if is_cur else C_GREEN), 2 if is_cur else 1.5))
@@ -331,14 +404,14 @@ class MapModel:
         g.setPen(QtGui.QPen(QtGui.QColor("#5f6b78"), 1))
         g.drawLine(o + QtCore.QPointF(-5, 0), o + QtCore.QPointF(5, 0))
         g.drawLine(o + QtCore.QPointF(0, -5), o + QtCore.QPointF(0, 5))
-        if self.home:
-            hp = m(self.home[0], self.home[1])
-            if self.pos:
-                dp = m(self.pos[0], self.pos[1])
+        if home_xy is not None:
+            hp = m(home_xy[0], home_xy[1])
+            if pos_xy is not None:
+                dp = m(pos_xy[0], pos_xy[1])
                 pen = QtGui.QPen(QtGui.QColor(C_HOME), 2 if big else 1.5, QtCore.Qt.DashLine)
                 g.setPen(pen)
                 g.drawLine(dp, hp)
-                dist = math.hypot(self.pos[0] - self.home[0], self.pos[1] - self.home[1])
+                dist = math.hypot(pos_xy[0] - home_xy[0], pos_xy[1] - home_xy[1])
                 if dist > 0.15:
                     mid = (dp + hp) / 2.0
                     _text(g, mid.x() + 6, mid.y() - 6, "%.1f m" % dist, C_HOME, 15 if big else 11, True)
@@ -349,9 +422,9 @@ class MapModel:
             _font(g, rad * 1.3, True)
             g.setPen(QtGui.QColor("#000000" if self.home_locked else C_HOME))
             g.drawText(QtCore.QRectF(hp.x() - rad, hp.y() - rad, 2 * rad, 2 * rad), QtCore.Qt.AlignCenter, "H")
-        if self.pos:
-            p = m(self.pos[0], self.pos[1])
-            yaw = math.radians(self.yaw_deg or 0.0)
+        if pos_xy is not None:
+            p = m(pos_xy[0], pos_xy[1])
+            yaw = math.radians(_num(self.yaw_deg, 0.0))
             k = 13 if big else 9
 
             def rot(dx, dy):  # body (forward = up on a north-up map when yaw = 0)
@@ -418,9 +491,10 @@ class ObstacleModel:
         if self.bins:
             inc = 360.0 / len(self.bins)
             g.setPen(QtCore.Qt.NoPen)
-            for i, d in enumerate(self.bins):
+            for i, d_raw in enumerate(self.bins):
+                d = _num(d_raw)
                 a0, a1 = math.radians(i * inc - inc / 2), math.radians(i * inc + inc / 2)
-                if d >= UNKNOWN:
+                if d is None or d < 0 or d >= UNKNOWN:
                     col, rr = QtGui.QColor(80, 80, 80, 70), self.rmax
                 else:
                     rr = min(d / 100.0, self.rmax)
@@ -639,7 +713,7 @@ class Main(QtWidgets.QWidget):
             btn("checks", "Run checks", self.do_checks, "laptop + Jetson + FC, ~15 s"),
             btn("link", "Start radio link", lambda: self.do_fix("wfb_gs"), "sudo real/laptop/wfb_gs.sh start"),
             btn("wifi_ap", "5 GHz Wi-Fi", lambda: self.do_fix("wifi_ap"),
-                "Join the Jetson's 5 GHz AP DroneJetson5G (10.43.0.1), else start the laptop AP DroneLink5G"),
+                "Join the Jetson's 5 GHz AP DroneJetson5G (10.43.0.1) via real/laptop/wifi_ap.sh join"),
             btn("sync", "Sync Jetson scripts", lambda: self.do_fix("sync"),
                 "real/jetson/sync.sh + restart bench_ctl"),
             btn("motor", "Motor test (props OFF)", self.do_motor_test),
@@ -787,22 +861,22 @@ class Main(QtWidgets.QWidget):
 
     # ---------- helpers
     def _ensure_default_link(self):
-        """In a daemon thread, if neither wfb nor a 5 GHz link is up: wifi_ap.sh auto (join the Jetson's AP
-        DroneJetson5G when in view, else start the laptop AP DroneLink5G)."""
+        """In a daemon thread, if neither wfb nor DroneJetson5G is up: wifi_ap.sh join (joins the
+        Jetson's 5 GHz AP DroneJetson5G only; never starts a laptop hotspot)."""
         if os.environ.get("FLIGHT_NO_AUTO_AP") == "1" or wfb_sup_running():
             return
         ap_script = os.path.join(REPO, "real", "laptop", "wifi_ap.sh")
 
         def _worker():
-            if wfb_sup_running() or wifi_ap_active() or wifi_ap_active("DroneJetson5G", None):
+            if wfb_sup_running() or wifi_ap_active("DroneJetson5G", None):
                 return
             if not os.path.isfile(ap_script):
-                self.say_sig.emit("5 GHz Hotspot auto-start skipped: real/laptop/wifi_ap.sh not found")
+                self.say_sig.emit("5 GHz Wi-Fi auto-join skipped: real/laptop/wifi_ap.sh not found")
                 return
-            self.say_sig.emit("wfb radio off & no 5 GHz link: joining the Jetson's AP (else laptop AP) ...")
+            self.say_sig.emit("wfb radio off & not on DroneJetson5G: joining the Jetson's 5 GHz AP ...")
             try:
                 p = subprocess.run(
-                    ["bash", ap_script, "auto"],
+                    ["bash", ap_script, "join"],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60,
                 )
                 lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
@@ -810,10 +884,10 @@ class Main(QtWidgets.QWidget):
                 ok = p.returncode == 0
                 self.slog.write("auto_wifi_ap", {"ok": ok, "rc": p.returncode, "msg": summary})
                 self.say_sig.emit("5 GHz Wi-Fi %s: %s" % (
-                    "ready" if ok else "failed (click 5 GHz Wi-Fi for sudo)", summary))
+                    "ready" if ok else "not joined (click 5 GHz Wi-Fi to retry)", summary))
             except Exception as e:  # noqa: BLE001
                 self.slog.write("auto_wifi_ap", {"ok": False, "msg": str(e)})
-                self.say_sig.emit("5 GHz Wi-Fi auto-start error: %s" % e)
+                self.say_sig.emit("5 GHz Wi-Fi auto-join error: %s" % e)
 
         threading.Thread(target=_worker, daemon=True).start()
     def _on_map_activated(self, _idx):
@@ -893,14 +967,14 @@ class Main(QtWidgets.QWidget):
         self.b["fclog"].setEnabled(os.path.exists(pf.FC_USB))
         self.b["motor"].setEnabled(os.path.exists(pf.FC_USB))
         self.b["shutdown"].setEnabled(up)
-        ob = (self.fl or {}).get("offboard")
-        ob_up = bool(up and ob and ob.get("age", 99.0) < 3.5)
-        ob_state = str((ob or {}).get("state") or "")
+        ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
+        ob_up = bool(up and isinstance(ob, dict) and _age(ob) < 3.5)
+        ob_state = str((ob or {}).get("state") or "") if isinstance(ob, dict) else ""
         ob_active = ob_state in ("ENTERING", "ACTIVE_MISSION", "ACTIVE_RTH", "HOLDING", "LANDING")
         self.b["rth_go"].setEnabled(ob_up and ob_state != "ACTIVE_RTH")
-        self.b["rth_stop"].setEnabled(ob_up and ob_active)
+        self.b["rth_stop"].setEnabled(ob_up and (ob_active or ob_state in ("PREFLIGHT_FAIL", "FAULT")))
         self.b["mis_load"].setEnabled(ob_up)
-        self.b["mis_go"].setEnabled(ob_up and ob_state in ("IDLE", "CANCELLED", "HOLDING"))
+        self.b["mis_go"].setEnabled(ob_up and ob_state in ("IDLE", "CANCELLED", "HOLDING", "PREFLIGHT_FAIL", "FAULT"))
         self.b["mis_pause"].setEnabled(ob_up and ob_state == "ACTIVE_MISSION")
         self.b["mis_resume"].setEnabled(ob_up and ob_state == "HOLDING")
 
@@ -964,9 +1038,9 @@ class Main(QtWidgets.QWidget):
             title, fn = pf.FIXES[key]
         elif key == "wifi_ap":
             ap_sh = os.path.join(REPO, "real/laptop/wifi_ap.sh")
-            title = "Join the Jetson's 5 GHz AP (else laptop AP)"
+            title = "Join the Jetson's 5 GHz AP (DroneJetson5G)"
             fn = lambda log=None: pf.in_terminal(
-                "%s auto || sudo %s start" % (ap_sh, ap_sh), "5 GHz Wi-Fi"
+                "%s join" % ap_sh, "5 GHz Wi-Fi (DroneJetson5G)"
             )
         else:
             self.msg("unknown fix: %s" % key)
@@ -1042,8 +1116,10 @@ class Main(QtWidgets.QWidget):
             self.link.post("/vio_stop", {}) if self.link.base else pf.http_post("/vio_stop", {})))
 
     def do_shutdown(self):
-        st_fc = (((self.fl or {}).get("vio_px4") or {}).get("fc") or {}).get("status") or {}
-        if st_fc.get("age", 99) < 5.0 and st_fc.get("arming_state") == 2:
+        v_fc = (self.fl or {}).get("vio_px4") if isinstance(self.fl, dict) else None
+        fc_d = v_fc.get("fc") if isinstance(v_fc, dict) else None
+        st_fc = fc_d.get("status") if isinstance(fc_d, dict) else None
+        if isinstance(st_fc, dict) and _age(st_fc) < 5.0 and st_fc.get("arming_state") == 2:
             QtWidgets.QMessageBox.warning(self, "FC is ARMED",
                                           "Disarm the flight controller before shutting down the Jetson.")
             return
@@ -1183,40 +1259,48 @@ class Main(QtWidgets.QWidget):
         """Format battery current cleanly: prefer pos_supervisor's 1 s EMA (current_filt_a) to avoid
         raw ADC ripple (log17: -2.7..+58 A when BAT1_I_FILT=0). While armed, also show PX4's 50 s
         current_average_a (ignored while disarmed because PX4 resets it to BAT_AVRG_CURRENT=22.5 A)."""
-        cf = bat.get("current_filt_a")
-        ca = bat.get("current_average_a")
-        cr = bat.get("current_a")
-        cur = cf if (cf is not None and math.isfinite(cf) and cf >= 0) else (
-            ca if (armed and ca is not None and math.isfinite(ca) and ca >= 0) else (
-                cr if (cr is not None and math.isfinite(cr) and cr >= 0) else None))
-        if cur is None:
+        if not isinstance(bat, dict):
+            return "- A"
+        cf = _num(bat.get("current_filt_a"))
+        ca = _num(bat.get("current_average_a"))
+        cr = _num(bat.get("current_a"))
+        cur_from_ca = False
+        if cf is not None and cf >= 0:
+            cur = cf
+        elif armed and ca is not None and ca >= 0:
+            cur = ca
+            cur_from_ca = True
+        elif cr is not None and cr >= 0:
+            cur = cr
+        else:
             return "- A"
         s = "%.2f A" % cur
-        if armed and ca is not None and math.isfinite(ca) and ca > 0 and cur is not ca:
+        if armed and ca is not None and ca > 0 and not cur_from_ca:
             s += " (avg %.1f A)" % ca
         return s
 
     def _update_fc_hud(self, v, running):
         L = self.lbl
-        fc = (v or {}).get("fc") or {}
-        v_fresh = bool(v and v.get("age", 99) < 3.5)
-        st_tmp = fc.get("status") if v_fresh else None
-        armed_now = bool(st_tmp and st_tmp.get("age", 99) <= 3.5 and st_tmp.get("arming_state") == 2)
+        v = v if isinstance(v, dict) else None
+        fc = (v.get("fc") if isinstance(v.get("fc"), dict) else {}) if v else {}
+        v_fresh = bool(v and _age(v) < 3.5)
+        st_tmp = fc.get("status") if (v_fresh and isinstance(fc.get("status"), dict)) else None
+        armed_now = bool(st_tmp and _age(st_tmp) <= 3.5 and st_tmp.get("arming_state") == 2)
 
         # 1. Battery row
-        bat = fc.get("battery") if v_fresh else None
-        if bat and bat.get("age", 99) < 5.0 and bat.get("connected") and (bat.get("voltage_v") or 0) > 1.0:
-            vv = float(bat["voltage_v"])
-            cells = max(1, int(bat.get("cell_count") or 4))
-            per = vv / cells
+        bat = fc.get("battery") if (v_fresh and isinstance(fc.get("battery"), dict)) else None
+        bat_vv = _num(bat.get("voltage_v")) if bat else None
+        if bat and _age(bat) < 5.0 and bat.get("connected") and bat_vv is not None and bat_vv > 1.0:
+            cells = max(1, int(_num(bat.get("cell_count"), 4)))
+            per = bat_vv / cells
             cur_s = self._bat_current_str(bat, armed=armed_now)
-            rem = bat.get("remaining")
+            rem = _num(bat.get("remaining"))
             if rem is not None and rem >= 0:
                 pct = rem if rem > 1.05 else rem * 100.0
                 rem_s = ", %.0f %%" % pct
             else:
                 rem_s = ""
-            L["bat"].setText("%.2f V = %.2f V/cell (%dS), %s%s" % (vv, per, cells, cur_s, rem_s))
+            L["bat"].setText("%.2f V = %.2f V/cell (%dS), %s%s" % (bat_vv, per, cells, cur_s, rem_s))
             L["bat"].setStyleSheet("color:#43a047" if per >= 3.85 else ("color:#fb8c00" if per >= 3.70 else "color:#e53935"))
         elif v_fresh and fc:
             L["bat"].setText("no battery voltage (flight battery disconnected?)")
@@ -1226,22 +1310,22 @@ class Main(QtWidgets.QWidget):
             L["bat"].setStyleSheet("color:#fb8c00" if running else "")
 
         # 2. FC state / RC row (rich HTML badges)
-        st_fc = fc.get("status") if v_fresh else None
-        ekf = (fc.get("ekf") or {}) if v_fresh else {}
-        rng = (fc.get("rng") or {}) if v_fresh else {}
-        rc = fc.get("rc") if v_fresh else None
-        if st_fc and st_fc.get("age", 99) <= 3.5:
+        st_fc = fc.get("status") if (v_fresh and isinstance(fc.get("status"), dict)) else None
+        ekf = (fc.get("ekf") if isinstance(fc.get("ekf"), dict) else {}) if v_fresh else {}
+        rng = (fc.get("rng") if isinstance(fc.get("rng"), dict) else {}) if v_fresh else {}
+        rc = fc.get("rc") if (v_fresh and isinstance(fc.get("rc"), dict)) else None
+        if st_fc and _age(st_fc) <= 3.5:
             armed = st_fc.get("arming_state") == 2
             arm_b = _pill("ARMED", "#d32f2f") if armed else _pill("DISARMED", "#2e7d32")
             nav = st_fc.get("nav_state")
             mode_nm = pf.NAV_STATES.get(nav, "mode %s" % nav)
             mode_b = _pill(mode_nm, "#1565c0" if nav == 2 else "#ef6c00")
 
-            db = rng.get("dist_bottom")
-            rng_ok = (db is not None and math.isfinite(db) and rng.get("dist_bottom_valid")
+            db = _num(rng.get("dist_bottom"))
+            rng_ok = (db is not None and rng.get("dist_bottom_valid")
                       and not ekf.get("cs_rng_fault") and not ekf.get("cs_rng_stuck"))
-            if db is not None and math.isfinite(db):
-                cm = int(round(float(db) * 100.0))
+            if db is not None:
+                cm = int(round(db * 100.0))
                 rng_b = ('<b style="color:%s">PB04&nbsp;%d&nbsp;cm%s</b>'
                          % ("#2e7d32" if rng_ok else "#ef6c00", cm, "" if rng_ok else "!"))
             else:
@@ -1253,8 +1337,21 @@ class Main(QtWidgets.QWidget):
                 _pill("EV yaw", "#2e7d32") if ekf.get("cs_ev_yaw") else _pill("EV yaw:off", "#ef6c00"),
             ]
             if ekf.get("cs_ev_vel"):
-                belly_on = bool((v.get("belly") or {}).get("on"))
-                f_badges.append(_pill("belly vel", "#2e7d32") if belly_on else _pill("EV vel!", "#d32f2f"))
+                vel_src = v.get("vel_src")
+                belly_d = v.get("belly") if isinstance(v.get("belly"), dict) else {}
+                belly_on = bool(belly_d.get("on"))
+                if vel_src == "belly" or (vel_src is None and belly_on):
+                    f_badges.append(_pill("belly vel", "#2e7d32"))
+                elif vel_src == "vio":
+                    f_badges.append(_pill("VIO vel", "#0277bd"))
+                elif vel_src == "zero":
+                    f_badges.append(_pill("zero vel", "#00838f"))
+                elif v.get("source") is not None:
+                    f_badges.append(_pill("EV vel", "#0277bd"))
+                else:
+                    f_badges.append(_pill("EV vel!", "#d32f2f"))
+            if v.get("ekf_vel_suspect"):
+                f_badges.append(_pill("EKF vel!", "#ef6c00"))
             src = v.get("source")
             if src is not None:
                 src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "vio": "#2e7d32",
@@ -1263,9 +1360,9 @@ class Main(QtWidgets.QWidget):
                 if v.get("hover_hold"):
                     f_badges.append(_pill("hover_hold", "#00838f"))
 
-            rc_ok = bool(rc and rc.get("age", 99) <= 1.5 and rc.get("valid"))
+            rc_ok = bool(rc and _age(rc) <= 1.5 and rc.get("valid"))
             if rc_ok:
-                rc_b = '<b style="color:#2e7d32">RC&nbsp;OK</b>&nbsp;(thr&nbsp;%+.2f)' % (rc.get("throttle") or 0.0)
+                rc_b = '<b style="color:#2e7d32">RC&nbsp;OK</b>&nbsp;(thr&nbsp;%+.2f)' % _num(rc.get("throttle"), 0.0)
             else:
                 rc_b = _pill("RC LOST", "#d32f2f")
 
@@ -1278,47 +1375,73 @@ class Main(QtWidgets.QWidget):
             L["fc_state"].setText(html.escape("waiting for VIO / DDS" if running else "-"))
 
         # 3. ESC thermal / RPM row (cross-checked for AM32 EDT ADC/VREF drift)
-        esc = fc.get("esc") if v_fresh else None
-        if esc and esc.get("age", 99.0) < 5.0:
-            temps = esc.get("temps_c") or []
-            rpms = esc.get("rpms") or []
+        esc = fc.get("esc") if (v_fresh and isinstance(fc.get("esc"), dict)) else None
+        if esc and _age(esc) < 5.0:
+            temps = esc.get("temps_c") if isinstance(esc.get("temps_c"), (list, tuple)) else []
+            rpms = esc.get("rpms") if isinstance(esc.get("rpms"), (list, tuple)) else []
             parts = []
             for idx in range(min(4, max(len(temps), len(rpms)))):
-                tc = ("%.0fC" % temps[idx]) if (idx < len(temps) and temps[idx] is not None) else "-"
-                rm = ("%d" % rpms[idx]) if (idx < len(rpms) and rpms[idx]) else "0"
+                tv = _num(temps[idx]) if idx < len(temps) else None
+                rv = _num(rpms[idx]) if idx < len(rpms) else None
+                tc = ("%.0fC" % tv) if tv is not None else "-"
+                rm = ("%d" % int(round(rv))) if (rv is not None and rv != 0) else "0"
                 parts.append("M%d %s/%s" % (idx + 1, tc, rm))
             if esc.get("edt_suspect"):
-                ratio = esc.get("edt_v_ratio")
+                ratio = _num(esc.get("edt_v_ratio"))
                 r_s = (" V=%.2fx" % ratio) if ratio is not None else ""
                 L["esc"].setText("%s  [AM32 EDT drift suspect%s: temp unreliable]" % ("  ".join(parts), r_s))
                 L["esc"].setStyleSheet("color:#0288d1")
             else:
-                mc = esc.get("max_c")
+                mc = _num(esc.get("max_c"))
                 L["esc"].setText("  ".join(parts) + ("  (max %.0f C)" % mc if mc is not None else ""))
                 L["esc"].setStyleSheet("color:#e53935" if (mc is not None and mc >= 100) else (
-                    "color:#fb8c00" if (mc is not None and mc >= 90) else "color:#43a047"))
+                    "color:#fb8c00" if (mc is not None and mc >= 90) else (
+                        "color:#43a047" if mc is not None else "")))
         else:
             L["esc"].setText("no /fmu/out/esc_status over DDS" if v_fresh else "-")
             L["esc"].setStyleSheet("")
 
         # 4. Autonomy / Offboard row + side panel label
-        ob = (self.fl or {}).get("offboard")
-        if ob and ob.get("age", 99.0) < 3.5:
+        ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
+        if isinstance(ob, dict) and _age(ob) < 3.5:
             ost = str(ob.get("state") or "IDLE")
             dry_s = " [DRY-RUN]" if ob.get("dry_run") else ""
-            rdy = ob.get("ready") or {}
-            fails = rdy.get("failures") or []
-            mis = ob.get("mission") or {}
-            rth = ob.get("rth") or {}
+            rdy = ob.get("ready") if isinstance(ob.get("ready"), dict) else {}
+            fails = rdy.get("failures") if isinstance(rdy.get("failures"), (list, tuple)) else []
+            mis = ob.get("mission") if isinstance(ob.get("mission"), dict) else {}
+            rth_d = ob.get("rth") if isinstance(ob.get("rth"), dict) else {}
             detail = ""
             if ost == "ACTIVE_RTH":
                 detail = " | RTH %s (%.1f m%s)" % (
-                    rth.get("phase") or "?", float(rth.get("home_dist_m") or 0.0),
-                    ", pad" if rth.get("pad_locked") else "")
-            elif ost in ("ACTIVE_MISSION", "HOLDING"):
-                detail = " | %s %s/%s (%s)" % (
-                    mis.get("name") or "mission", int(mis.get("task_idx") or 0) + 1,
-                    int(mis.get("task_count") or 0), mis.get("phase") or "-")
+                    rth_d.get("phase") or "?", _num(rth_d.get("home_dist_m"), 0.0),
+                    ", pad" if rth_d.get("pad_locked") else "")
+            elif ost == "ACTIVE_MISSION":
+                tc = int(_num(mis.get("task_count"), 0))
+                ti = int(_num(mis.get("task_idx"), 0))
+                if tc > 0:
+                    shown_i = max(1, min(ti + 1, tc))
+                    detail = " | %s %d/%d (%s)" % (
+                        mis.get("name") or "mission", shown_i, tc, mis.get("phase") or "-")
+                else:
+                    why_h = ob.get("last_reason") or mis.get("reason") or "active"
+                    detail = " | %s" % why_h
+            elif ost == "HOLDING":
+                amode = str(ob.get("active_mode") or "").lower()
+                why_h = ob.get("last_reason") or mis.get("reason") or "holding"
+                tc = int(_num(mis.get("task_count"), 0))
+                ti = int(_num(mis.get("task_idx"), 0))
+                if amode == "rth":
+                    detail = " | RTH: %s" % why_h
+                elif tc > 0 and ob.get("last_reason"):
+                    shown_i = max(1, min(ti + 1, tc))
+                    detail = " | %s %d/%d (%s)" % (
+                        mis.get("name") or "mission", shown_i, tc, why_h)
+                elif tc > 0:
+                    shown_i = max(1, min(ti + 1, tc))
+                    detail = " | %s %d/%d (%s)" % (
+                        mis.get("name") or "mission", shown_i, tc, mis.get("phase") or "-")
+                else:
+                    detail = " | %s" % why_h
             elif not rdy.get("ok") and fails:
                 detail = " | wait: " + ", ".join(str(x) for x in fails[:3])
             txt = "%s%s%s" % (ost, dry_s, detail)
@@ -1336,19 +1459,19 @@ class Main(QtWidgets.QWidget):
             self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
 
         # 5. Auto-Map / Lidar map status row
-        am = (v or {}).get("auto_map") if v_fresh else None
+        am = v.get("auto_map") if (v_fresh and isinstance(v.get("auto_map"), dict)) else None
         if am:
             am_mode = str(am.get("mode") or "auto")
             am_st = str(am.get("status") or "?")
-            am_name = am.get("active_map")
-            sc = am.get("match_score")
-            upd = int(am.get("updates") or 0)
-            chk = int(am.get("candidates_checked") or 0)
+            am_name = str(am.get("active_map") or "")
+            sc = _num(am.get("match_score"))
+            upd = int(_num(am.get("updates"), 0))
+            chk = int(_num(am.get("candidates_checked"), 0))
             bits = ["%s: %s" % (am_mode, am_st)]
             if am_name:
                 bits.append(am_name)
             if sc is not None:
-                bits.append("inl %.0f%%" % (100.0 * float(sc)))
+                bits.append("inl %.0f%%" % (100.0 * sc))
             if upd > 0:
                 bits.append("+%d upd" % upd)
             elif am_st == "searching" and chk > 0:
@@ -1358,10 +1481,10 @@ class Main(QtWidgets.QWidget):
                 "color:#43a047" if am_st in ("matched", "ready") else (
                     "color:#0a84ff" if am_st == "updating" else (
                         "color:#fb8c00" if am_st in ("searching", "building") else "")))
-        elif v_fresh and (v or {}).get("self_map"):
+        elif v_fresh and isinstance(v.get("self_map"), dict):
             sm = v["self_map"]
             L["auto_map"].setText("self-map: %s (%d scans, %d builds)" % (
-                sm.get("state", "?"), sm.get("scans", 0), sm.get("builds", 0)))
+                sm.get("state", "?"), int(_num(sm.get("scans"), 0)), int(_num(sm.get("builds"), 0))))
             L["auto_map"].setStyleSheet("color:#43a047" if sm.get("state") == "ready" else "color:#fb8c00")
         else:
             L["auto_map"].setText("-" if not running else "waiting for lidar map state")
@@ -1369,29 +1492,31 @@ class Main(QtWidgets.QWidget):
 
     def _refresh_live_table(self, fl):
         """Update live telemetry check rows in-place without resetting static USB parameter check rows."""
-        if not self.checks or self.table.rowCount() == 0 or not fl:
+        if not self.checks or self.table.rowCount() == 0 or not isinstance(fl, dict) or not fl:
             return
         updates = {}
-        v = fl.get("vio_px4")
-        cam = fl.get("cam") or {}
-        v_ok = bool(v and v.get("age", 99) < 2.0)
+        v = fl.get("vio_px4") if isinstance(fl.get("vio_px4"), dict) else None
+        cam = fl.get("cam") if isinstance(fl.get("cam"), dict) else {}
+        v_age = _age(v) if v else 99.0
+        v_ok = bool(v and v_age < 2.0)
         if v_ok:
             is_sup = v.get("source") is not None
-            rate = v.get("rate_hz") or 0.0
-            q = v.get("q")
+            rate = _num(v.get("rate_hz"), 0.0)
+            q_num = _num(v.get("q"))
+            q = int(q_num) if q_num is not None else None
             src = v.get("source")
-            pub_hz = cam.get("pub_hz")
+            pub_hz = _num(cam.get("pub_hz"))
             cam_bad = pub_hz is not None and pub_hz < 5.0
             ov_alive = bool(cam.get("ov_alive"))
-            fc_v = v.get("fc") or {}
-            land_v = fc_v.get("land") or {}
-            ekf_v = fc_v.get("ekf") or {}
-            rng_v = fc_v.get("rng") or {}
-            db_v = rng_v.get("dist_bottom")
+            fc_v = v.get("fc") if isinstance(v.get("fc"), dict) else {}
+            land_v = fc_v.get("land") if isinstance(fc_v.get("land"), dict) else {}
+            ekf_v = fc_v.get("ekf") if isinstance(fc_v.get("ekf"), dict) else {}
+            rng_v = fc_v.get("rng") if isinstance(fc_v.get("rng"), dict) else {}
+            db_v = _num(rng_v.get("dist_bottom"))
             on_ground = bool(
-                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
-                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
-                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
+                (land_v.get("landed") and _age(land_v) < 5.0)
+                or (ekf_v.get("cs_vehicle_at_rest") and _age(ekf_v) < 5.0)
+                or (db_v is not None and db_v < 0.35 and _age(rng_v) < 5.0)
             )
             if v.get("waiting_fc"):
                 lvl, det = "fail", "%.1f Hz, lag %s ms, q %s, session %s; waiting for PX4 vehicle_attitude" % (
@@ -1410,44 +1535,54 @@ class Main(QtWidgets.QWidget):
                     why.append("rate %.1f Hz (< %.0f)" % (rate, min_rate))
                     if cam_bad:
                         why.append("D430 camera %.1f Hz" % pub_hz)
-                if v.get("lag_ms") is not None and v["lag_ms"] > 150:
-                    lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
-                    why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+                raw_lag = v.get("lag_ms")
+                if raw_lag is not None:
+                    lag_v = _num(raw_lag)
+                    if lag_v is None:
+                        lvl = "fail"
+                        why.append("lag invalid (%r)" % (raw_lag,))
+                    elif lag_v > 150:
+                        lvl = "fail" if lag_v > 200 else ("warn" if lvl == "ok" else lvl)
+                        why.append("lag %d ms (EKF2_DELAY_MAX 200)" % int(round(lag_v)))
                 if q is None or q < 50:
                     lvl = "warn" if lvl == "ok" else lvl
                     why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
                 src_s = (" [%s%s]" % (src, " hover_hold" if v.get("hover_hold") else "")) if src else ""
                 det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
-                    rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
+                    rate, raw_lag, q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
             updates["VIO -> FC"] = (lvl, det)
             updates["VIO -> FC (vio_px4)"] = (lvl, det)
-            if v.get("ekf_pos") and v.get("vio_pos"):
-                d = math.hypot(v["ekf_pos"][0] - v["vio_pos"][0], v["ekf_pos"][1] - v["vio_pos"][1])
+            ep_xy = _xy(v.get("ekf_pos"))
+            vp_xy = _xy(v.get("vio_pos"))
+            if ep_xy is not None and vp_xy is not None:
+                d = math.hypot(ep_xy[0] - vp_xy[0], ep_xy[1] - vp_xy[1])
                 if q is not None and q >= 50:
                     updates["EKF vs VIO position"] = ("ok" if d < 0.3 else ("warn" if d < 1.0 else "fail"),
                                                       "%.2f m apart" % d)
                 else:
                     updates["EKF vs VIO position"] = ("warn" if d >= 0.3 else "ok",
                                                       "%.2f m apart, VIO not fused (q %s)" % (d, q))
-            if v.get("att_deg"):
-                att = v["att_deg"]
-                updates["Level on the ground"] = ("ok" if max(abs(att[0]), abs(att[1])) < 5 else "warn",
-                                                  "roll %+.1f, pitch %+.1f deg" % (att[0], att[1]))
+            att_xy = _xy(v.get("att_deg"))
+            if att_xy is not None:
+                updates["Level on the ground"] = ("ok" if max(abs(att_xy[0]), abs(att_xy[1])) < 5 else "warn",
+                                                  "roll %+.1f, pitch %+.1f deg" % (att_xy[0], att_xy[1]))
         elif fl.get("running"):
-            det = "no state (%s)" % ("missing" if not v else "%.1f s old" % v["age"])
+            det = "no state (%s)" % ("missing" if not v else ("missing age" if _num(v.get("age")) is None else "%.1f s old" % v_age))
             updates["VIO -> FC"] = ("fail", det)
             updates["VIO -> FC (vio_px4)"] = ("fail", det)
 
-        o = fl.get("obstacles")
-        if o and o.get("age", 99) < 2.0:
-            r = o.get("rate_hz", 0)
+        o = fl.get("obstacles") if isinstance(fl.get("obstacles"), dict) else None
+        if o and _age(o) < 2.0:
+            r = _num(o.get("rate_hz"), 0.0)
             lvl = "ok" if r >= 6 else ("warn" if r >= 3 else "fail")
-            args_v = fl.get("vio_args") or {}
+            args_v = fl.get("vio_args") if isinstance(fl.get("vio_args"), dict) else {}
             if not o.get("depth") or (args_v.get("lidar", True) and not o.get("lidar")):
                 lvl = "warn" if lvl == "ok" else lvl
-            if o.get("depth_hz") is not None and o["depth_hz"] < 3:
+            dhz = _num(o.get("depth_hz"))
+            if dhz is not None and dhz < 3:
                 lvl = "warn" if lvl == "ok" else lvl
-            known = [b for b in o.get("bins", []) if b < UNKNOWN]
+            sbins = _sanitize_bins(o.get("bins")) or []
+            known = [b for b in sbins if b < UNKNOWN]
             near = min(known) if known else None
             updates["Obstacles -> FC"] = (
                 lvl,
@@ -1459,40 +1594,42 @@ class Main(QtWidgets.QWidget):
         elif fl.get("running"):
             updates["Obstacles -> FC"] = ("fail", "no state: with CP_DIST > 0 PX4 will not move sideways without it")
 
-        fc = (v or {}).get("fc") or {}
-        if v and v.get("age", 99) < 5.0 and fc:
-            st_fc = fc.get("status")
-            if st_fc and st_fc.get("age", 99) <= 3.0:
+        fc = (v.get("fc") if isinstance(v.get("fc"), dict) else {}) if v else {}
+        if v and _age(v) < 5.0 and fc:
+            st_fc = fc.get("status") if isinstance(fc.get("status"), dict) else None
+            if st_fc and _age(st_fc) <= 3.0:
                 updates["FC link (DDS via the Jetson)"] = (
                     "ok",
                     "vehicle_status %.1f s old%s" % (
-                        st_fc["age"], ", FC USB connected (CBRK_USB_CHK)" if st_fc.get("usb_connected") else ""),
+                        _age(st_fc, 0.0), ", FC USB connected (CBRK_USB_CHK)" if st_fc.get("usb_connected") else ""),
                 )
                 armed = st_fc.get("arming_state") == 2
                 updates["FC disarmed"] = ("fail" if armed else "ok", "armed!" if armed else "disarmed")
                 nav = st_fc.get("nav_state")
                 updates["Flight mode"] = ("ok" if nav == 2 else "warn", "%s%s" % (
                     pf.NAV_STATES.get(nav, str(nav)), "" if nav == 2 else " (take off in Position)"))
-            bat = fc.get("battery")
+            bat = fc.get("battery") if isinstance(fc.get("battery"), dict) else None
             if bat is not None:
-                if bat.get("age", 99) > 5.0 or not bat.get("connected") or not bat.get("voltage_v"):
+                bat_vv = _num(bat.get("voltage_v"))
+                if _age(bat) > 5.0 or not bat.get("connected") or bat_vv is None or bat_vv <= 0.0:
                     updates["Battery"] = ("fail", "no battery voltage (flight battery not connected?)")
                 else:
-                    cells = max(1, int(bat.get("cell_count") or 4))
-                    per = bat["voltage_v"] / cells
+                    cells = max(1, int(_num(bat.get("cell_count"), 4)))
+                    per = bat_vv / cells
                     lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.7 else "fail")
-                    rem = bat.get("remaining")
+                    rem = _num(bat.get("remaining"))
                     pct_s = (", %.0f %%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
-                    armed_tbl = bool(st_fc and st_fc.get("age", 99) <= 3.5 and st_fc.get("arming_state") == 2)
+                    armed_tbl = bool(st_fc and _age(st_fc) <= 3.5 and st_fc.get("arming_state") == 2)
                     updates["Battery"] = (lvl, "%.2f V = %.2f V/cell (%dS), %s%s" % (
-                        bat["voltage_v"], per, cells, self._bat_current_str(bat, armed=armed_tbl), pct_s))
-            rng = fc.get("rng")
-            ekf = fc.get("ekf") or {}
+                        bat_vv, per, cells, self._bat_current_str(bat, armed=armed_tbl), pct_s))
+            rng = fc.get("rng") if isinstance(fc.get("rng"), dict) else None
+            ekf = fc.get("ekf") if isinstance(fc.get("ekf"), dict) else {}
             if rng:
-                db = rng.get("dist_bottom")
-                ok_r = (bool(rng.get("dist_bottom_valid")) and ekf.get("cs_rng_hgt", True) is not False
+                db = _num(rng.get("dist_bottom"))
+                ok_r = (bool(rng.get("dist_bottom_valid")) and db is not None
+                        and ekf.get("cs_rng_hgt", True) is not False
                         and not ekf.get("cs_rng_fault") and not ekf.get("cs_rng_stuck"))
-                cm_s = "%d cm (%.2f m)" % (int(round(db * 100)), db) if (db is not None and math.isfinite(db)) else "nan"
+                cm_s = "%d cm (%.2f m)" % (int(round(db * 100)), db) if db is not None else "nan"
                 updates["Rangefinder (PB04)"] = (
                     "ok" if ok_r else "warn",
                     "EKF distance to ground %s, %s%s" % (
@@ -1502,11 +1639,13 @@ class Main(QtWidgets.QWidget):
             if ekf:
                 faults = [n for n in ("cs_baro_fault", "cs_rng_fault", "cs_rng_stuck",
                                       "fs_bad_acc_vertical", "fs_bad_acc_clipping") if ekf.get(n)]
-                aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), ("belly vel", "cs_ev_vel"),
+                vel_src = v.get("vel_src")
+                ev_vel_lbl = "VIO vel" if vel_src == "vio" else ("zero vel" if vel_src == "zero" else "belly vel")
+                aid = [n for n, k in (("VIO pos", "cs_ev_pos"), ("VIO yaw", "cs_ev_yaw"), (ev_vel_lbl, "cs_ev_vel"),
                                       ("flow", "cs_opt_flow"), ("range hgt", "cs_rng_hgt"), ("baro hgt", "cs_baro_hgt"))
                        if ekf.get(k)]
                 if v.get("source") and v["source"] != "none":
-                    aid.append("sup:" + v["source"] + ("+hover" if v.get("hover_hold") else ""))
+                    aid.append("sup:" + str(v["source"]) + ("+hover" if v.get("hover_hold") else ""))
                 tilt, yaw = ekf.get("cs_tilt_align"), ekf.get("cs_yaw_align")
                 lvl = "fail" if faults or not tilt else ("ok" if ekf.get("cs_ev_pos") and yaw else "warn")
                 updates["EKF2 solution"] = (
@@ -1524,13 +1663,14 @@ class Main(QtWidgets.QWidget):
             updates[ec["name"]] = (ec["level"], ec["detail"])
             oc = pf.offboard_dds_check(self.fl)
             updates[oc["name"]] = (oc["level"], oc["detail"])
-            rc = fc.get("rc")
+            rc = fc.get("rc") if isinstance(fc.get("rc"), dict) else None
             if rc is not None:
-                if rc.get("age", 99) > 1.5 or not rc.get("valid"):
-                    updates["RC link"] = ("fail", "no manual_control_setpoint for %.1f s: transmitter on?" % rc["age"])
+                rc_age = _age(rc)
+                if rc_age > 1.5 or not rc.get("valid"):
+                    updates["RC link"] = ("fail", "no manual_control_setpoint for %.1f s: transmitter on?" % rc_age)
                 else:
                     updates["RC link"] = ("ok", "sticks arriving (source %s), throttle %+.2f" % (
-                        rc.get("data_source"), rc.get("throttle") or 0))
+                        rc.get("data_source"), _num(rc.get("throttle"), 0.0)))
 
         if not updates:
             return
@@ -1562,23 +1702,24 @@ class Main(QtWidgets.QWidget):
 
     # ---------- updates
     def on_status(self, st):
-        self.st = st
+        self.st = st if isinstance(st, dict) else None
         L = self.lbl
-        if st is None:
+        if self.st is None:
             L["link"].setText("Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1 / 5G AP / Wi-Fi)")
             L["link"].setStyleSheet("color:#e53935")
             self.update_buttons()
             return
+        st = self.st
         self._sync_lidar_maps(st)
         scan_warn = self.link.name in ("wifi_ap", "wifi") and pf.gnome_settings_running()
         L["link"].setText("%s, %.0f ms%s" % (
-            self.link.name, (self.link.rtt or 0) * 1000,
+            self.link.name, _num(self.link.rtt, 0.0) * 1000,
             " — close GNOME Settings (Wi-Fi scanning!)" if scan_warn else ""))
         L["link"].setStyleSheet("color:#43a047" if (self.link.name in ("radio", "wifi_ap", "cable") and not scan_warn) else "color:#fb8c00")
-        sy = st.get("sys") or {}
+        sy = st.get("sys") if isinstance(st.get("sys"), dict) else {}
         L["jet"].setText("load %.1f, %s MB free, %.0f C, %s GB disk" % (
-            sy.get("load", 0), sy.get("mem_mb"), sy.get("temp_c") or 0, sy.get("disk_free_gb")))
-        rec = st.get("rec") or {}
+            _num(sy.get("load"), 0.0), sy.get("mem_mb"), _num(sy.get("temp_c"), 0.0), sy.get("disk_free_gb")))
+        rec = st.get("rec") if isinstance(st.get("rec"), dict) else {}
         if "auto_log" in rec and not self._auto_log_user_set:
             if self.rec_auto.isChecked() != bool(rec["auto_log"]):
                 self.rec_auto.blockSignals(True)
@@ -1588,31 +1729,33 @@ class Main(QtWidgets.QWidget):
         auto_now = bool(rec.get("auto_started"))
         if self._last_rec_active is not None:
             if active_now and not self._last_rec_active and auto_now:
-                self.msg("AUTO flight log started: %s (max %d s)" % (rec.get("name", "?"), rec.get("max_s", 600)))
+                self.msg("AUTO flight log started: %s (max %d s)" % (rec.get("name", "?"), int(_num(rec.get("max_s"), 600))))
                 say("Auto flight log started.")
             elif not active_now and self._last_rec_active and self._last_rec_auto:
-                last = rec.get("last") or {}
+                last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
                 self.msg("AUTO flight log saved: %s (%.0f s, %s)" % (
-                    last.get("name", "?"), last.get("duration_s", 0), last.get("stop", "auto")))
+                    last.get("name", "?"), _num(last.get("duration_s"), 0.0), last.get("stop", "auto")))
                 say("Flight log saved.")
         self._last_rec_active = active_now
         self._last_rec_auto = auto_now if active_now else False
         if active_now:
             tag = "AUTO REC" if auto_now else "RECORDING"
-            L["rec"].setText("%s %s  %.0f / %d s, %.2f GB" % (tag, rec["name"], rec["elapsed"], rec["max_s"],
-                                                              rec.get("bytes", 0) / 1e9))
+            L["rec"].setText("%s %s  %.0f / %d s, %.2f GB" % (
+                tag, rec.get("name", "?"), _num(rec.get("elapsed"), 0.0), int(_num(rec.get("max_s"), 0)),
+                _num(rec.get("bytes"), 0.0) / 1e9))
             L["rec"].setStyleSheet("color:#e53935")
         else:
-            last = rec.get("last")
+            last = rec.get("last") if isinstance(rec.get("last"), dict) else None
             idle_s = "auto-ready (on arm)" if rec.get("auto_log", self.rec_auto.isChecked()) else "off"
-            L["rec"].setText(idle_s + ("  (last %s, %.0f s, %s)" % (last["name"], last["duration_s"], last["stop"]) if last else ""))
+            L["rec"].setText(idle_s + ("  (last %s, %.0f s, %s)" % (
+                last.get("name", "?"), _num(last.get("duration_s"), 0.0), last.get("stop", "?")) if last else ""))
             L["rec"].setStyleSheet("color:#43a047" if rec.get("auto_log", self.rec_auto.isChecked()) else "")
-        args = st.get("vio_args") or {}
+        args = st.get("vio_args") if isinstance(st.get("vio_args"), dict) else {}
         if not st.get("vio_running"):
             L["vio"].setText("not running: Start VIO (flight)")
             L["vio"].setStyleSheet("color:#e53935")
         else:
-            inited = (st.get("cam") or {}).get("initialised")
+            inited = (st.get("cam") if isinstance(st.get("cam"), dict) else {}).get("initialised")
             m_tag = (", map %s" % args["lidar_map"]) if args.get("lidar_map") else ""
             sup_tag = ", sup" if args.get("supervisor") else ""
             L["vio"].setText("%s%s%s, %s" % (args.get("mode", "bench"), sup_tag, m_tag,
@@ -1621,20 +1764,58 @@ class Main(QtWidgets.QWidget):
         self.update_buttons()
 
     def on_vio(self, v):
+        if not isinstance(v, dict):
+            return
         if not self.map.ekf and v.get("ok"):  # bench mode (no /flight state): OpenVINS path, x/y as north/east
-            for p in v.get("path", []):
-                MapModel._push(self.map.ov, (p[1], p[2]))
-            if v.get("pos"):
-                self.map.pos = (v["pos"][0], v["pos"][1])
+            for p in (v.get("path") if isinstance(v.get("path"), (list, tuple)) else ()):
+                if isinstance(p, (list, tuple)) and len(p) >= 3:
+                    MapModel._push(self.map.ov, (p[1], p[2]))
+            pos_xy = _xy(v.get("pos"))
+            if pos_xy is not None:
+                self.map.pos = pos_xy
             self.stage.update()
 
+    def _resolve_active_wp_idx(self, ob, mis, wps):
+        if ob.get("state") != "ACTIVE_MISSION" or not wps:
+            return None
+        wp_raw = _num(mis.get("wp_idx"))
+        if wp_raw is not None:
+            wi = int(wp_raw)
+            return wi if 0 <= wi < len(wps) else None
+        tidx_f = _num(mis.get("task_idx"))
+        if tidx_f is None:
+            return None
+        tidx = int(tidx_f)
+        if tidx < 0:
+            return None
+        sm = self._staged_mission if isinstance(self._staged_mission, dict) else None
+        if sm and isinstance(sm.get("tasks"), list) and (
+            (mis.get("id") and sm.get("id") == mis.get("id"))
+            or (mis.get("name") and sm.get("name") == mis.get("name"))
+        ):
+            goto_indices = [i for i, tk in enumerate(sm["tasks"]) if isinstance(tk, dict) and tk.get("type") == "goto"]
+            if len(goto_indices) == len(wps):
+                if tidx in goto_indices:
+                    return goto_indices.index(tidx)
+                prev = [wi for wi, gi in enumerate(goto_indices) if gi <= tidx]
+                return prev[-1] if prev else 0
+        tcnt = int(_num(mis.get("task_count"), len(wps)))
+        if tcnt == len(wps):
+            return tidx if tidx < len(wps) else None
+        if tcnt > len(wps) > 0:
+            if tidx >= tcnt:
+                return None
+            return min(len(wps) - 1, max(0, (tidx * len(wps)) // tcnt))
+        return tidx if tidx < len(wps) else len(wps) - 1
+
     def on_flight(self, fl):
+        fl = fl if isinstance(fl, dict) else None
         self.fl = fl
         L = self.lbl
         if not fl:
             self.stage.update()
             return
-        v = fl.get("vio_px4")
+        v = fl.get("vio_px4") if isinstance(fl.get("vio_px4"), dict) else None
         running = bool(fl.get("running"))
         now_m = time.monotonic()
         # the text rows re-lay out the side panel: 4 Hz is plenty (they ran at 10 Hz and stalled the video)
@@ -1643,20 +1824,21 @@ class Main(QtWidgets.QWidget):
             self._t_labels = now_m
             self._update_fc_hud(v, running)
 
-        if v and v.get("age", 99) < 2:
-            q = v.get("q")
-            cam = fl.get("cam") or {}
-            pub_hz = cam.get("pub_hz")
+        if v and _age(v) < 2:
+            q_num = _num(v.get("q"))
+            q = int(q_num) if q_num is not None else None
+            cam = fl.get("cam") if isinstance(fl.get("cam"), dict) else {}
+            pub_hz = _num(cam.get("pub_hz"))
             cam_bad = pub_hz is not None and pub_hz < 5.0
-            fc_v = v.get("fc") or {}
-            land_v = fc_v.get("land") or {}
-            ekf_v = fc_v.get("ekf") or {}
-            rng_v = fc_v.get("rng") or {}
-            db_v = rng_v.get("dist_bottom")
+            fc_v = v.get("fc") if isinstance(v.get("fc"), dict) else {}
+            land_v = fc_v.get("land") if isinstance(fc_v.get("land"), dict) else {}
+            ekf_v = fc_v.get("ekf") if isinstance(fc_v.get("ekf"), dict) else {}
+            rng_v = fc_v.get("rng") if isinstance(fc_v.get("rng"), dict) else {}
+            db_v = _num(rng_v.get("dist_bottom"))
             on_ground = bool(
-                (land_v.get("landed") and land_v.get("age", 99) < 5.0)
-                or (ekf_v.get("cs_vehicle_at_rest") and ekf_v.get("age", 99) < 5.0)
-                or (db_v is not None and math.isfinite(db_v) and db_v < 0.35 and rng_v.get("age", 99) < 5.0)
+                (land_v.get("landed") and _age(land_v) < 5.0)
+                or (ekf_v.get("cs_vehicle_at_rest") and _age(ekf_v) < 5.0)
+                or (db_v is not None and db_v < 0.35 and _age(rng_v) < 5.0)
             )
             zupt_standby = bool(
                 v.get("source") == "none" and not v.get("waiting_fc") and not cam_bad
@@ -1664,64 +1846,75 @@ class Main(QtWidgets.QWidget):
             )
             ok = (q is not None and q >= 50 and not v.get("waiting_fc")) or zupt_standby
             if labels_due:
+                rate_v = _num(v.get("rate_hz"), 0.0)
                 if zupt_standby:
                     L["fc"].setText("0.0 Hz (still on ground: OpenVINS ZUPT active, lidar >= 35 cm)")
                 elif v.get("source") is not None:
                     src_desc = "%s%s" % (v["source"], " hover_hold" if v.get("hover_hold") else "")
-                    std_s = ", std %.2f m" % v["pos_std"] if v.get("pos_std") is not None else ""
-                    lid_s = (", r%s inl %.2f" % (v["lidar_rank"], v["lidar_inl"])) if v.get("lidar_rank") is not None else ""
+                    ps_v = _num(v.get("pos_std"))
+                    std_s = ", std %.2f m" % ps_v if ps_v is not None else ""
+                    linl = _num(v.get("lidar_inl"))
+                    lid_s = (", r%s inl %.2f" % (v["lidar_rank"], linl)) if (v.get("lidar_rank") is not None and linl is not None) else ""
                     L["fc"].setText("%.1f Hz, lag %s ms, q %s (%s%s%s), session %s" % (
-                        v.get("rate_hz") or 0, v.get("lag_ms"), q, src_desc, std_s, lid_s, v.get("session")))
+                        rate_v, v.get("lag_ms"), q, src_desc, std_s, lid_s, v.get("session")))
                 else:
                     L["fc"].setText("%.1f Hz, lag %s ms, quality %s %s, session %s" % (
-                        v.get("rate_hz") or 0, v.get("lag_ms"), q, v.get("why") or "", v.get("session")))
+                        rate_v, v.get("lag_ms"), q, v.get("why") or "", v.get("session")))
                 L["fc"].setStyleSheet("color:#43a047" if ok else "color:#fb8c00")
             if self.last_q_ok is not None and ok != self.last_q_ok and running:
                 say("V I O good." if ok else "V I O lost.")
             self.last_q_ok = ok
-            a = v.get("att_deg") or [0, 0, 0]
-            e = v.get("ekf_pos")
-            vel = v.get("ekf_vel") or [0, 0, 0]
-            if e and labels_due:
+            a_xyz = _xyz(v.get("att_deg")) or (0.0, 0.0, 0.0)
+            e_xyz = _xyz(v.get("ekf_pos"))
+            e_xy = _xy(v.get("ekf_pos"))
+            vel_xyz = _xyz(v.get("ekf_vel")) or (0.0, 0.0, 0.0)
+            if e_xyz is not None and labels_due:
                 L["ekf"].setText("N %+.2f E %+.2f D %+.2f m, %.2f m/s | roll %+.1f pitch %+.1f yaw %.0f deg" % (
-                    e[0], e[1], e[2], math.hypot(vel[0], vel[1]), a[0], a[1], a[2]))
+                    e_xyz[0], e_xyz[1], e_xyz[2], math.hypot(vel_xyz[0], vel_xyz[1]), a_xyz[0], a_xyz[1], a_xyz[2]))
             self._update_touchdown(v)
-            self.map.add(e, v.get("vio_pos"))
-            if a and len(a) >= 3:
-                self.map.yaw_deg = a[2]
+            self.map.add(e_xy, v.get("vio_pos"))
+            if _xyz(v.get("att_deg")) is not None:
+                self.map.yaw_deg = a_xyz[2]
             self._update_home(v)
         else:
             if labels_due:
                 L["fc"].setText("no VIO -> FC state (%s)" % ("old" if v else "flight mode not running"))
                 L["fc"].setStyleSheet("color:#e53935" if running else "")
 
-        o = fl.get("obstacles")
-        if o and o.get("age", 99) < 2:
-            self.obs.bins = o["bins"]
-            known = [b for b in o["bins"] if b < UNKNOWN]
+        o = fl.get("obstacles") if isinstance(fl.get("obstacles"), dict) else None
+        sbins = _sanitize_bins(o.get("bins")) if (o and _age(o) < 2) else None
+        if o and _age(o) < 2 and sbins is not None:
+            self.obs.bins = sbins
+            known = [b for b in sbins if b < UNKNOWN]
             near = min(known) if known else None
-            k = o["bins"].index(near) if near is not None else 0
-            self.obs.near = (near, k * o.get("inc_deg", 5)) if near is not None else None
+            k = sbins.index(near) if near is not None else 0
+            inc_d = _num(o.get("inc_deg"), 5.0)
+            o_rate = _num(o.get("rate_hz"), 0.0)
+            self.obs.near = (near, k * inc_d) if near is not None else None
             self.obs.note = "%.1f Hz (lidar %s, depth %s Hz)" % (
-                o.get("rate_hz", 0), o.get("lidar_hz", "on" if o.get("lidar") else "OFF"),
+                o_rate, o.get("lidar_hz", "on" if o.get("lidar") else "OFF"),
                 o.get("depth_hz", "on" if o.get("depth") else "OFF"))
             if labels_due:
                 L["obs"].setText("%.1f Hz, lidar %s, depth %s (%s Hz of %s Hz in), nearest %s" % (
-                    o.get("rate_hz", 0), "on" if o.get("lidar") else "OFF", "on" if o.get("depth") else "OFF",
+                    o_rate, "on" if o.get("lidar") else "OFF", "on" if o.get("depth") else "OFF",
                     o.get("depth_hz", "-"), o.get("depth_in_hz", "-"),
-                    "%d cm at %d deg" % (near, k * o.get("inc_deg", 5)) if near is not None else "-"))
-                L["obs"].setStyleSheet("color:#43a047" if o.get("rate_hz", 0) >= 8 else "color:#fb8c00")
-            if o.get("depth_img") and o["depth_img"] != self._last_depth_b64:
+                    "%d cm at %d deg" % (near, int(round(k * inc_d))) if near is not None else "-"))
+                L["obs"].setStyleSheet("color:#43a047" if o_rate >= 8 else "color:#fb8c00")
+            d_img = o.get("depth_img")
+            if isinstance(d_img, str) and d_img and d_img != self._last_depth_b64:
                 try:
-                    a = np.frombuffer(base64.b64decode(o["depth_img"]), np.uint8).reshape(o["depth_h"], o["depth_w"])
-                    col = cv2.applyColorMap(255 - a, cv2.COLORMAP_JET)
-                    col[a == 0] = 0
-                    col = np.ascontiguousarray(col)
-                    self.obs.depth = QtGui.QImage(col.data, col.shape[1], col.shape[0], 3 * col.shape[1],
-                                                  QtGui.QImage.Format_BGR888).copy()
-                    self.obs.depth_mono = time.monotonic()
-                    self._last_depth_b64 = o["depth_img"]
-                except (ValueError, KeyError):
+                    dh = int(o["depth_h"])
+                    dw = int(o["depth_w"])
+                    if dh > 0 and dw > 0:
+                        a = np.frombuffer(base64.b64decode(d_img), np.uint8).reshape(dh, dw)
+                        col = cv2.applyColorMap(255 - a, cv2.COLORMAP_JET)
+                        col[a == 0] = 0
+                        col = np.ascontiguousarray(col)
+                        self.obs.depth = QtGui.QImage(col.data, col.shape[1], col.shape[0], 3 * col.shape[1],
+                                                      QtGui.QImage.Format_BGR888).copy()
+                        self.obs.depth_mono = time.monotonic()
+                        self._last_depth_b64 = d_img
+                except (ValueError, KeyError, TypeError):
                     pass
         else:
             self.obs.bins = None
@@ -1731,13 +1924,12 @@ class Main(QtWidgets.QWidget):
                 L["obs"].setText("no obstacle state")
                 L["obs"].setStyleSheet("color:#e53935" if running else "")
 
-        ob = fl.get("offboard")
-        if ob and ob.get("age", 99.0) < 3.5:
-            mis = ob.get("mission") or {}
-            wps = mis.get("waypoints_ned") or []
-            self.map.waypoints = [(float(p[0]), float(p[1])) for p in wps if isinstance(p, (list, tuple)) and len(p) >= 2]
-            tidx = mis.get("task_idx")
-            self.map.active_wp_idx = int(tidx) if (tidx is not None and ob.get("state") == "ACTIVE_MISSION") else None
+        ob = fl.get("offboard") if isinstance(fl.get("offboard"), dict) else None
+        if ob and _age(ob) < 3.5:
+            mis = ob.get("mission") if isinstance(ob.get("mission"), dict) else {}
+            wps_raw = mis.get("waypoints_ned") if isinstance(mis.get("waypoints_ned"), (list, tuple)) else []
+            self.map.waypoints = [xy for xy in (_xy(p) for p in wps_raw) if xy is not None]
+            self.map.active_wp_idx = self._resolve_active_wp_idx(ob, mis, self.map.waypoints)
         else:
             self.map.waypoints = []
             self.map.active_wp_idx = None
@@ -1750,26 +1942,30 @@ class Main(QtWidgets.QWidget):
         if now - self.last_log_t >= 1.0:
             self.last_log_t = now
             slim = dict(fl)
-            if slim.get("obstacles"):
+            if isinstance(slim.get("obstacles"), dict):
                 slim["obstacles"] = {k: v for k, v in slim["obstacles"].items() if k != "depth_img"}
-            slim["link"] = {"name": self.link.name, "rtt_ms": round((self.link.rtt or 0.0) * 1000.0, 1)}
+            slim["link"] = {"name": self.link.name, "rtt_ms": round(_num(self.link.rtt, 0.0) * 1000.0, 1)}
             slim["video"] = {
                 "belly_fps": round(self.belly.fps(), 1), "belly_stalls": self.belly.gaps(),
                 "ir_fps": round(self.ir.fps(), 1), "ir_stalls": self.ir.gaps(),
             }
-            if fl.get("jetson_clock_s") is not None:
-                slim["jetson_clock_skew_s"] = round(now - float(fl["jetson_clock_s"]), 2)
+            jclk = _num(fl.get("jetson_clock_s"))
+            if jclk is not None:
+                slim["jetson_clock_skew_s"] = round(now - jclk, 2)
             slim["warnings"] = [t for t, _lvl in self._warnings()]
             self.slog.write("flight", slim)
         self.stage.update()
 
     # ---------- home point (where the drone took off) + return line
     def _set_home(self, ned, why, speak=True):
-        self.map.home = (float(ned[0]), float(ned[1]), float(ned[2]))
+        h_xyz = _xyz(ned)
+        if h_xyz is None:
+            return
+        self.map.home = h_xyz
         self.map.home_locked = True
         self.home_why = why
         self.slog.write("home", {"ned": list(self.map.home), "why": why})
-        self.msg("home point: N %+.2f E %+.2f m (%s)" % (ned[0], ned[1], why))
+        self.msg("home point: N %+.2f E %+.2f m (%s)" % (h_xyz[0], h_xyz[1], why))
         self.lbl["home"].setText("N %+.2f E %+.2f D %+.2f m, %s" % (self.map.home + (why,)))
         if speak:
             say("Home point recorded.")
@@ -1777,9 +1973,10 @@ class Main(QtWidgets.QWidget):
     def _update_home(self, v):
         """Home = EKF position when the FC arms (the take-off spot), like a DJI home point. Before that it
         follows the drone on the ground (hollow H). Console started while armed: the EKF origin."""
-        e = v.get("ekf_pos")
-        st_fc = (v.get("fc") or {}).get("status") or {}
-        if not e or st_fc.get("age", 99) > 3.5:
+        e = _xyz(v.get("ekf_pos")) if isinstance(v, dict) else None
+        fc = v.get("fc") if (isinstance(v, dict) and isinstance(v.get("fc"), dict)) else {}
+        st_fc = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+        if e is None or _age(st_fc) > 3.5:
             return
         armed = st_fc.get("arming_state") == 2
         if armed and self._armed_prev is False:
@@ -1787,7 +1984,7 @@ class Main(QtWidgets.QWidget):
         elif armed and self._armed_prev is None and self.map.home is None:
             self._set_home((0.0, 0.0, 0.0), "EKF origin (console started while armed)")
         elif not armed and not self.map.home_locked:
-            self.map.home = (e[0], e[1], e[2])
+            self.map.home = e
             t = "follows the drone until the FC arms (then it is the take-off spot)"
             if self.lbl["home"].text() != t:
                 self.lbl["home"].setText(t)
@@ -1799,14 +1996,14 @@ class Main(QtWidgets.QWidget):
         0.01 m), and the console read 1.78 m from home where 0.74 m was true. Touchdown = after being airborne
         since arming, Land mode with the rangefinder under 0.30 m, or the FC's ground contact / landed. Airborne
         again = rangefinder over 0.50 m while armed."""
-        fc = v.get("fc") or {}
-        st_fc = fc.get("status") or {}
-        lnd = fc.get("land") or {}
-        rng = fc.get("rng") or {}
-        if st_fc.get("age", 99) > 3.5:
+        fc = v.get("fc") if (isinstance(v, dict) and isinstance(v.get("fc"), dict)) else {}
+        st_fc = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+        lnd = fc.get("land") if isinstance(fc.get("land"), dict) else {}
+        rng = fc.get("rng") if isinstance(fc.get("rng"), dict) else {}
+        if _age(st_fc) > 3.5:
             return
         armed = st_fc.get("arming_state") == 2
-        h = rng.get("dist_bottom") if rng.get("dist_bottom_valid") and rng.get("age", 99) < 1.0 else None
+        h = _num(rng.get("dist_bottom")) if (rng.get("dist_bottom_valid") and _age(rng) < 1.0) else None
         if armed and h is not None and h > 0.5:
             self._airborne = True
             if self.map.frozen:
@@ -1816,62 +2013,64 @@ class Main(QtWidgets.QWidget):
             return
         down = ((st_fc.get("nav_state") == 18 and h is not None and h < 0.30)
                 or lnd.get("ground_contact") or lnd.get("landed") or not armed)
-        if down and self.map.pos:
+        pos_xy = _xy(self.map.pos)
+        if down and pos_xy is not None:
             self.map.frozen = True
             self._airborne = False
-            pos = self.map.pos
-            hm = self.map.home
-            dist = math.hypot(pos[0] - hm[0], pos[1] - hm[1]) if hm else float("nan")
-            self.slog.write("touchdown", {"ned": [pos[0], pos[1]], "home_dist": dist})
-            self.msg("touchdown at N %+.2f E %+.2f, %.2f m from home (EKF); map position frozen" % (pos[0], pos[1], dist))
+            hm_xy = _xy(self.map.home)
+            dist = math.hypot(pos_xy[0] - hm_xy[0], pos_xy[1] - hm_xy[1]) if hm_xy is not None else float("nan")
+            self.slog.write("touchdown", {"ned": [pos_xy[0], pos_xy[1]], "home_dist": dist})
+            self.msg("touchdown at N %+.2f E %+.2f, %.2f m from home (EKF); map position frozen" % (pos_xy[0], pos_xy[1], dist))
 
     def do_set_home(self):
-        v = (self.fl or {}).get("vio_px4") or {}
-        if not v.get("ekf_pos") or v.get("age", 99) > 2:
+        v = (self.fl or {}).get("vio_px4") if isinstance(self.fl, dict) else {}
+        v = v if isinstance(v, dict) else {}
+        pos_xyz = _xyz(v.get("ekf_pos"))
+        if pos_xyz is None or _age(v) > 2:
             self.msg("set home: no EKF position (VIO / DDS not running)")
             return
-        self._set_home(v["ekf_pos"], "set by hand %s" % time.strftime("%H:%M:%S"))
-        ob = (self.fl or {}).get("offboard")
-        if ob and ob.get("age", 99.0) < 3.5:
-            pos = v["ekf_pos"]
-            att = v.get("att_deg") or [0.0, 0.0, 0.0]
-            payload = {"n": float(pos[0]), "e": float(pos[1]), "d": float(pos[2]), "yaw": math.radians(float(att[2]))}
+        self._set_home(pos_xyz, "set by hand %s" % time.strftime("%H:%M:%S"))
+        ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
+        if isinstance(ob, dict) and _age(ob) < 3.5:
+            att = _xyz(v.get("att_deg")) or (0.0, 0.0, 0.0)
+            payload = {"n": pos_xyz[0], "e": pos_xyz[1], "d": pos_xyz[2], "yaw": math.radians(att[2])}
             threading.Thread(target=lambda: self._post_jetson("/home/set", payload, timeout=2.0), daemon=True).start()
 
     # ---------- painting (called by Stage.paintEvent)
     def _fresh(self):
         """(vio_px4 state, fc dict, vehicle_status) when fresh, else ({}, {}, {})."""
-        v = (self.fl or {}).get("vio_px4") or {}
-        if v.get("age", 99) > 3.5:
+        v = (self.fl or {}).get("vio_px4") if isinstance(self.fl, dict) else None
+        if not isinstance(v, dict) or _age(v) > 3.5:
             return {}, {}, {}
-        fc = v.get("fc") or {}
-        stf = fc.get("status") or {}
-        return v, fc, (stf if stf.get("age", 99) <= 3.5 else {})
+        fc = v.get("fc") if isinstance(v.get("fc"), dict) else {}
+        stf = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+        return v, fc, (stf if _age(stf) <= 3.5 else {})
 
     def _battery(self, fc, armed=False):
         """(text, level) for the battery, or None when there is no FC battery state.
         Always displays V/cell so an uncalibrated BAT1_A_PER_V (log13: remaining=50% at 3.54 V/cell)
         cannot mask real voltage sag."""
-        bat = fc.get("battery")
-        if not bat or bat.get("age", 99) > 5.0:
+        bat = fc.get("battery") if isinstance(fc, dict) else None
+        if not isinstance(bat, dict) or _age(bat) > 5.0:
             return None
-        if not bat.get("connected") or (bat.get("voltage_v") or 0) < 1.0:
+        vv = _num(bat.get("voltage_v"))
+        if not bat.get("connected") or vv is None or vv < 1.0:
             return "NO BATT", "fail"
-        cells = max(1, int(bat.get("cell_count") or 4))
-        per = bat["voltage_v"] / cells
+        cells = max(1, int(_num(bat.get("cell_count"), 4)))
+        per = vv / cells
         # Under hover load (0.6 V sag in Dec 14-15 logs), warn at 3.70 V/cell, fail at 3.60 V/cell armed (3.70 disarmed)
         fail_thr = 3.60 if armed else 3.70
         warn_thr = 3.70 if armed else 3.85
         lvl = "ok" if per >= warn_thr else ("warn" if per >= fail_thr else "fail")
-        return "%.1fV (%.2f/c)" % (bat["voltage_v"], per), lvl
+        return "%.1fV (%.2f/c)" % (vv, per), lvl
 
     def _esc_hud(self, fc):
         """(topbar_text, level, warn_banner_or_None) for ESC thermal telemetry.
         If AM32 EDT ADC/VREF drift is detected (edt_suspect), returns info/suspect with NO false alarm."""
-        esc = (fc or {}).get("esc")
-        if not esc or esc.get("age", 99.0) > 5.0:
+        esc = (fc or {}).get("esc") if isinstance(fc, dict) else None
+        if not isinstance(esc, dict) or _age(esc) > 5.0:
             return None
-        mc = esc.get("max_c")
+        mc = _num(esc.get("max_c"))
         if mc is None:
             return None
         if esc.get("edt_suspect"):
@@ -1894,7 +2093,7 @@ class Main(QtWidgets.QWidget):
         if self.st is None:
             return [("JETSON NOT REACHABLE", "fail")]
         w = []
-        fl = self.fl or {}
+        fl = self.fl if isinstance(self.fl, dict) else {}
         running = bool(fl.get("running") or self.st.get("vio_running"))
         v, fc, stf = self._fresh()
         armed = stf.get("arming_state") == 2
@@ -1909,21 +2108,23 @@ class Main(QtWidgets.QWidget):
             eh = self._esc_hud(fc)
             if eh and eh[2] is not None:
                 w.append(eh[2])
-            rc = fc.get("rc")
-            if not rc or rc.get("age", 99) > 1.5 or not rc.get("valid"):
+            rc = fc.get("rc") if isinstance(fc.get("rc"), dict) else None
+            if not rc or _age(rc) > 1.5 or not rc.get("valid"):
                 w.append(("RC LOST", "fail"))
         if not running:
             w.append(("VIO OFF", "fail" if armed else "warn"))
         elif self.last_q_ok is False:
             w.append(("VIO LOST", "fail" if armed else "warn"))
-        o = fl.get("obstacles")
-        if running and not (o and o.get("age", 99) < 2):
+        o = fl.get("obstacles") if isinstance(fl.get("obstacles"), dict) else None
+        if running and not (o and _age(o) < 2):
             w.append(("NO OBSTACLE DATA", "warn"))
         if not self.belly.active(2.0):
             w.append(("BELLY VIDEO LOST", "warn"))
-        if fl.get("jetson_clock_s") is not None and abs(time.time() - float(fl["jetson_clock_s"])) > 5.0:
+        jclk = _num(fl.get("jetson_clock_s"))
+        if jclk is not None and abs(time.time() - jclk) > 5.0:
             w.append(("JETSON CLOCK OFF", "warn"))
-        t = (self.st.get("sys") or {}).get("temp_c") or 0
+        sy = self.st.get("sys") if isinstance(self.st.get("sys"), dict) else {}
+        t = _num(sy.get("temp_c"), 0.0)
         if t >= 75:
             w.append(("JETSON %.0f C" % t, "fail" if t >= 85 else "warn"))
         return w
@@ -1969,8 +2170,8 @@ class Main(QtWidgets.QWidget):
         x = r.left() + 10
         if stf:
             armed = stf.get("arming_state") == 2
-            land = fc.get("land") or {}
-            in_air = armed and land.get("age", 99) < 3 and not land.get("landed")
+            land = fc.get("land") if isinstance(fc.get("land"), dict) else {}
+            in_air = armed and _age(land) < 3 and not land.get("landed")
             rr = _chip(g, x, y, "IN FLIGHT" if in_air else ("ARMED" if armed else "DISARMED"),
                        C_RED if armed else "#1f7a3a", px=15, h=h)
             x = rr.right() + 8
@@ -1991,16 +2192,19 @@ class Main(QtWidgets.QWidget):
         rr = _chip(g, x + 6, y, vt, vc, px=14, h=h)
         stage.hits.append((rr, lambda: self.tabs.setCurrentIndex(0)))
         x = rr.right() + 8
-        ob = (self.fl or {}).get("offboard")
-        if ob and ob.get("age", 99.0) < 3.5:
+        ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
+        if isinstance(ob, dict) and _age(ob) < 3.5:
             ost = str(ob.get("state") or "IDLE")
             if ost in ("ENTERING", "ACTIVE_MISSION", "ACTIVE_RTH", "HOLDING", "LANDING", "FAULT"):
                 dry_t = " DRY" if ob.get("dry_run") else ""
                 if ost == "ACTIVE_RTH":
-                    ot = "RTH: %s%s" % ((ob.get("rth") or {}).get("phase") or "active", dry_t)
+                    rth_d = ob.get("rth") if isinstance(ob.get("rth"), dict) else {}
+                    ot = "RTH: %s%s" % (rth_d.get("phase") or "active", dry_t)
                 elif ost == "ACTIVE_MISSION":
-                    mis = ob.get("mission") or {}
-                    ot = "MIS %d/%d%s" % (int(mis.get("task_idx") or 0) + 1, int(mis.get("task_count") or 0), dry_t)
+                    mis = ob.get("mission") if isinstance(ob.get("mission"), dict) else {}
+                    tc = int(_num(mis.get("task_count"), 0))
+                    ti = int(_num(mis.get("task_idx"), 0))
+                    ot = ("MIS %d/%d%s" % (max(1, min(ti + 1, tc)), tc, dry_t)) if tc > 0 else ("MIS%s" % dry_t)
                 else:
                     ot = "%s%s" % (ost, dry_t)
                 oc = C_RED if ost == "FAULT" else (C_ORANGE if ost == "HOLDING" else C_BLUE)
@@ -2008,13 +2212,13 @@ class Main(QtWidgets.QWidget):
                 x = rr.right() + 8
 
         if v:
-            am = v.get("auto_map")
+            am = v.get("auto_map") if isinstance(v.get("auto_map"), dict) else None
             if am and am.get("status") not in (None, "disabled"):
                 am_st = str(am.get("status"))
-                am_name = am.get("active_map")
-                upd = int(am.get("updates") or 0)
+                am_name = str(am.get("active_map") or "")
+                upd = int(_num(am.get("updates"), 0))
                 if am_st in ("matched", "ready"):
-                    short = (am_name[:-4] if am_name and am_name.endswith(".npz") else (am_name or am_st))
+                    short = (am_name[:-4] if am_name.endswith(".npz") else (am_name or am_st))
                     if len(short) > 16:
                         short = short[:15] + ".."
                     mt = "MAP %s%s" % (short, (" +%d" % upd) if upd else "")
@@ -2038,23 +2242,24 @@ class Main(QtWidgets.QWidget):
             items.append(("LINK down", "fail"))
         else:
             good = self.link.name in ("radio", "wifi_ap", "cable")
-            items.append(("%s %.0f ms" % (self.link.name, (self.link.rtt or 0) * 1000), "ok" if good else "warn"))
+            items.append(("%s %.0f ms" % (self.link.name, _num(self.link.rtt, 0.0) * 1000), "ok" if good else "warn"))
         bf, irf = self.belly.fps(), self.ir.fps()
         items.append(("VIDEO %.0f / %.0f fps" % (bf, irf), "ok" if bf > 20 and irf > 10 else ("warn" if bf or irf else "fail")))
         if v:
             q = v.get("q")
             src = v.get("source")
-            items.append(("VIO %s q%s %.0f Hz" % (src or "", q, v.get("rate_hz") or 0),
+            items.append(("VIO %s q%s %.0f Hz" % (src or "", q, _num(v.get("rate_hz"), 0.0)),
                           "ok" if self.last_q_ok else "warn"))
-            rc = fc.get("rc")
+            rc = fc.get("rc") if isinstance(fc.get("rc"), dict) else None
             if stf:
-                items.append(("RC", "ok") if rc and rc.get("age", 99) <= 1.5 and rc.get("valid") else ("RC LOST", "fail"))
+                items.append(("RC", "ok") if rc and _age(rc) <= 1.5 and rc.get("valid") else ("RC LOST", "fail"))
         rec = self.rec()
-        if rec.get("active"):
-            items.append(("REC %.0f s" % rec.get("elapsed", 0), "fail"))
-        sy = (self.st or {}).get("sys") or {}
+        if isinstance(rec, dict) and rec.get("active"):
+            items.append(("REC %.0f s" % _num(rec.get("elapsed"), 0.0), "fail"))
+        sy = (self.st.get("sys") if isinstance(self.st, dict) and isinstance(self.st.get("sys"), dict) else {})
         if sy:
-            items.append(("JETSON %.0f C" % (sy.get("temp_c") or 0), "ok" if (sy.get("temp_c") or 0) < 75 else "warn"))
+            tc_j = _num(sy.get("temp_c"), 0.0)
+            items.append(("JETSON %.0f C" % tc_j, "ok" if tc_j < 75 else "warn"))
         xr = r.right() - 10
         for t, lvl in items:
             col = LVL_HUD[lvl]
@@ -2072,8 +2277,7 @@ class Main(QtWidgets.QWidget):
         """Heading-up attitude ball: horizon (roll / pitch), compass ring, obstacles closer than 4 m as arcs
         (forward up), home direction H, nose up."""
         v, fc, stf = self._fresh()
-        att = (v.get("att_deg") if v else None) or [0.0, 0.0, 0.0]
-        roll, pitch, yaw = att[0], att[1], att[2]
+        roll, pitch, yaw = (_xyz(v.get("att_deg")) if v else None) or (0.0, 0.0, 0.0)
         c = r.center()
         R = r.width() / 2.0 - 2
         Ri = R - 18
@@ -2097,8 +2301,9 @@ class Main(QtWidgets.QWidget):
         bins = self.obs.bins
         if bins:
             inc = 360.0 / len(bins)
-            for i, d in enumerate(bins):
-                if d >= UNKNOWN or d >= 400:
+            for i, d_raw in enumerate(bins):
+                d = _num(d_raw)
+                if d is None or d < 0 or d >= UNKNOWN or d >= 400:
                     continue
                 rr = Ri * (0.28 + 0.72 * d / 400.0)
                 col = C_RED if d < (self.obs.cp + 0.2) * 100 else (C_ORANGE if d < 150 else C_HOME)
@@ -2119,8 +2324,8 @@ class Main(QtWidgets.QWidget):
                 g.setPen(QtGui.QColor(C_RED if deg == 0 else "#e8eaed"))
                 g.drawText(QtCore.QRectF(p.x() - 8, p.y() - 8, 16, 16), QtCore.Qt.AlignCenter, lab_s)
         # home direction
-        hm, pos = self.map.home, self.map.pos
-        if hm and pos:
+        hm, pos = _xy(self.map.home), _xy(self.map.pos)
+        if hm is not None and pos is not None:
             dn, de = hm[0] - pos[0], hm[1] - pos[1]
             dist = math.hypot(dn, de)
             if dist > 0.2:
@@ -2147,26 +2352,26 @@ class Main(QtWidgets.QWidget):
 
     def paint_telemetry(self, g, r):
         v, fc, stf = self._fresh()
-        e = v.get("ekf_pos") if v else None
-        vel = (v.get("ekf_vel") if v else None) or [0.0, 0.0, 0.0]
-        hm = self.map.home
+        e = _xyz(v.get("ekf_pos")) if v else None
+        vel = (_xyz(v.get("ekf_vel")) if v else None) or (0.0, 0.0, 0.0)
+        hm = _xyz(self.map.home)
 
         def f(x, fmt, unit):
-            return ("-", "") if x is None else (fmt % (round(x, 2) + 0.0), unit)  # + 0.0: no "-0.00"
-        dist = math.hypot(e[0] - hm[0], e[1] - hm[1]) if (e and hm) else None
-        hgt = -(e[2] - (hm[2] if hm else 0.0)) if e else None
-        rng = fc.get("rng") or {}
-        agl = rng.get("dist_bottom") if rng.get("age", 99) < 3 else None
-        agl = agl if (agl is not None and math.isfinite(agl)) else None
+            xv = _num(x)
+            return ("-", "") if xv is None else (fmt % (round(xv, 2) + 0.0), unit)  # + 0.0: no "-0.00"
+        dist = math.hypot(e[0] - hm[0], e[1] - hm[1]) if (e is not None and hm is not None) else None
+        hgt = -(e[2] - (hm[2] if hm is not None else 0.0)) if e is not None else None
+        rng = fc.get("rng") if isinstance(fc.get("rng"), dict) else {}
+        agl = _num(rng.get("dist_bottom")) if _age(rng) < 3 else None
         near = self.obs.near
         cells = [
             ("D  (to home)", f(dist, "%.1f", "m"), C_HOME if hm else "#ffffff"),
             ("H  (over home)", f(hgt, "%.2f", "m"), "#ffffff"),
-            ("H.S", f(math.hypot(vel[0], vel[1]) if e else None, "%.2f", "m/s"), "#ffffff"),
-            ("V.S", f(-vel[2] if e else None, "%+.2f", "m/s"), "#ffffff"),
+            ("H.S", f(math.hypot(vel[0], vel[1]) if e is not None else None, "%.2f", "m/s"), "#ffffff"),
+            ("V.S", f(-vel[2] if e is not None else None, "%+.2f", "m/s"), "#ffffff"),
             ("AGL  PB04", f(agl * 100 if agl is not None else None, "%.0f", "cm"),
              "#ffffff" if rng.get("dist_bottom_valid", True) else C_ORANGE),
-            ("NEAREST", ("%d" % near[0], "cm @%d°" % near[1]) if near else ("-", ""),
+            ("NEAREST", ("%d" % near[0], "cm @%d°" % int(round(near[1]))) if near else ("-", ""),
              (C_RED if near[0] < (self.obs.cp + 0.2) * 100 else (C_ORANGE if near[0] < 150 else "#ffffff")) if near else "#ffffff"),
         ]
         cols, rows = 2, 3
@@ -2178,9 +2383,11 @@ class Main(QtWidgets.QWidget):
             _text(g, x, y + 13, label, C_DIM, 11, True, shadow=False)
             w = _text(g, x, y + 13 + vpx, val, col, vpx, True, shadow=False)
             _text(g, x + w + 4, y + 13 + vpx, unit, C_DIM, 12, False, shadow=False)
-        ekf = fc.get("ekf") or {}
+        ekf = fc.get("ekf") if isinstance(fc.get("ekf"), dict) else {}
+        vel_src = v.get("vel_src") if v else None
+        ev_vel_lbl = "VIO vel" if vel_src == "vio" else ("zero vel" if vel_src == "zero" else "belly vel")
         fus = [n for n, k in (("flow", "cs_opt_flow"), ("EV pos", "cs_ev_pos"), ("EV yaw", "cs_ev_yaw"),
-                              ("belly vel", "cs_ev_vel"), ("rng hgt", "cs_rng_hgt")) if ekf.get(k)]
+                              (ev_vel_lbl, "cs_ev_vel"), ("rng hgt", "cs_rng_hgt")) if ekf.get(k)]
         _text(g, r.left(), r.bottom() - 4, "EKF fuses: " + (", ".join(fus) if fus else "-"), C_DIM, 12, shadow=False)
 
     def on_ir(self, data):

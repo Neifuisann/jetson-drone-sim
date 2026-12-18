@@ -96,47 +96,96 @@ class Goals(object):
         return self.g[self.i], nxt
 
 
+def _finite_or(val, default=0.0):
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_range_bins(bins, n_expected, rmax):
+    if bins is None:
+        return np.ones(n_expected, dtype=np.float32)
+    arr = np.asarray(bins, dtype=np.float64).ravel()
+    if arr.size != n_expected:
+        out = np.ones(n_expected, dtype=np.float32)
+        m = min(arr.size, n_expected)
+        if m > 0:
+            sub = arr[:m]
+            ok = np.isfinite(sub) & (sub >= 0.0)
+            out[:m] = np.where(ok, np.clip(sub / rmax, 0.0, 1.0), 1.0).astype(np.float32)
+        return out
+    ok = np.isfinite(arr) & (arr >= 0.0)
+    return np.where(ok, np.clip(arr / rmax, 0.0, 1.0), 1.0).astype(np.float32)
+
+
 def build_obs(p, v, yaw, roll, pitch, goal, goal2, vmax, last_act, depth_bins, lidar_bins):
     """Observation vector (OBS_DIM,) from navigation-frame quantities.
     p, v: position and velocity (2) in the navigation frame; yaw: heading in that frame (rad);
     goal, goal2: goal tuples (see Goals) or None; depth_bins (N_DEPTH,) and lidar_bins (N_LIDAR,)
     in metres (np.inf = nothing), lidar_bins None = no lidar."""
     o = np.zeros(OBS_DIM, np.float32)
-    Rt = rot2(-yaw)  # navigation -> heading frame
-    vb = Rt.dot(np.asarray(v, float))
-    o[0:2] = np.clip(vb / VMAX_REF, -2, 2)
-    o[2], o[3] = roll / 0.5, pitch / 0.5
-    if goal is not None:
-        d = Rt.dot(np.array([goal[0] - p[0], goal[1] - p[1]]))
-        dist = float(np.hypot(d[0], d[1]))
-        o[4:6] = d / max(dist, 1e-6)
-        o[6] = min(dist, GOAL_D_REF) / GOAL_D_REF
-        if goal[2] == PLANE:
-            o[7:9] = Rt.dot(np.array([goal[3], goal[4]]))
-        o[9] = goal[2]
-    if goal2 is not None:
-        d = Rt.dot(np.array([goal2[0] - p[0], goal2[1] - p[1]]))
-        dist = float(np.hypot(d[0], d[1]))
-        o[10:12] = d / max(dist, 1e-6)
-        o[12] = min(dist, GOAL_D_REF) / GOAL_D_REF
-    o[13] = vmax / VMAX_REF
-    o[14:16] = last_act
-    o[16:48] = np.minimum(np.asarray(depth_bins, float) / DEPTH_MAX, 1.0)
+    yaw_f = _finite_or(yaw, 0.0)
+    Rt = rot2(-yaw_f)  # navigation -> heading frame
+    pa = np.asarray(p, float)
+    va = np.asarray(v, float)
+    p_ok = pa.size >= 2 and np.all(np.isfinite(pa[:2]))
+    v_clean = np.array([_finite_or(va[0], 0.0), _finite_or(va[1], 0.0)], dtype=np.float64) if va.size >= 2 else np.zeros(2)
+    vb = Rt.dot(v_clean)
+    o[0:2] = np.clip(vb / VMAX_REF, -2.0, 2.0)
+    o[2], o[3] = _finite_or(roll, 0.0) / 0.5, _finite_or(pitch, 0.0) / 0.5
+    if goal is not None and p_ok and len(goal) >= 3:
+        gx, gy = _finite_or(goal[0], float("nan")), _finite_or(goal[1], float("nan"))
+        if math.isfinite(gx) and math.isfinite(gy):
+            d = Rt.dot(np.array([gx - float(pa[0]), gy - float(pa[1])]))
+            dist = float(np.hypot(d[0], d[1]))
+            if math.isfinite(dist):
+                o[4:6] = d / max(dist, 1e-6)
+                o[6] = min(dist, GOAL_D_REF) / GOAL_D_REF
+        gkind = _finite_or(goal[2], 0.0)
+        if gkind == PLANE and len(goal) >= 5:
+            nx, ny = _finite_or(goal[3], float("nan")), _finite_or(goal[4], float("nan"))
+            if math.isfinite(nx) and math.isfinite(ny):
+                o[7:9] = Rt.dot(np.array([nx, ny]))
+        o[9] = gkind
+    if goal2 is not None and p_ok and len(goal2) >= 2:
+        g2x, g2y = _finite_or(goal2[0], float("nan")), _finite_or(goal2[1], float("nan"))
+        if math.isfinite(g2x) and math.isfinite(g2y):
+            d = Rt.dot(np.array([g2x - float(pa[0]), g2y - float(pa[1])]))
+            dist = float(np.hypot(d[0], d[1]))
+            if math.isfinite(dist):
+                o[10:12] = d / max(dist, 1e-6)
+                o[12] = min(dist, GOAL_D_REF) / GOAL_D_REF
+    vmax_f = max(0.0, _finite_or(vmax, 0.0))
+    o[13] = vmax_f / VMAX_REF
+    la = np.asarray(last_act, float).ravel() if last_act is not None else np.zeros(2)
+    if la.size >= 2:
+        o[14] = np.clip(_finite_or(la[0], 0.0), -1.0, 1.0)
+        o[15] = np.clip(_finite_or(la[1], 0.0), -1.0, 1.0)
+    o[16:48] = _clean_range_bins(depth_bins, N_DEPTH, DEPTH_MAX)
     if lidar_bins is None:
         o[48:80] = 1.0
         o[80] = 0.0
     else:
-        o[48:80] = np.minimum(np.asarray(lidar_bins, float) / LIDAR_MAX, 1.0)
+        o[48:80] = _clean_range_bins(lidar_bins, N_LIDAR, LIDAR_MAX)
         o[80] = 1.0
     return o
 
 
 def action_to_vel(act, vmax):
     """Action (2,) -> velocity command in the heading frame (m/s), norm <= vmax."""
-    a = np.clip(np.asarray(act, float), -1.0, 1.0) * vmax
+    vm = _finite_or(vmax, 0.0)
+    if vm <= 0.0:
+        return np.zeros(ACT_DIM, dtype=np.float64)
+    raw = np.asarray(act, dtype=np.float64).ravel()
+    if raw.size < ACT_DIM:
+        return np.zeros(ACT_DIM, dtype=np.float64)
+    clean = np.where(np.isfinite(raw[:ACT_DIM]), raw[:ACT_DIM], 0.0)
+    a = np.clip(clean, -1.0, 1.0) * vm
     n = float(np.hypot(a[0], a[1]))
-    if n > vmax:
-        a *= vmax / n
+    if n > vm:
+        a *= vm / n
     return a
 
 
@@ -149,26 +198,49 @@ class DepthBins(object):
 
     def __init__(self, fx, fy, cx, cy, w, h, step=4, band=0.4, kth=3, min_pts=4, rmin=0.2,
                  cam_pitch=0.0):
-        u = np.arange(0, w, step, dtype=np.float32)
-        v = np.arange(0, h, step, dtype=np.float32)
-        self.xn = ((u - cx) / fx)[None, :]
-        self.yn = ((v - cy) / fy)[:, None]
-        self.step, self.band, self.kth, self.min_pts, self.rmin = step, band, kth, min_pts, rmin
-        self.cam_pitch = cam_pitch
+        if fx <= 0 or fy <= 0 or step <= 0 or w <= 0 or h <= 0:
+            raise ValueError("invalid DepthBins geometry: fx=%s fy=%s w=%s h=%s step=%s" % (fx, fy, w, h, step))
+        self.fx, self.fy, self.cx, self.cy = float(fx), float(fy), float(cx), float(cy)
+        self.w, self.h = int(w), int(h)
+        u = np.arange(0, self.w, step, dtype=np.float32)
+        v = np.arange(0, self.h, step, dtype=np.float32)
+        self.xn = ((u - self.cx) / self.fx)[None, :]
+        self.yn = ((v - self.cy) / self.fy)[:, None]
+        self.step, self.band, self.kth, self.min_pts, self.rmin = int(step), float(band), int(kth), int(min_pts), float(rmin)
+        self.cam_pitch = float(cam_pitch)
         self.inc = 2 * DEPTH_HALF / N_DEPTH
 
     def bins(self, z, roll=0.0, pitch=0.0, hagl=2.0):
         """z: depth image in metres (0 or nan = no data). Returns (N_DEPTH,) metres, inf = clear."""
-        z = np.asarray(z, np.float32)[::self.step, ::self.step]
-        valid = np.isfinite(z) & (z > 0)
-        z = np.where(valid, z, 0.0)
-        fwd, left, up = z, -self.xn * z, -self.yn * z
+        out = np.full(N_DEPTH, np.inf)
+        z_arr = np.asarray(z, np.float32)
+        if z_arr.ndim != 2 or z_arr.size == 0:
+            return out
+        z_sub = z_arr[::self.step, ::self.step]
+        if z_sub.size == 0:
+            return out
+        hs, ws = z_sub.shape
+        if ws == self.xn.shape[1] and hs == self.yn.shape[0]:
+            xn, yn = self.xn, self.yn
+        else:
+            sx = float(z_arr.shape[1]) / float(self.w)
+            sy = float(z_arr.shape[0]) / float(self.h)
+            u = np.arange(0, z_arr.shape[1], self.step, dtype=np.float32)
+            v = np.arange(0, z_arr.shape[0], self.step, dtype=np.float32)
+            xn = ((u - self.cx * sx) / (self.fx * sx))[None, :]
+            yn = ((v - self.cy * sy) / (self.fy * sy))[:, None]
+        roll_f = _finite_or(roll, 0.0)
+        pitch_f = _finite_or(pitch, 0.0)
+        hagl_f = _finite_or(hagl, 2.0)
+        valid = np.isfinite(z_sub) & (z_sub > 0.0) & (z_sub < 1e6)
+        z_sub = np.where(valid, z_sub, np.float32(0.0))
+        fwd, left, up = z_sub, -xn * z_sub, -yn * z_sub
         if self.cam_pitch:
             # camera -> body first (camera tilt is fixed to the airframe, before roll/pitch levelling)
             cq, sq = math.cos(self.cam_pitch), math.sin(self.cam_pitch)
             fwd, up = cq * fwd - sq * up, sq * fwd + cq * up
         # body -> level: undo roll (about x), then pitch (about y)
-        cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+        cr, sr, cp, sp = math.cos(roll_f), math.sin(roll_f), math.cos(pitch_f), math.sin(pitch_f)
         # roll positive = right side down: a point on the left goes up in the level frame
         l1 = cr * left - sr * up
         u1 = sr * left + cr * up
@@ -177,13 +249,15 @@ class DepthBins(object):
         u_l = sp * fwd + cp * u1
         rng = np.hypot(f_l, l1)
         az = np.degrees(np.arctan2(l1, f_l))
-        ok = valid & (np.abs(u_l) < self.band) & (u_l > -(hagl - 0.15)) & (rng > self.rmin) & (f_l > 0)
-        b = np.floor((DEPTH_HALF - az) / self.inc).astype(np.int32)
-        ok &= (b >= 0) & (b < N_DEPTH)
-        b, r = b[ok], rng[ok]
-        out = np.full(N_DEPTH, np.inf)
-        near = r < DEPTH_MAX
-        b, r = b[near], r[near]
+        ok = (valid & np.isfinite(rng) & np.isfinite(az)
+              & (np.abs(u_l) < self.band) & (u_l > -(hagl_f - 0.15))
+              & (rng > self.rmin) & (f_l > 0.0))
+        if not np.any(ok):
+            return out
+        b = np.floor((DEPTH_HALF - az[ok]) / self.inc).astype(np.int32)
+        r = rng[ok]
+        in_fov = (b >= 0) & (b < N_DEPTH) & (r < DEPTH_MAX)
+        b, r = b[in_fov], r[in_fov]
         if b.size:
             order = np.lexsort((r, b))
             bs, rs = b[order], r[order]
@@ -197,11 +271,15 @@ class DepthBins(object):
 
 def lidar_bins(angles, ranges, rmin=0.1, rmax=LIDAR_MAX):
     """2D scan (angles rad CCW from forward, ranges m) -> N_LIDAR nearest ranges, inf = clear."""
-    a = np.asarray(angles, float)
-    r = np.asarray(ranges, float)
-    ok = np.isfinite(r) & (r > rmin) & (r < rmax)
-    a, r = a[ok], r[ok]
+    a = np.asarray(angles, float).ravel()
+    r = np.asarray(ranges, float).ravel()
+    n = min(a.size, r.size)
     out = np.full(N_LIDAR, np.inf)
+    if n == 0:
+        return out
+    a, r = a[:n], r[:n]
+    ok = np.isfinite(a) & np.isfinite(r) & (r > rmin) & (r < rmax)
+    a, r = a[ok], r[ok]
     if r.size:
         k = np.floor(((a + math.pi) % (2 * math.pi)) / (2 * math.pi / N_LIDAR)).astype(np.int32) % N_LIDAR
         np.minimum.at(out, k, r)
@@ -212,28 +290,56 @@ class Policy(object):
     """The exported actor: obs normalisation + tanh MLP + linear head (the Gaussian's mean)."""
 
     def __init__(self, path):
-        d = np.load(path)
-        self.mean = d["obs_mean"].astype(np.float32)
-        self.std = d["obs_std"].astype(np.float32)
-        self.clip = float(d["obs_clip"]) if "obs_clip" in d else 5.0
-        n = int(d["n_layers"])
-        self.W = [d["W%d" % i].astype(np.float32) for i in range(n)]
-        self.b = [d["b%d" % i].astype(np.float32) for i in range(n)]
-        self.meta = str(d["meta"]) if "meta" in d else ""
-        assert self.W[0].shape[1] == OBS_DIM, "policy expects %d inputs" % self.W[0].shape[1]
+        with np.load(path) as d:
+            self.mean = d["obs_mean"].astype(np.float32)
+            raw_std = d["obs_std"].astype(np.float32)
+            self.clip = float(d["obs_clip"]) if "obs_clip" in d else 5.0
+            n = int(d["n_layers"])
+            if n < 1:
+                raise ValueError("policy must have at least 1 layer (got %d)" % n)
+            self.W = [d["W%d" % i].astype(np.float32) for i in range(n)]
+            self.b = [d["b%d" % i].astype(np.float32) for i in range(n)]
+            self.meta = str(d["meta"]) if "meta" in d else ""
+        if self.mean.shape != (OBS_DIM,) or raw_std.shape != (OBS_DIM,):
+            raise ValueError("policy obs_mean/obs_std must have shape (%d,)" % OBS_DIM)
+        if not (np.all(np.isfinite(self.mean)) and np.all(np.isfinite(raw_std))):
+            raise ValueError("policy obs_mean/obs_std contain non-finite values")
+        if not math.isfinite(self.clip) or self.clip <= 0.0:
+            raise ValueError("policy obs_clip must be finite and > 0 (got %s)" % self.clip)
+        if self.W[0].ndim != 2 or self.W[0].shape[1] != OBS_DIM:
+            raise ValueError("policy expects %d inputs" % (self.W[0].shape[1] if self.W[0].ndim == 2 else -1))
+        for i in range(len(self.W)):
+            if not (np.all(np.isfinite(self.W[i])) and np.all(np.isfinite(self.b[i]))):
+                raise ValueError("policy layer %d weights/biases contain non-finite values" % i)
+            if self.W[i].ndim != 2 or self.b[i].shape != (self.W[i].shape[0],):
+                raise ValueError("policy layer %d shape mismatch" % i)
+            if i > 0 and self.W[i].shape[1] != self.W[i - 1].shape[0]:
+                raise ValueError("policy layer %d input dim mismatch" % i)
+        if self.W[-1].shape[0] != ACT_DIM:
+            raise ValueError("policy output dim must be %d (got %d)" % (ACT_DIM, self.W[-1].shape[0]))
+        # Guard constant-feature std == 0 (or negative) against 0/0 = NaN
+        self.std = np.where(raw_std > 1e-6, raw_std, np.float32(1.0)).astype(np.float32)
 
     def __call__(self, obs):
-        x = np.clip((np.asarray(obs, np.float32) - self.mean) / self.std, -self.clip, self.clip)
+        o = np.asarray(obs, np.float32).ravel()
+        if o.size != OBS_DIM:
+            return np.zeros(ACT_DIM, dtype=np.float32)
+        o_clean = np.where(np.isnan(o), self.mean, o)
+        with np.errstate(invalid="ignore", over="ignore"):
+            x = np.clip((o_clean - self.mean) / self.std, -self.clip, self.clip)
+        x = np.where(np.isfinite(x), x, np.float32(0.0))
         for i in range(len(self.W)):
             x = self.W[i].dot(x) + self.b[i]
             if i < len(self.W) - 1:
                 x = np.tanh(x)
+        if not np.all(np.isfinite(x)):
+            return np.zeros(ACT_DIM, dtype=np.float32)
         return np.clip(x, -1.0, 1.0)
 
 
 def obstacle_bins72_to_lidar32(bins72_cm, rmax=LIDAR_MAX):
     """Convert obstacle_px4 72x5 deg body-FRD cm bins (0 deg = fwd, +CW right) -> N_LIDAR (32) FLU CCW bins (m)."""
-    b = np.asarray(bins72_cm, dtype=np.float32)
+    b = np.asarray(bins72_cm, dtype=np.float32).ravel()
     valid = np.isfinite(b) & (b > 10.0) & (b < 65000.0)
     r = np.where(valid, b * 0.01, np.inf)
     # obstacle_px4 angle k*5 deg is CW from forward -> CCW angle in FLU is -(k*5) deg
@@ -241,37 +347,383 @@ def obstacle_bins72_to_lidar32(bins72_cm, rmax=LIDAR_MAX):
     return lidar_bins(ang_ccw, r, rmin=0.1, rmax=rmax)
 
 
-class SafetyShield(object):
-    """Swept-capsule corridor braking + tangent-preserving standoff shield (Python 3.6 + NumPy).
+def _shield_bins(bins, n_expected):
+    out = np.full(n_expected, 10.0, dtype=np.float32)
+    if bins is None:
+        return out
+    arr = np.asarray(bins, dtype=np.float32).ravel()
+    m = min(arr.size, n_expected)
+    if m > 0:
+        sub = arr[:m]
+        ok = np.isfinite(sub) & (sub >= 0.0)
+        out[:m] = np.where(ok, np.minimum(sub, np.float32(10.0)), np.float32(10.0)).astype(np.float32)
+    return out
 
-    Operates in the heading frame (x forward, y left, FLU). Prevents contact even when the RL
-    policy or goal estimate drifts into an obstacle, without falsely braking on parallel walls.
-    Defaults match GPU-calibrated Kakute H7 / PX4 v1.18 Monte Carlo parameters.
+
+_QP_EPS = 1e-9
+_QP_MAX_COORD = 1e7
+
+
+def make_halfplane(nx, ny, c):
+    """Convert half-plane constraint n . v >= c into directed line (px, py, dx, dy).
+
+    Feasible half-plane is to the LEFT of directed line p + t * d:
+      det(d, v - p) = dx * (vy - py) - dy * (vx - px) = nx * vx + ny * vy - c >= 0
+    with d = (ny, -nx) / ||n|| and p = (c / ||n||^2) * (nx, ny).
+    """
+    nrm = math.hypot(nx, ny)
+    if nrm < _QP_EPS or not math.isfinite(nrm) or not math.isfinite(c):
+        return None
+    inv = 1.0 / nrm
+    ux = nx * inv
+    uy = ny * inv
+    c_n = c * inv
+    px = c_n * ux
+    py = c_n * uy
+    if not (math.isfinite(c_n) and math.isfinite(px) and math.isfinite(py)):
+        return None
+    return (px, py, uy, -ux)
+
+
+def _linear_program_1(lines, line_no, radius, opt_x, opt_y, direction_opt):
+    px, py, dx, dy = lines[line_no]
+    dot_p = px * dx + py * dy
+    disc = dot_p * dot_p + radius * radius - (px * px + py * py)
+    if not math.isfinite(disc) or disc < 0.0:
+        return False, 0.0, 0.0
+    sqrt_disc = math.sqrt(disc)
+    t_left = -dot_p - sqrt_disc
+    t_right = -dot_p + sqrt_disc
+
+    for i in range(line_no):
+        ipx, ipy, idx, idy = lines[i]
+        denom = dx * idy - dy * idx  # det(d_line, d_i)
+        num = idx * (py - ipy) - idy * (px - ipx)  # det(d_i, p_line - p_i)
+        if not (math.isfinite(denom) and math.isfinite(num)):
+            return False, 0.0, 0.0
+        if abs(denom) <= _QP_EPS:
+            if num < -_QP_EPS:
+                return False, 0.0, 0.0
+            continue
+        t = num / denom
+        if denom > 0.0:
+            if t < t_right:
+                t_right = t
+        else:
+            if t > t_left:
+                t_left = t
+        if t_left > t_right + 1e-8:
+            return False, 0.0, 0.0
+
+    if t_left > t_right:
+        t_mid = 0.5 * (t_left + t_right)
+        t_left = t_mid
+        t_right = t_mid
+
+    if direction_opt:
+        t_opt = t_right if (opt_x * dx + opt_y * dy) > 0.0 else t_left
+    else:
+        t_opt = dx * (opt_x - px) + dy * (opt_y - py)
+        if t_opt < t_left:
+            t_opt = t_left
+        elif t_opt > t_right:
+            t_opt = t_right
+
+    out_x = px + t_opt * dx
+    out_y = py + t_opt * dy
+    if not (math.isfinite(out_x) and math.isfinite(out_y)):
+        return False, 0.0, 0.0
+    return True, out_x, out_y
+
+
+def _linear_program_2(lines, radius, opt_x, opt_y, direction_opt):
+    if direction_opt:
+        rx = opt_x * radius
+        ry = opt_y * radius
+    else:
+        n2 = opt_x * opt_x + opt_y * opt_y
+        if n2 > radius * radius and n2 > _QP_EPS:
+            sc = radius / math.sqrt(n2)
+            rx = opt_x * sc
+            ry = opt_y * sc
+        else:
+            rx = opt_x
+            ry = opt_y
+
+    for i in range(len(lines)):
+        px, py, dx, dy = lines[i]
+        if dx * (ry - py) - dy * (rx - px) < -1e-8:
+            ok, nx, ny = _linear_program_1(lines, i, radius, opt_x, opt_y, direction_opt)
+            if not ok:
+                return i, rx, ry
+            rx, ry = nx, ny
+    return len(lines), rx, ry
+
+
+def _linear_program_3(lines, num_obst_lines, begin_line, radius, rx, ry):
+    distance = 0.0
+    n_lines = len(lines)
+    for i in range(begin_line, n_lines):
+        ipx, ipy, idx, idy = lines[i]
+        # Violation of line i: -det(d_i, r - p_i) = det(d_i, p_i - r)
+        viol = idx * (ipy - ry) - idy * (ipx - rx)
+        if viol > distance + 1e-8:
+            proj_lines = list(lines[:num_obst_lines])
+            for j in range(num_obst_lines, i):
+                jpx, jpy, jdx, jdy = lines[j]
+                det_ij = idx * jdy - idy * jdx
+                if abs(det_ij) <= _QP_EPS:
+                    if idx * jdx + idy * jdy > 0.0:
+                        continue
+                    ptx = 0.5 * (ipx + jpx)
+                    pty = 0.5 * (ipy + jpy)
+                else:
+                    t_int = (jdx * (ipy - jpy) - jdy * (ipx - jpx)) / det_ij
+                    ptx = ipx + t_int * idx
+                    pty = ipy + t_int * idy
+                pdx = jdx - idx
+                pdy = jdy - idy
+                pn = math.hypot(pdx, pdy)
+                if pn > _QP_EPS:
+                    proj_lines.append((ptx, pty, pdx / pn, pdy / pn))
+
+            # Maximize along inward-safe normal of line i: (-idy, idx)
+            fail_k, cand_x, cand_y = _linear_program_2(proj_lines, radius, -idy, idx, True)
+            if fail_k == len(proj_lines):
+                rx, ry = cand_x, cand_y
+            distance = max(0.0, idx * (ipy - ry) - idy * (ipx - rx))
+    return rx, ry
+
+
+def solve_2d_halfplane_qp(v_nom_x, v_nom_y, lines, vmax, num_fixed_lines=0):
+    """Exact 2D minimum-intervention QP over ||v|| <= vmax and half-plane lines (px, py, dx, dy).
+
+    Based on RVO2 linearProgram1/2/3 (van den Berg et al., STAR 2011).
+    Returns (vx, vy, feasible_bool). When constraints are mutually infeasible (pinched corridor),
+    solves the exact minimax-violation projection, relaxing fixed lines if even those pinch.
+    Sanitizes non-finite, unnormalized, or overflow-prone (> 1e7) input lines so it ALWAYS returns
+    a finite velocity with ||v|| <= vmax.
+    """
+    if not (math.isfinite(v_nom_x) and math.isfinite(v_nom_y) and math.isfinite(vmax)) or vmax <= 0.0:
+        return 0.0, 0.0, True
+    vmax_f = min(float(vmax), 1e6)
+    vx_f = float(v_nom_x)
+    vy_f = float(v_nom_y)
+    n_fix_in = max(0, int(num_fixed_lines))
+
+    # Sanitize lines: drop None/non-finite/degenerate directions, unit-normalize d, and re-center
+    # huge-coordinate lines (e.g. |px| >= 1e155) to prevent px*px + py*py overflow -> disc = NaN.
+    clean_lines = []
+    n_fix_clean = 0
+    if lines:
+        for idx_l, ln in enumerate(lines):
+            if ln is None or len(ln) != 4:
+                continue
+            try:
+                px, py, dx, dy = float(ln[0]), float(ln[1]), float(ln[2]), float(ln[3])
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(dx) and math.isfinite(dy)):
+                continue
+            dn = math.hypot(dx, dy)
+            if not math.isfinite(dn) or dn < _QP_EPS:
+                continue
+            if abs(dn - 1.0) > 1e-6:
+                inv_d = 1.0 / dn
+                dx *= inv_d
+                dy *= inv_d
+            if abs(px) > _QP_MAX_COORD or abs(py) > _QP_MAX_COORD:
+                # Half-plane is (-dy)*vx + dx*vy >= c with c = dx*py - dy*px
+                c_val = dx * py - dy * px
+                if not math.isfinite(c_val):
+                    continue
+                if c_val <= -vmax_f - 1.0:
+                    # Entire ||v|| <= vmax_f disk is strictly feasible -> redundant constraint
+                    continue
+                c_cl = min(c_val, vmax_f + 1e3)
+                px = -c_cl * dy
+                py = c_cl * dx
+            clean_lines.append((px, py, dx, dy))
+            if idx_l < n_fix_in:
+                n_fix_clean += 1
+
+    if not clean_lines:
+        nrm = math.hypot(vx_f, vy_f)
+        if not math.isfinite(nrm):
+            return 0.0, 0.0, True
+        if nrm > vmax_f:
+            s = vmax_f / nrm
+            return vx_f * s, vy_f * s, True
+        return vx_f, vy_f, True
+
+    fail_line, rx, ry = _linear_program_2(clean_lines, vmax_f, vx_f, vy_f, False)
+    if fail_line == len(clean_lines):
+        if not (math.isfinite(rx) and math.isfinite(ry)):
+            return 0.0, 0.0, False
+        nrm = math.hypot(rx, ry)
+        if not math.isfinite(nrm):
+            return 0.0, 0.0, False
+        if nrm > vmax_f + 1e-9:
+            s = vmax_f / nrm
+            rx *= s
+            ry *= s
+        return rx, ry, True
+
+    n_fix = max(0, min(n_fix_clean, fail_line))
+    if fail_line < n_fix_clean:
+        # Even static constraints are mutually pinched -> relax all to minimax escape
+        n_fix_eff = 0
+        rx, ry = _linear_program_3(clean_lines, 0, 0, vmax_f, 0.0, 0.0)
+    else:
+        n_fix_eff = n_fix
+        rx, ry = _linear_program_3(clean_lines, n_fix_eff, fail_line, vmax_f, rx, ry)
+
+    # RT3-01b: LP3 uses direction_opt=True which can fling an infeasible corridor velocity to ||v|| = vmax.
+    # Re-project v_nom (direction_opt=False) onto the exact LP3 minimum-violation relaxed half-plane set
+    # so we always pick the minimum-intervention velocity closest to v_nom among minimum-violation points.
+    if math.isfinite(rx) and math.isfinite(ry):
+        d_min = 0.0
+        for i in range(n_fix_eff, len(clean_lines)):
+            ipx, ipy, idx, idy = clean_lines[i]
+            viol = idx * (ipy - ry) - idy * (ipx - rx)
+            if math.isfinite(viol) and viol > d_min:
+                d_min = viol
+        slack = d_min + 1e-6
+        rel_lines = list(clean_lines[:n_fix_eff])
+        for i in range(n_fix_eff, len(clean_lines)):
+            ipx, ipy, idx, idy = clean_lines[i]
+            # Outward normal is (idy, -idx); shifting p by slack*(idy, -idx) relaxes viol <= slack
+            rel_lines.append((ipx + slack * idy, ipy - slack * idx, idx, idy))
+        fail_rel, rx_rel, ry_rel = _linear_program_2(rel_lines, vmax_f, vx_f, vy_f, False)
+        if fail_rel == len(rel_lines) and math.isfinite(rx_rel) and math.isfinite(ry_rel):
+            rx, ry = rx_rel, ry_rel
+
+    if not (math.isfinite(rx) and math.isfinite(ry)):
+        return 0.0, 0.0, False
+    nrm = math.hypot(rx, ry)
+    if not math.isfinite(nrm):
+        return 0.0, 0.0, False
+    if nrm > vmax_f + 1e-9:
+        s = vmax_f / nrm
+        rx *= s
+        ry *= s
+    return rx, ry, False
+
+
+class SafetyShield(object):
+    """Exact closed-form 2D minimum-intervention braking-aware CBF-QP safety filter (Python 3.6 + NumPy).
+
+    Operates in the heading frame (x forward, y left, FLU). Enforces stopping-distance Control
+    Barrier Functions (Ames et al. ECC 2019; Singletary et al. IROS 2021 / IEEE RA-L 2022):
+        h_k = r_k - hard_standoff
+        u_k . v <= min(gamma * h_k, sqrt((a_b * tau)^2 + 2 * a_b * h_k) - a_b * tau)   (h_k > 0)
+        u_k . v <= -gamma_rec * (-h_k) - rec_bias                                      (h_k <= 0)
+    Removes only the unsafe inward normal component while preserving 100% of safe tangential
+    velocity and solving multi-wall corners simultaneously (~0.048 ms laptop / ~0.34 ms Nano).
+    Legacy swept-capsule mode remains selectable via mode='legacy' for A/B benchmarking.
     """
 
     def __init__(self, hard_standoff=0.92, soft_inflation=1.62, brake_gain=0.80,
-                 repulse_speed=0.21, corridor_half_deg=23.0):
-        self.hard_standoff = float(hard_standoff)
+                 repulse_speed=0.21, corridor_half_deg=23.0,
+                 gamma=1.15, brake_accel=1.25, obs_delay_s=0.22,
+                 gamma_rec=0.85, rec_bias=0.0, active_margin_m=0.85,
+                 sector_reduce_deg=10.0, mode="cbf_qp"):
+        if mode not in ("cbf_qp", "legacy"):
+            raise ValueError("SafetyShield mode must be 'cbf_qp' or 'legacy' (got %r)" % (mode,))
+        self.hard_standoff = max(0.0, _finite_or(hard_standoff, 0.92))
         self.soft_inflation = float(soft_inflation)
         self.brake_gain = float(brake_gain)
         self.repulse_speed = float(repulse_speed)
         self.corr_cos = math.cos(math.radians(corridor_half_deg))
+        self.gamma = max(1e-3, _finite_or(gamma, 1.15))
+        self.brake_accel = max(0.2, _finite_or(brake_accel, 1.25))
+        self.obs_delay_s = max(0.0, _finite_or(obs_delay_s, 0.22))
+        self.gamma_rec = max(0.0, _finite_or(gamma_rec, 0.85))
+        self.rec_bias = _finite_or(rec_bias, 0.0)
+        self.active_margin_m = max(0.0, _finite_or(active_margin_m, 0.85))
+        self.sector_reduce_deg = max(0.0, _finite_or(sector_reduce_deg, 10.0))
+        self.mode = mode
+
         self._az = np.concatenate([DEPTH_AZ, LIDAR_AZ]).astype(np.float32)
         self._dx = np.cos(self._az)
         self._dy = np.sin(self._az)
+        az64 = np.concatenate([DEPTH_AZ, LIDAR_AZ]).astype(np.float64)
+        self._dx64 = np.cos(az64)
+        self._dy64 = np.sin(az64)
 
-    def filter_vel(self, vel_h, depth_bins=None, lidar_bins_m=None, vmax=1.0):
-        """Filter heading-frame velocity (2,) m/s against depth (32,) and lidar (32,) ranges (m).
-        Returns (safe_vel_h (2,), min_range_m, room_m, active_bool)."""
-        vh = np.asarray(vel_h, dtype=np.float32).copy()
-        dr = np.full(N_DEPTH, 10.0, dtype=np.float32) if depth_bins is None else np.where(
-            np.isfinite(depth_bins), np.minimum(depth_bins, 10.0), 10.0).astype(np.float32)
-        lr = np.full(N_LIDAR, 10.0, dtype=np.float32) if lidar_bins_m is None else np.where(
-            np.isfinite(lidar_bins_m), np.minimum(lidar_bins_m, 10.0), 10.0).astype(np.float32)
-        ranges = np.concatenate([dr, lr])
+    def _v_in_max(self, r_m, standoff=None):
+        """Maximum safe inward speed (m/s) toward an obstacle at range r_m."""
+        rs = self.hard_standoff if standoff is None else standoff
+        h = r_m - rs
+        if h > 0.0:
+            a_b = self.brake_accel
+            a_tau = a_b * self.obs_delay_s
+            v_brk = math.sqrt(a_tau * a_tau + 2.0 * a_b * h) - a_tau
+            v_lin = self.gamma * h
+            return v_brk if v_brk < v_lin else v_lin
+        return -self.gamma_rec * (-h) - self.rec_bias
+
+    def _build_lines_from_rays(self, ranges, vmax):
+        """Convert active obstacle rays into angularly deduplicated half-plane constraints."""
+        stop_d = (vmax * vmax) / (2.0 * self.brake_accel) + vmax * self.obs_delay_s
+        r_cut = self.hard_standoff + max(stop_d + 0.25, self.active_margin_m)
+        # RT3-02b: include 0.0 m contact rays (ranges >= 0.0); _shield_bins already maps invalid/negative to 10.0
+        idx = np.flatnonzero((ranges >= 0.0) & (ranges < r_cut))
+        if idx.size == 0:
+            return []
+
+        order = idx[np.argsort(ranges[idx])]
+        kept = []
+        if self.sector_reduce_deg > 0.0 and idx.size > 16:
+            cos_dedup = math.cos(math.radians(self.sector_reduce_deg))
+            for k in order:
+                ux = float(self._dx64[k])
+                uy = float(self._dy64[k])
+                rk = float(ranges[k])
+                dup = False
+                for kux, kuy, kr in kept:
+                    if ux * kux + uy * kuy >= cos_dedup and rk >= kr - 0.02:
+                        dup = True
+                        break
+                if dup:
+                    continue
+                kept.append((ux, uy, rk))
+        else:
+            for k in order:
+                kept.append((float(self._dx64[k]), float(self._dy64[k]), float(ranges[k])))
+
+        # RT3-01b: in corridors narrower than 2 * hard_standoff (opposing rays with u_i . u_j < -0.5),
+        # cap each pinched ray's effective standoff at half the opposing wall-to-wall width (r_i + r_j)/2
+        # so nearly anti-parallel beams (e.g. +-84.4 deg at 0.70 m) cannot form an acute recovery wedge
+        # that flings a hovering/crawling drone along the corridor at ~10x recovery speed.
+        rs_base = self.hard_standoff
+        has_enc = any(rk < rs_base for _, _, rk in kept)
+        lines = []
+        if has_enc and len(kept) >= 2:
+            for i, (ux, uy, rk) in enumerate(kept):
+                rs_i = rs_base
+                if rk < rs_base:
+                    for j, (ux2, uy2, r2) in enumerate(kept):
+                        if j != i and (ux * ux2 + uy * uy2) < -0.5:
+                            half_w = 0.5 * (rk + r2)
+                            if half_w < rs_i:
+                                rs_i = half_w
+                v_in = self._v_in_max(rk, standoff=rs_i)
+                ln = make_halfplane(-ux, -uy, -v_in)
+                if ln is not None:
+                    lines.append(ln)
+            return lines
+
+        for ux, uy, rk in kept:
+            v_in = self._v_in_max(rk, standoff=rs_base)
+            ln = make_halfplane(-ux, -uy, -v_in)
+            if ln is not None:
+                lines.append(ln)
+        return lines
+
+    def _filter_vel_legacy(self, vh, ranges, vmax_f):
         near_i = int(np.argmin(ranges))
         near_r = float(ranges[near_i])
-
         spd = float(np.hypot(vh[0], vh[1]))
         room = 10.0
         active = False
@@ -302,9 +754,409 @@ class SafetyShield(object):
             vh[1] = -ndy * self.repulse_speed + 0.5 * vt_y
 
         n = float(np.hypot(vh[0], vh[1]))
-        if n > vmax:
-            vh *= float(vmax) / n
+        if not math.isfinite(n):
+            vh = np.zeros(2, dtype=np.float32)
+        elif n > vmax_f:
+            if vmax_f <= 0.0:
+                vh[:] = 0.0
+            else:
+                vh *= np.float32(vmax_f / n)
         return vh, near_r, room, active
+
+    def filter_vel(self, vel_h, depth_bins=None, lidar_bins_m=None, vmax=1.0, extra_lines=()):
+        """Filter heading-frame velocity (2,) m/s against depth (32,) and lidar (32,) ranges (m).
+        Returns (safe_vel_h (2,) float32, min_range_m, room_m, active_bool)."""
+        vmax_f = max(0.0, _finite_or(vmax, 0.0))
+        vh_raw = np.asarray(vel_h, dtype=np.float64).ravel()
+        if vh_raw.size >= 2 and math.isfinite(vh_raw[0]) and math.isfinite(vh_raw[1]):
+            vx_nom, vy_nom = float(vh_raw[0]), float(vh_raw[1])
+        else:
+            vx_nom, vy_nom = 0.0, 0.0
+
+        dr = _shield_bins(depth_bins, N_DEPTH)
+        lr = _shield_bins(lidar_bins_m, N_LIDAR)
+        ranges32 = np.concatenate([dr, lr])
+        if self.mode == "legacy":
+            return self._filter_vel_legacy(np.array([vx_nom, vy_nom], dtype=np.float32), ranges32, vmax_f)
+
+        ranges = ranges32.astype(np.float64)
+        near_r = float(np.min(ranges)) if ranges.size > 0 else 10.0
+        static_lines = self._build_lines_from_rays(ranges, vmax_f)
+        if extra_lines:
+            all_lines = list(static_lines)
+            for ln in extra_lines:
+                if ln is not None:
+                    all_lines.append(ln)
+        else:
+            all_lines = static_lines
+
+        vx, vy, _ = solve_2d_halfplane_qp(
+            vx_nom, vy_nom, all_lines, vmax_f, num_fixed_lines=len(static_lines)
+        )
+        # Compare against vmax-clamped nominal so pure speed clamping in open space does not flag shield active
+        n_nom = math.hypot(vx_nom, vy_nom)
+        if n_nom > vmax_f and n_nom > _QP_EPS:
+            sc = vmax_f / n_nom
+            vx_cl, vy_cl = vx_nom * sc, vy_nom * sc
+        else:
+            vx_cl, vy_cl = vx_nom, vy_nom
+        active = bool(len(all_lines) > 0 and math.hypot(vx - vx_cl, vy - vy_cl) > 1e-3)
+        room = max(0.0, near_r - self.hard_standoff)
+        return np.array([vx, vy], dtype=np.float32), near_r, room, active
+
+
+_TWO_PI = 2.0 * math.pi
+
+
+class DepthObstacleMemory(object):
+    """Bounded local world-NED depth-obstacle memory for sub-lidar obstacles (Python 3.6 + NumPy).
+
+    Fixes RL-MEM-01: sub-lidar obstacles (e.g. 0.65 m tables at 1.05 m flight height) disappear
+    from live sensors BOTH when they rotate outside the forward +-35..40 deg D430 horizontal FOV
+    (overhead 2D lidar reports 800 cm clear) AND at close range (< ~1.3-1.6 m) when they drop
+    below the bottom of the D430 56 deg vertical FOV.
+
+    - Bounded O(1) preallocated arrays (default <= 128 cells @ 0.20 m resolution, <= 0.05 ms/tick).
+    - Stamps forward depth hits (< max_range_m = 3.5 m) into world-NED cells with TTL (default 10 s).
+    - Never erased by side/rear 2D overhead lidar (|rel| > 32 deg), and never erased inside the
+      D430 vertical-FOV low-table blind zone (dist < max(2.2 m, floor-vis range at current AGL)).
+    - Rebase-safe against backward wall/NTP clock jumps.
+    """
+
+    def __init__(self, ttl_s=10.0, max_cells=128, res_m=0.20, max_range_m=3.5,
+                 clear_min_m=2.2, clear_margin_m=0.40, close_pad_m=0.0):
+        self.ttl_s = max(0.5, float(ttl_s))
+        self.close_ttl_s = max(45.0, self.ttl_s * 4.5)
+        self.close_pin_m = 2.20
+        self.max_cells = max(8, int(max_cells))
+        self.res_m = max(0.05, float(res_m))
+        self.inv_res = 1.0 / self.res_m
+        self.max_range_m = max(0.5, float(max_range_m))
+        self.max_range_cm = self.max_range_m * 100.0
+        self.clear_min_m = max(0.5, float(clear_min_m))
+        self.clear_margin_m = max(0.1, float(clear_margin_m))
+        self.close_pad_m = max(0.0, float(close_pad_m))
+        self.clear_half_rad = math.radians(32.0)
+
+        self._n = np.empty(self.max_cells, dtype=np.float64)
+        self._e = np.empty(self.max_cells, dtype=np.float64)
+        self._t = np.empty(self.max_cells, dtype=np.float64)
+        self._keys = [None] * self.max_cells
+        self._idx = {}
+        self.count = 0
+        self._last_t = None
+        self._prev_fwd_b = None
+
+        # Forward +-35 deg body-FRD 5-deg bin indices (matches real D430 usable depth FOV)
+        cone_deg = np.arange(-35, 40, 5, dtype=np.int32)
+        self._fwd_k = (cone_deg // 5) % 72
+        fwd_ang = np.radians(cone_deg.astype(np.float64))
+        self._fwd_cos = np.cos(fwd_ang)
+        self._fwd_sin = np.sin(fwd_ang)
+        self._fwd_cs = list(zip(self._fwd_cos.tolist(), self._fwd_sin.tolist()))
+        self._depth_cos = np.cos((-DEPTH_AZ).astype(np.float64))
+        self._depth_sin = np.sin((-DEPTH_AZ).astype(np.float64))
+        self._k_idx_72 = np.round(((-np.degrees(DEPTH_AZ)) % 360.0) / 5.0).astype(np.int32) % 72
+        self._mem_bins_buf = np.empty(72, dtype=np.float64)
+        self._rad_to_bin = 72.0 / _TWO_PI
+        self._clear_cos = math.cos(self.clear_half_rad)
+
+    def _step_time(self, t_s):
+        if t_s is not None:
+            try:
+                tf = float(t_s)
+            except (TypeError, ValueError):
+                tf = float("nan")
+            if math.isfinite(tf):
+                if self._last_t is not None and tf < self._last_t - 0.5:
+                    # Backward clock jump: preserve remaining TTL of active cells
+                    dt_jump = tf - self._last_t
+                    if self.count > 0:
+                        self._t[:self.count] += dt_jump
+                self._last_t = tf
+                return tf
+        tf = 0.05 if self._last_t is None else (self._last_t + 0.05)
+        self._last_t = tf
+        return tf
+
+    def _remove_slot(self, s):
+        last = self.count - 1
+        old_key = self._keys[s]
+        if old_key is not None:
+            self._idx.pop(old_key, None)
+        if s != last:
+            moved_key = self._keys[last]
+            self._n[s] = self._n[last]
+            self._e[s] = self._e[last]
+            self._t[s] = self._t[last]
+            self._keys[s] = moved_key
+            self._idx[moved_key] = s
+        self._keys[last] = None
+        self.count = last
+
+    def _expire(self, t_now, pn=None, pe=None):
+        c = self.count
+        if c == 0:
+            return
+        cutoff = t_now - self.ttl_s
+        if self._t[:c].min() < cutoff:
+            exp_m = self._t[:c] < cutoff
+            if (pn is not None and pe is not None
+                    and math.isfinite(pn) and math.isfinite(pe)):
+                # Never expire a remembered sub-lidar obstacle while the drone is still inside
+                # its close blind zone (< close_pin_m = 1.65 m), where D430 cannot refresh it!
+                # Once the drone moves >= close_pin_m away (or after close_ttl_s), normal TTL applies.
+                d2 = (self._n[:c] - pn) ** 2 + (self._e[:c] - pe) ** 2
+                close_r2 = self.close_pin_m * self.close_pin_m
+                hard_cut = t_now - self.close_ttl_s
+                exp_m = exp_m & ((d2 >= close_r2) | (self._t[:c] < hard_cut))
+            if exp_m.any():
+                exp = np.flatnonzero(exp_m)
+                for i in range(exp.size - 1, -1, -1):
+                    self._remove_slot(int(exp[i]))
+
+    def _clear_min_dist(self, h_f):
+        # At AGL h_f, D430 (cam_dz=0.22 m, 23 deg worst-case nose-up half-vfov) only sees down to
+        # z <= 0.55 m beyond d >= (h_f + 0.22 - 0.55) / tan(23 deg) + 0.14 (~1.85 m at h=1.05 m).
+        h_eff = max(0.5, _finite_or(h_f, 1.05))
+        return max(self.clear_min_m, (h_eff + 0.22 - 0.55) / 0.4245 + 0.14)
+
+    def _stamp_hits(self, t_now, pn, pe, wn_arr, we_arr):
+        if not (math.isfinite(t_now) and math.isfinite(pn) and math.isfinite(pe)):
+            return
+        inv_r = self.inv_res
+        idx_map = self._idx
+        n_buf = self._n
+        e_buf = self._e
+        t_buf = self._t
+        keys = self._keys
+        max_c = self.max_cells
+        for wn, we in zip(wn_arr.tolist(), we_arr.tolist()):
+            if not (math.isfinite(wn) and math.isfinite(we)):
+                continue
+            kn_f = wn * inv_r
+            ke_f = we * inv_r
+            if abs(kn_f) > 1e12 or abs(ke_f) > 1e12:
+                continue
+            key = (int(round(kn_f)), int(round(ke_f)))
+            s = idx_map.get(key)
+            if s is not None:
+                n_buf[s] = wn
+                e_buf[s] = we
+                t_buf[s] = t_now
+            else:
+                if self.count >= max_c:
+                    c = self.count
+                    d2 = (n_buf[:c] - pn) ** 2 + (e_buf[:c] - pe) ** 2
+                    self._remove_slot(int(np.argmax(d2)))
+                s = self.count
+                n_buf[s] = wn
+                e_buf[s] = we
+                t_buf[s] = t_now
+                keys[s] = key
+                idx_map[key] = s
+                self.count = s + 1
+
+    def _project_from_body(self, fwd, right, dist):
+        """Fill and return _mem_bins_buf (72 float64 cm, 65535=none) from body-FRD (fwd, right, dist)."""
+        out = self._mem_bins_buf
+        out.fill(65535.0)
+        if dist.size == 0:
+            return out
+        d_min_val = float(dist.min())
+        d_max_val = float(dist.max())
+        if d_min_val > 0.15 and d_max_val < 6.0:
+            dk, fk, rk = dist, fwd, right
+        else:
+            keep = (dist > 0.15) & (dist < 6.0)
+            if not keep.any():
+                return out
+            dk = dist[keep]
+            fk = fwd[keep]
+            rk = right[keep]
+            d_min_val = float(dk.min())
+        k = (np.arctan2(rk, fk) * self._rad_to_bin + 72.5).astype(np.int32) % 72
+        cm = (dk - self.close_pad_m) * 100.0 if self.close_pad_m > 0.0 else (dk * 100.0)
+        np.minimum.at(out, k, cm)
+        # Only pad +/-1 adjacent 5-deg bin inside hard standoff (< 0.95 m) where a 0.20 m cell spans > 10 deg
+        if d_min_val < 0.95:
+            near = dk < 0.95
+            kn = k[near]
+            cmn = cm[near]
+            np.minimum.at(out, (kn - 1) % 72, cmn)
+            np.minimum.at(out, (kn + 1) % 72, cmn)
+        return out
+
+    def project_bins72_cm(self, pn, pe, yaw_ned):
+        """Project active remembered world-NED obstacles into 72x5 deg body-FRD cm bins (65535 = none)."""
+        c = self.count
+        if c == 0:
+            self._mem_bins_buf.fill(65535.0)
+            return self._mem_bins_buf
+        try:
+            pn_f, pe_f, yaw_f = float(pn), float(pe), float(yaw_ned)
+        except (TypeError, ValueError):
+            self._mem_bins_buf.fill(65535.0)
+            return self._mem_bins_buf
+        if not (math.isfinite(pn_f) and math.isfinite(pe_f) and math.isfinite(yaw_f)):
+            self._mem_bins_buf.fill(65535.0)
+            return self._mem_bins_buf
+        dn = self._n[:c] - pn_f
+        de = self._e[:c] - pe_f
+        cy = math.cos(yaw_f)
+        sy = math.sin(yaw_f)
+        return self._project_from_body(dn * cy + de * sy, -dn * sy + de * cy, np.hypot(dn, de))
+
+    def update_bins72(self, t_s, pn, pe, yaw_ned, h_f, bins72):
+        """Update memory from 72x5 deg FRD cm bins and return fused 72-bin cm array."""
+        t_now = self._step_time(t_s)
+        b = np.asarray(bins72, dtype=np.float64).ravel()
+        try:
+            pn_f, pe_f, yaw_f = float(pn), float(pe), float(yaw_ned)
+        except (TypeError, ValueError):
+            pn_f = pe_f = yaw_f = float("nan")
+        if not (math.isfinite(pn_f) and math.isfinite(pe_f) and math.isfinite(yaw_f)):
+            self._expire(t_now)
+            return np.where(np.isfinite(b) & (b > 10.0) & (b < 65000.0), b, 65535.0)
+        self._expire(t_now, pn_f, pe_f)
+        if b.size != 72:
+            return np.where(np.isfinite(b) & (b > 10.0) & (b < 65000.0), b, 65535.0)
+
+        cy = math.cos(yaw_f)
+        sy = math.sin(yaw_f)
+
+        # Stamp forward +-35 deg hits (< max_range_cm), rejecting ObstacleFilter release-ramp tails
+        # (bins increasing > +5 cm/tick = > +1.0 m/s receding, which are synthetic hold-release ramps
+        # that otherwise paint phantom trails behind passed pillars!).
+        fwd_vals = b[self._fwd_k].tolist()
+        prev_fwd = self._prev_fwd_b
+        self._prev_fwd_b = fwd_vals
+        max_cm = self.max_range_cm
+        inv_r = self.inv_res
+        idx_map = self._idx
+        n_buf = self._n
+        e_buf = self._e
+        t_buf = self._t
+        keys = self._keys
+        max_c = self.max_cells
+        for idx_i, (bv, (fc, fs)) in enumerate(zip(fwd_vals, self._fwd_cs)):
+            if 20.0 < bv < max_cm:
+                if prev_fwd is not None and math.isfinite(prev_fwd[idx_i]) and (bv - prev_fwd[idx_i]) > 11.0:
+                    continue
+                hr = bv * 0.01
+                wn = pn_f + hr * (cy * fc - sy * fs)
+                we = pe_f + hr * (sy * fc + cy * fs)
+                if not (math.isfinite(wn) and math.isfinite(we)):
+                    continue
+                kn_f = wn * inv_r
+                ke_f = we * inv_r
+                if abs(kn_f) > 1e12 or abs(ke_f) > 1e12:
+                    continue
+                key = (int(round(kn_f)), int(round(ke_f)))
+                s = idx_map.get(key)
+                if s is not None:
+                    n_buf[s] = wn
+                    e_buf[s] = we
+                    t_buf[s] = t_now
+                else:
+                    if self.count >= max_c:
+                        c0 = self.count
+                        d2 = (n_buf[:c0] - pn_f) ** 2 + (e_buf[:c0] - pe_f) ** 2
+                        self._remove_slot(int(np.argmax(d2)))
+                    s = self.count
+                    n_buf[s] = wn
+                    e_buf[s] = we
+                    t_buf[s] = t_now
+                    keys[s] = key
+                    idx_map[key] = s
+                    self.count = s + 1
+
+        c = self.count
+        if c == 0:
+            return np.where(np.isfinite(b) & (b > 10.0) & (b < 65000.0), b, 65535.0)
+
+        # Single vectorized body-FRD pass over active cells (<= 128) for BOTH clearing and projection
+        dn = n_buf[:c] - pn_f
+        de = e_buf[:c] - pe_f
+        dist = np.hypot(dn, de)
+        fwd = dn * cy + de * sy
+        right = -dn * sy + de * cy
+
+        # Safe forward depth-ray clearing: ONLY outside vertical-FOV blind zone (dist >= d_min)
+        # AND inside forward +-32 deg depth cone (fwd >= cos(32 deg) * dist)
+        d_min = self._clear_min_dist(h_f)
+        if float(dist.max()) >= d_min:
+            cand_m = (dist >= d_min) & (dist <= 4.5) & (fwd >= (dist * self._clear_cos))
+            if cand_m.any():
+                cand = np.flatnonzero(cand_m)
+                k_c = (np.arctan2(right[cand], fwd[cand]) * self._rad_to_bin + 72.5).astype(np.int32) % 72
+                b_live = b[k_c]
+                clear_ok = np.isfinite(b_live) & (b_live > 20.0) & (b_live < 65000.0) & (b_live * 0.01 > (dist[cand] + self.clear_margin_m))
+                if clear_ok.any():
+                    to_del = cand[clear_ok]
+                    for i in range(to_del.size - 1, -1, -1):
+                        self._remove_slot(int(to_del[i]))
+                    c = self.count
+                    if c == 0:
+                        return np.where(np.isfinite(b) & (b > 10.0) & (b < 65000.0), b, 65535.0)
+                    dn = n_buf[:c] - pn_f
+                    de = e_buf[:c] - pe_f
+                    dist = np.hypot(dn, de)
+                    fwd = dn * cy + de * sy
+                    right = -dn * sy + de * cy
+
+        mem_cm = self._project_from_body(fwd, right, dist)
+        live_ok = np.isfinite(b) & (b > 10.0) & (b < 65000.0)
+        return np.minimum(np.where(live_ok, b, 65535.0), mem_cm)
+
+    def update_depth32(self, t_s, pn, pe, yaw_ned, h_f, depth_bins):
+        """Update memory from explicit N_DEPTH (32) FLU metre bins; returns (mem_bins72_cm, mem_depth32_m)."""
+        t_now = self._step_time(t_s)
+        try:
+            pn_f, pe_f, yaw_f = float(pn), float(pe), float(yaw_ned)
+        except (TypeError, ValueError):
+            pn_f = pe_f = yaw_f = float("nan")
+        if not (math.isfinite(pn_f) and math.isfinite(pe_f) and math.isfinite(yaw_f)):
+            self._expire(t_now)
+            self._mem_bins_buf.fill(65535.0)
+            return self._mem_bins_buf, np.full(N_DEPTH, np.inf, dtype=np.float32)
+        self._expire(t_now, pn_f, pe_f)
+        d = np.asarray(depth_bins, dtype=np.float64).ravel()
+        cy = math.cos(yaw_f)
+        sy = math.sin(yaw_f)
+        if d.size == N_DEPTH:
+            hits = np.isfinite(d) & (d > 0.20) & (d < self.max_range_m)
+            if hits.any():
+                hr = d[hits]
+                dc = self._depth_cos[hits]
+                ds = self._depth_sin[hits]
+                self._stamp_hits(t_now, pn_f, pe_f, pn_f + hr * (cy * dc - sy * ds), pe_f + hr * (sy * dc + cy * ds))
+            c = self.count
+            if c > 0:
+                dn = self._n[:c] - pn_f
+                de = self._e[:c] - pe_f
+                dist = np.hypot(dn, de)
+                fwd = dn * cy + de * sy
+                right = -dn * sy + de * cy
+                d_min = self._clear_min_dist(h_f)
+                if dist.max() >= d_min:
+                    cand_m = (dist >= d_min) & (dist <= 4.5) & (fwd >= (dist * self._clear_cos))
+                    if cand_m.any():
+                        cand = np.flatnonzero(cand_m)
+                        az_deg = -np.degrees(np.arctan2(right[cand], fwd[cand]))
+                        inc = 2.0 * DEPTH_HALF / float(N_DEPTH)
+                        bi = np.clip(np.floor((DEPTH_HALF - az_deg) / inc).astype(np.int32), 0, N_DEPTH - 1)
+                        r_live = d[bi]
+                        r_eff = np.where(np.isposinf(r_live), float(DEPTH_MAX), r_live)
+                        clear_ok = np.isfinite(r_eff) & (r_eff > (dist[cand] + self.clear_margin_m))
+                        if clear_ok.any():
+                            to_del = cand[clear_ok]
+                            for i in range(to_del.size - 1, -1, -1):
+                                self._remove_slot(int(to_del[i]))
+        mem_cm = self.project_bins72_cm(pn_f, pe_f, yaw_f)
+        mem_m72 = np.where(mem_cm < 65000.0, mem_cm * 0.01, np.inf)
+        mem_d32 = np.where(mem_m72[self._k_idx_72] < DEPTH_MAX, mem_m72[self._k_idx_72], np.inf).astype(np.float32)
+        return mem_cm, mem_d32
 
 
 class GeneralNavController(object):
@@ -312,18 +1164,25 @@ class GeneralNavController(object):
 
     Matches the shared offboard_exec.py contract (#7/#8):
       - Input obs dict in NED metres (pos_ned, vel_ned, yaw CW from N, h, bins (72 cm), ...)
+      - Maintains a bounded local world-NED depth-obstacle memory (RL-MEM-01: <= 128 cells, 10 s TTL)
+        so sub-lidar obstacles (0.65 m tables) persist across horizontal/vertical D430 FOV blind zones.
       - Converts NED -> internal NWU/FLU heading frame, runs pure-NumPy Policy (< 0.2 ms),
         optionally applies SafetyShield, and converts velocity command back to NED.
       - Never opens sockets or publishes anything; caller owns transport & PX4 Offboard gating.
     """
 
     def __init__(self, policy_path, goals_ned, vmax=1.0, target_h=1.05, use_shield=True,
-                 shield_kw=None, yaw_rate_max=0.244):
+                 shield_kw=None, yaw_rate_max=0.244, use_depth_mem=True, depth_mem_kw=None):
         self.policy = Policy(policy_path)
         self.vmax = float(vmax)
+        if not math.isfinite(self.vmax) or self.vmax < 0.0:
+            raise ValueError("vmax must be finite and >= 0 (got %s)" % vmax)
         self.target_h = float(target_h)
         self.yaw_rate_max = float(yaw_rate_max)
         self.shield = SafetyShield(**(shield_kw or {})) if use_shield else None
+        self.depth_mem = DepthObstacleMemory(**(depth_mem_kw or {})) if use_depth_mem else None
+        # Precomputed CW index mapping for 72x5 deg obstacle_px4 bins -> DEPTH_AZ
+        self._k_idx_72 = np.round(((-np.degrees(DEPTH_AZ)) % 360.0) / 5.0).astype(np.int32) % 72
         # Convert NED goals [(n, e, kind[, nx_n, ny_e, hw]), ...] -> NWU (x=N, y=-E)
         nwu_goals = []
         for k, g in enumerate(goals_ned):
@@ -332,6 +1191,10 @@ class GeneralNavController(object):
             kind = int(g[2]) if len(g) > 2 else (FINAL if last else POINT)
             nx = float(g[3]) if len(g) > 3 else 0.0
             ny = -float(g[4]) if len(g) > 4 else 0.0
+            if kind == PLANE:
+                nrm = math.hypot(nx, ny)
+                if nrm > 1e-9:
+                    nx, ny = nx / nrm, ny / nrm
             hw = float(g[5]) if len(g) > 5 else 0.0
             nwu_goals.append((n_g, -e_g, kind, nx, ny, hw))
         self.goals = Goals(nwu_goals)
@@ -350,18 +1213,34 @@ class GeneralNavController(object):
         vel = obs.get("vel_ned")
         yaw_ned = obs.get("yaw")
         h = obs.get("h")
-        if pos is None or vel is None or yaw_ned is None or h is None or not obs.get("fresh", True):
+        if (pos is None or vel is None or yaw_ned is None or h is None or not obs.get("fresh", True)
+                or len(pos) < 2 or len(vel) < 2):
+            return dict(mode="hold", vn=0.0, ve=0.0, vd=0.0, yaw_rate=0.0,
+                        pn=None, pe=None, pd=None, yaw=None,
+                        phase="hold", reason="stale_or_invalid_inputs", fallback=False,
+                        request_land=False, request_hold=True, done=False, events=[], meta={})
+        try:
+            pn, pe = float(pos[0]), float(pos[1])
+            vn_in, ve_in = float(vel[0]), float(vel[1])
+            yaw_f = float(yaw_ned)
+            h_f = float(h)
+        except (TypeError, ValueError):
+            pn = float("nan")
+            pe = vn_in = ve_in = yaw_f = h_f = pn
+        if not (math.isfinite(pn) and math.isfinite(pe) and math.isfinite(vn_in)
+                and math.isfinite(ve_in) and math.isfinite(yaw_f) and math.isfinite(h_f)):
             return dict(mode="hold", vn=0.0, ve=0.0, vd=0.0, yaw_rate=0.0,
                         pn=None, pe=None, pd=None, yaw=None,
                         phase="hold", reason="stale_or_invalid_inputs", fallback=False,
                         request_land=False, request_hold=True, done=False, events=[], meta={})
 
-        # NED -> NWU (x=N, y=-E, yaw_nwu=-yaw_ned)
-        p_nwu = np.array([float(pos[0]), -float(pos[1])], dtype=np.float64)
-        v_nwu = np.array([float(vel[0]), -float(vel[1])], dtype=np.float64)
-        yaw_nwu = -float(yaw_ned)
-        roll = float(obs.get("roll", 0.0))
-        pitch = -float(obs.get("pitch", 0.0))  # FRD nose-up + vs FLU pitch convention
+        # NED -> NWU (x=N, y=-E, yaw_nwu=-yaw_ned).
+        # build_obs uses roll positive right-side-down and pitch positive nose-up (same sign as PX4 FRD Euler!).
+        p_nwu = np.array([pn, -pe], dtype=np.float64)
+        v_nwu = np.array([vn_in, -ve_in], dtype=np.float64)
+        yaw_nwu = -yaw_f
+        roll = _finite_or(obs.get("roll", 0.0), 0.0)
+        pitch = _finite_or(obs.get("pitch", 0.0), 0.0)
 
         self.goals.update(p_nwu, v_nwu)
         g1, g2 = self.goals.current()
@@ -371,19 +1250,52 @@ class GeneralNavController(object):
                         phase="done", reason="goals_complete", fallback=False,
                         request_land=False, request_hold=True, done=True, events=[], meta={})
 
+        t_obs = obs.get("t")
+        raw_bins = obs.get("bins")
         lb = obs.get("lidar_bins")
-        if lb is None and obs.get("bins") is not None:
-            lb = obstacle_bins72_to_lidar32(obs["bins"])
         db = obs.get("depth_bins")
+
+        # RL-MEM-01: fuse bounded local world-NED depth-obstacle memory into live bins
+        # BEFORE computing both the 32-sector RL observations and SafetyShield ranges.
+        fused_bins = raw_bins
+        if self.depth_mem is not None:
+            if db is not None:
+                mem_cm, mem_d32 = self.depth_mem.update_depth32(t_obs, pn, pe, yaw_f, h_f, db)
+                d_arr = np.asarray(db, dtype=np.float32).ravel()
+                if d_arr.size == N_DEPTH:
+                    d_clean = np.where(np.isfinite(d_arr) & (d_arr > 0.0), d_arr, np.float32(np.inf))
+                    db = np.minimum(d_clean, mem_d32)
+                if lb is not None:
+                    l_arr = np.asarray(lb, dtype=np.float32).ravel()
+                    if l_arr.size == N_LIDAR:
+                        l_clean = np.where(np.isfinite(l_arr) & (l_arr > 0.0), l_arr, np.float32(np.inf))
+                        lb = np.minimum(l_clean, obstacle_bins72_to_lidar32(mem_cm))
+                elif raw_bins is not None:
+                    b_arr = np.asarray(raw_bins, dtype=np.float32).ravel()
+                    if b_arr.size == 72:
+                        known = np.isfinite(b_arr) & (b_arr > 10.0) & (b_arr < 65000.0)
+                        fused_bins = np.minimum(np.where(known, b_arr, np.float32(65535.0)), mem_cm)
+            elif raw_bins is not None:
+                fused_bins = self.depth_mem.update_bins72(t_obs, pn, pe, yaw_f, h_f, raw_bins)
+
+        if lb is None and fused_bins is not None:
+            lb = obstacle_bins72_to_lidar32(fused_bins)
         if db is None:
             # Derive forward +-40 deg depth proxy from 72-bin obstacle array if raw depth not passed
-            if obs.get("bins") is not None:
-                b72 = np.asarray(obs["bins"], dtype=np.float32)
-                b_m = np.where(np.isfinite(b72) & (b72 > 10.0) & (b72 < 65000.0), b72 * 0.01, np.inf)
-                # Map DEPTH_AZ (+40.. -40 deg CCW) -> CW index k = round((-deg % 360) / 5) % 72
-                k_idx = np.round(((-np.degrees(DEPTH_AZ)) % 360.0) / 5.0).astype(np.int32) % 72
-                db = np.minimum(b_m[k_idx], DEPTH_MAX)
-                db = np.where(db >= DEPTH_MAX, np.inf, db)
+            if fused_bins is not None:
+                b_arr = np.asarray(fused_bins, dtype=np.float32).ravel()
+                nb = b_arr.size
+                if nb > 0:
+                    b_m = np.where(np.isfinite(b_arr) & (b_arr > 10.0) & (b_arr < 65000.0), b_arr * 0.01, np.inf)
+                    if nb == 72:
+                        k_idx = self._k_idx_72
+                    else:
+                        step_deg = 360.0 / float(nb)
+                        k_idx = np.round(((-np.degrees(DEPTH_AZ)) % 360.0) / step_deg).astype(np.int32) % nb
+                    db = np.minimum(b_m[k_idx], DEPTH_MAX)
+                    db = np.where(db >= DEPTH_MAX, np.inf, db)
+                else:
+                    db = np.full(N_DEPTH, np.inf, dtype=np.float32)
             else:
                 db = np.full(N_DEPTH, np.inf, dtype=np.float32)
 
@@ -394,13 +1306,19 @@ class GeneralNavController(object):
         near_r, room = 10.0, 10.0
         if self.shield is not None:
             vh, near_r, room, shield_active = self.shield.filter_vel(vh, db, lb, vmax=self.vmax)
+        if not np.all(np.isfinite(vh)):
+            self.last_act = np.zeros(2, dtype=np.float32)
+            return dict(mode="hold", vn=0.0, ve=0.0, vd=0.0, yaw_rate=0.0,
+                        pn=None, pe=None, pd=None, yaw=None,
+                        phase="hold", reason="non_finite_policy_output", fallback=False,
+                        request_land=False, request_hold=True, done=False, events=[], meta={})
         self.last_act = np.clip(vh / max(self.vmax, 1e-6), -1.0, 1.0).astype(np.float32)
 
         # Heading FLU -> NWU -> NED
         v_nwu_cmd = rot2(yaw_nwu).dot(vh)
         vn = float(v_nwu_cmd[0])
         ve = float(-v_nwu_cmd[1])
-        vd = float(np.clip((float(h) - self.target_h) * 0.8, -0.35, 0.35))
+        vd = float(np.clip((h_f - self.target_h) * 0.8, -0.35, 0.35))
         return dict(
             mode="vel_ned", vn=vn, ve=ve, vd=vd, yaw_rate=0.0,
             pn=None, pe=None, pd=None, yaw=None,
@@ -408,5 +1326,6 @@ class GeneralNavController(object):
             reason="", fallback=False, request_land=False, request_hold=False,
             done=False, events=[],
             meta={"goal_i": self.goals.i, "near_r_m": round(near_r, 3),
-                  "room_m": round(room, 3), "shield_active": shield_active},
+                  "room_m": round(room, 3), "shield_active": shield_active,
+                  "mem_cells": self.depth_mem.count if self.depth_mem is not None else 0},
         )

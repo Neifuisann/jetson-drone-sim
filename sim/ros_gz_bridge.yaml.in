@@ -1,4 +1,4 @@
-# Gazebo -> ROS 2 topics for the x500_full drone. scripts/bridge.sh fills in @WORLD@.
+# Gazebo -> ROS 2 topics for the @MODEL@ drone. scripts/bridge.sh fills in @WORLD@, @MODEL@, @INSTANCE@.
 # ROS names follow the RealSense and YDLidar ROS 2 drivers, so nodes written against the
 # simulator need at most a remap on the real drone.
 # Optical flow and the rangefinder are not here: they go straight into PX4, like the MTF-01P.
@@ -18,7 +18,7 @@
   direction: GZ_TO_ROS
 
 - ros_topic_name: /scan
-  gz_topic_name: /world/@WORLD@/model/x500_full_0/link/link/sensor/lidar_2d_v2/scan
+  gz_topic_name: /world/@WORLD@/model/@MODEL@_@INSTANCE@/link/link/sensor/lidar_2d_v2/scan
   ros_type_name: sensor_msgs/msg/LaserScan
   gz_type_name: gz.msgs.LaserScan
   direction: GZ_TO_ROS

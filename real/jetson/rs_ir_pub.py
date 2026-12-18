@@ -104,6 +104,7 @@ first: kill $(cat ~/.cache/ps4cam/startup.lock)
 import argparse
 import array
 import math
+import os
 import sys
 import threading
 import time
@@ -163,6 +164,55 @@ def roi_stats(img, roi):
     return p50, sat, mean
 
 
+def roi_gradient_score(img, roi):
+    """Zhang et al. (ICRA 2017) saturation-masked upper-quantile Sobel gradient energy on ::4 ROI.
+
+    Fast (~0.22 ms laptop, ~1.5 ms Nano) opt-in HDR exposure metric (--gradient-ae): ignores
+    blown-out saturated borders (>= 250 DN) and scores top-30% non-saturated structural gradients.
+    """
+    if cv2 is None or img is None or img.size == 0:
+        return float("nan")
+    x0, y0, x1, y1 = roi
+    sub = img[y0:y1:4, x0:x1:4]
+    if sub.shape[0] < 3 or sub.shape[1] < 3:
+        return float("nan")
+    gx = cv2.Sobel(sub, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(sub, cv2.CV_32F, 0, 1, ksize=3)
+    gmag = cv2.magnitude(gx, gy)
+    sat = cv2.dilate((sub >= 250).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    gmag[sat] = 0.0
+    flat = np.sort(gmag.ravel())
+    k0 = int(0.70 * flat.size)
+    return float(flat[k0:].mean()) if k0 < flat.size else 0.0
+
+
+def _ros_stamp(t):
+    """Convert float seconds -> ROS 2 (int32 sec, uint32 nanosec in [0, 999999999])."""
+    if not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0.0:
+        return 0, 0
+    sec = int(math.floor(t))
+    nsec = int(round((t - sec) * 1e9))
+    if nsec >= 1000000000:
+        sec += nsec // 1000000000
+        nsec = nsec % 1000000000
+    elif nsec < 0:
+        nsec = 0
+    if sec > 2147483647:
+        sec = 2147483647
+    return sec, nsec
+
+
+def _atomic_write_text(path, text):
+    """Write text atomically via sibling temp file + os.replace."""
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 class _ImageBuf(object):
     """Pre-allocated sensor_msgs/Image + backing array('B') + NumPy view.
 
@@ -206,9 +256,9 @@ class _ImageBuf(object):
         return self.view
 
     def stamp(self, t):
-        sec = int(t)
+        sec, nsec = _ros_stamp(t)
         self.msg.header.stamp.sec = sec
-        self.msg.header.stamp.nanosec = int((t - sec) * 1e9)
+        self.msg.header.stamp.nanosec = nsec
         return self.msg
 
     def fill_from(self, src_buf, t, width=None, height=None):
@@ -251,8 +301,10 @@ class ToneMapper:
             raise ValueError("ToneMapper alpha must be finite and in [0, 1] (got %r)" % (self.alpha,))
         self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip, tileGridSize=(8, 8)) if (
             cv2 is not None and self.clahe_clip > 0.0) else None
-        self._glare_k = (cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-                         if cv2 is not None else np.ones((7, 7), np.uint8))
+        self._glare_k = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+                         if cv2 is not None else np.ones((21, 21), np.uint8))
+        self._glare_ring_k = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+                              if cv2 is not None else np.ones((15, 15), np.uint8))
         self._buf_lut = None
         self._buf_glare = None
         self.log_ref = None
@@ -266,15 +318,18 @@ class ToneMapper:
         """Build 256-entry uint8 LUT for this frame from raw ROI median + hardware exposure/gain."""
         exp_val = float(exp_us)
         gain_val = float(gain)
-        md_ok = bool(have_md and math.isfinite(exp_val) and math.isfinite(gain_val)
-                     and exp_val > 0.0 and gain_val > 0.0)
-        eg = max(exp_val * gain_val, 1.0) if md_ok else 1.0
+        eg_raw = exp_val * gain_val if (math.isfinite(exp_val) and math.isfinite(gain_val)) else float("nan")
+        md_ok = bool(have_md and math.isfinite(eg_raw) and exp_val > 0.0 and gain_val > 0.0 and eg_raw > 0.0)
+        eg = max(eg_raw, 1.0) if md_ok else 1.0
         p50_val = float(p50_roi)
         if not math.isfinite(p50_val):
             p50_val = (self.black + self.noise_floor_dn) if self.log_ref is None else None
         if p50_val is not None:
             sig_med = max(p50_val - self.black, self.noise_floor_dn)
-            log_med = math.log(sig_med / eg)
+            ratio_med = sig_med / eg
+            if not math.isfinite(ratio_med) or ratio_med <= 0.0:
+                ratio_med = self.noise_floor_dn
+            log_med = max(-50.0, min(50.0, math.log(ratio_med)))
             if self.log_ref is None:
                 self.log_ref = log_med
             else:
@@ -290,14 +345,16 @@ class ToneMapper:
                     self.log_ref = log_med - 2.0
                 elif self.log_ref - log_med > 2.0:
                     self.log_ref = log_med + 2.0
+                self.log_ref = max(-50.0, min(50.0, self.log_ref))
         rad_ref = math.exp(self.log_ref)
-        scale = max(rad_ref, self.noise_floor_dn / eg)
+        scale = max(rad_ref, self.noise_floor_dn / eg, 1e-12)
         raw = np.maximum(self._v - self.black, 0.0)
         g_norm = max(0.0, min(1.0, (gain_val - 16.0) / 232.0)) if md_ok else 0.5
         knee_dn = 1.0 + 3.2 * g_norm
         raw_toe = np.where(raw < knee_dn, (raw * raw) / max(knee_dn, 1e-6), raw)
         sig = raw_toe / eg
         y = np.log1p(self.c * (sig / scale)) / self._denom
+        y = np.where(np.isfinite(y), y, 0.0)
         return np.clip(np.rint(y * 255.0), 0.0, 255.0).astype(np.uint8)
 
     @staticmethod
@@ -314,9 +371,11 @@ class ToneMapper:
         return out
 
     def process(self, img_u8, lut, dst=None):
+        shape = img_u8.shape
+        use_dst = (dst is not None and dst.shape == shape and dst.dtype == np.uint8)
+        if img_u8.size == 0:
+            return dst if use_dst else np.empty(shape, dtype=np.uint8)
         if cv2 is not None:
-            shape = img_u8.shape
-            use_dst = (dst is not None and dst.shape == shape and dst.dtype == np.uint8)
             out = dst if use_dst else np.empty(shape, dtype=np.uint8)
             if self._clahe is not None:
                 if self._buf_lut is None or self._buf_lut.shape != shape:
@@ -333,18 +392,25 @@ class ToneMapper:
                 cv2.threshold(img_u8, thr, 255, cv2.THRESH_BINARY, dst=self._buf_glare)
                 n_glare = cv2.countNonZero(self._buf_glare)
                 if 0 < n_glare < int(0.25 * img_u8.size):
-                    # Tight glare bbox + 12 px pad: bit-for-bit identical to full-frame dilate + boxFilter
+                    # Ring-median fill + 29x29 Gaussian alpha feathering over tight glare bbox:
+                    # eliminates the hard binary copy step that spawned artificial FAST glare-rim corners.
                     h, w = shape[:2]
                     x, y, bw, bh = cv2.boundingRect(self._buf_glare)
-                    y0 = max(0, y - 12)
-                    y1 = min(h, y + bh + 12)
-                    x0 = max(0, x - 12)
-                    x1 = min(w, x + bw + 12)
-                    mask = cv2.dilate(self._buf_glare[y0:y1, x0:x1], self._glare_k)
+                    y0 = max(0, y - 40)
+                    y1 = min(h, y + bh + 40)
+                    x0 = max(0, x - 40)
+                    x1 = min(w, x + bw + 40)
+                    gm_roi = self._buf_glare[y0:y1, x0:x1]
+                    inner = cv2.dilate(gm_roi, self._glare_k)
+                    outer = cv2.dilate(inner, self._glare_ring_k)
+                    ring = (outer > 0) & (inner == 0)
                     o_roi = out[y0:y1, x0:x1]
-                    _, clamped = cv2.threshold(o_roi, 200, 200, cv2.THRESH_TRUNC)
-                    soft = cv2.boxFilter(clamped, -1, (15, 15))
-                    np.copyto(o_roi, soft, where=mask > 0)
+                    fill_val = int(np.median(o_roi[ring])) if ring.any() else 128
+                    alpha = cv2.GaussianBlur(inner.astype(np.float32) * (1.0 / 255.0), (29, 29), 7.0)
+                    o_roi[:] = np.clip(
+                        o_roi.astype(np.float32) * (1.0 - alpha) + float(fill_val) * alpha,
+                        0.0, 255.0,
+                    ).astype(np.uint8)
             return out
         out = self.apply(img_u8, lut, dst=dst)
         if 0.0 < self.glare_thr <= 255.0 and int(img_u8.max()) >= self.glare_thr:
@@ -363,23 +429,51 @@ class AutoExposure:
         self.a = a
         self.sensor_fn = sensor_fn  # -> the current depth sensor (changes when the camera is reopened)
         self.lock = lock            # shared with Camera._configure
-        self.b_min = a.ae_exp_min * a.ae_gain_base
-        self.b_max = a.ae_exp_max * a.ae_gain_max
+        for name in ("ae_exp_min", "ae_exp_knee", "ae_exp_max", "ae_gain_base", "ae_gain_max"):
+            val = float(getattr(a, name))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError("AutoExposure %s must be finite and > 0 (got %r)" % (name, val))
+        self.b_min = float(a.ae_exp_min) * float(a.ae_gain_base)
+        self.b_max = max(self.b_min, float(a.ae_exp_max) * float(a.ae_gain_max))
         # Start mid-indoor (~12 ms x 64) so indoor scenes are immediately trackable and reach any
         # extreme (bright sun or pitch-dark hall) in 1-2 writes.
+        self.cmd = (int(round(a.ae_exp_min)), int(round(a.ae_gain_base)))
         self.cmd = self.split(a.ae_exp_knee * max(a.ae_gain_base, 64.0))
-        self.t_cmd = 0.0
+        self.t_cmd = None
         self.writes = 0
         self.write_ms = 0.0
         self.t_busy = 0.0
         self.t_done = 0.0
+        self._writing = False
+        self._stop = False
         self.oor_streak = 0
+        self._grad_prev_b = None
+        self._grad_prev_score = None
+        self._grad_boost = 1.0
         self.ev = threading.Event()
-        threading.Thread(target=self._writer, daemon=True).start()
+        self._thread = threading.Thread(target=self._writer, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+        self.ev.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    def is_writing(self, now=None, settle_s=0.18):
+        """True while a hardware exposure write is active or settling (monotonic clock, deadlock-free)."""
+        if self._writing:
+            return True
+        if self.t_done <= 0.0:
+            return False
+        t = time.monotonic() if now is None else float(now)
+        return 0.0 <= (t - self.t_done) < settle_s
 
     def split(self, b):
         """Brightness exposure x gain -> (exposure us, gain), exposure rises first at gain_base."""
         a = self.a
+        if not isinstance(b, (int, float)) or not math.isfinite(b):
+            return self.cmd
         b = min(max(b, self.b_min), self.b_max)
         if b <= a.ae_exp_knee * a.ae_gain_base:
             return int(round(b / a.ae_gain_base)), int(a.ae_gain_base)
@@ -387,21 +481,52 @@ class AutoExposure:
             return int(a.ae_exp_knee), int(round(b / a.ae_exp_knee))
         return int(round(b / a.ae_gain_max)), int(a.ae_gain_max)
 
-    def update(self, p50_roi, sat_roi, exp_act, gain_act):
-        """One frame's ROI median grey, ROI clipped fraction and the exposure/gain it was taken with."""
+    def update(self, p50_roi, sat_roi, exp_act, gain_act, grad_score=None):
+        """One frame's ROI median grey, ROI clipped fraction and the exposure/gain it was taken with.
+
+        When a.gradient_ae is True (opt-in --gradient-ae), grad_score (Zhang ICRA 2017 Sobel
+        quantile) adapts a bounded target boost [0.70, 2.20] to maximize dark-wall VIO features
+        in HDR doorways while preserving the highlight saturation guard.
+        """
+        if not (math.isfinite(p50_roi) and math.isfinite(sat_roi)
+                and math.isfinite(exp_act) and math.isfinite(gain_act)
+                and exp_act > 0.0 and gain_act > 0.0):
+            return
         a = self.a
-        now = time.time()
+        now = time.monotonic()
         e_c, g_c = self.cmd
         shown = abs(exp_act - e_c) <= max(2, 0.01 * e_c) and abs(gain_act - g_c) <= 1
-        if not shown and now - self.t_cmd < 0.8:
+        if not shown and self.t_cmd is not None and 0.0 <= (now - self.t_cmd) < 0.8:
             return  # the last write is not in the frames yet
-        sig = p50_roi - BLACK
-        ratio = 4.0 if sig < 1 else (a.ae_target - BLACK) / sig
         alt = getattr(a, "alternate", False)
         sat_lim = 0.12 if alt else a.ae_sat_max
+        eff_target = float(a.ae_target)
+        if getattr(a, "gradient_ae", False) and grad_score is not None and math.isfinite(grad_score):
+            cur_b = exp_act * gain_act
+            if self._grad_prev_b is not None and self._grad_prev_score is not None:
+                db = cur_b - self._grad_prev_b
+                dg = grad_score - self._grad_prev_score
+                if abs(db) > 0.05 * max(self._grad_prev_b, 1.0):
+                    # Step followed gradient slope: climb toward higher non-saturated gradient energy
+                    step_dir = 1.0 if (db * dg >= 0.0) else -1.0
+                    up_k = 1.22 if not alt else 1.15
+                    self._grad_boost = min(2.25, max(0.70, self._grad_boost * (up_k if step_dir > 0 else 0.90)))
+                elif grad_score < 22.0 and sat_roi < sat_lim:
+                    # Low structural gradient energy in dark indoor scene -> probe upward past deadband
+                    self._grad_boost = min(2.25, self._grad_boost * 1.25)
+            elif grad_score < 22.0 and sat_roi < sat_lim:
+                self._grad_boost = min(2.25, self._grad_boost * 1.25)
+            self._grad_prev_b = cur_b
+            self._grad_prev_score = float(grad_score)
+            eff_target = min(175.0, max(BLACK + 8.0, BLACK + (a.ae_target - BLACK) * self._grad_boost))
+        sig = p50_roi - BLACK
+        ratio = 4.0 if sig < 1 else (eff_target - BLACK) / sig
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            return
         # Hysteresis highlight guard (stops lamp limit-cycle oscillation: 37 writes/5 s on 2026-12-03)
         if sat_roi > sat_lim:
             ratio = min(ratio, 0.65 if sat_roi > 0.25 else 0.75)
+            self._grad_boost = max(0.70, self._grad_boost * 0.85)
         elif sat_roi > 0.5 * sat_lim and ratio > 1.0:
             ratio = 1.0
         urgent = (ratio > 3.0 or ratio < 1.0 / 3.0 or sat_roi > 0.15)
@@ -413,7 +538,7 @@ class AutoExposure:
                 self.oor_streak = 0
                 return
             gap = 0.5 if urgent else a.alt_ae_gap
-            if now - self.t_cmd < gap:
+            if self.t_cmd is not None and 0.0 <= (now - self.t_cmd) < gap:
                 return
             if not urgent:
                 self.oor_streak += 1
@@ -437,35 +562,42 @@ class AutoExposure:
 
     def _writer(self):
         done = (None, None)
-        while True:
+        while not self._stop:
             self.ev.wait()
             self.ev.clear()
+            if self._stop:
+                break
             e, g = self.cmd
             try:
                 with self.lock:
                     s = self.sensor_fn()
                     if s is None:
                         continue
-                    t0 = self.t_busy = time.time()
+                    t0 = time.monotonic()
+                    self.t_busy = t0
+                    self._writing = True
                     alt = getattr(self.a, "alternate", False)
-                    if alt:
-                        # fw 5.17.0.10: writing exp/gain with emitter_on_off=1 fails; off -> exp -> on
-                        # (< 60 ms) left emitter_on_off stuck on forever (2026-12-04). Turning
-                        # emitter_enabled=0 during the write keeps frames clean for VIO and reliably
-                        # resumes 15/15 Hz alternation (10/10 stress writes: 0 leaks, 0 stuck, 0 drops).
-                        s.set_option(rs.option.emitter_on_off, 0)
-                        s.set_option(rs.option.emitter_enabled, 0)
                     try:
-                        if e != done[0]:
-                            s.set_option(rs.option.exposure, float(e))
-                        if g != done[1]:
-                            s.set_option(rs.option.gain, float(g))
+                        try:
+                            if alt:
+                                # fw 5.17.0.10: writing exp/gain with emitter_on_off=1 fails; off -> exp -> on
+                                # (< 60 ms) left emitter_on_off stuck on forever (2026-12-04). Turning
+                                # emitter_enabled=0 during the write keeps frames clean for VIO and reliably
+                                # resumes 15/15 Hz alternation (10/10 stress writes: 0 leaks, 0 stuck, 0 drops).
+                                s.set_option(rs.option.emitter_on_off, 0)
+                                s.set_option(rs.option.emitter_enabled, 0)
+                            if e != done[0]:
+                                s.set_option(rs.option.exposure, float(e))
+                            if g != done[1]:
+                                s.set_option(rs.option.gain, float(g))
+                        finally:
+                            if alt:
+                                s.set_option(rs.option.emitter_enabled, 1)
+                                s.set_option(rs.option.emitter_on_off, 1)
+                        self.write_ms = (time.monotonic() - t0) * 1e3
                     finally:
-                        if alt:
-                            s.set_option(rs.option.emitter_enabled, 1)
-                            s.set_option(rs.option.emitter_on_off, 1)
-                    self.write_ms = (time.time() - t0) * 1e3
-                    self.t_done = time.time()
+                        self._writing = False
+                        self.t_done = time.monotonic()
                 done = (e, g)
                 self.writes += 1
             except RuntimeError as ex:  # camera gone mid-write: the reopen applies self.cmd
@@ -570,13 +702,13 @@ class Camera:
 
     def _find(self, wait_s):
         """A context that sees our camera (by serial once known), waiting up to wait_s for it."""
-        end = time.time() + wait_s
+        end = time.monotonic() + wait_s
         while True:
             ctx = rs.context()
             for d in ctx.devices:
                 if self.serial is None or d.get_info(rs.camera_info.serial_number) == self.serial:
                     return ctx, d
-            if time.time() >= end:
+            if time.monotonic() >= end:
                 return None, None
             time.sleep(0.5)
 
@@ -641,6 +773,8 @@ class Camera:
         """emitter_on_off on, after the first frames (before streaming the labels came out inverted)."""
         with self.lock:
             depth = self.depth_sensor()
+            if depth is None:
+                raise RuntimeError("no active depth sensor for set_alternate")
             self._apply_roi_locked(depth)
             depth.set_option(rs.option.emitter_on_off, 1)
 
@@ -702,8 +836,8 @@ class Camera:
             if a.alternate:
                 # 1 s of frames first: switched on at the first frame, the camera's AE stayed at gain 16
                 # whatever its setpoint (2026-12-03)
-                t_on = time.time() + 1.0
-                while time.time() < t_on:
+                t_on = time.monotonic() + 1.0
+                while time.monotonic() < t_on:
                     self.pipe.wait_for_frames(3000)
                 self.set_alternate()
         except RuntimeError:
@@ -733,19 +867,25 @@ class Camera:
         librealsense's pipeline reconnects by itself after the camera drops off the bus (reset,
         loose connector) and the frames just resume, but the camera comes back with its defaults:
         projector on, auto exposure (seen 2026-11-19), i.e. VIO would track the dot pattern."""
+        if self.pipe is None:
+            return False
         try:
-            dev = self.pipe.get_active_profile().get_device()
-            depth = dev.first_depth_sensor()
             # Non-blocking: never stall the 30 fps capture loop for 200-334 ms behind an AE write.
             if not self.lock.acquire(blocking=False):
                 return False
             try:
+                if self.pipe is None:
+                    return False
+                dev = self.pipe.get_active_profile().get_device()
+                depth = dev.first_depth_sensor() if dev is not None else None
+                if depth is None:
+                    return False
                 bad = self._settings_bad(depth)
+                if bad:
+                    self._configure_locked(dev)
+                return bad
             finally:
                 self.lock.release()
-            if bad:
-                self._configure(dev)
-            return bad
         except RuntimeError as e:
             print("settings check failed: %s" % e, flush=True)
             return False
@@ -836,6 +976,8 @@ def main():
     ap.add_argument("--ae-gain-base", type=float, default=16, help="OV9282 native 1x unity gain (16)")
     ap.add_argument("--ae-gain-max", type=float, default=248)
     ap.add_argument("--ae-sat-max", type=float, default=0.08, help="ROI clipped fraction (>= 250) allowed")
+    ap.add_argument("--gradient-ae", action="store_true",
+                    help="opt-in Zhang et al. (ICRA 2017) gradient-weighted HDR exposure metric (default OFF)")
     ap.add_argument("--stall", type=float, default=1.0,
                     help="s without a frameset before the camera is reopened (then reset)")
     ap.add_argument("--no-reset", action="store_true", help="skip the hardware reset at start")
@@ -895,17 +1037,18 @@ def main():
     intr = cam.intr
     if a.ready_file and not a.write_calib:
         try:
-            with open(a.ready_file, "w") as f:
-                f.write("%.3f\n" % time.time())
+            _atomic_write_text(a.ready_file, "%.3f\n" % time.time())
         except OSError as e:
             print("could not write --ready-file %s: %s" % (a.ready_file, e), flush=True)
 
     if a.write_calib:
         R = ROTATIONS_FLU[a.imu_rot] if a.imu_rot in ROTATIONS_FLU else frd_to_flu(ROTATIONS[a.imu_rot])
-        with open(a.write_calib, "w") as f:
-            f.write(kalibr_yaml(intr, cam.baseline, "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
-                                R, a.timeshift))
+        _atomic_write_text(a.write_calib, kalibr_yaml(
+            intr, cam.baseline, "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
+            R, a.timeshift))
         print("wrote", a.write_calib, flush=True)
+        if cam.ae is not None:
+            cam.ae.stop()
         cam.close()
         return 0
 
@@ -931,13 +1074,13 @@ def main():
     # health, reported every 5 s: drops = gaps in the camera's own frame counter (made by the
     # camera, lost on USB/in the driver), split = left/right from different exposures (skipped)
     n_pub = n_depth = drops = split = stalls = reopens = restarts = fixes = 0
-    t_check = time.time()
-    t_skip = 0.0  # frames before this were exposed with the lost settings: not published
+    t_check = time.monotonic()
+    t_skip = None  # monotonic deadline: frames before this were exposed with lost settings
     last_fn = None
-    t_print = time.time()
-    t_frame = time.time()
+    t_print = time.monotonic()
+    t_frame = time.monotonic()
     domain = None
-    stall_ms = int(a.stall * 1000)
+    stall_ms = max(1, int(a.stall * 1000))
     no_md = [False]
     exp_sum = gain_sum = mean_sum = 0.0
     # --alternate: depth fill (EMA, %) per raw metadata label, and whether the labels are flipped
@@ -961,6 +1104,7 @@ def main():
             "n_pub": 0, "n_depth_w": 0, "exp_sum": 0.0, "gain_sum": 0.0, "mean_sum": 0.0, "last_t": 0.0}
 
     def ir_worker():
+        last_err_t = 0.0
         while True:
             with ir_cond:
                 while ir_q["item"] is None and not ir_q["stop"]:
@@ -987,10 +1131,12 @@ def main():
                 else:
                     pubs[0].publish(m_ir1.fill_from(img1_c, t_c, img1_c.shape[1], img1_c.shape[0]))
                     pubs[1].publish(m_ir2.fill_from(img2_c, t_c, img2_c.shape[1], img2_c.shape[0]))
-                sec_e = int(t_c)
+                sec_e, nsec_e = _ros_stamp(t_c)
                 em_msg.header.stamp.sec = sec_e
-                em_msg.header.stamp.nanosec = int((t_c - sec_e) * 1e9)
-                em_msg.vector.x, em_msg.vector.y, em_msg.vector.z = exp_c, gain_c, mean_c
+                em_msg.header.stamp.nanosec = nsec_e
+                em_msg.vector.x = float(exp_c) if math.isfinite(exp_c) else 0.0
+                em_msg.vector.y = float(gain_c) if math.isfinite(gain_c) else 0.0
+                em_msg.vector.z = float(mean_c) if math.isfinite(mean_c) else 0.0
                 pub_e.publish(em_msg)
                 nd_inc = 0
                 if a.stereo_sgbm and pub_d is not None:
@@ -1007,12 +1153,17 @@ def main():
                     ir_q["gain_sum"] += gain_c
                     ir_q["mean_sum"] += mean_c
                     ir_q["last_t"] = t_c
-            except Exception:
-                if rclpy.ok():
-                    raise
+            except Exception as ex:
+                if not rclpy.ok():
+                    return
+                now_e = time.monotonic()
+                if now_e - last_err_t >= 5.0:
+                    last_err_t = now_e
+                    print("ir_worker frame error (continuing): %s" % ex, flush=True)
             finally:
                 with ir_cond:
-                    free_slots.append(slot)
+                    if len(free_slots) < 4:
+                        free_slots.append(slot)
 
     ir_thread = threading.Thread(target=ir_worker, daemon=True)
     ir_thread.start()
@@ -1063,8 +1214,13 @@ def main():
 
     def exposure_of(fr):
         """(exposure us, gain, have_md) this frame was taken with: camera metadata, else set values."""
-        if fr.supports_frame_metadata(MD.actual_exposure) and fr.supports_frame_metadata(MD.gain_level):
-            return float(fr.get_frame_metadata(MD.actual_exposure)), float(fr.get_frame_metadata(MD.gain_level)), True
+        if (MD is not None
+                and fr.supports_frame_metadata(MD.actual_exposure)
+                and fr.supports_frame_metadata(MD.gain_level)):
+            ev = float(fr.get_frame_metadata(MD.actual_exposure))
+            gv = float(fr.get_frame_metadata(MD.gain_level))
+            if math.isfinite(ev) and math.isfinite(gv) and ev > 0.0 and gv > 0.0:
+                return ev, gv, True
         if not no_md[0]:
             no_md[0] = True
             print("WARNING: no exposure metadata - stamping from the set exposure", flush=True)
@@ -1079,16 +1235,20 @@ def main():
                 fs = cam.pipe.wait_for_frames(stall_ms)
             except RuntimeError:
                 stalls += 1
-                print("no frames for %.1f s - reopening the camera" % (time.time() - t_frame), flush=True)
+                print("no frames for %.1f s - reopening the camera" % (time.monotonic() - t_frame), flush=True)
                 if not cam.recover(lambda: not rclpy.ok()):
                     break
                 if tone is not None:
                     tone.reset()
                 reopens += 1
                 last_fn = None
-                t_frame = time.time()
+                domain = None
+                last_clean_t = 0.0
+                alt["same"] = 0
+                alt["last_m"] = None
+                t_frame = time.monotonic()
                 continue
-            now = time.time()
+            now = time.monotonic()
             if now - t_frame > a.stall:  # a gap librealsense bridged itself (its own reconnect)
                 stalls += 1
             t_frame = now
@@ -1109,16 +1269,16 @@ def main():
                     restarts += 1
                     print("camera restarted underneath (frame %d after %d) - re-applying settings" % (fn1, last_fn),
                           flush=True)
-                    t_check = 0
+                    t_check = None
             last_fn = fn1
-            in_write = (cam.ae is not None and (cam.ae.t_busy > cam.ae.t_done or now - cam.ae.t_done < 0.18))
-            if now - t_check >= 2 and not in_write:
+            in_write = (cam.ae is not None and cam.ae.is_writing(now))
+            if (t_check is None or now - t_check >= 2.0) and not in_write:
                 t_check = now
                 if cam.ensure_settings():
                     fixes += 1
                     t_skip = now + 0.3
                     print("camera settings were lost (projector/exposure) - re-applied", flush=True)
-            if now < t_skip:
+            if t_skip is not None and now < t_skip:
                 continue
             if domain is None:
                 domain = f1.get_frame_timestamp_domain()
@@ -1127,17 +1287,19 @@ def main():
             half = exp_us * 0.5e-6
             gt = domain == rs.timestamp_domain.global_time
             # global time stamps the end of the exposure: stamp its middle (module docstring)
-            t = f1.get_timestamp() * 1e-3 - half if gt else time.time()
+            t_raw = f1.get_timestamp() * 1e-3 - half if gt else time.time()
+            t = t_raw if (math.isfinite(t_raw) and t_raw >= 0.0) else time.time()
             if a.alternate:
                 fd = fs.get_depth_frame()
                 if dotted(f1, fd, in_write=in_write):
                     if fd and rclpy.ok():
-                        pub_d.publish(m_d_alt.fill_from(fd.get_data(), fd.get_timestamp() * 1e-3 - half if gt else t,
-                                                        intr.width, intr.height))
+                        td_raw = fd.get_timestamp() * 1e-3 - half if gt else t
+                        td_ok = td_raw if (math.isfinite(td_raw) and td_raw >= 0.0) else t
+                        pub_d.publish(m_d_alt.fill_from(fd.get_data(), td_ok, intr.width, intr.height))
                         n_depth += 1
                     alt["nd"] += 1
                     continue
-                if in_write and (t - last_clean_t) < 0.050:
+                if in_write and 0.0 <= (t - last_clean_t) < 0.050:
                     # emitter_enabled=0 gives 30 Hz clean frames during the write: pace to <= 15 Hz
                     alt["ns"] += 1
                     continue
@@ -1166,22 +1328,26 @@ def main():
                         slot[2] = np.empty(rd.shape, dtype=rd.dtype)
                     np.copyto(slot[2], rd)
                     has_d = True
-                    t_d = fd.get_timestamp() * 1e-3 - half if gt else t
+                    td_raw = fd.get_timestamp() * 1e-3 - half if gt else t
+                    t_d = td_raw if (math.isfinite(td_raw) and td_raw >= 0.0) else t
             p50_roi, sat_roi, mean = roi_stats(slot[0], cam.roi)
             if cam.ae is not None and not in_write:
-                cam.ae.update(p50_roi, sat_roi, exp_us, gain)
+                g_score = roi_gradient_score(slot[0], cam.roi) if getattr(a, "gradient_ae", False) else None
+                cam.ae.update(p50_roi, sat_roi, exp_us, gain, grad_score=g_score)
             lut = tone.lut(p50_roi, exp_us, gain, have_md=have_md) if tone is not None else None
             if not rclpy.ok():
                 with ir_cond:
-                    free_slots.append(slot)
+                    if len(free_slots) < 4:
+                        free_slots.append(slot)
                 break
             with ir_cond:
                 if ir_q["item"] is not None:
-                    free_slots.append(ir_q["item"][0])
+                    if len(free_slots) < 4:
+                        free_slots.append(ir_q["item"][0])
                     ir_q["overrun"] += 1
                 ir_q["item"] = (slot, has_d, t, exp_us, gain, mean, lut, t_d)
                 ir_cond.notify()
-            if now - t_print >= 5:
+            if now - t_print >= 5.0:
                 with ir_cond:
                     n_pub = ir_q["n_pub"]
                     n_depth_tot = n_depth + ir_q["n_depth_w"]
@@ -1200,10 +1366,11 @@ def main():
                         "%.0f" % f1_ if f1_ is not None else "-", ", labels flipped" if alt["inv"] else "")
                     alt["nc"] = alt["nd"] = alt["ns"] = 0
                 npub = max(n_pub, 1)
+                dt_print = max(now - t_print, 1e-3)
                 print("published %.1f Hz (depth %.1f), exp %.0f us gain %.0f grey %.0f%s, stamp lag %.1f ms, "
                       "dropped %d, overrun %d, split %d, stalls %d, reopens %d, restarts %d, settings fixed %d" % (
-                          n_pub / (now - t_print), n_depth_tot / (now - t_print), exp_sum / npub, gain_sum / npub,
-                          mean_sum / npub, ae, (now - t_last_ir) * 1e3, drops, overrun, split, stalls, reopens,
+                          n_pub / dt_print, n_depth_tot / dt_print, exp_sum / npub, gain_sum / npub,
+                          mean_sum / npub, ae, (time.time() - t_last_ir) * 1e3, drops, overrun, split, stalls, reopens,
                           restarts, fixes),
                       flush=True)
                 n_depth, t_print = 0, now
@@ -1217,6 +1384,8 @@ def main():
             ir_q["stop"] = True
             ir_cond.notify_all()
         ir_thread.join(timeout=1.0)
+        if cam.ae is not None:
+            cam.ae.stop()
         cam.close()
         node.destroy_node()
     return 0

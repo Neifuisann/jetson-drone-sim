@@ -39,6 +39,7 @@ Parameters (ros2 run ... --ros-args -p name:=value):
 
 Run in the container:  ~/drone_ws/run.sh python3 /scripts/ydlidar_s2.py
 """
+import errno
 import math
 import os
 import select
@@ -61,17 +62,24 @@ def open_serial(path, baud=115200):
     """Raw 8N1, no flow control. The port comes up 7-bit after boot (getty leftovers), which
     drops the top bit of every byte (AA 55 arrives as 2A 55), so every flag is set here."""
     fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
-    speed = getattr(termios, "B%d" % baud)
-    attr = termios.tcgetattr(fd)
-    attr[0] = 0                                                          # iflag: no strip/translate
-    attr[1] = 0                                                          # oflag
-    attr[2] = termios.CS8 | termios.CREAD | termios.CLOCAL               # cflag: 8N1, no RTS/CTS
-    attr[3] = 0                                                          # lflag: raw
-    attr[4] = attr[5] = speed
-    attr[6][termios.VMIN] = 0
-    attr[6][termios.VTIME] = 0
-    termios.tcsetattr(fd, termios.TCSANOW, attr)
-    termios.tcflush(fd, termios.TCIFLUSH)
+    try:
+        speed = getattr(termios, "B%d" % baud)
+        attr = termios.tcgetattr(fd)
+        attr[0] = 0                                                          # iflag: no strip/translate
+        attr[1] = 0                                                          # oflag
+        attr[2] = termios.CS8 | termios.CREAD | termios.CLOCAL               # cflag: 8N1, no RTS/CTS
+        attr[3] = 0                                                          # lflag: raw
+        attr[4] = attr[5] = speed
+        attr[6][termios.VMIN] = 0
+        attr[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attr)
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     return fd
 
 
@@ -79,6 +87,9 @@ class Pwm:
     """Sysfs PWM (root in the privileged container). duty in percent."""
 
     def __init__(self, chip, channel, hz):
+        hz_f = float(hz)
+        if not math.isfinite(hz_f) or hz_f <= 0.0:
+            raise ValueError("PWM frequency must be finite and > 0 (got %r)" % (hz,))
         base = "/sys/class/pwm/pwmchip%d" % chip
         self.dir = "%s/pwm%d" % (base, channel)
         if not os.path.isdir(self.dir):
@@ -87,7 +98,7 @@ class Pwm:
                 if os.path.exists(self.dir + "/enable"):
                     break
                 time.sleep(0.02)
-        self.period = int(round(1e9 / hz))
+        self.period = max(1, int(round(1e9 / hz_f)))
         # A freshly exported channel has period 0, and the Tegra driver then rejects every write
         # but the period (EINVAL), "enable 0" included. duty <= period at every step.
         with open(self.dir + "/enable") as f:
@@ -107,7 +118,9 @@ class Pwm:
             f.write(str(value))
 
     def set(self, pct):
-        self.duty = min(max(pct, 0.0), 100.0)
+        if not isinstance(pct, (int, float)) or not math.isfinite(pct):
+            return
+        self.duty = min(max(float(pct), 0.0), 100.0)
         self._w(self.dir + "/duty_cycle", int(round(self.period * self.duty / 100.0)))
 
     def off(self):
@@ -125,9 +138,13 @@ class YdlidarS2(Node):
         self.port = p("port", "/dev/ttyTHS1").value
         self.frame = p("frame_id", "laser").value
         parent = p("parent_frame", "base_link").value
-        self.nbins = int(p("bins", 360).value)
+        self.nbins = max(1, int(p("bins", 360).value))
         self.rmin = float(p("range_min", 0.10).value)
+        if not math.isfinite(self.rmin) or self.rmin < 0.0:
+            self.rmin = 0.10
         self.rmax = float(p("range_max", 8.0).value)
+        if not math.isfinite(self.rmax) or self.rmax <= self.rmin:
+            self.rmax = max(8.0, self.rmin + 1.0)
         self.corr = bool(p("angle_correction", True).value)
         self.target_hz = float(p("scan_hz", 0.0).value)
         self.base_duty = float(p("duty", 100.0).value)
@@ -168,6 +185,7 @@ class YdlidarS2(Node):
         self.last_pkt = time.monotonic()
         self._new_rev()
 
+        self._fd_lock = threading.Lock()
         self.fd = open_serial(self.port)
         self.get_logger().info("reading %s, publishing /scan (%d bins, frame %s)"
                                % (self.port, self.nbins, self.frame))
@@ -189,17 +207,85 @@ class YdlidarS2(Node):
         return t
 
     # ------------------------------------------------------------------ serial + packets
+    def _close_fd(self):
+        with self._fd_lock:
+            fd = self.fd
+            self.fd = -1
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def _reader(self):
+        reopen_backoff = 0.25
         while self.running and rclpy.ok():
-            r, _, _ = select.select([self.fd], [], [], 0.05)
+            with self._fd_lock:
+                fd = self.fd
+            if fd is None or fd < 0:
+                time.sleep(reopen_backoff)
+                if not (self.running and rclpy.ok()):
+                    break
+                try:
+                    new_fd = open_serial(self.port)
+                    with self._fd_lock:
+                        if self.running:
+                            self.fd = new_fd
+                            new_fd = -1
+                    if new_fd >= 0:
+                        try:
+                            os.close(new_fd)
+                        except OSError:
+                            pass
+                        break
+                    self.buf.clear()
+                    self.rev_t = None
+                    reopen_backoff = 0.25
+                    self.get_logger().info("reopened %s" % self.port)
+                except OSError as e:
+                    self.get_logger().warn("cannot reopen %s (%s)" % (self.port, e), throttle_duration_sec=10.0)
+                    reopen_backoff = min(reopen_backoff * 1.5, 2.0)
+                continue
+            try:
+                r, _, _ = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError) as e:
+                if getattr(e, "errno", None) == errno.EINTR:
+                    continue
+                self.get_logger().warn("serial select error on %s (%s): reopening" % (self.port, e),
+                                       throttle_duration_sec=10.0)
+                self._close_fd()
+                self.buf.clear()
+                self.rev_t = None
+                continue
             now = time.monotonic()
+            if now < self.last_pkt:
+                self.last_pkt = now
             if r:
                 try:
-                    data = os.read(self.fd, 4096)
+                    data = os.read(fd, 4096)
                 except BlockingIOError:
-                    data = b""
+                    data = None
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    self.get_logger().warn("serial read error on %s (%s): reopening" % (self.port, e),
+                                           throttle_duration_sec=10.0)
+                    self._close_fd()
+                    self.buf.clear()
+                    self.rev_t = None
+                    continue
+                if data == b"":
+                    # EOF / hangup: select() returns readable immediately -> close + reopen with backoff
+                    self.get_logger().warn("serial EOF/disconnect on %s: reopening" % self.port,
+                                           throttle_duration_sec=10.0)
+                    self._close_fd()
+                    self.buf.clear()
+                    self.rev_t = None
+                    continue
                 if data:
                     self.buf += data
+                    if len(self.buf) > 65536:
+                        del self.buf[:-4096]
                     try:
                         self._parse(now)
                     except Exception:
@@ -212,6 +298,8 @@ class YdlidarS2(Node):
                 self.rev_t = None
 
     def _checksum_ok(self, b, lsn, per):
+        if lsn <= 0 or per not in (2, 3) or len(b) < 10 + per * lsn:
+            return False
         h = np.frombuffer(bytes(b[0:8]), dtype="<u2")
         cs = int(np.bitwise_xor.reduce(h))
         s = np.frombuffer(bytes(b[10:10 + per * lsn]), dtype=np.uint8).reshape(lsn, per)
@@ -301,11 +389,22 @@ class YdlidarS2(Node):
 
     def _add(self, b, per):
         lsn = b[3]
+        if lsn <= 0 or len(b) < 10 + per * lsn:
+            self.n_bad += 1
+            return
         a0 = ((b[4] | b[5] << 8) >> 1) / 64.0
         a1 = ((b[6] | b[7] << 8) >> 1) / 64.0
+        if a0 >= 360.0 or a1 >= 360.0:
+            self.n_bad += 1
+            return
         span = a1 - a0
         if span < 0:
             span += 360.0
+        if lsn > 1 and (span > 270.0 or span > max(45.0, lsn * 8.0)):
+            # Backward angle jitter (e.g. a0=100.05, a1=100.00 -> span=359.95 deg) or corrupt header
+            # would otherwise spray samples across 360 deg as phantom obstacles.
+            self.n_bad += 1
+            return
         s = np.frombuffer(bytes(b[10:10 + per * lsn]), dtype=np.uint8).reshape(lsn, per)
         off = per - 2
         d = ((s[:, off].astype(np.uint16) | (s[:, off + 1].astype(np.uint16) << 8)) >> 2).astype(np.float64)
@@ -337,6 +436,8 @@ class YdlidarS2(Node):
         self.pts_rev = 0
 
     def _publish(self, dt):
+        if self.rev_stamp is None:
+            return
         m = LaserScan()
         m.header.stamp = self.rev_stamp.to_msg()
         m.header.frame_id = self.frame
@@ -352,14 +453,23 @@ class YdlidarS2(Node):
         self.pub.publish(m)
 
     # ------------------------------------------------------------------ motor (M-C)
+    def _pwm_set(self, pct):
+        try:
+            self.pwm.set(pct)
+        except OSError as e:
+            self.get_logger().warn("PWM motor write failed (%s): continuing without motor control" % e,
+                                   throttle_duration_sec=30.0)
+
     def _motor(self, dt, now):
         if self.pwm is None:
             return
         if self.probe < 2:
             if self.probe_at is None:
                 self.probe_at = now
-                self.pwm.set(80.0 if self.probe else 30.0)
+                self._pwm_set(80.0 if self.probe else 30.0)
                 return
+            if now < self.probe_at:
+                self.probe_at = now
             if now - self.probe_at < 1.5:
                 return
             self.probe_hz[self.probe] = self.rev_hz
@@ -377,11 +487,11 @@ class YdlidarS2(Node):
                     "more duty = faster" if self.mc_works and self.mc_dir > 0 else
                     "more duty = slower" if self.mc_works else
                     "no effect: is pin 33 set to pwm2 (real/jetson/setup_lidar_pins.sh)?"))
-            self.pwm.set(self.base_duty)
+            self._pwm_set(self.base_duty)
             return
         if self.target_hz <= 0 or not self.mc_works:
             return
-        self.pwm.set(self.pwm.duty + self.mc_dir * 4.0 * (self.target_hz - self.rev_hz) * min(dt, 0.5))
+        self._pwm_set(self.pwm.duty + self.mc_dir * 4.0 * (self.target_hz - self.rev_hz) * min(dt, 0.5))
 
     def _status(self):
         self.get_logger().info(
@@ -401,7 +511,7 @@ class YdlidarS2(Node):
                     self.pwm.set(100.0)               # stays enabled: steady high
             except OSError:
                 pass
-        os.close(self.fd)
+        self._close_fd()
 
 
 def main():

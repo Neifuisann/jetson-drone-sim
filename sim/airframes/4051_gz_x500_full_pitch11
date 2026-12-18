@@ -1,0 +1,10 @@
+#!/bin/sh
+#
+# @name Gazebo x500_full with D430 camera pitched down 11 deg (Mode 5 realism variant)
+#
+# @type Quadrotor
+#
+
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=x500_full_pitch11}
+
+. ${R}etc/init.d-posix/airframes/4050_gz_x500_full

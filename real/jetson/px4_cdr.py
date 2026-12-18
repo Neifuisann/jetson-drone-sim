@@ -63,12 +63,25 @@ def _find_u8(cls, field, _base_raw=None):
     return diffs[0]
 
 
+def _check_cdr(raw, min_len, label):
+    """Verify CDR_LE encapsulation header and minimum message length before unpacking."""
+    if len(raw) < min_len:
+        raise ValueError("px4_cdr: truncated %s CDR (%d < %d)" % (label, len(raw), min_len))
+    if raw[:4] != _HDR_LE:
+        raise ValueError("px4_cdr: non-CDR_LE encapsulation for %s (%r)" % (label, bytes(raw[:4])))
+
+
 def cloud_count(b):
     """width x height of a serialized (CDR) sensor_msgs/PointCloud2 without decoding points."""
-    e = "<" if b[1] == 1 else ">"
+    n_b = len(b)
+    if n_b < 16:
+        raise ValueError("px4_cdr: truncated PointCloud2 CDR header (%d bytes)" % n_b)
+    e = "<" if (b[1] & 1) else ">"
     n = struct.unpack_from(e + "I", b, 12)[0]
     o = 16 + n
     o += (-(o - 4)) % 4  # CDR alignment relative to end of encapsulation header
+    if o + 8 > n_b:
+        raise ValueError("px4_cdr: truncated PointCloud2 CDR (%d + 8 > %d)" % (o, n_b))
     h, w = struct.unpack_from(e + "II", b, o)
     return h * w
 
@@ -95,6 +108,7 @@ class AngularVelocityParser(object):
         assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 1.25, -2.5, 3.75)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "VAV")
         return self._st.unpack_from(raw, 4)
 
 
@@ -120,6 +134,7 @@ class AccelerationParser(object):
         assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 0.5, -1.5, -9.75)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "VAC")
         return self._st.unpack_from(raw, 4)
 
 
@@ -144,6 +159,7 @@ class SensorCombinedParser(object):
         assert self.unpack(raw) == (m.timestamp, 0.125, -0.25, 0.5, 1.25, -2.5, -9.75)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "SC")
         ts = self._st_q.unpack_from(raw, self._o_ts)[0]
         gx, gy, gz = self._st_3f.unpack_from(raw, self._o_g)
         ax, ay, az = self._st_3f.unpack_from(raw, self._o_a)
@@ -172,6 +188,7 @@ class AttitudeParser(object):
         assert self.unpack(raw) == (m.timestamp, m.timestamp_sample, 1.0, 0.25, -0.5, 0.75)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "VATT")
         return self._st.unpack_from(raw, 4)
 
 
@@ -208,6 +225,7 @@ class OdometryParser(object):
         assert got == exp, "VODOM verify mismatch: %r != %r" % (got, exp)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "VODOM")
         if self._ts_contig:
             ts, tss = self._st_ts.unpack_from(raw, self._o_ts)
         else:
@@ -271,6 +289,7 @@ class LocalPositionParser(object):
         assert got == exp, "VLP verify mismatch: %r != %r" % (got, exp)
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "VLP")
         ts, tss = self._st_ts.unpack_from(raw, self._o_ts) if self._o_tss == self._o_ts + 8 else (
             struct.unpack_from("<Q", raw, self._o_ts)[0],
             struct.unpack_from("<Q", raw, self._o_tss)[0],
@@ -322,6 +341,7 @@ class ManualControlParser(object):
         assert abs(got[3] - 0.125) < 1e-6 and abs(got[6] + 0.5) < 1e-6 and abs(got[12] - 0.6) < 1e-6
 
     def unpack(self, raw):
+        _check_cdr(raw, self.min_len, "MC")
         ts = self._st_q.unpack_from(raw, self._o_ts)[0]
         r, p, y, th = self._st_4f.unpack_from(raw, self._o_sticks)
         a1, a2, a3, a4, a5, a6 = self._st_6f.unpack_from(raw, self._o_aux)
@@ -392,11 +412,13 @@ class PolledSubs(object):
         import rclpy
         self._threading = threading
         self._rx = rclpy.create_node(node.get_name() + "_rx")
-        self._depth = int(depth)
+        self._depth = max(1, int(depth))
         self._subs = []
+        self._active = set()
         self._t = None
         self._tid = None
         self.n_msgs = 0
+        self.n_errors = 0
 
     def _qos(self, qos, keep_all):
         from rclpy.qos import HistoryPolicy, QoSProfile
@@ -408,11 +430,15 @@ class PolledSubs(object):
 
     def subscribe(self, msg_type, topic, cb, qos, raw=False, keep_all=True):
         """keep_all=False keeps only the newest message per drain (callbacks that decimate anyway)."""
-        sub = self._rx.create_subscription(msg_type, topic, lambda _m: None, self._qos(qos, keep_all), raw=raw)
-        self._subs.append((sub, cb))
+        q = self._qos(qos, keep_all)
+        sub = self._rx.create_subscription(msg_type, topic, lambda _m: None, q, raw=raw)
+        cap = max(4 * self._depth, 4 * int(q.depth))
+        self._subs.append((sub, cb, bool(keep_all), cap))
+        self._active.add(id(sub))
         return sub
 
     def destroy(self, sub):
+        self._active.discard(id(sub))
         self._subs = [sc for sc in self._subs if sc[0] is not sub]
         self._rx.destroy_subscription(sub)
 
@@ -423,25 +449,45 @@ class PolledSubs(object):
         return None
 
     def drain(self):
+        if not self._subs:
+            return 0
         got = []
-        for k, (sub, cb) in enumerate(list(self._subs)):
-            for _ in range(4 * self._depth):
+        for k, (sub, cb, keep_all, cap) in enumerate(list(self._subs)):
+            if id(sub) not in self._active:
+                continue
+            latest = None
+            for _ in range(cap):
                 with sub.handle:
                     r = sub.handle.take_message(sub.msg_type, sub.raw)
                 if r is None:
                     break
                 ts = r[1].get("source_timestamp", 0) if isinstance(r[1], dict) else 0
-                got.append((ts, k, len(got), cb, r[0]))
+                if keep_all:
+                    got.append((ts, k, len(got), sub, cb, r[0]))
+                else:
+                    latest = (ts, k, len(got), sub, cb, r[0])
+            if latest is not None:
+                got.append(latest)
         got.sort(key=lambda g: (g[0], g[1], g[2]))
+        delivered = 0
+        prev_t, prev_tid = self._t, self._tid
         self._tid = self._threading.get_ident()
         try:
-            for ts, _k, _i, cb, m in got:
+            for ts, _k, _i, sub, cb, m in got:
+                if id(sub) not in self._active:
+                    continue
                 self._t = ts * 1e-9 if ts > 0 else None
-                cb(m)
+                try:
+                    cb(m)
+                    delivered += 1
+                except Exception:
+                    self.n_errors += 1
         finally:
-            self._t = None
-        self.n_msgs += len(got)
-        return len(got)
+            self._t, self._tid = prev_t, prev_tid
+        self.n_msgs += delivered
+        return delivered
 
     def close(self):
+        self._active.clear()
+        self._subs = []
         self._rx.destroy_node()

@@ -16,7 +16,11 @@ or ends up more than --reset-dist from the start, this kills the OpenVINS node; 
 starts it again, and it re-initialises as soon as the bench is held still.
 """
 import argparse
+import errno
 import json
+import math
+import os
+import signal
 import socketserver
 import subprocess
 import threading
@@ -117,9 +121,9 @@ class State:
         self.jpeg = None
         self.jpeg_seq = 0
         self.jpeg_src = None
-        self.raw = None          # newest serialized frame waiting to be encoded: (bytes, src, time)
+        self.raw = None          # newest serialized frame waiting to be encoded: (bytes, src, time_mono)
         self.raw_seq = 0
-        self.t_enc = 0.0
+        self.t_enc = None
         self.path = deque(maxlen=20000)  # (t, x, y, z)
         self.pos = self.vel = None
         self.yaw = 0.0
@@ -128,18 +132,19 @@ class State:
         self.t_pose = None
         self.counts = {"cam": 0, "odom": 0}
         self.rates = {"cam": 0.0, "odom": 0.0}
-        self.t_rate = time.time()
+        self.t_rate = time.monotonic()
         self.ir = None  # left IR brightness, ~1 Hz: {"mean": grey 0-255, "sat": % >= 250, "dark": % <= 10}
-        self.t_ir = 0.0
-        self.t_img = 0.0
+        self.t_ir = None
+        self.t_img = None
         self.viewers = 0         # active /stream.mjpg clients (lazy trackhist subscription)
-        self.t_viewer = 0.0      # last time an HTTP client wanted a JPEG frame
-        self.streams = {}        # open /stream.mjpg clients: id -> connect time
-        self.t_watch = 0.0       # last time a client had been streaming for > WATCH_S
+        self.t_viewer = None     # last monotonic time an HTTP client wanted a JPEG frame
+        self.streams = {}        # open /stream.mjpg clients: id -> connect monotonic time
+        self.t_watch = None      # last monotonic time a client had been streaming for > WATCH_S
         self.fast = 0            # consecutive poses above the reset speed
         self.resets = 0
         self.reset_reason = ""
-        self.t_reset = 0.0
+        self.t_reset = None
+        self._reset_inflight = False
 
 
 # A client counts as watching (and gets OpenVINS's track image) once its stream has stayed open this long.
@@ -150,42 +155,88 @@ class State:
 WATCH_S = 4.0
 
 
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as e:
+        return getattr(e, "errno", None) == errno.EPERM
+
+
 def reset_openvins(st, reason):
     """Kill the OpenVINS node (vio_bench.sh's loop restarts it). Caller holds st.lock."""
     st.resets += 1
     st.reset_reason = reason
-    st.t_reset = time.time()
+    st.t_reset = time.monotonic()
     st.pos = st.vel = st.t_pose = None
     st.fast = 0
     print("VIO RESET %d: %s" % (st.resets, reason), flush=True)
+    if st._reset_inflight:
+        return
+    st._reset_inflight = True
 
     # anchored to the executable path: vio_bench.sh's own `bash -c '...'` command line contains
-    # the word run_subscribe_msckf too, and killing that shell would stop the whole container
+    # the word run_subscribe_msckf too, and killing that shell would stop the whole container.
+    # Capture exact PIDs before SIGINT so SIGKILL only hits surviving original PIDs, never the
+    # freshly restarted run_subscribe_msckf that vio_bench.sh launches 1 s later!
     pat = "^[^ ]*/run_subscribe_msckf( |$)"
 
     def kill():
-        subprocess.call(["pkill", "-INT", "-f", pat])
-        time.sleep(3)  # it does not always exit on SIGINT
-        subprocess.call(["pkill", "-KILL", "-f", pat])
+        try:
+            my_pid = os.getpid()
+            pids = []
+            try:
+                out = subprocess.check_output(["pgrep", "-f", pat], stderr=subprocess.DEVNULL, timeout=5)
+                for tok in out.decode("utf-8", "replace").split():
+                    try:
+                        p = int(tok)
+                        if p > 0 and p != my_pid:
+                            pids.append(p)
+                    except ValueError:
+                        pass
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                pids = []
+            for p in pids:
+                try:
+                    os.kill(p, signal.SIGINT)
+                except OSError:
+                    pass
+            if pids:
+                # Poll up to 3.0 s; stop early as soon as all original PIDs exit
+                for _ in range(30):
+                    pids = [p for p in pids if _pid_alive(p)]
+                    if not pids:
+                        break
+                    time.sleep(0.1)
+                for p in pids:
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                    except OSError:
+                        pass
+        finally:
+            with st.lock:
+                st._reset_inflight = False
+
     threading.Thread(target=kill, daemon=True).start()
 
 
 def make_node(st, fps, reset_speed, reset_dist):
     node = rclpy.create_node("vio_view")
+    fps = max(float(fps), 0.1)
 
     def viewer_active(now=None):
-        t = time.time() if now is None else now
-        return st.viewers > 0 or (t - st.t_viewer < 5.0)
+        t = time.monotonic() if now is None else now
+        return st.viewers > 0 or (st.t_viewer is not None and 0.0 <= (t - st.t_viewer) < 5.0)
 
     def encode(raw, src):
         # Images arrive still serialized (raw=True) and are only parked here: the HTTP thread encodes
         # one when a client takes a frame (jpeg_for_client). Nothing is decoded/encoded at all when no
         # browser or console is viewing. bench_ctl.py's /ir.jpg grabs one frame a second off the stream,
         # which kept a viewer "active" and had this encode 7 fps it never read (2026-12-12).
-        now = time.time()
+        now = time.monotonic()
         if not viewer_active(now):
             return
-        if src == "raw" and (st.jpeg_src == "tracks" and now - st.t_img < 2):
+        if src == "raw" and (st.jpeg_src == "tracks" and st.t_img is not None and 0.0 <= (now - st.t_img) < 2.0):
             return  # trackhist is flowing: don't overwrite it with the raw image
         with st.lock:
             st.raw = (raw, src, now)
@@ -195,41 +246,71 @@ def make_node(st, fps, reset_speed, reset_dist):
     # 190 Hz /ov_msckf/odomimu plus the 200 Hz /fmu_imu kept a whole core busy (2026-11-17).
     # poseimu comes once per camera update; speed is differenced from it.
     def on_pose(raw):
-        m = deserialize_message(raw, PoseWithCovarianceStamped)
-        p, q = m.pose.pose.position, m.pose.pose.orientation
-        t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        yaw = np.arctan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        try:
+            m = deserialize_message(raw, PoseWithCovarianceStamped)
+            p, q = m.pose.pose.position, m.pose.pose.orientation
+            px, py, pz = float(p.x), float(p.y), float(p.z)
+            qx, qy, qz, qw = float(q.x), float(q.y), float(q.z), float(q.w)
+            t = float(m.header.stamp.sec) + float(m.header.stamp.nanosec) * 1e-9
+        except Exception:
+            return
+        now_m = time.monotonic()
+        vals_ok = all(math.isfinite(v) for v in (t, px, py, pz, qx, qy, qz, qw))
+        q_norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) if vals_ok else 0.0
+        yaw = float(np.arctan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))) if vals_ok else float("nan")
         with st.lock:
-            if time.time() - st.t_reset < 4:
+            if st.t_reset is not None and 0.0 <= (now_m - st.t_reset) < 4.0:
                 return  # poses from the node being killed
+            if not (vals_ok and q_norm > 1e-6 and math.isfinite(yaw)):
+                reset_openvins(st, "non-finite pose")
+                return
             st.counts["odom"] += 1
-            st.t_odom = time.time()
-            if st.pos is not None and st.t_pose is not None and t > st.t_pose:
-                d = np.subtract((p.x, p.y, p.z), st.pos)
-                st.dist += float(np.linalg.norm(d))
-                st.vel = tuple(d / (t - st.t_pose))
-            st.pos, st.yaw, st.t_pose = (p.x, p.y, p.z), float(yaw), t
-            st.path.append((t, p.x, p.y, p.z))
+            st.t_odom = now_m
+            if st.pos is not None and st.t_pose is not None:
+                dt = t - st.t_pose
+                if dt >= 1e-4:
+                    d = np.subtract((px, py, pz), st.pos)
+                    step_d = float(np.linalg.norm(d))
+                    vel = tuple(float(v) for v in (d / dt))
+                    if not (math.isfinite(step_d) and all(math.isfinite(v) for v in vel)):
+                        reset_openvins(st, "non-finite velocity")
+                        return
+                    st.dist += step_d
+                    st.vel = vel
+                else:
+                    st.vel = None
+            st.pos, st.yaw, st.t_pose = (px, py, pz), yaw, t
+            st.path.append((t, px, py, pz))
             speed = float(np.linalg.norm(st.vel)) if st.vel else 0.0
+            if not math.isfinite(speed):
+                reset_openvins(st, "non-finite speed")
+                return
             st.fast = st.fast + 1 if reset_speed > 0 and speed > reset_speed else 0
             if st.fast >= 8:  # ~0.5 s at 15 Hz
                 reset_openvins(st, "speed %.0f m/s" % speed)
-            elif reset_dist > 0 and float(np.linalg.norm((p.x, p.y, p.z))) > reset_dist:
-                reset_openvins(st, "%.0f m from start" % np.linalg.norm((p.x, p.y, p.z)))
+            elif reset_dist > 0:
+                dist_home = float(np.linalg.norm((px, py, pz)))
+                if not math.isfinite(dist_home) or dist_home > reset_dist:
+                    reset_openvins(st, "%.0f m from start" % dist_home)
 
     def on_cam(m):
         with st.lock:
             st.counts["cam"] += 1
-        now = time.time()
-        if now - st.t_ir >= 1.0:  # exposure check for bench_gui.py: one subsampled frame per second
+        now = time.monotonic()
+        if st.t_ir is None or now - st.t_ir >= 1.0:  # exposure check for bench_gui.py: one subsampled frame per second
             st.t_ir = now
-            _t, h, w, enc, data = parse_image(m)
-            if enc in ("mono8", "8UC1"):
-                g = data.reshape(h, w)[::4, ::4]
-                ir = {"mean": round(float(g.mean()), 1), "sat": round(100.0 * float((g >= 250).mean()), 2),
-                      "dark": round(100.0 * float((g <= 10).mean()), 1)}
-                with st.lock:
-                    st.ir = ir
+            try:
+                _t, h, w, enc, data = parse_image(m)
+                if enc in ("mono8", "8UC1") and h > 0 and w > 0 and data.size >= h * w:
+                    g = data[:h * w].reshape(h, w)[::4, ::4]
+                    if g.size > 0:
+                        ir = {"mean": round(float(g.mean()), 1), "sat": round(100.0 * float((g >= 250).mean()), 2),
+                              "dark": round(100.0 * float((g <= 10).mean()), 1)}
+                        if all(math.isfinite(v) for v in ir.values()):
+                            with st.lock:
+                                st.ir = ir
+            except Exception:
+                pass
         encode(m, "raw")
 
     # Lazy /ov_msckf/trackhist subscription: when no HTTP client is viewing :8091, drop the subscription
@@ -237,11 +318,11 @@ def make_node(st, fps, reset_speed, reset_dist):
     sub_state = {"tracks": None}
 
     def sync_track_sub():
-        now = time.time()
+        now = time.monotonic()
         with st.lock:
             if any(now - t0 > WATCH_S for t0 in st.streams.values()):
                 st.t_watch = now
-            want = now - st.t_watch < 5.0
+            want = st.t_watch is not None and 0.0 <= (now - st.t_watch) < 5.0
         if want and sub_state["tracks"] is None:
             sub_state["tracks"] = node.create_subscription(
                 Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
@@ -258,32 +339,43 @@ def make_node(st, fps, reset_speed, reset_dist):
 def jpeg_for_client(st, fps):
     """Newest JPEG for an HTTP client, encoding the parked frame first if it is new and the last encode is
     older than 1/fps. Encodes are shared between clients (one per parked frame at most)."""
-    now = time.time()
+    fps = max(float(fps), 0.1)
+    now = time.monotonic()
     with st.lock:
         item, seq = st.raw, st.raw_seq
-        due = item is not None and seq != st.jpeg_seq and now - st.t_enc >= 1.0 / fps
+        due = item is not None and seq != st.jpeg_seq and (st.t_enc is None or (now - st.t_enc) >= 1.0 / fps)
         if due:
             st.t_enc = now  # claim it: a second client does not encode the same frame
     if due:
-        raw, src, t_rx = item
-        _t, h, w, enc, data = parse_image(raw)
-        ch = 3 if enc in ("bgr8", "rgb8") else 1
-        img = data.reshape(h, w, ch) if ch == 3 else data.reshape(h, w)
-        if enc == "rgb8":
-            img = img[:, :, ::-1]
-        if src == "raw":  # dark IR: stretch for display only
-            img = cv2.equalizeHist(img)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        if ok:
-            with st.lock:
-                st.jpeg, st.jpeg_src, st.t_img = buf.tobytes(), src, t_rx
-                st.jpeg_seq = seq
+        try:
+            raw, src, t_rx = item
+            _t, h, w, enc, data = parse_image(raw)
+            if h > 0 and w > 0:
+                ch = 3 if enc in ("bgr8", "rgb8") else 1
+                if data.size >= h * w * ch:
+                    flat = data[:h * w * ch]
+                    img = flat.reshape(h, w, ch) if ch == 3 else flat.reshape(h, w)
+                    if enc == "rgb8":
+                        img = img[:, :, ::-1]
+                    if src == "raw" and img.ndim == 2:  # dark IR: stretch for display only
+                        img = cv2.equalizeHist(img)
+                    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    if ok:
+                        with st.lock:
+                            st.jpeg, st.jpeg_src, st.t_img = buf.tobytes(), src, t_rx
+                            st.jpeg_seq = seq
+        except Exception:
+            pass
     with st.lock:
         return st.jpeg, st.jpeg_seq
 
 
 def make_handler(st, fps):
+    fps = max(float(fps), 0.1)
+
     class H(BaseHTTPRequestHandler):
+        timeout = 10
+
         def log_message(self, *a):
             pass
 
@@ -297,7 +389,7 @@ def make_handler(st, fps):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/state.json":
-                now = time.time()
+                now = time.monotonic()
                 with st.lock:
                     dt = now - st.t_rate
                     if dt >= 1.0:
@@ -305,17 +397,25 @@ def make_handler(st, fps):
                         st.counts = {k: 0 for k in st.counts}
                         st.t_rate = now
                     path = list(st.path)
+                    spd = float(np.linalg.norm(st.vel)) if st.vel else 0.0
+                    if not math.isfinite(spd):
+                        spd = 0.0
+                    odom_age = ((now - st.t_odom)
+                                if (st.t_odom is not None and (st.t_reset is None or st.t_odom > st.t_reset))
+                                else 1e10)
                     s = {
                         "t": path[-1][0] if path else 0,
                         "path": [[round(a, 3) for a in p] for p in path[::max(1, len(path) // 4000)]],
-                        "pos": st.pos, "yaw": st.yaw, "dist": st.dist,
-                        "speed": float(np.linalg.norm(st.vel)) if st.vel else 0.0,
-                        "rates": st.rates,
-                        "odom_age": (now - st.t_odom) if st.t_odom and st.t_odom > st.t_reset else 1e10,
+                        "pos": list(st.pos) if st.pos is not None else None,
+                        "yaw": st.yaw if math.isfinite(st.yaw) else 0.0,
+                        "dist": st.dist if math.isfinite(st.dist) else 0.0,
+                        "speed": spd,
+                        "rates": dict(st.rates),
+                        "odom_age": odom_age if math.isfinite(odom_age) else 1e10,
                         "resets": st.resets, "reset_reason": st.reset_reason,
                         "ir": st.ir,
                     }
-                body = json.dumps(s).encode()
+                body = json.dumps(s, allow_nan=False).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-store")
@@ -331,12 +431,12 @@ def make_handler(st, fps):
                 sid = object()
                 with st.lock:
                     st.viewers += 1
-                    st.t_viewer = time.time()
+                    st.t_viewer = time.monotonic()
                     st.streams[sid] = st.t_viewer
                 try:
                     while True:
                         with st.lock:
-                            st.t_viewer = time.time()
+                            st.t_viewer = time.monotonic()
                         jpg, s2 = jpeg_for_client(st, fps)
                         if jpg is None or s2 == seq:
                             time.sleep(0.03)
@@ -344,12 +444,12 @@ def make_handler(st, fps):
                         seq = s2
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg))
                         self.wfile.write(jpg + b"\r\n")
-                except (BrokenPipeError, ConnectionResetError):
+                except OSError:
                     pass
                 finally:
                     with st.lock:
                         st.viewers = max(0, st.viewers - 1)
-                        st.t_viewer = time.time()
+                        st.t_viewer = time.monotonic()
                         st.streams.pop(sid, None)
             else:
                 self.send_error(404)
@@ -382,6 +482,8 @@ def main():
         pass
     finally:
         srv.shutdown()
+        srv.server_close()
+        node.destroy_node()
 
 
 if __name__ == "__main__":

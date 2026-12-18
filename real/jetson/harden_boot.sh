@@ -17,6 +17,7 @@
 #   3. journald Storage=volatile (logs in RAM, 50 MB cap), as a drop-in file, not an edit of
 #      journald.conf. There was no /var/log/journal, so journald was already in RAM: this pins it.
 #   4. noatime on / in /etc/fstab (no write per file read). Already there on 2026-12-08; kept as a check.
+#      Written atomically via temp file + validation + mv so a power cut cannot truncate /etc/fstab.
 #   5. installs and enables vio-autostart.service (vio_autostart.py): VIO at boot through bench_ctl.py,
 #      restart on failure. Enabled, not started: it starts at the next boot (or
 #      sudo systemctl start vio-autostart). Off without sudo: touch ~/drone_ws/NO_AUTOSTART.
@@ -27,13 +28,17 @@
 #     (data=ordered) still keeps the file system consistent after a power cut.
 #   - read-only root (overlayroot): see docs/jetson.md; it needs another initrd and a second partition.
 # Backups and the record of changes: /var/backups/harden_boot/ (changes.log is what --undo reverses).
-set -e
+set -euo pipefail
 MODE=apply
-case "$1" in
+if [ $# -gt 1 ]; then
+	echo "usage: $0 [--dry-run|--undo]" >&2
+	exit 1
+fi
+case "${1:-}" in
 --dry-run) MODE=dry ;;
 --undo) MODE=undo ;;
 "") ;;
-*) echo "usage: $0 [--dry-run|--undo]"; exit 1 ;;
+*) echo "usage: $0 [--dry-run|--undo]" >&2; exit 1 ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 STATE=/var/backups/harden_boot
@@ -41,14 +46,27 @@ LOG=$STATE/changes.log
 UNIT_SRC=$HERE/vio-autostart.service
 UNIT_DST=/etc/systemd/system/vio-autostart.service
 JDROP=/etc/systemd/journald.conf.d/60-harden-volatile.conf
-SERVICES="rsyslog nvweston whoopsie cups cups-browsed ModemManager unattended-upgrades apt-daily.timer
-apt-daily-upgrade.timer motd-news.timer snapd kerneloops bluetooth speech-dispatcher"
+SERVICES=(
+	rsyslog nvweston whoopsie cups cups-browsed ModemManager unattended-upgrades
+	apt-daily.timer apt-daily-upgrade.timer motd-news.timer snapd kerneloops bluetooth speech-dispatcher
+)
 STAMP=$(date +%Y%m%d_%H%M%S)
+U=${SUDO_USER:-neifui}
+UHOME=$(getent passwd "$U" 2>/dev/null | cut -d: -f6 || true)
+[ -n "$UHOME" ] || UHOME=/home/neifui
 
 if [ "$MODE" != dry ] && [ "$(id -u)" != 0 ]; then echo "needs root: sudo bash $0 $*"; exit 1; fi
 
 say() { printf '  %-8s %s\n' "$1" "$2"; }
 record() { echo "$*" >> "$LOG"; }
+
+atomic_copy() {
+	local src=$1 dst=$2 tmp
+	tmp="${dst}.harden.$$"
+	cp -a "$src" "$tmp"
+	sync "$tmp" 2>/dev/null || sync
+	mv "$tmp" "$dst"
+}
 
 if [ "$MODE" = undo ]; then
 	[ -f "$LOG" ] || { echo "nothing to undo: no $LOG"; exit 0; }
@@ -56,12 +74,28 @@ if [ "$MODE" = undo ]; then
 	tac "$LOG" | while read -r kind a b; do
 		case "$kind" in
 		target) systemctl set-default "$a" >/dev/null && say target "default back to $a" ;;
-		disabled) systemctl enable "$a" >/dev/null 2>&1 && say enable "$a (starts at next boot)" || say "!!" "could not re-enable $a" ;;
+		disabled)
+			if systemctl enable "$a" >/dev/null 2>&1; then
+				say enable "$a (starts at next boot)"
+			else
+				say "!!" "could not re-enable $a"
+			fi
+			;;
 		newfile) rm -f "$a" && say removed "$a" ;;
-		backup) cp -a "$b" "$a" && say restored "$a from $b" ;;
-		unit) systemctl disable vio-autostart.service >/dev/null 2>&1 || true
+		backup)
+			if [ -f "$b" ]; then
+				atomic_copy "$b" "$a"
+				say restored "$a from $b"
+			else
+				say "!!" "backup missing: $b (cannot restore $a)"
+			fi
+			;;
+		unit)
+			systemctl disable vio-autostart.service >/dev/null 2>&1 || true
 			systemctl stop vio-autostart.service 2>/dev/null || true
-			rm -f "$UNIT_DST"; say removed "vio-autostart.service (disabled, stopped; a running VIO keeps running)" ;;
+			rm -f "$UNIT_DST"
+			say removed "vio-autostart.service (disabled, stopped; a running VIO keeps running)"
+			;;
 		esac
 	done
 	systemctl daemon-reload
@@ -71,7 +105,12 @@ if [ "$MODE" = undo ]; then
 	exit 0
 fi
 
-[ "$MODE" = dry ] && echo "== dry run: nothing changes" || { echo "== applying"; mkdir -p "$STATE"; }
+if [ "$MODE" = dry ]; then
+	echo "== dry run: nothing changes"
+else
+	echo "== applying"
+	mkdir -p "$STATE"
+fi
 CHANGES=0
 
 # 1. default target
@@ -83,7 +122,7 @@ else
 fi
 
 # 2. services
-for u in $SERVICES; do
+for u in "${SERVICES[@]}"; do
 	st=$(systemctl is-enabled "$u" 2>/dev/null || true)
 	case "$st" in
 	enabled)
@@ -100,13 +139,17 @@ else
 	CHANGES=$((CHANGES + 1)); say change "journald Storage=volatile RuntimeMaxUse=50M ($JDROP, new file)"
 	if [ "$MODE" = apply ]; then
 		mkdir -p "$(dirname "$JDROP")"
-		printf '# harden_boot.sh %s: logs in RAM only (no SD writes); lost at power-off\n[Journal]\nStorage=volatile\nRuntimeMaxUse=50M\n' "$STAMP" > "$JDROP"
+		jtmp="${JDROP}.harden.$$"
+		printf '# harden_boot.sh %s: logs in RAM only (no SD writes); lost at power-off\n[Journal]\nStorage=volatile\nRuntimeMaxUse=50M\n' "$STAMP" > "$jtmp"
+		chmod 644 "$jtmp"
+		sync "$jtmp" 2>/dev/null || sync
+		mv "$jtmp" "$JDROP"
 		record newfile "$JDROP"
 		systemctl restart systemd-journald
 	fi
 fi
 
-# 4. noatime on /
+# 4. noatime on / (atomic write: never redirect directly over /etc/fstab)
 rootopts=$(awk '$1 !~ /^#/ && $2 == "/" { print $4 }' /etc/fstab)
 if [ -z "$rootopts" ]; then say "!!" "no / line in /etc/fstab: noatime not checked"
 elif echo ",$rootopts," | grep -q ",noatime,"; then say ok "/ already noatime in /etc/fstab ($rootopts)"
@@ -114,13 +157,22 @@ else
 	CHANGES=$((CHANGES + 1)); say change "/etc/fstab: / options $rootopts -> $rootopts,noatime (backup kept)"
 	if [ "$MODE" = apply ]; then
 		cp -a /etc/fstab "$STATE/fstab.$STAMP"; record backup /etc/fstab "$STATE/fstab.$STAMP"
-		awk -v OFS='\t' '$1 !~ /^#/ && $2 == "/" { $4 = $4 ",noatime" } { print }' "$STATE/fstab.$STAMP" > /etc/fstab
+		ftmp="/etc/fstab.harden.$$"
+		awk -v OFS='\t' '$1 !~ /^#/ && $2 == "/" { $4 = $4 ",noatime" } { print }' "$STATE/fstab.$STAMP" > "$ftmp"
+		if [ ! -s "$ftmp" ] || ! awk '$1 !~ /^#/ && $2 == "/" { ok = 1 } END { exit !ok }' "$ftmp"; then
+			rm -f "$ftmp"
+			echo "harden_boot.sh: refused to install malformed /etc/fstab" >&2
+			exit 1
+		fi
+		chmod --reference=/etc/fstab "$ftmp"
+		sync "$ftmp" 2>/dev/null || sync
+		mv "$ftmp" /etc/fstab
 	fi
 fi
 
 # 5. VIO at boot
 [ -f "$UNIT_SRC" ] || { echo "missing $UNIT_SRC (run real/jetson/sync.sh)"; exit 1; }
-if [ -f "$UNIT_DST" ] && cmp -s "$UNIT_SRC" "$UNIT_DST" && [ "$(systemctl is-enabled vio-autostart 2>/dev/null)" = enabled ]; then
+if [ -f "$UNIT_DST" ] && cmp -s "$UNIT_SRC" "$UNIT_DST" && [ "$(systemctl is-enabled vio-autostart 2>/dev/null || true)" = enabled ]; then
 	say ok "vio-autostart.service installed and enabled"
 else
 	CHANGES=$((CHANGES + 1)); say change "install + enable vio-autostart.service (VIO at next boot; not started now)"
@@ -130,7 +182,7 @@ else
 		else
 			record unit
 		fi
-		cp "$UNIT_SRC" "$UNIT_DST"
+		atomic_copy "$UNIT_SRC" "$UNIT_DST"
 		systemctl daemon-reload
 		systemctl enable vio-autostart.service >/dev/null 2>&1
 	fi
@@ -138,11 +190,16 @@ fi
 # bench_ctl.py must be the 2026-12-08 one (writes /run/lock/vio_user_stop on Stop VIO) or a GUI stop would
 # look like a crash to the autostart. Its restart keeps a running VIO (KillMode=process).
 if [ "$MODE" = apply ] && systemctl is-active -q bench-ctl; then
-	systemctl restart bench-ctl && say restart "bench-ctl (picks up the Stop VIO flag; VIO keeps running)"
+	if systemctl restart bench-ctl; then
+		say restart "bench-ctl (picks up the Stop VIO flag; VIO keeps running)"
+	else
+		say "!!" "could not restart bench-ctl"
+	fi
 fi
-if [ -f /home/neifui/drone_ws/NO_AUTOSTART ]; then say note "~/drone_ws/NO_AUTOSTART exists: autostart will stay idle until it is removed"; fi
+if [ -f "$UHOME/drone_ws/NO_AUTOSTART" ]; then say note "$UHOME/drone_ws/NO_AUTOSTART exists: autostart will stay idle until it is removed"; fi
 
 say skip "fsck.repair=yes: no effect on this L4T (initrd mounts / rw, has no e2fsck); see the header"
 echo "== $CHANGES change(s) $([ "$MODE" = dry ] && echo "would be made" || echo "made; record in $LOG")"
-[ "$MODE" = apply ] && [ "$CHANGES" -gt 0 ] && echo "Undo: sudo bash $0 --undo"
-true
+if [ "$MODE" = apply ] && [ "$CHANGES" -gt 0 ]; then
+	echo "Undo: sudo bash $0 --undo"
+fi

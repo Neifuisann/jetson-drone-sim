@@ -52,6 +52,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -61,6 +62,25 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
+
+MAX_POST_BYTES = 2 * 1024 * 1024
+_SAFE_MAP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.npz$")
+_SAFE_REC_RE = re.compile(r"^rec_[A-Za-z0-9._-]+$")
+
+
+def _num(v, default=None):
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_mark_label(label):
+    cleaned = re.sub(r"[\r\n,]+", " ", str(label if label is not None else "mark")).strip()
+    return (cleaned[:40].strip() or "mark")
 
 WS = os.path.expanduser("~/drone_ws")
 DATA = os.path.join(WS, "data")
@@ -135,19 +155,21 @@ def _read_wifi_addr():
         return None
 
 
-def wifi_addr(force=False, _c={"t": 0.0, "ip": None}):
+def wifi_addr(force=False):
     """wlan0's IPv4 when it is a Wi-Fi client/AP (None in wfb monitor mode).
     Uses background-refreshed cache unless force=True so /flight and /status never block on subprocesses."""
-    if not force:
-        with _STATIC_LOCK:
-            if _STATIC_CACHE["t"] > 0.0:
-                return _STATIC_CACHE["wifi_ip"]
-    if force or time.time() - _c["t"] > 10:
-        _c["t"] = time.time()
-        _c["ip"] = _read_wifi_addr()
-        with _STATIC_LOCK:
-            _STATIC_CACHE["wifi_ip"] = _c["ip"]
-    return _c["ip"]
+    now = time.time()
+    with _STATIC_LOCK:
+        if not force and _STATIC_CACHE["t"] > 0.0:
+            return _STATIC_CACHE["wifi_ip"]
+        if not force and now - _WIFI_CACHE["t"] <= 10.0:
+            return _WIFI_CACHE["ip"]
+    ip = _read_wifi_addr()
+    with _STATIC_LOCK:
+        _WIFI_CACHE["t"] = time.time()
+        _WIFI_CACHE["ip"] = ip
+        _STATIC_CACHE["wifi_ip"] = ip
+    return ip
 
 
 def client_ok(ip):
@@ -186,6 +208,7 @@ def container_running():
 
 _STATIC_CACHE = {"t": 0.0, "usb": "", "d430_speed": None, "img": "", "running": False,
                  "belly": False, "wifi_ip": None, "units": {}}
+_WIFI_CACHE = {"t": 0.0, "ip": None}
 _STATIC_LOCK = threading.Lock()
 _STATIC_WAKE = threading.Event()
 
@@ -305,10 +328,11 @@ def du(path):
 
 def mem_avail_mb():
     try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) / 1024.0
-    except OSError:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
         pass
     return -1
 
@@ -453,7 +477,8 @@ def detect_flight_state(vp, now=None):
 
 class Recorder:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._sidecar_lock = threading.Lock()
         self.name = None
         self.proc = None
         self.t0 = None
@@ -473,16 +498,20 @@ class Recorder:
         self._auto_suppressed = False
 
     def active(self):
-        return self.proc is not None and self.proc.poll() is None
+        with self.lock:
+            return self.proc is not None and self.proc.poll() is None
 
     def set_auto_log(self, enabled=None, max_s=None, images=None):
         with self.lock:
+            if max_s is not None:
+                m_val = _num(max_s)
+                if m_val is None:
+                    return False, "bad max_s"
+                self.auto_max_s = max(10, min(int(m_val), 3600))
             if enabled is not None:
                 self.auto_enabled = bool(enabled)
                 if self.auto_enabled:
                     self._auto_suppressed = False
-            if max_s is not None:
-                self.auto_max_s = max(10, min(int(max_s), 3600))
             if images is not None:
                 self.auto_images = bool(images)
             msg = "auto flight log %s (max %d s%s)" % (
@@ -492,6 +521,9 @@ class Recorder:
         return True, msg
 
     def start(self, max_s, images=False, auto=False, reason=None):
+        m_val = _num(max_s)
+        if m_val is None:
+            return False, "bad max_s"
         with self.lock:
             if self.active():
                 return False, "already recording %s" % self.name
@@ -501,10 +533,10 @@ class Recorder:
             if free < MIN_FREE_GB + 1:
                 return False, "only %.1f GB free on the Jetson" % free
             self.name = time.strftime("rec_%Y%m%d_%H%M%S", time.gmtime())
-            self.max_s = max(10, min(int(max_s), 3600))
+            self.max_s = max(10, min(int(m_val), 3600))
             self.marks = [(time.time(), "start")]
             if auto and reason:
-                self.marks.append((time.time(), "auto_%s" % reason))
+                self.marks.append((time.time(), _sanitize_mark_label("auto_%s" % reason)))
             self.stop_reason = None
             self.bytes = 0
             self.auto_started = bool(auto)
@@ -533,14 +565,15 @@ class Recorder:
             return True, self.name
 
     def mark(self, label):
+        clean_label = _sanitize_mark_label(label)
         with self.lock:
             if not self.active():
                 return False, "not recording"
-            self.marks.append((time.time(), label))
+            self.marks.append((time.time(), clean_label))
             if self.t_writing is not None:
                 threading.Thread(target=self.write_sidecar, args=("unfinished: power cut or crash before Stop",),
                                  daemon=True).start()
-            return True, "%s at %.1f s" % (label, time.time() - self.t0)
+            return True, "%s at %.1f s" % (clean_label, time.time() - self.t0)
 
     def stop(self, reason="button"):
         with self.lock:
@@ -599,12 +632,19 @@ class Recorder:
         """marks.csv, meta.json and the config yamls into the bag folder. Written once the bag has data (the
         folder must not exist before ros2 bag record makes it), again on every mark and at Stop, so a recording
         cut by a power loss still says what it was."""
-        dur = time.time() - self.t0 if dur is None else dur
-        marks = "t_unix,label\n" + "".join("%.3f,%s\n" % m for m in self.marks)
-        meta = json.dumps({"name": self.name, "duration_s": round(dur, 1), "stop": stop, "t_start": self.t0,
-                           "topics": self.topics, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
+        with self.lock:
+            name = self.name
+            t0 = self.t0
+            marks_snap = list(self.marks)
+            topics_snap = list(self.topics)
+        if not name or t0 is None:
+            return
+        dur = time.time() - t0 if dur is None else dur
+        marks = "t_unix,label\n" + "".join("%.3f,%s\n" % (t, _sanitize_mark_label(lbl)) for t, lbl in marks_snap)
+        meta = json.dumps({"name": name, "duration_s": round(dur, 1), "stop": stop, "t_start": t0,
+                           "topics": topics_snap, "vio_args": read_json(os.path.join(DATA, ".vio_args.json"))},
                           indent=1)
-        d = "/data/" + self.name
+        d = "/data/" + name
         # the bag folder is root's (the container makes it): write through the container, but with one plain
         # docker exec (~0.5 s) and no /ros_entrypoint.sh, which costs ~10 s per call under OpenVINS (2026-12-09:
         # two of those per write stalled the safety thread 25 s and made a 20 s recording stop at 49 s).
@@ -615,33 +655,35 @@ class Recorder:
               "    f=open(p+'.tmp','w'); f.write(c); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(p+'.tmp',p)\n"
               "for y in glob.glob('/config/*.yaml'):\n"
               "    shutil.copy(y, %r)\n" % d)
-        try:
-            subprocess.run(["docker", "exec", "-i", CONTAINER, "python3", "-c", py], input=json.dumps(files),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True)
-        except subprocess.TimeoutExpired:
-            print("sidecar write timed out for %s" % self.name, flush=True)
+        with self._sidecar_lock:
+            try:
+                subprocess.run(["docker", "exec", "-i", CONTAINER, "python3", "-c", py], input=json.dumps(files),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+            except subprocess.TimeoutExpired:
+                print("sidecar write timed out for %s" % name, flush=True)
 
     def step_auto_log(self, vio_running, vio_args, vp, now=None):
         """Auto-start a fixed-duration flight bag on arm/takeoff, and auto-stop 8 s after disarm."""
         t_now = time.time() if now is None else float(now)
         fstate, fwhy = detect_flight_state(vp, now=t_now)
-        if fstate == "disarmed":
-            self._auto_suppressed = False
-        flight_mode = bool(vio_running and isinstance(vio_args, dict) and vio_args.get("mode") == "flight")
-        if self.auto_enabled and flight_mode and not self.active() and not self._auto_suppressed and fstate == "flying":
-            ok, msg = self.start(self.auto_max_s, images=self.auto_images, auto=True, reason=fwhy)
-            if ok:
-                print("auto flight log started (%s): %s" % (fwhy, msg), flush=True)
-            return "started" if ok else "start_failed"
-        if self.active() and self.auto_started:
+        with self.lock:
             if fstate == "disarmed":
-                if self._auto_disarmed_since is None:
-                    self._auto_disarmed_since = t_now
-                elif (t_now - self._auto_disarmed_since) >= AUTO_LOG_STOP_DISARM_S:
-                    self.stop("auto: disarmed")
-                    return "stopped"
-            else:
-                self._auto_disarmed_since = None
+                self._auto_suppressed = False
+            flight_mode = bool(vio_running and isinstance(vio_args, dict) and vio_args.get("mode") == "flight")
+            if self.auto_enabled and flight_mode and not self.active() and not self._auto_suppressed and fstate == "flying":
+                ok, msg = self.start(self.auto_max_s, images=self.auto_images, auto=True, reason=fwhy)
+                if ok:
+                    print("auto flight log started (%s): %s" % (fwhy, msg), flush=True)
+                return "started" if ok else "start_failed"
+            if self.active() and self.auto_started:
+                if fstate == "disarmed":
+                    if self._auto_disarmed_since is None:
+                        self._auto_disarmed_since = t_now
+                    elif (t_now - self._auto_disarmed_since) >= AUTO_LOG_STOP_DISARM_S:
+                        self.stop("auto: disarmed")
+                        return "stopped"
+                else:
+                    self._auto_disarmed_since = None
         return "noop"
 
     def watch(self):
@@ -649,36 +691,50 @@ class Recorder:
         while True:
             time.sleep(1.0)
             try:
-                if self.auto_enabled or self.auto_started:
+                with self.lock:
+                    auto_check = bool(self.auto_enabled or self.auto_started)
+                if auto_check:
                     v_run = _static_snapshot()["running"]
                     v_args = read_json(os.path.join(DATA, ".vio_args.json"))
                     self.step_auto_log(v_run, v_args, state_file(".vio_px4.json"))
-                proc = self.proc
-                if proc is None:
-                    continue
-                if proc.poll() is not None:
-                    # died by itself (container stopped, ...): tidy up like a normal stop (marks, meta)
-                    self.proc = _Dead()
-                    self.stop("recorder exited by itself")
-                    continue
-                el = time.time() - self.t0
-                if self.t_writing is None:
+                with self.lock:
+                    proc = self.proc
+                    if proc is None:
+                        continue
+                    if proc.poll() is not None:
+                        # died by itself (container stopped, ...): tidy up like a normal stop (marks, meta)
+                        self.proc = _Dead()
+                        self.stop("recorder exited by itself")
+                        continue
+                    name_snap = self.name
+                    t0_snap = self.t0
+                    max_s_snap = self.max_s
+                    has_images_snap = self.has_images
+                    need_writing = (self.t_writing is None)
+                el = time.time() - t0_snap
+                if need_writing:
                     # ros2 bag record takes 1.5-6 s to start under OpenVINS (rec_20261121_092048: 6.0 s,
                     # leaving 2.2 s of stillness before "go"): tell the GUI when the bag really has data
-                    b = du(os.path.join(DATA, self.name))
-                    thresh = 2e6 if self.has_images else 150e3  # 2 MB for IR bags (~9 MB/s), 150 KB for telemetry (~120 KB/s)
+                    b = du(os.path.join(DATA, name_snap))
+                    thresh = 2e6 if has_images_snap else 150e3  # 2 MB for IR bags (~9 MB/s), 150 KB for telemetry (~120 KB/s)
                     if b > thresh:
-                        self.t_writing = time.time()
-                        self.marks.append((self.t_writing, "writing"))
-                        print("recorder writing after %.1f s" % (self.t_writing - self.t0), flush=True)
-                        threading.Thread(target=self.write_sidecar, args=("unfinished: power cut or crash before Stop",),
-                                         daemon=True).start()
+                        with self.lock:
+                            if self.proc is proc and self.t_writing is None:
+                                self.t_writing = time.time()
+                                self.marks.append((self.t_writing, "writing"))
+                                print("recorder writing after %.1f s" % (self.t_writing - self.t0), flush=True)
+                                threading.Thread(target=self.write_sidecar,
+                                                 args=("unfinished: power cut or crash before Stop",),
+                                                 daemon=True).start()
                 if int(el) % 3 == 0:
-                    self.bytes = du(os.path.join(DATA, self.name))
+                    b_cur = du(os.path.join(DATA, name_snap))
+                    with self.lock:
+                        if self.proc is proc:
+                            self.bytes = b_cur
                 free = shutil.disk_usage(DATA).free / 1e9
                 mem = mem_avail_mb()
-                if el > self.max_s:
-                    self.stop("max %d s reached" % self.max_s)
+                if el > max_s_snap:
+                    self.stop("max %d s reached" % max_s_snap)
                 elif free < MIN_FREE_GB:
                     self.stop("disk: %.1f GB free" % free)
                 elif 0 <= mem < MIN_MEM_MB:
@@ -687,16 +743,17 @@ class Recorder:
                 print("watch: %s" % e, flush=True)
 
     def status(self):
-        base = {"auto_log": self.auto_enabled, "auto_max_s": self.auto_max_s,
-                "auto_images": self.auto_images, "auto_started": self.auto_started}
-        if self.active():
-            base.update({"active": True, "name": self.name, "elapsed": round(time.time() - self.t0, 1),
-                         "writing": self.t_writing is not None,
-                         "max_s": self.max_s, "bytes": self.bytes,
-                         "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]})
+        with self.lock:
+            base = {"auto_log": self.auto_enabled, "auto_max_s": self.auto_max_s,
+                    "auto_images": self.auto_images, "auto_started": self.auto_started}
+            if self.active():
+                base.update({"active": True, "name": self.name, "elapsed": round(time.time() - self.t0, 1),
+                             "writing": self.t_writing is not None,
+                             "max_s": self.max_s, "bytes": self.bytes,
+                             "marks": [[round(t - self.t0, 2), l] for t, l in self.marks]})
+                return base
+            base.update({"active": False, "last": self.last})
             return base
-        base.update({"active": False, "last": self.last})
-        return base
 
 
 def repair_cut_recordings(rec):
@@ -716,6 +773,8 @@ def repair_cut_recordings(rec):
     except OSError:
         return
     for n in names:
+        if not _SAFE_REC_RE.match(n) or ".." in n:
+            continue
         d = os.path.join(DATA, n)
         if os.path.isfile(os.path.join(d, "metadata.yaml")):  # done meanwhile (an earlier bench_ctl's repair)
             continue
@@ -730,16 +789,17 @@ def repair_cut_recordings(rec):
         # 1) fold the SQLite WAL a cut leaves behind into the .db3 (a plain open + checkpoint), 2) reindex in a
         # scratch folder holding only the .db3 files: Humble's reindex tries every file in the folder as a bag
         # and gives up on our yamls ("No storage could be initialized"), 3) move metadata.yaml back.
-        rc, out = dexec("set -e; exec 9>/data/.reindex.lock; flock 9; cd /data/%s; [ -f metadata.yaml ] && exit 0; tmp=/data/.reindex_%s; rm -rf $tmp; mkdir $tmp; "
+        qn = shlex.quote(n)
+        rc, out = dexec("set -e; exec 9>/data/.reindex.lock; flock 9; cd /data/%s; [ -f metadata.yaml ] && exit 0; tmp=/data/.reindex_%s; rm -rf \"$tmp\"; mkdir \"$tmp\"; "
                         "for f in *.db3; do python3 -c \"import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
-                        "c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()\" $f; ln $f $tmp/$f; done; "
-                        "ros2 bag reindex $tmp -s sqlite3; mv $tmp/metadata.yaml .; rm -rf $tmp" % (n, n),
+                        "c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()\" \"$f\"; ln \"$f\" \"$tmp/$f\"; done; "
+                        "ros2 bag reindex \"$tmp\" -s sqlite3; mv \"$tmp/metadata.yaml\" .; rm -rf \"$tmp\"" % (qn, qn),
                         timeout=600)
         meta = read_json(os.path.join(d, "meta.json")) or {"name": n}
         meta["stop"] = "power cut or crash (metadata rebuilt by ros2 bag reindex at boot%s)" % (
             "" if rc == 0 else ", reindex FAILED rc %s" % rc)
         try:
-            subprocess.run(["docker", "exec", "-i", CONTAINER, "bash", "-c", "cat > /data/%s/meta.json" % n],
+            subprocess.run(["docker", "exec", "-i", CONTAINER, "bash", "-c", "cat > /data/%s/meta.json" % qn],
                            input=json.dumps(meta, indent=1), timeout=15, universal_newlines=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
@@ -791,7 +851,8 @@ def resolve_lidar_map(req, data_dir=None):
         return "auto", None
     if lmap.lower() in ("auto", "none"):
         return lmap.lower(), None
-    if os.path.basename(lmap) != lmap or not os.path.isfile(os.path.join(ddir, lmap)):
+    if (os.path.basename(lmap) != lmap or ".." in lmap or lmap.endswith(".tmp.npz")
+            or not _SAFE_MAP_RE.match(lmap) or not os.path.isfile(os.path.join(ddir, lmap))):
         return None, "bad lidar_map: %s" % lmap
     return lmap, None
 
@@ -802,10 +863,16 @@ class Vio:
         self.msg = ""
 
     def apply(self, req, rec):
+        if not isinstance(req, dict):
+            return False, "bad settings"
         if rec.active():
             return False, "recording: stop it first"
-        exp = int(req.get("exposure", 0))
-        gain = int(req.get("gain", 160))
+        exp_f = _num(req.get("exposure", 0))
+        gain_f = _num(req.get("gain", 160))
+        if exp_f is None or gain_f is None:
+            return False, "bad settings"
+        exp = int(exp_f)
+        gain = int(gain_f)
         calib = req.get("calib", "kalibr")
         if calib not in ("kalibr", "factory") or not (exp == 0 or 20 <= exp <= 33000) or not (16 <= gain <= 248):
             return False, "bad settings"
@@ -853,12 +920,12 @@ class Vio:
                 # the drone: --px4 picks the drone's own Kalibr + IMU files, obstacles on, 2.5 m/s VIO reset.
                 # Only pass --lidar-map to vio_bench.sh for an explicit saved .npz file (vio_bench.sh checks -f);
                 # when lmap is "auto" or "none", pos_supervisor.py reads .vio_args.json and runs Auto-Map / SelfMap.
-                m_arg = (" --lidar-map '%s'" % lmap) if (lmap not in ("", "auto", "none") and args["lidar"]) else ""
-                cmd = ("./vio_bench.sh --px4%s%s%s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
-                       % (" --lidar" if args["lidar"] else "", " --supervisor" if args["supervisor"] else "", m_arg, rs))
+                m_arg = (" --lidar-map %s" % shlex.quote(lmap)) if (lmap not in ("", "auto", "none") and args["lidar"]) else ""
+                cmd = ("./vio_bench.sh --px4%s%s%s --rs %s --view '--reset-dist 0' > data/vio_live.log 2>&1"
+                       % (" --lidar" if args["lidar"] else "", " --supervisor" if args["supervisor"] else "", m_arg, shlex.quote(rs)))
             else:
-                cmd = ("./vio_bench.sh --calib %s --rs '%s' --view '--reset-dist 0' > data/vio_live.log 2>&1"
-                       % (calib, rs))
+                cmd = ("./vio_bench.sh --calib %s --rs %s --view '--reset-dist 0' > data/vio_live.log 2>&1"
+                       % (shlex.quote(calib), shlex.quote(rs)))
             subprocess.Popen(["setsid", "sh", "-c", cmd], cwd=WS, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             _invalidate_static(running=True)
@@ -877,8 +944,10 @@ class Vio:
     def shutdown(self, rec):
         """Cleanly stop recording + VIO, sync ext4, and power off when passwordless /sbin/poweroff is configured."""
         v = state_file(".vio_px4.json")
-        st_fc = ((v or {}).get("fc") or {}).get("status") or {}
-        if v and v.get("age", 99) < 5.0 and st_fc.get("age", 99) < 5.0 and st_fc.get("arming_state") == 2:
+        fc_d = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
+        st_fc = fc_d.get("status") if isinstance(fc_d.get("status"), dict) else {}
+        if (isinstance(v, dict) and _num(v.get("age"), 99.0) < 5.0
+                and _num(st_fc.get("age"), 99.0) < 5.0 and st_fc.get("arming_state") == 2):
             return {"ok": False, "msg": "FC is ARMED: disarm before shutting down the Jetson"}
         rc_s, _ = sh(["sudo", "-n", "-l", "/sbin/poweroff"], timeout=5)
         if rc_s != 0:
@@ -938,7 +1007,8 @@ def system():
     temps = []
     for z in range(8):
         try:
-            temps.append(int(open("/sys/class/thermal/thermal_zone%d/temp" % z).read()) / 1000.0)
+            with open("/sys/class/thermal/thermal_zone%d/temp" % z) as f:
+                temps.append(int(f.read()) / 1000.0)
         except (OSError, ValueError):
             pass
     return {"load": os.getloadavg()[0], "mem_mb": round(mem_avail_mb()), "temp_c": max(temps) if temps else None,
@@ -1140,7 +1210,8 @@ def state_file(name):
         o = read_json(os.path.join(DATA, name))
     if not isinstance(o, dict):
         return None
-    o["age"] = round(time.time() - o.get("t", 0), 2)
+    t_val = _num(o.get("t"))
+    o["age"] = round(time.time() - t_val, 2) if t_val is not None else 999.0
     return o
 
 
@@ -1148,8 +1219,11 @@ def flight_state():
     st = _static_snapshot()
     ch = cam_health()
     bf = read_json("/run/lock/belly_flow.json")  # belly_flow.py (host): tracker fps / inliers / ms
-    if bf:
-        bf["age"] = round(time.time() - bf.get("t", 0), 2)
+    if isinstance(bf, dict):
+        t_bf = _num(bf.get("t"))
+        bf["age"] = round(time.time() - t_bf, 2) if t_bf is not None else 999.0
+    else:
+        bf = None
     return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
             "offboard": state_file(".offboard.json"),
             "belly_flow": bf,
@@ -1178,8 +1252,15 @@ def proxy_offboard(path, req, timeout=3.0, base_url=None):
         try:
             raw = e.read().decode("utf-8", "replace")
             obj = json.loads(raw)
+            if not isinstance(obj, dict):
+                obj = {"ok": False, "msg": raw[:200] or str(e), "state": "ERROR"}
         except Exception:  # noqa: BLE001
             obj = {"ok": False, "msg": raw[:200] or str(e), "state": "ERROR"}
+        finally:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
         return int(e.code), obj
     except (urllib.error.URLError, OSError, ValueError) as e:
         return 503, {"ok": False, "msg": "offboard_node not reachable (%s)" % e, "state": "OFFLINE"}
@@ -1190,27 +1271,31 @@ def eval_vio_check(v, ch):
     pos_supervisor intentionally publishes 0 Hz (source='none') while still on the ground in OpenVINS
     ZUPT (lidar is also disabled < 0.35 m HAGL) or while vio_q < 50; distinguish healthy ground ZUPT
     from a real camera/OpenVINS/DDS failure."""
-    if v is None or v.get("age", 99) > 2:
-        return "fail", "no state (%s)" % ("missing" if v is None else "%.0f s old" % v["age"])
+    if not isinstance(v, dict):
+        return "fail", "no state (missing)"
+    age = _num(v.get("age"))
+    if age is None or age > 2:
+        return "fail", "no state (%s)" % ("missing age" if age is None else "%.0f s old" % age)
     if v.get("waiting_fc"):
         return "fail", "%.1f Hz, lag %s ms, q %s, session %s; waiting for PX4 vehicle_attitude" % (
-            v.get("rate_hz") or 0, v.get("lag_ms"), v.get("q"), v.get("session"))
+            _num(v.get("rate_hz"), 0.0), v.get("lag_ms"), v.get("q"), v.get("session"))
     is_sup = v.get("source") is not None
-    rate = v.get("rate_hz") or 0.0
-    q = v.get("q")
+    rate = _num(v.get("rate_hz"), 0.0)
+    q_num = _num(v.get("q"))
+    q = int(q_num) if q_num is not None else None
     src = v.get("source")
-    pub_hz = (ch or {}).get("pub_hz")
+    pub_hz = _num((ch or {}).get("pub_hz")) if isinstance(ch, dict) else None
     cam_bad = pub_hz is not None and pub_hz < 5.0
-    ov_alive = bool((ch or {}).get("ov_alive"))
-    fc = v.get("fc") or {}
-    land = fc.get("land") or {}
-    ekf = fc.get("ekf") or {}
-    rng = fc.get("rng") or {}
-    dist_b = rng.get("dist_bottom")
+    ov_alive = bool((ch or {}).get("ov_alive")) if isinstance(ch, dict) else False
+    fc = v.get("fc") if isinstance(v.get("fc"), dict) else {}
+    land = fc.get("land") if isinstance(fc.get("land"), dict) else {}
+    ekf = fc.get("ekf") if isinstance(fc.get("ekf"), dict) else {}
+    rng = fc.get("rng") if isinstance(fc.get("rng"), dict) else {}
+    dist_b = _num(rng.get("dist_bottom"))
     on_ground = bool(
-        (land.get("landed") and land.get("age", 99) < 5.0)
-        or (ekf.get("cs_vehicle_at_rest") and ekf.get("age", 99) < 5.0)
-        or (dist_b is not None and math.isfinite(dist_b) and dist_b < 0.35 and rng.get("age", 99) < 5.0)
+        (land.get("landed") and _num(land.get("age"), 99.0) < 5.0)
+        or (ekf.get("cs_vehicle_at_rest") and _num(ekf.get("age"), 99.0) < 5.0)
+        or (dist_b is not None and dist_b < 0.35 and _num(rng.get("age"), 99.0) < 5.0)
     )
     if is_sup and src == "none" and not cam_bad and ov_alive and on_ground:
         if (v.get("session") or 0) == 0 and v.get("why") == "no vio":
@@ -1225,15 +1310,21 @@ def eval_vio_check(v, ch):
         why.append("rate %.1f Hz (< %.0f)" % (rate, min_rate))
         if cam_bad:
             why.append("D430 camera %.1f Hz" % pub_hz)
-    if v.get("lag_ms") is not None and v["lag_ms"] > 150:
-        lvl = "fail" if v["lag_ms"] > 200 else ("warn" if lvl == "ok" else lvl)
-        why.append("lag %d ms (EKF2_DELAY_MAX 200)" % v["lag_ms"])
+    raw_lag = v.get("lag_ms")
+    if raw_lag is not None:
+        lag_v = _num(raw_lag)
+        if lag_v is None:
+            lvl = "fail"
+            why.append("lag invalid (%r)" % (raw_lag,))
+        elif lag_v > 150:
+            lvl = "fail" if lag_v > 200 else ("warn" if lvl == "ok" else lvl)
+            why.append("lag %d ms (EKF2_DELAY_MAX 200)" % int(round(lag_v)))
     if q is None or q < 50:
         lvl = "warn" if lvl == "ok" else lvl
         why.append("quality %s %s (EKF ignores < 50)" % (q, v.get("why", "")))
     src_s = (" [%s%s]" % (src, " hover_hold" if v.get("hover_hold") else "")) if src else ""
     det = "%.1f Hz, lag %s ms, q %s%s, session %s%s" % (
-        rate, v.get("lag_ms"), q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
+        rate, raw_lag, q, src_s, v.get("session"), ("; " + "; ".join(why)) if why else "")
     return lvl, det
 
 
@@ -1287,7 +1378,8 @@ def checks():
     try:
         # no boot fsck on this L4T (docs/jetson.md "Boot and power loss"): the kernel's own ext4 error counter is
         # the only sign that a power cut damaged the SD card's file system
-        errs = int(open("/sys/fs/ext4/mmcblk0p1/errors_count").read().strip() or 0)
+        with open("/sys/fs/ext4/mmcblk0p1/errors_count") as f:
+            errs = int(f.read().strip() or 0)
         add("SD card file system", "ok" if errs == 0 else "warn",
             "no ext4 errors since mkfs" if errs == 0 else
             "%d ext4 errors recorded: copy data/ off, then fsck the card on the laptop" % errs)
@@ -1318,7 +1410,8 @@ def checks():
     else:
         add("Belly camera encoder", "warn", "not running", "jetson_services")
     running = st_info["running"]
-    args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
+    raw_args = read_json(os.path.join(DATA, ".vio_args.json"))
+    args = raw_args if isinstance(raw_args, dict) else {}
     flight = running and args.get("mode") == "flight"
     if not running:
         add("VIO (flight mode)", "fail", "not running: Start VIO", "start_vio")
@@ -1326,17 +1419,25 @@ def checks():
     if not flight:
         add("VIO (flight mode)", "fail", "running in bench mode (no FC link): Start VIO again in flight mode", "start_vio")
         return out
-    add("VIO (flight mode)", "ok", "running since %.0f s, lidar %s" % (time.time() - args.get("t", time.time()),
-                                                                      "on" if args.get("lidar") else "off"))
+    t_start = _num(args.get("t"))
+    since_s = max(0.0, time.time() - t_start) if t_start is not None else None
+    since_txt = ("%.0f s" % since_s) if since_s is not None else "? s"
+    add("VIO (flight mode)", "ok", "running since %s, lidar %s" % (since_txt,
+                                                                  "on" if args.get("lidar") else "off"))
     if args.get("supervisor") and args.get("lidar"):
-        v_map = state_file(".vio_px4.json") or {}
-        am = v_map.get("auto_map") if v_map.get("age", 99) <= 5 else None
+        v_map = state_file(".vio_px4.json")
+        v_map_age = _num(v_map.get("age"), 99.0) if isinstance(v_map, dict) else 99.0
+        am = (v_map.get("auto_map")
+              if (isinstance(v_map, dict) and v_map_age <= 5.0 and isinstance(v_map.get("auto_map"), dict))
+              else None)
         if am:
             ast = str(am.get("status") or "?")
             am_mode = str(am.get("mode") or "auto")
-            am_name = am.get("active_map")
-            sc_s = (" (%.0f%%)" % (100.0 * am["match_score"])) if am.get("match_score") is not None else ""
-            up_s = (", +%d" % am["updates"]) if am.get("updates") else ""
+            am_name = str(am.get("active_map")) if am.get("active_map") not in (None, "") else ""
+            mscore = _num(am.get("match_score"))
+            sc_s = (" (%.0f%%)" % (100.0 * mscore)) if mscore is not None else ""
+            upd_n = _num(am.get("updates"))
+            up_s = (", +%d" % int(upd_n)) if (upd_n is not None and int(upd_n)) else ""
             lvl_m = "ok" if ast in ("matched", "ready") else "info"
             add("Lidar map", lvl_m, "%s: %s%s%s%s" % (
                 am_mode, ast, (" " + am_name) if am_name else "", sc_s, up_s))
@@ -1360,29 +1461,37 @@ def checks():
     v = state_file(".vio_px4.json")
     vlvl, vdet = eval_vio_check(v, ch)
     add("VIO -> FC (vio_px4)", vlvl, vdet)
-    if v is not None and v["age"] <= 2:
-        q = v.get("q")
-        if v.get("ekf_pos") and v.get("vio_pos"):
-            d = math.hypot(v["ekf_pos"][0] - v["vio_pos"][0], v["ekf_pos"][1] - v["vio_pos"][1])
+    v_age = _num(v.get("age")) if isinstance(v, dict) else None
+    if isinstance(v, dict) and v_age is not None and v_age <= 2:
+        q = _num(v.get("q"))
+        ep = v.get("ekf_pos")
+        vp = v.get("vio_pos")
+        if (isinstance(ep, (list, tuple)) and len(ep) >= 2 and isinstance(vp, (list, tuple)) and len(vp) >= 2
+                and _num(ep[0]) is not None and _num(ep[1]) is not None
+                and _num(vp[0]) is not None and _num(vp[1]) is not None):
+            d = math.hypot(float(ep[0]) - float(vp[0]), float(ep[1]) - float(vp[1]))
             if q is not None and q >= 50:
                 add("EKF vs VIO position", "ok" if d < 0.3 else ("warn" if d < 1.0 else "fail"), "%.2f m apart" % d)
             else:
                 # not fused (q < 50): VIO drifts on its own, the EKF ignores it
-                add("EKF vs VIO position", "warn" if d >= 0.3 else "ok", "%.2f m apart, VIO not fused (q %s)" % (d, q))
+                add("EKF vs VIO position", "warn" if d >= 0.3 else "ok", "%.2f m apart, VIO not fused (q %s)" % (d, v.get("q")))
     o = state_file(".obstacles.json")
-    if o is None or o["age"] > 2:
+    o_age = _num(o.get("age")) if isinstance(o, dict) else None
+    if not isinstance(o, dict) or o_age is None or o_age > 2:
         add("Obstacles -> FC", "fail", "no state: with CP_DIST > 0 PX4 will not move sideways without it")
     else:
         # Nano, 2026-12-03: depth 6-15 Hz in, ~7 Hz processed, lidar 5-6 Hz -> 6.6-9.3 Hz to PX4
-        r = o.get("rate_hz", 0)
+        r = _num(o.get("rate_hz"), 0.0)
         lvl = "ok" if r >= 6 else ("warn" if r >= 3 else "fail")
         if not o.get("depth") or (args.get("lidar") and not o.get("lidar")):
             lvl = "warn" if lvl == "ok" else lvl
-        if o.get("depth_hz") is not None and o["depth_hz"] < 3:
+        dhz = _num(o.get("depth_hz"))
+        if dhz is not None and dhz < 3:
             # depth is the only sensor for things above/below the lidar plane (a 0.8 m table); 1.5 Hz at
             # load 6.3 with OpenVINS on a featureless view (2026-12-03)
             lvl = "warn" if lvl == "ok" else lvl
-        known = [b for b in o["bins"] if b < 65535]
+        raw_bins = o.get("bins") if isinstance(o.get("bins"), list) else []
+        known = [int(round(bv)) for bv in (_num(b) for b in raw_bins) if bv is not None and 0 <= bv < 65535]
         near = min(known) if known else None
         add("Obstacles -> FC", lvl, "%.1f Hz (lidar %s Hz, depth %s Hz), nearest %s" % (
             r, o.get("lidar_hz", "on" if o.get("lidar") else "OFF"), o.get("depth_hz", "on" if o.get("depth") else "OFF"),
@@ -1447,7 +1556,11 @@ def make_handler(rec, vio):
                 self.reply(checks())
             elif path == "/vio":
                 note_client(ip)
-                self.reply(vio_state(float(args.get("since", "-1e18"))))
+                since_val = _num(args.get("since", "-1e18"))
+                if since_val is None:
+                    self.reply({"ok": False, "error": "bad since"}, code=400)
+                    return
+                self.reply(vio_state(since_val))
             elif path == "/ir.jpg":
                 try:
                     img = ir_jpeg()
@@ -1477,10 +1590,25 @@ def make_handler(rec, vio):
         def do_POST(self):
             if not self.allowed():
                 return
-            n = int(self.headers.get("Content-Length") or 0)
             try:
-                req = json.loads(self.rfile.read(n).decode() or "{}") if n else {}
+                n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
+                self.reply({"ok": False, "msg": "invalid Content-Length"}, code=400, close=True)
+                return
+            if n < 0 or n > MAX_POST_BYTES:
+                self.reply({"ok": False, "msg": "invalid Content-Length"}, code=413 if n > MAX_POST_BYTES else 400, close=True)
+                return
+            if n > 0:
+                try:
+                    raw_body = self.rfile.read(n).decode("utf-8", "replace")
+                    req = json.loads(raw_body) if raw_body.strip() else {}
+                except ValueError:
+                    self.reply({"ok": False, "msg": "invalid JSON body"}, code=400)
+                    return
+                if not isinstance(req, dict):
+                    self.reply({"ok": False, "msg": "JSON body must be an object"}, code=400)
+                    return
+            else:
                 req = {}
             path = self.path.split("?")[0]
             if path == "/apply":
@@ -1490,7 +1618,7 @@ def make_handler(rec, vio):
             elif path == "/rec_start":
                 ok, msg = rec.start(req.get("max_s", 900), images=bool(req.get("images", False)))
             elif path == "/mark":
-                ok, msg = rec.mark(str(req.get("label", "mark"))[:40].replace(",", " "))
+                ok, msg = rec.mark(_sanitize_mark_label(req.get("label", "mark")))
             elif path == "/rec_stop":
                 ok, msg = rec.stop("button")
             elif path == "/auto_log":

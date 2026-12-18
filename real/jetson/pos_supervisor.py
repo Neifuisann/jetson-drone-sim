@@ -105,9 +105,12 @@ Why each default is what it is:
                          valid rank-3 local ICP fix (log26 ran 139 locked searches, burning 52% of 1 Nano
                          core and walking +0.64 m onto a false corridor alias); throttle out-of-map searches.
                      (3) AutoMap frontier extension & matching: decouple extend_min_inl=0.55 (with lxy0>=12,
-                         dxy<=0.20 m, da<=5 deg, period 8 s) from match min_inl=0.68 so the map actually grows
-                         out along the corridor instead of stalling at takeoff (747 occ). Fast local-first
-                         takeoff anchor pass cuts matching latency on the Nano.
+                         dxy<=0.20 m, da<=5 deg, period 8 s; Strategy A slide_stable_r3 when raw_ekf verified)
+                         from match min_inl=0.60 / max_res_m=0.055 (<= 1 grid cell cleanly above float32(0.05);
+                         calibrated for cross-flight clutter with 0/28 cross-room FP). Uses up to 8 farthest-point
+                         spatial anchors (AM-05), 3x3x5 fine peak refinement before ICP (AM-01), novel-only
+                         extension + min_hits=3 + max_occ=8000 cap (AM-03), and exact 2000-row pose history cap
+                         (AM-04). Fast local-first takeoff anchor pass cuts matching latency on the Nano.
                      (4) Velocity-aided holdover (--holdover-vel-s 9.0): when belly_vel is actively aiding
                          EKF2, hold EV_pos at pos_std=1.50 m up to 9 s during brief VIO feature dips so PX4
                          does not stop EV_pos and trigger startEvPosFusion() xy_reset_counter++.
@@ -126,11 +129,13 @@ Output: /fmu/in/vehicle_visual_odometry (px4_msgs VehicleOdometry), optional /ov
 Python 3.6-safe (numpy + stdlib in PositionSupervisor; rclpy/px4_msgs imported only in main()).
 """
 import argparse
+import bisect
 import collections
 import json
 import math
 import multiprocessing
 import os
+import signal
 import struct
 import sys
 import threading
@@ -149,14 +154,32 @@ NAN = float("nan")
 ZERO_VEL_STD = 0.03
 
 
+def _json_safe(val):
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict RFC-8259 JSON."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return dict((k, _json_safe(v)) for k, v in val.items())
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(v) for v in val]
+    return val
+
+
 def cloud_count(b):
     """width x height of a serialized (CDR) sensor_msgs/PointCloud2 without decoding points."""
-    e = "<" if b[1] == 1 else ">"
-    n = struct.unpack_from(e + "I", b, 12)[0]
-    o = 16 + n
-    o += (-(o - 4)) % 4
-    h, w = struct.unpack_from(e + "II", b, o)
-    return h * w
+    if not b or len(b) < 24:
+        return 0
+    try:
+        e = "<" if b[1] == 1 else ">"
+        n = struct.unpack_from(e + "I", b, 12)[0]
+        o = 16 + n
+        o += (-(o - 4)) % 4
+        if o < 16 or o + 8 > len(b):
+            return 0
+        h, w = struct.unpack_from(e + "II", b, o)
+        return h * w
+    except (struct.error, IndexError, TypeError):
+        return 0
 
 
 def rpy_from_q_wxyz(w, x, y, z):
@@ -313,12 +336,157 @@ def _scan_med_residual(m, L, pose):
     return float(np.median(d[use]))
 
 
-def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min_pts=24,
-                             max_res_m=0.06, min_agree=3):
+def _map_occ_pts(m):
+    """Lazily cache occupied cell centres (N, 2) in world metres for polar-visibility scoring."""
+    pts = getattr(m, "_occ_pts_f64", None)
+    if pts is not None:
+        return pts
+    oy, ox = np.nonzero(m.occ)
+    if len(ox) == 0:
+        pts = np.zeros((0, 2), dtype=np.float64)
+    else:
+        pts = np.column_stack([
+            float(m.origin[0]) + (ox.astype(np.float64) + 0.5) * float(m.res),
+            float(m.origin[1]) + (oy.astype(np.float64) + 0.5) * float(m.res),
+        ])
+    m._occ_pts_f64 = pts
+    return pts
+
+
+def _sota_scan_metrics(m, L, pose, n_bins=72):
+    """Compute polar-visibility & multi-scale GM chamfer consistency metrics (Python 3.6.9 + NumPy, ~0.12 ms).
+    Projects static map occupied cells and live scan beams into 72 5-deg polar bins with a 3-bin (+-5 deg)
+    grazing envelope to reject wrong rooms (wall piercing / free-space contradiction) while unlocking
+    partial-overlap cross-flight same-room locks."""
+    empty = {
+        "n_L": 0, "n_inl10": 0, "n_inl15": 0, "inl10": 0.0, "inl15": 0.0,
+        "chamfer_gm": 0.0, "med_res": 1e9, "az_sectors": 0, "oob_frac": 1.0,
+        "polar_nb": 0, "polar_agree": 0.0, "polar_pierce": 1.0,
+        "polar_short": 0.0, "polar_conflict": 1.0, "polar_miss_env": 1.0,
+    }
+    if m.nx <= 0 or m.ny <= 0 or m.res <= 0.0 or int(n_bins) < 1:
+        return empty
+    try:
+        px, py, pyaw = float(pose[0]), float(pose[1]), float(pose[2])
+    except (TypeError, ValueError, IndexError):
+        return empty
+    if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
+        return empty
+    L_arr = np.asarray(L, dtype=np.float64)
+    if L_arr.ndim != 2 or L_arr.shape[1] < 2 or len(L_arr) == 0:
+        return empty
+    fin_l = (np.isfinite(L_arr[:, 0]) & np.isfinite(L_arr[:, 1])
+             & (np.abs(L_arr[:, 0]) < 1e100) & (np.abs(L_arr[:, 1]) < 1e100))
+    if not fin_l.all():
+        L_arr = L_arr[fin_l]
+    n_L = len(L_arr)
+    if n_L == 0:
+        return empty
+    c, s = math.cos(pyaw), math.sin(pyaw)
+    rx = c * L_arr[:, 0] - s * L_arr[:, 1]
+    ry = s * L_arr[:, 0] + c * L_arr[:, 1]
+    Wx = rx + px
+    Wy = ry + py
+
+    ox, oy = float(m.origin[0]), float(m.origin[1])
+    inv_res = 1.0 / float(m.res)
+    nx_m, ny_m = int(m.nx), int(m.ny)
+    dist_flat = getattr(m, "_sota_dist_flat", None)
+    if dist_flat is None:
+        dist_flat = np.ascontiguousarray(m.dist, dtype=np.float32).ravel()
+        m._sota_dist_flat = dist_flat
+
+    fx = np.floor((Wx - ox) * inv_res)
+    fy = np.floor((Wy - oy) * inv_res)
+    ok = np.isfinite(fx) & np.isfinite(fy) & (fx >= 0.0) & (fx < nx_m) & (fy >= 0.0) & (fy < ny_m)
+    d = np.full(n_L, 1e9, dtype=np.float64)
+    if np.any(ok):
+        fi = fy[ok].astype(np.int32) * nx_m + fx[ok].astype(np.int32)
+        d[ok] = dist_flat[fi].astype(np.float64)
+
+    m10 = ok & np.isfinite(d) & (d < 0.105)
+    m15 = ok & np.isfinite(d) & (d < 0.155)
+    n_inl10 = int(m10.sum())
+    n_inl15 = int(m15.sum())
+    inl10 = float(n_inl10) / float(n_L)
+    inl15 = float(n_inl15) / float(n_L)
+    oob_frac = float((~ok).sum()) / float(n_L)
+
+    in_band = ok & np.isfinite(d) & (d < 0.50)
+    d_safe = np.where(in_band, d, 0.0)
+    gm_vals = np.where(in_band, 1.0 / ((1.0 + (d_safe / 0.10) ** 2) ** 2), 0.0)
+    chamfer_gm = float(gm_vals.mean())
+    med_res = float(np.median(d[in_band])) if int(in_band.sum()) >= 8 else 1e9
+
+    if n_inl15 > 0:
+        ang = np.arctan2(L_arr[m15, 1], L_arr[m15, 0])
+        bins = np.floor((ang + math.pi) / (2.0 * math.pi) * 12.0).astype(np.int32) % 12
+        az_sectors = int((np.bincount(bins, minlength=12) >= 2).sum())
+    else:
+        az_sectors = 0
+
+    pts_w = _map_occ_pts(m)
+    r_map = np.full(n_bins, np.inf, dtype=np.float64)
+    if len(pts_w) > 0:
+        dmx = pts_w[:, 0] - px
+        dmy = pts_w[:, 1] - py
+        bmx = c * dmx + s * dmy
+        bmy = -s * dmx + c * dmy
+        rm = np.hypot(bmx, bmy)
+        okm = (rm >= 0.35) & (rm <= 11.5)
+        if np.any(okm):
+            am = np.arctan2(bmy[okm], bmx[okm])
+            bm = np.floor((am + math.pi) / (2.0 * math.pi) * float(n_bins)).astype(np.int32) % n_bins
+            np.minimum.at(r_map, bm, rm[okm])
+
+    rs = np.hypot(L_arr[:, 0], L_arr[:, 1])
+    oks = np.isfinite(rs) & (rs >= 0.35) & (rs <= 11.5)
+    r_sc = np.full(n_bins, np.inf, dtype=np.float64)
+    if np.any(oks):
+        as_ = np.arctan2(L_arr[oks, 1], L_arr[oks, 0])
+        bs = np.floor((as_ + math.pi) / (2.0 * math.pi) * float(n_bins)).astype(np.int32) % n_bins
+        np.minimum.at(r_sc, bs, rs[oks])
+
+    both = np.isfinite(r_map) & np.isfinite(r_sc)
+    nb = int(both.sum())
+    if nb >= 8:
+        r_map_b = r_map[both]
+        r_sc_b = r_sc[both]
+        dr = r_sc_b - r_map_b
+        r_map_min3 = np.minimum(r_map, np.minimum(np.roll(r_map, 1), np.roll(r_map, -1)))
+        r_map_max3 = np.maximum(r_map, np.maximum(np.roll(r_map, 1), np.roll(r_map, -1)))
+        polar_agree = float((np.abs(dr) <= 0.20).mean())
+        polar_pierce = float((r_sc_b > (r_map_max3[both] + 0.55)).mean())
+        polar_short = float((r_sc_b < (r_map_min3[both] - 0.55)).mean())
+        polar_conflict = polar_pierce + polar_short
+        ok_env = (r_sc_b >= (r_map_min3[both] - 0.22)) & (r_sc_b <= (r_map_max3[both] + 0.22))
+        polar_miss_env = 1.0 - float(ok_env.mean())
+    else:
+        polar_agree = 0.0
+        polar_pierce = 1.0
+        polar_short = 0.0
+        polar_conflict = 1.0
+        polar_miss_env = 1.0
+
+    return {
+        "n_L": n_L, "n_inl10": n_inl10, "n_inl15": n_inl15,
+        "inl10": inl10, "inl15": inl15, "chamfer_gm": chamfer_gm,
+        "med_res": med_res, "az_sectors": az_sectors, "oob_frac": oob_frac,
+        "polar_nb": nb, "polar_agree": polar_agree, "polar_pierce": polar_pierce,
+        "polar_short": polar_short, "polar_conflict": polar_conflict,
+        "polar_miss_env": polar_miss_env,
+    }
+
+
+def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min_pts=24,
+                             max_res_m=0.055, min_agree=3):
     """Off-GIL multi-orientation search + multi-scan EKF-motion consensus across saved candidate maps.
-    Never false-locks onto a wrong room: requires rank-3 ICP, inl >= min_inl, median residual <= max_res_m,
-    and EKF-motion agreement (<= 0.25 m, <= 6 deg) across >= min_agree probe scans."""
-    from scan_loc import GridMap, _search_vol, _thick_wall_tables, icp, map_rmax
+    Uses Cartographer-style vectorized BnBPyramid search for fast 360-deg multi-anchor matching and a
+    Dual-Tier Polar-Envelope Visibility Gate (Tier 1 clutter-tolerant high-inlier lock; Tier 2 partial-overlap
+    cross-flight lock when default min_inl <= 0.62) + EKF-motion consensus (<= 0.25 m, <= 6 deg)."""
+    from scan_loc import (
+        GridMap, _search_vol, _thick_wall_tables, bnb_pyramid, bnb_search_batched, icp, map_rmax,
+    )
 
     t0 = time.time()
     K = len(scans_body)
@@ -333,67 +501,119 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min
     L0_c = L0[::step0]
     ekf_arr = np.asarray(ekf_poses, dtype=np.float64)
 
+    allow_tier2 = (float(min_inl) <= 0.62)
+    peak_c_thr = 0.32 if allow_tier2 else 0.42
+    peak_bnb_thr = 0.40 if allow_tier2 else 0.44
+
     xs_fast = np.arange(-1.5, 1.51, 0.30)
     ys_fast = np.arange(-1.5, 1.51, 0.30)
     yaws_fast = np.radians(np.arange(-20.0, 20.1, 5.0))
 
+    # Fallback grids for huge synthetic maps (> 400k cells where BnBPyramid is bypassed)
     xs_c = np.arange(-2.4, 2.41, 0.40)
     ys_c = np.arange(-2.4, 2.41, 0.40)
     yaws_c = np.radians(np.arange(-180.0, 180.0, 12.0))
+    xs_ref = np.array([-0.20, 0.0, 0.20])
+    ys_ref = np.array([-0.20, 0.0, 0.20])
+    yaws_ref = np.radians(np.array([-6.0, -3.0, 0.0, 3.0, 6.0]))
 
     best_win = None  # (score, payload_dict)
     checked = 0
 
     for path in map_paths:
         try:
-            m = GridMap.load(path)
+            m = GridMap.load(path, precompute_tables=False)
         except Exception:  # noqa: BLE001
             continue
         if m.nx == 0 or m.ny == 0 or int(m.occ.sum()) < 40:
             continue
         checked += 1
 
-        # Build up to 4 well-spaced anchor poses from saved poses (or occupied-cell centroid)
+        # AM-05: Build up to 8 farthest-point spatial anchor poses starting from poses[0]
+        # (preserves fast takeoff anchor at index 0 while covering distant multi-wing maps).
         anchors = []
         poses_ex = (m.extra or {}).get("poses")
         if poses_ex is not None and len(poses_ex) > 0:
             poses_ex = np.asarray(poses_ex, dtype=np.float64)
             if poses_ex.ndim == 2 and poses_ex.shape[1] >= 4:
-                for row in poses_ex[::max(1, len(poses_ex) // 40)]:
-                    ax, ay, ayaw = float(row[1]), float(row[2]), float(row[3])
-                    if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(ayaw)):
-                        continue
-                    if all(math.hypot(ax - p[0], ay - p[1]) >= 2.5 for p in anchors):
-                        anchors.append((ax, ay, ayaw))
-                        if len(anchors) >= 4:
+                fin_p = np.isfinite(poses_ex[:, 1:4]).all(axis=1)
+                valid_p = poses_ex[fin_p, 1:4]
+                if len(valid_p) > 0:
+                    sub = valid_p[::max(1, len(valid_p) // 120)]
+                    anchors.append((float(sub[0, 0]), float(sub[0, 1]), float(sub[0, 2])))
+                    dmin = np.hypot(sub[:, 0] - anchors[0][0], sub[:, 1] - anchors[0][1])
+                    while len(anchors) < 8:
+                        i_far = int(np.argmax(dmin))
+                        if float(dmin[i_far]) < 2.8:
                             break
+                        ap = (float(sub[i_far, 0]), float(sub[i_far, 1]), float(sub[i_far, 2]))
+                        anchors.append(ap)
+                        dmin = np.minimum(dmin, np.hypot(sub[:, 0] - ap[0], sub[:, 1] - ap[1]))
         if not anchors:
             oy, ox = np.nonzero(m.occ)
             cx = float(m.origin[0] + (ox.mean() + 0.5) * m.res)
             cy = float(m.origin[1] + (oy.mean() + 0.5) * m.res)
             anchors.append((cx, cy, 0.0))
 
+        def _eval_fix(Lk, fx):
+            if fx is None or fx["rank"] != 3 or fx["n"] < min_pts:
+                return None
+            lxy = fx.get("lxy")
+            lxy0 = float(lxy[0]) if (lxy is not None and math.isfinite(float(lxy[0]))) else 0.0
+            mt = _sota_scan_metrics(m, Lk, fx["pose"])
+            # Tier 1: clutter-tolerant high-inlier lock (allows up to 0.44 polar_miss_env ONLY for
+            # sub-cell 360-deg wall locks like removed-clutter warm-starts where inl10>=0.65, med_res<=3 cm,
+            # az_sectors>=8, polar_agree>=0.50; still blocks wrong-room near-hits like fc4->sim_map1).
+            tier1 = (
+                mt["inl10"] >= min_inl
+                and mt["med_res"] <= max_res_m
+                and (
+                    mt["polar_miss_env"] <= 0.34
+                    or (mt["inl10"] >= 0.65 and mt["med_res"] <= 0.030
+                        and mt["az_sectors"] >= 8 and mt["polar_agree"] >= 0.50
+                        and mt["polar_miss_env"] <= 0.44)
+                )
+            )
+            tier2 = (
+                allow_tier2
+                and lxy0 >= 12.0
+                and mt["inl10"] >= 0.39 and mt["inl15"] >= 0.45
+                and mt["med_res"] <= 0.080
+                and mt["az_sectors"] >= 5
+                and mt["polar_nb"] >= 18
+                and mt["polar_agree"] >= 0.52
+                and mt["polar_pierce"] <= 0.18
+                and mt["polar_miss_env"] <= 0.21
+            )
+            if not (tier1 or tier2):
+                return None
+            sc = (mt["chamfer_gm"] + 0.40 * mt["inl10"] + 0.25 * mt["polar_agree"]
+                  - 2.0 * mt["med_res"] - 0.8 * mt["polar_miss_env"])
+            return sc, mt
+
         def _verify_cands(cands, cur_best):
             if not cands:
                 return cur_best, False
             cands.sort(key=lambda x: x[0], reverse=True)
             uniq = []
-            for sc0, fx0, r0 in cands:
+            for sc0, fx0, mt0 in cands:
                 p0 = fx0["pose"]
                 if all(math.hypot(p0[0] - q[1]["pose"][0], p0[1] - q[1]["pose"][1]) >= 0.25
                        or abs(wrap_pi(p0[2] - q[1]["pose"][2])) >= math.radians(8.0) for q in uniq):
-                    uniq.append((sc0, fx0, r0))
-                    if len(uniq) >= 3:
+                    uniq.append((sc0, fx0, mt0))
+                    if len(uniq) >= 4:
                         break
             verified_strong = False
-            for _sc0, fx0, r0 in uniq:
+            for sc0, fx0, mt0 in uniq:
                 p0 = fx0["pose"]
                 dyaw = wrap_pi(float(p0[2]) - float(ekf_arr[0, 2]))
                 c_d, s_d = math.cos(dyaw), math.sin(dyaw)
                 tx = float(p0[0]) - (c_d * float(ekf_arr[0, 0]) - s_d * float(ekf_arr[0, 1]))
                 ty = float(p0[1]) - (s_d * float(ekf_arr[0, 0]) + c_d * float(ekf_arr[0, 1]))
-                agree_inls = [float(fx0["inl"])]
-                agree_res = [float(r0)]
+                agree_scores = [float(sc0)]
+                agree_inls = [float(mt0["inl10"])]
+                agree_res = [float(mt0["med_res"])]
+                agree_conf = [float(mt0["polar_conflict"])]
                 for k in range(1, K):
                     Lk = np.asarray(scans_body[k], dtype=np.float64)
                     if len(Lk) < min_pts:
@@ -403,23 +623,25 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min
                     pry = s_d * float(ek[0]) + c_d * float(ek[1]) + ty
                     pryaw = wrap_pi(float(ek[2]) + dyaw)
                     fxk = icp(m, Lk, (prx, pry, pryaw))
-                    if fxk is None or fxk["rank"] != 3 or fxk["n"] < min_pts or fxk["inl"] < min_inl:
+                    evk = _eval_fix(Lk, fxk)
+                    if evk is None:
                         continue
+                    sck, mtk = evk
                     dxy = math.hypot(float(fxk["pose"][0]) - prx, float(fxk["pose"][1]) - pry)
                     da = abs(wrap_pi(float(fxk["pose"][2]) - pryaw))
                     if dxy > 0.25 or da > math.radians(6.0):
                         continue
-                    rk = _scan_med_residual(m, Lk, fxk["pose"])
-                    if rk > max_res_m:
-                        continue
-                    agree_inls.append(float(fxk["inl"]))
-                    agree_res.append(float(rk))
+                    agree_scores.append(float(sck))
+                    agree_inls.append(float(mtk["inl10"]))
+                    agree_res.append(float(mtk["med_res"]))
+                    agree_conf.append(float(mtk["polar_conflict"]))
 
                 if len(agree_inls) >= need_agree:
+                    mean_sc = float(np.mean(agree_scores))
                     mean_inl = float(np.mean(agree_inls))
                     mean_res = float(np.mean(agree_res))
-                    score = mean_inl - 2.0 * mean_res
-                    if cur_best is None or score > cur_best[0]:
+                    mean_conf = float(np.mean(agree_conf))
+                    if cur_best is None or mean_sc > cur_best[0]:
                         tw = _thick_wall_tables(m)
                         rm = float(map_rmax(m))
                         ex_out = {"rmax": np.array(rm)}
@@ -432,11 +654,13 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min
                             "pose0": [float(p0[0]), float(p0[1]), float(p0[2])],
                             "ekf0": [float(ekf_arr[0, 0]), float(ekf_arr[0, 1]), float(ekf_arr[0, 2])],
                             "match_score": round(mean_inl, 3),
+                            "sota_score": round(mean_sc, 3),
                             "mean_res_m": round(mean_res, 4),
+                            "mean_polar_conflict": round(mean_conf, 3),
                             "n_agree": len(agree_inls),
                             "rmax": rm,
                         })
-                        cur_best = (score, pl)
+                        cur_best = (mean_sc, pl)
                     if mean_inl >= max(0.80, min_inl + 0.08) and len(agree_inls) >= K and mean_res <= max_res_m:
                         verified_strong = True
                 if (cur_best is not None and cur_best[1]["match_score"] >= 0.84
@@ -445,65 +669,98 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min
                     break
             return cur_best, verified_strong
 
-        # Fast local takeoff-spot pass on anchors[0] first (~5x faster when taking off near prior home);
-        # ONLY skip the full 360-deg/all-anchor search after multi-scan consensus confirms a strong lock
-        # (never short-circuit on single-scan L0 symmetry).
+        # Fast local takeoff-spot pass on anchors[0] first (~5x faster when taking off near prior home),
+        # sharing a single BnBPyramid (max_depth=4, sigma=0.22) across both local and 360-deg passes
+        # to eliminate duplicate exp() LUT construction on every distractor map in the pool.
+        use_bnb = (m.nx * m.ny <= 400000 and m.res > 0.0)
+        pyr = bnb_pyramid(m, sigma=0.22, max_depth=4) if use_bnb else None
         fast_cands = []
         a0 = anchors[0]
-        vol_f, dxf, dyf, angsf = _search_vol(m, L0_c, a0, xs_fast, ys_fast, yaws_fast, sigma=0.20)
-        if vol_f.size > 0:
-            Mf = len(dxf)
-            flat_f = vol_f.ravel()
-            top_f = np.argsort(flat_f)[-min(len(flat_f), 32):][::-1]
-            picked_f = []
-            for fi in top_f:
-                ia, im = int(fi // Mf), int(fi % Mf)
-                cx_, cy_, ca_ = float(dxf[im]), float(dyf[im]), float(angsf[ia])
-                if all(abs(cx_ - px_) >= 0.40 or abs(cy_ - py_) >= 0.40
-                       or abs(wrap_pi(ca_ - pa_)) >= math.radians(10.0) for px_, py_, pa_ in picked_f):
-                    picked_f.append((cx_, cy_, ca_))
-                    if len(picked_f) >= 4:
-                        break
-            for cx_, cy_, ca_ in picked_f:
-                fx0 = icp(m, L0, (cx_, cy_, ca_))
-                if fx0 is None or fx0["rank"] != 3 or fx0["n"] < min_pts or fx0["inl"] < min_inl:
-                    continue
-                r0 = _scan_med_residual(m, L0, fx0["pose"])
-                if r0 <= max_res_m:
-                    fast_cands.append((fx0["inl"] - 2.0 * r0, fx0, r0))
+        if pyr is not None:
+            rb_f = bnb_search_batched(
+                pyr, L0_c, a0, xy=1.5, yaw_deg=20.0, ang_step_deg=5.0,
+                h_leaf=2, h_root=3, min_score_frac=peak_bnb_thr,
+                return_topk=4, topk_margin=0.92, nms_xy=0.40, nms_yaw_deg=10.0,
+            )
+            if rb_f is not None and rb_f["matched"]:
+                for cx_, cy_, ca_ in rb_f.get("topk_poses", (tuple(rb_f["pose"]),)):
+                    fx0 = icp(m, L0, (cx_, cy_, ca_))
+                    ev0 = _eval_fix(L0, fx0)
+                    if ev0 is not None:
+                        fast_cands.append((ev0[0], fx0, ev0[1]))
+        else:
+            vol_f, dxf, dyf, angsf = _search_vol(m, L0_c, a0, xs_fast, ys_fast, yaws_fast, sigma=0.20)
+            peak_f = float(vol_f.max()) / max(len(L0_c), 1) if vol_f.size > 0 else 0.0
+            if vol_f.size > 0 and peak_f >= peak_c_thr:
+                Mf = len(dxf)
+                flat_f = vol_f.ravel()
+                top_f = np.argsort(flat_f)[-min(len(flat_f), 32):][::-1]
+                picked_f = []
+                for fi in top_f:
+                    ia, im = int(fi // Mf), int(fi % Mf)
+                    cx_, cy_, ca_ = float(dxf[im]), float(dyf[im]), float(angsf[ia])
+                    if all(abs(cx_ - px_) >= 0.40 or abs(cy_ - py_) >= 0.40
+                           or abs(wrap_pi(ca_ - pa_)) >= math.radians(10.0) for px_, py_, pa_ in picked_f):
+                        picked_f.append((cx_, cy_, ca_))
+                        if len(picked_f) >= 4:
+                            break
+                for cx_, cy_, ca_ in picked_f:
+                    fx0 = icp(m, L0, (cx_, cy_, ca_))
+                    ev0 = _eval_fix(L0, fx0)
+                    if ev0 is not None:
+                        fast_cands.append((ev0[0], fx0, ev0[1]))
 
         best_win, fast_verified = _verify_cands(fast_cands, best_win)
 
-        # Coarse 360-deg search + top-6 NMS peaks -> full ICP refinement on L0 (skipped ONLY if multi-scan consensus verified)
+        # Full 360-deg multi-anchor search via exact vectorized BnBPyramid (h_leaf=2 [20 cm], 6 deg) ->
+        # top-4 NMS diverse seeds -> full Cauchy ICP + Dual-Tier Polar-Envelope verification.
         if not fast_verified:
             cand_fixes = []
             for anc in anchors:
-                vol, dx, dy, angs = _search_vol(m, L0_c, anc, xs_c, ys_c, yaws_c, sigma=0.25)
-                M = len(dx)
-                flat = vol.ravel()
-                if len(flat) == 0:
-                    continue
-                topk = 6
-                cand_n = min(len(flat), max(topk * 20, 120))
-                top_idx = np.argpartition(flat, -cand_n)[-cand_n:]
-                top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]
-                picked = []
-                for fi in top_idx:
-                    ia = int(fi // M)
-                    im = int(fi % M)
-                    cx_, cy_, ca_ = float(dx[im]), float(dy[im]), float(angs[ia])
-                    if all(abs(cx_ - px_) >= 0.45 or abs(cy_ - py_) >= 0.45
-                           or abs(wrap_pi(ca_ - pa_)) >= math.radians(15.0) for px_, py_, pa_ in picked):
-                        picked.append((cx_, cy_, ca_))
-                        if len(picked) >= topk:
-                            break
-                for cx_, cy_, ca_ in picked:
-                    fx0 = icp(m, L0, (cx_, cy_, ca_))
-                    if fx0 is None or fx0["rank"] != 3 or fx0["n"] < min_pts or fx0["inl"] < min_inl:
+                if pyr is not None:
+                    rb = bnb_search_batched(
+                        pyr, L0_c, anc, xy=2.4, yaw_deg=180.0, ang_step_deg=6.0,
+                        h_leaf=2, h_root=4, min_score_frac=peak_bnb_thr,
+                        return_topk=4, topk_margin=0.92, nms_xy=0.45, nms_yaw_deg=15.0,
+                    )
+                    if rb is None or not rb["matched"]:
                         continue
-                    r0 = _scan_med_residual(m, L0, fx0["pose"])
-                    if r0 <= max_res_m:
-                        cand_fixes.append((fx0["inl"] - 2.0 * r0, fx0, r0))
+                    for cx_, cy_, ca_ in rb.get("topk_poses", (tuple(rb["pose"]),)):
+                        fx0 = icp(m, L0, (cx_, cy_, ca_))
+                        ev0 = _eval_fix(L0, fx0)
+                        if ev0 is not None:
+                            cand_fixes.append((ev0[0], fx0, ev0[1]))
+                else:
+                    vol, dx, dy, angs = _search_vol(m, L0_c, anc, xs_c, ys_c, yaws_c, sigma=0.25)
+                    if vol.size == 0 or (float(vol.max()) / max(len(L0_c), 1)) < peak_c_thr:
+                        continue
+                    M = len(dx)
+                    flat = vol.ravel()
+                    topk = 6
+                    cand_n = min(len(flat), max(topk * 20, 120))
+                    top_idx = np.argpartition(flat, -cand_n)[-cand_n:]
+                    top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]
+                    picked = []
+                    for fi in top_idx:
+                        ia = int(fi // M)
+                        im = int(fi % M)
+                        cx_, cy_, ca_ = float(dx[im]), float(dy[im]), float(angs[ia])
+                        if all(abs(cx_ - px_) >= 0.45 or abs(cy_ - py_) >= 0.45
+                               or abs(wrap_pi(ca_ - pa_)) >= math.radians(15.0) for px_, py_, pa_ in picked):
+                            picked.append((cx_, cy_, ca_))
+                            if len(picked) >= topk:
+                                break
+                    for cx_, cy_, ca_ in picked:
+                        p_seed = (cx_, cy_, ca_)
+                        vr, dxr, dyr, angsr = _search_vol(m, L0_c, p_seed, xs_ref, ys_ref, yaws_ref, sigma=0.14)
+                        if vr.size > 0:
+                            fr = int(np.argmax(vr))
+                            iar, imr = int(fr // len(dxr)), int(fr % len(dxr))
+                            p_seed = (float(dxr[imr]), float(dyr[imr]), float(angsr[iar]))
+                        fx0 = icp(m, L0, p_seed)
+                        ev0 = _eval_fix(L0, fx0)
+                        if ev0 is not None:
+                            cand_fixes.append((ev0[0], fx0, ev0[1]))
             best_win, _ = _verify_cands(cand_fixes, best_win)
 
         if (best_win is not None and best_win[1]["match_score"] >= 0.84
@@ -519,7 +776,7 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.68, min
 
 
 def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save_path, orig_occ_count,
-                        rmax=11.5, old_origin=None):
+                        rmax=11.5, old_origin=None, max_occ=8000):
     """Off-GIL online map extension: preserves 100% of existing occupied cells (with grid-lattice origin
     snapping so half-cell shifts never merge adjacent cells), merges new strongly-locked scans, validates
     cell-count & grid-bounds sanity checks, and writes atomically to save_path."""
@@ -557,14 +814,15 @@ def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save
             lo_snap = oo + np.floor((lo.astype(float) - oo) / r_f) * r_f
         else:
             lo_snap = np.floor(lo.astype(float) / r_f) * r_f
-        # Shift 1 cell below lo if already equal so it stays strictly 1-hit (never creates an extra occupied cell)
-        if np.all(lo_snap >= lo.astype(float) - 1e-6):
-            lo_snap = lo_snap - r_f
+        # Always shift 1 full lattice cell strictly below lo on BOTH axes so the sentinel can NEVER share a
+        # grid cell with any 1-hit corner point in pts_all (prevents baking a phantom occupied wall cell).
+        lo_snap = lo_snap - r_f
         pts_build = np.vstack([pts_build, lo_snap.reshape(1, 2)])
 
     g = GridMap.build(pts_build, res=float(res), min_hits=int(min_hits))
     occ_new = int(g.occ.sum())
     orig_occ = int(max(0, orig_occ_count))
+    max_occ_i = int(max_occ) if max_occ is not None else 0
     if orig_occ > 0:
         if occ_new < int(0.95 * orig_occ):
             return {"ok": False, "reason": "occ_shrunk_%d_vs_%d" % (occ_new, orig_occ)}
@@ -572,6 +830,8 @@ def _worker_extend_grid(old_pts_f32, new_pts_f32, poses_f64, res, min_hits, save
             return {"ok": False, "reason": "no_new_occ_%d_vs_%d" % (occ_new, orig_occ)}
         if occ_new > orig_occ + max(6000, 4 * orig_occ):
             return {"ok": False, "reason": "occ_exploded_%d_vs_%d" % (occ_new, orig_occ)}
+    if max_occ_i > 0 and occ_new > max_occ_i:
+        return {"ok": False, "reason": "max_occ_exceeded_%d_vs_%d" % (occ_new, max_occ_i)}
 
     tw = _thick_wall_tables(g)
     save_note = ""
@@ -674,12 +934,33 @@ class _SelfMapWorker(object):
     def alive(self):
         return bool(self._ready and self._proc is not None and self._proc.is_alive())
 
+    def _terminate_and_reap(self):
+        self._ready = False
+        try:
+            if self._proc is not None and self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=1.0)
+                if self._proc.is_alive() and self._proc.pid:
+                    try:
+                        os.kill(self._proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    self._proc.join(timeout=0.5)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._pconn.close()
+        except OSError:
+            pass
+
     def _call(self, op, args, timeout=30.0):
         with self._lock:
             if not self.alive():
                 raise RuntimeError("self-map worker not alive")
             self._pconn.send((op, args))
             if not self._pconn.poll(timeout):
+                # Invalidate & reap timed-out worker so its late reply can NEVER desync or deadlock future RPCs
+                self._terminate_and_reap()
                 raise RuntimeError("self-map worker timeout (%s) after %.1f s" % (op, timeout))
             tag, res_obj = self._pconn.recv()
             if tag != "ok":
@@ -692,8 +973,8 @@ class _SelfMapWorker(object):
         g = _payload_to_grid(res_obj, poses_f64=poses_f64)
         return g, float(res_obj["elapsed"]), str(res_obj["save_note"])
 
-    def match_candidates(self, map_paths, scans_body, ekf_poses, min_inl=0.68, min_pts=24,
-                         max_res_m=0.06, min_agree=3, timeout=45.0):
+    def match_candidates(self, map_paths, scans_body, ekf_poses, min_inl=0.60, min_pts=24,
+                         max_res_m=0.055, min_agree=3, timeout=45.0):
         """Off-GIL multi-orientation search + multi-scan consensus across saved candidate maps."""
         res_obj = self._call(
             "match",
@@ -707,15 +988,15 @@ class _SelfMapWorker(object):
         g = _payload_to_grid(res_obj)
         return res_obj, g
 
-    def extend_grid(self, old_pts_f32, new_pts_f32, poses_f64, res=0.05, min_hits=2,
-                    save_path=None, orig_occ_count=0, rmax=11.5, old_origin=None, timeout=30.0):
+    def extend_grid(self, old_pts_f32, new_pts_f32, poses_f64, res=0.05, min_hits=3,
+                    save_path=None, orig_occ_count=0, rmax=11.5, old_origin=None, max_occ=8000, timeout=30.0):
         """Off-GIL online map extension + sanity checks + atomic save."""
         oo = np.asarray(old_origin, dtype=np.float64) if old_origin is not None else None
         res_obj = self._call(
             "extend",
             (np.asarray(old_pts_f32, dtype=np.float32), np.asarray(new_pts_f32, dtype=np.float32),
              np.asarray(poses_f64, dtype=np.float64) if poses_f64 is not None else np.zeros((0, 4)),
-             float(res), int(min_hits), save_path, int(orig_occ_count), float(rmax), oo),
+             float(res), int(min_hits), save_path, int(orig_occ_count), float(rmax), oo, int(max_occ)),
             timeout=timeout,
         )
         if not res_obj.get("ok"):
@@ -733,6 +1014,13 @@ class _SelfMapWorker(object):
                 self._proc.join(timeout=1.5)
                 if self._proc.is_alive():
                     self._proc.terminate()
+                    self._proc.join(timeout=1.0)
+                    if self._proc.is_alive() and self._proc.pid:
+                        try:
+                            os.kill(self._proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        self._proc.join(timeout=0.5)
         finally:
             try:
                 self._pconn.close()
@@ -836,7 +1124,9 @@ def smooth_battery_current(prev_filt, cur_raw, dt, tau=1.0):
         return prev_filt
     if not math.isfinite(x):
         return prev_filt
-    if prev_filt is None or not math.isfinite(prev_filt) or dt is None or dt <= 0.0 or dt > 5.0:
+    if (prev_filt is None or not math.isfinite(prev_filt) or dt is None
+            or not math.isfinite(float(dt)) or dt <= 0.0 or dt > 5.0
+            or not math.isfinite(float(tau)) or float(tau) < 0.0):
         return x
     a = float(dt) / (float(tau) + float(dt))
     return float(prev_filt) + a * (x - float(prev_filt))
@@ -845,41 +1135,69 @@ def smooth_battery_current(prev_filt, cur_raw, dt, tau=1.0):
 def eval_land_state(st, fcs, sup_, now_w=None):
     """-> (landing hold, belly ground gate, zero velocity).
     Hold = armed and (Land mode below 0.5 m, ground contact / landed below 0.5 m after airborne,
-    or tipped-over crash on floor: airborne + HAGL < 0.25 m + tilt >= 28 deg as in log0 at 324.5 s).
-    Parked (log146): hold stays on across disarm while HAGL < 0.25 m until lifted (>= 0.25 m)."""
-    w = time.time() if now_w is None else float(now_w)
+    or tipped-over / inverted crash on floor: airborne + (HAGL < 0.25 m + tilt >= 28 deg, or tilt >= 75 deg
+    when inverted ceiling rangefinder reads high as in log25, or dist_bottom_valid=0 with EKF hagl < 0.25 m
+    as in log80)). Latches crashed in st until upright recovery or disarm -> parked.
+    Parked (log146): hold stays on across disarm while HAGL < 0.25 m (or inverted) until lifted upright (>= 0.25 m)."""
+    w = time.monotonic() if now_w is None else float(now_w)
     stt = fcs.get("status") or {}
     lnd = fcs.get("land") or {}
-    armed = stt.get("arming_state") == 2 and w - stt.get("_t", 0.0) < 3.0
-    h = sup_.ekf_hagl if sup_.ekf_hagl_valid else float("nan")
-    lifted = math.isfinite(h) and h >= 0.25          # missing height never ends a park
-    on_floor = math.isfinite(h) and h < 0.25
+    stt_t = stt.get("_m") if (now_w is None and "_m" in stt) else stt.get("_t", 0.0)
+    lnd_t = lnd.get("_m") if (now_w is None and "_m" in lnd) else lnd.get("_t", 0.0)
+    stt_age = w - float(stt_t)
+    lnd_age = w - float(lnd_t)
+    stt_fresh = (("_m" in stt) or ("_t" in stt)) and (-0.5 <= stt_age < 3.0)
+    lnd_fresh = (("_m" in lnd) or ("_t" in lnd)) and (-0.5 <= lnd_age < 3.0)
+    armed = (stt.get("arming_state") == 2) and stt_fresh
+    tilt_raw = getattr(sup_, "ekf_tilt_deg", 0.0)
+    tilt = float(tilt_raw) if (tilt_raw is not None and math.isfinite(float(tilt_raw))) else 0.0
+    inverted = tilt >= 75.0  # >75 deg tilt: downward rangefinder points at wall/ceiling (log25: 170.7 deg)
+    h_rng = sup_.ekf_hagl if sup_.ekf_hagl_valid else float("nan")
+    h_est = getattr(sup_, "ekf_hagl", float("nan"))
+    h_est = float(h_est) if (h_est is not None and math.isfinite(float(h_est))) else float("nan")
+    h = float("nan") if inverted else h_rng
+    # Missing height or inverted ceiling reading NEVER ends a park or crash latch
+    lifted = (not inverted) and math.isfinite(h) and h >= 0.25
+    on_floor = inverted or (math.isfinite(h) and h < 0.25)
     if not armed:
+        # Stale/clock-jumped status while last known arming_state==2 is NOT a disarm: never inject zero velocity
+        # into an armed descending drone on a wall-clock jump or brief DDS status drop.
+        if stt.get("arming_state") == 2 and not stt_fresh:
+            hold_keep = bool(st.get("parked") or st.get("crashed"))
+            return hold_keep, False, bool(st.get("crashed"))
         st["airborne"] = False
-        if st.get("hold_prev") and not lifted:
+        if (st.get("hold_prev") or st.get("crashed")) and not lifted:
             st["parked"] = True
+        st["crashed"] = False
         if lifted:
             st["parked"] = False
         park = bool(st.get("parked"))
         st["hold_prev"] = park
         return park, False, park
-    if lnd.get("landed") is False and w - lnd.get("_t", 0.0) < 3.0:
+    if lnd.get("landed") is False and lnd_fresh:
         st["airborne"] = True
         st["parked"] = False
     if lifted:
         st["parked"] = False
-    low = math.isfinite(h) and h < 0.5
+        if tilt < 20.0:
+            st["crashed"] = False
+    low = (not inverted) and math.isfinite(h) and h < 0.5
     landing = stt.get("nav_state") == 18          # AUTO_LAND
-    touched = st.get("airborne", False) and bool(lnd.get("ground_contact") or lnd.get("landed"))
-    # log0 (2026-12-14): after motor-2 loss impact in POSCTL, drone sat motionless on the floor at roll=-34.5 deg
-    # (HAGL 0.11 m) for 5.7 s before disarm while holdover chased a >2 m EKF slide. Latch hold + zero-vel on impact.
-    crashed = bool(st.get("airborne", False) and on_floor and getattr(sup_, "ekf_tilt_deg", 0.0) >= 28.0)
+    touched = st.get("airborne", False) and lnd_fresh and bool(lnd.get("ground_contact") or lnd.get("landed"))
+    # Tipped-over / inverted crash latch (log0, log80 dist_bottom_valid=0, log25 inverted 170.7 deg):
+    # if rangefinder invalidated at >=28 deg tilt, fall back to EKF height estimate h_est (<0.25 m = floor).
+    h_floor = h if math.isfinite(h) else h_est
+    on_floor_crash = inverted or (math.isfinite(h_floor) and h_floor < 0.25)
+    crashed_now = bool(st.get("airborne", False) and (inverted or (on_floor_crash and tilt >= 28.0)))
+    if crashed_now:
+        st["crashed"] = True
+    crashed = bool(st.get("crashed"))
     parked = bool(st.get("parked"))
     hold = (low and (landing or touched)) or crashed or parked
     # armed again while parked: hold the position but no zero velocity (a take-off can start any moment)
-    zero = hold and (touched or crashed) and on_floor
+    zero = hold and ((touched and on_floor) or crashed)
     st["hold_prev"] = hold
-    return hold, (low and h < 0.35), zero
+    return hold, bool((low and h < 0.35) or crashed), zero
 
 
 class SelfMap(object):
@@ -972,14 +1290,20 @@ class SelfMap(object):
     def grow(self, t, L, pose_map, status, rank, inl):
         """Add a confidently matched scan at its map pose. Returns True when a rebuild is due."""
         if self.state != "ready" or self.grow_s <= 0 or status not in ("ok", "hover") or rank != 3 \
-                or inl < self.grow_min_inl or len(L) < 16:
+                or not math.isfinite(float(inl)) or inl < self.grow_min_inl or len(L) < 16:
+            return False
+        if not (math.isfinite(float(t)) and all(math.isfinite(float(v)) for v in pose_map[:3])):
             return False
         c, s_ = math.cos(pose_map[2]), math.sin(pose_map[2])
         self.all_pts.append(np.stack([c * L[:, 0] - s_ * L[:, 1] + pose_map[0],
                                       s_ * L[:, 0] + c * L[:, 1] + pose_map[1]], 1).astype(np.float32))
         self.poses.append((t, float(pose_map[0]), float(pose_map[1]), float(pose_map[2])))
+        # Bound RAM & IPC pipe size on long --lidar-map none flights (4 GB Nano)
+        if len(self.all_pts) > 1200:
+            self.all_pts = self.all_pts[::2]
+            self.poses = self.poses[::2]
         self.new_scans += 1
-        if self.t_built is None:
+        if self.t_built is None or t < self.t_built - 0.5:
             self.t_built = t
         return self.new_scans >= self.grow_min_scans and (t - self.t_built) >= self.grow_s
 
@@ -1023,10 +1347,10 @@ class AutoMap(object):
     Python 3.6 compatible, zero main-thread blocking."""
 
     def __init__(self, mode="auto", map_dir="", manual_path="", max_candidates=5,
-                 probe_scans=4, probe_dt=0.4, min_inl=0.68, min_pts=24, max_res_m=0.06, min_agree=3,
+                 probe_scans=4, probe_dt=0.4, min_inl=0.60, min_pts=24, max_res_m=0.055, min_agree=3,
                  extend_period_s=8.0, extend_min_scans=8, extend_min_novel_pts=40, max_search_attempts=2,
                  max_ext_scans=120, probe_min_hagl=0.75, probe_max_vz=0.30,
-                 extend_min_inl=0.55, extend_min_lxy0=12.0):
+                 extend_min_inl=0.55, extend_min_lxy0=12.0, extend_min_hits=3, max_occ=8000):
         self.mode = str(mode)
         self.map_dir = str(map_dir or "")
         self.max_candidates = int(max_candidates)
@@ -1035,6 +1359,8 @@ class AutoMap(object):
         self.min_inl = float(min_inl)
         self.extend_min_inl = float(extend_min_inl)
         self.extend_min_lxy0 = float(extend_min_lxy0)
+        self.extend_min_hits = int(max(1, extend_min_hits))
+        self.max_occ = int(max(0, max_occ))
         self.min_pts = int(min_pts)
         self.max_res_m = float(max_res_m)
         self.min_agree = int(min_agree)
@@ -1068,9 +1394,13 @@ class AutoMap(object):
         self._ext_pts = []
         self._ext_poses = []
         self._ext_novel_counts = []
+        self._ext_err_hist = collections.deque(maxlen=40)
         self._ext_scans = 0
         self._ext_novel_pts = 0
         self._last_extend_t = None
+        self._ext_occ_ref = None
+        self._ext_n3 = None
+        self._ext_n5 = None
         self.updating_bg = False
         self._rmax = 11.5
 
@@ -1092,23 +1422,34 @@ class AutoMap(object):
         """Buffer well-spaced steady levelled lidar scans for off-GIL candidate matching."""
         if self.mode != "auto" or self.status != "searching" or self.searching_bg:
             return False
-        if ek is None or len(L) < self.min_pts:
+        if ek is None or len(L) < self.min_pts or not math.isfinite(float(t)):
+            return False
+        if not (math.isfinite(float(ek[0])) and math.isfinite(float(ek[1])) and math.isfinite(float(ek[8]))
+                and math.isfinite(float(ek[6])) and math.isfinite(float(ek[7]))):
             return False
         # Skip low-altitude takeoff climb scans (furniture/floor clutter, log20 ta=0..2 s)
-        if len(ek) >= 10 and math.isfinite(ek[9]) and float(ek[9]) < self.probe_min_hagl:
+        if len(ek) >= 10:
+            if not (math.isfinite(float(ek[9])) and float(ek[9]) >= self.probe_min_hagl):
+                return False
+        if len(ek) >= 6:
+            if not (math.isfinite(float(ek[5])) and abs(float(ek[5])) <= self.probe_max_vz):
+                return False
+        tilt = math.degrees(math.hypot(float(ek[6]), float(ek[7])))
+        if not (math.isfinite(tilt) and tilt <= 12.0):
             return False
-        if len(ek) >= 6 and math.isfinite(ek[5]) and abs(float(ek[5])) > self.probe_max_vz:
-            return False
-        tilt = math.degrees(math.hypot(ek[6], ek[7]))
-        if tilt > 12.0:
-            return False
-        if (t - self._last_probe_t) < self.probe_dt:
+        t_f = float(t)
+        if t_f < self._last_probe_t - 0.5:
+            # Rebase on backward clock jump so probes never stall for hours
+            self._probes = []
+            self._last_probe_t = -1e18
+            self._last_search_t = -1e18
+        if (t_f - self._last_probe_t) < self.probe_dt:
             return False
         mx, my, myaw = float(ek[0]), -float(ek[1]), -float(ek[8])
-        self._probes.append((float(t), np.asarray(L, dtype=np.float32), (mx, my, myaw)))
+        self._probes.append((t_f, np.asarray(L, dtype=np.float32), (mx, my, myaw)))
         if len(self._probes) > self.probe_scans:
             self._probes.pop(0)
-        self._last_probe_t = float(t)
+        self._last_probe_t = t_f
         return True
 
     def probe_ready(self, t):
@@ -1209,43 +1550,135 @@ class AutoMap(object):
         if save_path:
             self.active_map_path = save_path
             self.active_map = os.path.basename(save_path)
+        # SelfMap is built in the live EKF frame (FLU: mx=ex, my=-ey, myaw=-eyaw), so map <-> EKF is identity.
+        # Set map_to_ekf_hint so lidar_worker seeds local ICP at the drone's true EKF pose/heading even after
+        # self_map_active turns False (fixes cold-start heading lockout at |yaw| > 25 deg or > 2 m from origin).
+        self.map_to_ekf_hint = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         self.status = "ready"
         self.info = "built %s (%d occ)" % (self.active_map or "in-memory", int(gmap.occ.sum()))
 
-    def record_fix(self, t, L, pose_map, prior_ekf, status, rank, inl, speed, tilt_deg, gmap, lxy=None):
+    def record_fix(self, t, L, pose_map, prior_ekf, status, rank, inl, speed, tilt_deg, gmap, lxy=None,
+                   raw_ekf=None):
         """Gate and buffer a strongly-locked rank-3 frontier scan for safe online map extension.
+        Strategy A (slide_stable_r3): when raw_ekf is provided, enforces strict dxy_raw <= 0.30 m,
+        da_raw <= 6 deg, AND 0.8-3.0 s temporal slide-stability lookback (rejects growing corridor/
+        bystander slides even before 0.30 m; 0 admits on log27 BYST1/BYST2 & INV-3b) while extending
+        promptly into unmapped frontiers (inl >= 0.50, lxy0 >= 9.0, n >= 16, >= 5 scans / 40 novel / 3 s ->
+        +9.90 m deeper reach, 95.7% excursion lock in log27 closed-loop).
         Returns True when an off-GIL map update should be triggered."""
         if self.mode != "auto" or self.status not in ("matched", "ready") or self.updating_bg:
             return False
         if gmap is None or not self.active_map_path:
             return False
-        # Strict pose-quality gate: allow frontier scans (inl >= extend_min_inl=0.55) with strong 2D
-        # geometry (lxy0 >= 12) and tight EKF pose agreement (<= 0.20 m, <= 5 deg), so the map actually
-        # grows into newly visited room sections instead of stalling at takeoff (log26).
-        if status not in ("ok", "hover") or rank != 3 or inl < self.extend_min_inl or len(L) < self.min_pts:
+        if self.max_occ > 0 and int(gmap.occ.sum()) >= self.max_occ:
             return False
-        if lxy is not None:
-            l0 = float(lxy[0])
-            if not math.isfinite(l0) or l0 < self.extend_min_lxy0:
-                return False
-        if not (math.isfinite(speed) and speed <= 0.8 and math.isfinite(tilt_deg) and tilt_deg <= 10.0):
+        if (not math.isfinite(float(t)) or not math.isfinite(float(inl))
+                or not all(math.isfinite(float(v)) for v in pose_map[:3])):
             return False
-        if prior_ekf is not None:
-            dxy = math.hypot(float(pose_map[0]) - float(prior_ekf[0]), float(pose_map[1]) - float(prior_ekf[1]))
-            da = abs(wrap_pi(float(pose_map[2]) - float(prior_ekf[2])))
-            if dxy > 0.20 or da > math.radians(5.0):
-                return False
-        c, s = math.cos(float(pose_map[2])), math.sin(float(pose_map[2]))
-        W = np.empty((len(L), 2), dtype=np.float32)
-        W[:, 0] = c * L[:, 0] - s * L[:, 1] + float(pose_map[0])
-        W[:, 1] = s * L[:, 0] + c * L[:, 1] + float(pose_map[1])
-        ok, d, _, _, _ = gmap.lookup(W.astype(np.float64))
-        novel = int(np.sum((~ok) | (d > 0.15)))
-        if novel <= 0:
+        if status not in ("ok", "hover") or rank != 3:
             return False
         t_f = float(t)
-        self._ext_pts.append(W)
-        self._ext_poses.append((t_f, float(pose_map[0]), float(pose_map[1]), float(pose_map[2])))
+        mx, my, myaw = float(pose_map[0]), float(pose_map[1]), float(pose_map[2])
+        if prior_ekf is not None:
+            if not all(math.isfinite(float(v)) for v in prior_ekf[:3]):
+                return False
+            dxy_prior = math.hypot(mx - float(prior_ekf[0]), my - float(prior_ekf[1]))
+            da_prior = abs(wrap_pi(myaw - float(prior_ekf[2])))
+            if dxy_prior > 0.20 or da_prior > math.radians(5.0):
+                return False
+        l0 = None
+        if lxy is not None:
+            l0 = float(lxy[0])
+            if not math.isfinite(l0):
+                return False
+
+        # Raw-EKF temporal slide-stability check (Strategy A): record rank-3 ok/hover (pose_map - raw_ekf)
+        # over 0.8-3.0 s to reject growing bystander/corridor slides AND strictly cap dxy_raw <= 0.30 m.
+        if raw_ekf is not None:
+            if not all(math.isfinite(float(v)) for v in raw_ekf[:3]):
+                return False
+            ex_e = mx - float(raw_ekf[0])
+            ey_e = my - float(raw_ekf[1])
+            dxy_raw = math.hypot(ex_e, ey_e)
+            da_raw = abs(wrap_pi(myaw - float(raw_ekf[2])))
+            if self._ext_err_hist and t_f < self._ext_err_hist[-1][0] - 0.5:
+                self._ext_err_hist.clear()
+            self._ext_err_hist.append((t_f, ex_e, ey_e))
+            while self._ext_err_hist and (t_f - self._ext_err_hist[0][0]) > 3.5:
+                self._ext_err_hist.popleft()
+            slide_growing = False
+            for h in self._ext_err_hist:
+                dt_h = t_f - h[0]
+                if 0.8 <= dt_h <= 3.0:
+                    e_o = math.hypot(h[1], h[2])
+                    if (dxy_raw - e_o) > 0.12 and math.hypot(ex_e - h[1], ey_e - h[2]) > 0.18:
+                        slide_growing = True
+                    break
+            if dxy_raw > 0.30 or da_raw > math.radians(6.0) or slide_growing:
+                return False
+            # Raw-EKF stability verified: Strategy A frontier thresholds admit sparse corridor/excursion scans
+            req_inl = min(self.extend_min_inl, 0.50)
+            req_lxy0 = min(self.extend_min_lxy0, 9.0)
+            req_pts = min(self.min_pts, 16)
+        else:
+            # Legacy callers without raw_ekf verification keep stricter unverified frontier thresholds
+            req_inl = self.extend_min_inl
+            req_lxy0 = self.extend_min_lxy0
+            req_pts = self.min_pts
+
+        if inl < req_inl or len(L) < req_pts:
+            return False
+        if l0 is not None and l0 < req_lxy0:
+            return False
+        if not (math.isfinite(speed) and speed <= 0.8 and math.isfinite(tilt_deg) and tilt_deg <= 10.0):
+            return False
+        c, s = math.cos(myaw), math.sin(myaw)
+        L_arr = np.asarray(L, dtype=np.float32)
+        fin_l = np.isfinite(L_arr[:, 0]) & np.isfinite(L_arr[:, 1])
+        L_arr = L_arr[fin_l]
+        if len(L_arr) < req_pts:
+            return False
+        W = np.empty((len(L_arr), 2), dtype=np.float32)
+        W[:, 0] = c * L_arr[:, 0] - s * L_arr[:, 1] + mx
+        W[:, 1] = s * L_arr[:, 0] + c * L_arr[:, 1] + my
+        ok, d, _, _, _ = gmap.lookup(W.astype(np.float64))
+        novel_mask = (~ok) | (d > 0.15)
+        novel = int(np.sum(novel_mask))
+        if novel <= 0:
+            return False
+        # AM-03: buffer ONLY genuinely novel points (outside grid or d > 0.15 m) PLUS sparse-frontier
+        # gap-fill points (unoccupied cells at 0.04 < d <= 0.15 m where existing occupancy is sparse,
+        # filling dotted far walls to 1-cell completeness without thickening already-solid walls).
+        keep_mask = novel_mask.copy()
+        cand_gap = ok & (d > 0.04) & (d <= 0.15)
+        if np.any(cand_gap) and gmap.nx > 0 and gmap.ny > 0:
+            if self._ext_occ_ref is not gmap.occ:
+                occ_i = gmap.occ.astype(np.int32)
+                gh, gw = occ_i.shape
+                sat = np.zeros((gh + 5, gw + 5), dtype=np.int32)
+                sat[3:gh + 3, 3:gw + 3] = occ_i
+                sat = sat.cumsum(axis=0).cumsum(axis=1)
+                self._ext_n3 = (sat[4:gh + 4, 4:gw + 4] - sat[1:gh + 1, 4:gw + 4]
+                                - sat[4:gh + 4, 1:gw + 1] + sat[1:gh + 1, 1:gw + 1])
+                self._ext_n5 = (sat[5:gh + 5, 5:gw + 5] - sat[0:gh, 5:gw + 5]
+                                - sat[5:gh + 5, 0:gw] + sat[0:gh, 0:gw])
+                self._ext_occ_ref = gmap.occ
+            ix_c = np.clip(np.floor((W[cand_gap, 0] - gmap.origin[0]) / gmap.res).astype(np.int32), 0, gmap.nx - 1)
+            iy_c = np.clip(np.floor((W[cand_gap, 1] - gmap.origin[1]) / gmap.res).astype(np.int32), 0, gmap.ny - 1)
+            c3 = self._ext_n3[iy_c, ix_c]
+            c5 = self._ext_n5[iy_c, ix_c]
+            dc = d[cand_gap]
+            # 1-cell gap/tip (<= 0.08 m): allow only if 3x3 <= 2 and 5x5 <= 4 (blocks solid-wall jitter).
+            # 2-cell gap (0.08..0.15 m): allow only next to an isolated far dot (5x5 <= 1).
+            sparse_gap = ((dc <= 0.08) & (c3 <= 2) & (c5 <= 4)) | ((dc > 0.08) & (c5 <= 1))
+            keep_mask[np.flatnonzero(cand_gap)[sparse_gap]] = True
+        if self._last_extend_t is not None and t_f < self._last_extend_t - 0.5:
+            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+            self._ext_err_hist.clear()
+            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._last_extend_t = t_f
+        self._ext_pts.append(W[keep_mask])
+        self._ext_poses.append((t_f, mx, my, myaw))
         self._ext_novel_counts.append(novel)
         self._ext_novel_pts += novel
         # Bound RAM & pipe payload on 4 GB Jetson Nano: evict stale novel scans and cap total buffered scans
@@ -1263,17 +1696,37 @@ class AutoMap(object):
             self._last_extend_t = t_f
         due_time = (t_f - self._last_extend_t) >= self.extend_period_s
         enough_novel = self._ext_novel_pts >= self.extend_min_novel_pts
-        return bool(due_time and self._ext_scans >= self.extend_min_scans and enough_novel)
+        # Fast frontier trigger when flying into newly unmapped space (e.g. log27 -8 m excursion):
+        # rebuild promptly (>= 5 verified rank-3 scans, >= 40 novel pts, >= 3.0 s cooldown) so ICP
+        # retains corridor lock while exploring deeper into the room.
+        fast_frontier = (
+            self._ext_novel_pts >= max(self.extend_min_novel_pts, 40)
+            and self._ext_scans >= min(self.extend_min_scans, 5)
+            and (t_f - self._last_extend_t) >= min(self.extend_period_s, 3.0)
+        )
+        return bool((due_time and self._ext_scans >= self.extend_min_scans and enough_novel) or fast_frontier)
 
     def run_extend(self, t, gmap, worker=None):
         """Merge buffered novel scans into gmap off-GIL, run sanity checks, and save atomically."""
         if not self._ext_pts or gmap is None:
             return False, None, "nothing_to_extend"
+        orig_occ = int(gmap.occ.sum())
+        if self.max_occ > 0 and orig_occ >= self.max_occ:
+            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._last_extend_t = float(t)
+            self.info = "update skipped (max_occ_reached_%d)" % orig_occ
+            return False, None, "max_occ_reached"
+        valid_ext = [w for w in self._ext_pts if len(w) > 0]
+        if not valid_ext:
+            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._last_extend_t = float(t)
+            return False, None, "nothing_to_extend"
         prev_status = self.status
         self.status = "updating"
         old_pts = _extract_grid_occ_points(gmap)
-        orig_occ = int(gmap.occ.sum())
-        new_pts = np.concatenate(self._ext_pts, axis=0)
+        new_pts = np.concatenate(valid_ext, axis=0)
         old_poses = (gmap.extra or {}).get("poses")
         new_poses = np.asarray(self._ext_poses, dtype=np.float64)
         if old_poses is not None and len(old_poses) > 0:
@@ -1284,22 +1737,21 @@ class AutoMap(object):
                 all_poses = new_poses
         else:
             all_poses = new_poses
-        # Cap saved pose history to <= 2000 rows so .npz stays compact
+        # AM-04: cap saved pose history to exact 2000 evenly-spaced rows (preserves poses[0] anchor & latest pose)
         if len(all_poses) > 2000:
-            step = max(1, len(all_poses) // 2000)
-            all_poses = all_poses[::step]
+            all_poses = all_poses[np.linspace(0, len(all_poses) - 1, 2000, dtype=int)]
         try:
             if worker is not None and worker.alive():
                 res_obj, g_new = worker.extend_grid(
-                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
+                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=self.extend_min_hits,
                     save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
-                    old_origin=gmap.origin,
+                    old_origin=gmap.origin, max_occ=self.max_occ,
                 )
             else:
                 res_obj = _worker_extend_grid(
-                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=2,
+                    old_pts, new_pts, all_poses, res=gmap.res, min_hits=self.extend_min_hits,
                     save_path=self.active_map_path, orig_occ_count=orig_occ, rmax=self._rmax,
-                    old_origin=gmap.origin,
+                    old_origin=gmap.origin, max_occ=self.max_occ,
                 )
                 g_new = _payload_to_grid(res_obj, poses_f64=all_poses) if res_obj.get("ok") else None
         except Exception as e:  # noqa: BLE001
@@ -1312,6 +1764,7 @@ class AutoMap(object):
 
         self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
         self._ext_scans, self._ext_novel_pts = 0, 0
+        self._ext_occ_ref = self._ext_n3 = self._ext_n5 = None
         self._last_extend_t = float(t)
         self.status = prev_status
         if res_obj.get("ok") and g_new is not None:
@@ -1356,8 +1809,9 @@ class AsyncLogWriter(object):
 
     def _run(self):
         while not self._closed or self._q:
-            self._ev.wait(0.5)
-            self._ev.clear()
+            if not self._q:
+                self._ev.wait(0.5)
+                self._ev.clear()
             batch = []
             while self._q and len(batch) < 256:
                 try:
@@ -1368,17 +1822,111 @@ class AsyncLogWriter(object):
                 try:
                     self._f.write("".join(batch))
                     self._f.flush()
-                except OSError:
-                    pass
+                except (OSError, ValueError):
+                    break
 
     def close(self):
         self._closed = True
         self._ev.set()
-        self._thr.join(timeout=2.0)
+        self._thr.join(timeout=5.0)
         try:
             self._f.close()
         except OSError:
             pass
+
+
+class _PrefixTiltTracker(object):
+    """O(log N) bisect + O(1) prefix-sum integrator for tilt-predicted NED velocity change.
+    Exact match to linear-interpolated trapezoidal integration over ekf_buf (~9x faster on Nano)."""
+
+    def __init__(self, maxlen=400):
+        self.maxlen = int(maxlen)
+        self.ts = []
+        # Each tuple: (t, vx, vy, ax_w, ay_w, bad, I_ax, I_ay, bad_cum, h)
+        self.buf = []
+
+    def clear(self):
+        self.ts.clear()
+        self.buf.clear()
+
+    def append(self, t, vx, vy, r, p, y, h):
+        valid = (math.isfinite(r) and math.isfinite(p) and math.isfinite(y) and math.isfinite(h)
+                 and h >= 0.25 and abs(r) <= 0.70 and abs(p) <= 0.70)
+        if valid:
+            ax_b = -9.81 * math.tan(p)
+            ay_b = 9.81 * math.tan(r) / max(math.cos(p), 0.5)
+            cy, sy = math.cos(y), math.sin(y)
+            ax_w = cy * ax_b - sy * ay_b
+            ay_w = sy * ax_b + cy * ay_b
+            bad = 0
+        else:
+            ax_w = ay_w = 0.0
+            bad = 1
+        if not self.buf:
+            self.ts.append(t)
+            self.buf.append((t, vx, vy, ax_w, ay_w, bad, 0.0, 0.0, bad, h))
+        else:
+            prev = self.buf[-1]
+            dt = t - prev[0]
+            if dt < 0.0:
+                dt = 0.0
+            self.ts.append(t)
+            self.buf.append((
+                t, vx, vy, ax_w, ay_w, bad,
+                prev[6] + 0.5 * (prev[3] + ax_w) * dt,
+                prev[7] + 0.5 * (prev[4] + ay_w) * dt,
+                prev[8] + bad, h,
+            ))
+            if len(self.buf) > self.maxlen:
+                self.ts.pop(0)
+                self.buf.pop(0)
+
+    def ekf_tilt_dv(self, t0, t1, wx, wy, min_span=0.28, use_bias=True):
+        ts, buf = self.ts, self.buf
+        if len(ts) < 2 or not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
+            return None
+        pad = min(0.08, max(0.02, 0.25 * (t1 - t0)))
+        i0 = bisect.bisect_left(ts, t0 - pad)
+        i1 = bisect.bisect_right(ts, t1 + pad) - 1
+        if i1 - i0 + 1 < (3 if min_span >= 0.20 else 2):
+            return None
+        bad_before = buf[i0 - 1][8] if i0 > 0 else 0
+        if (buf[i1][8] - bad_before) > 0 or buf[i0][9] < 0.30 or buf[i1][9] < 0.30:
+            return None
+        t_start = t0 if t0 > ts[i0] else ts[i0]
+        t_end = t1 if t1 < ts[i1] else ts[i1]
+        span = t_end - t_start
+        if span < min_span:
+            return None
+
+        def _eval_at(t_q):
+            j = bisect.bisect_right(ts, t_q, i0, i1 + 1) - 1
+            if j < i0:
+                j = i0
+            if j >= i1 or ts[j] >= t_q:
+                b = buf[j]
+                return b[6], b[7], b[1], b[2]
+            b0, b1 = buf[j], buf[j + 1]
+            dt = b1[0] - b0[0]
+            if dt <= 0.0:
+                return b0[6], b0[7], b0[1], b0[2]
+            ds = t_q - b0[0]
+            f = ds / dt
+            ax_q = b0[3] + f * (b1[3] - b0[3])
+            ay_q = b0[4] + f * (b1[4] - b0[4])
+            return (b0[6] + 0.5 * (b0[3] + ax_q) * ds,
+                    b0[7] + 0.5 * (b0[4] + ay_q) * ds,
+                    b0[1] + f * (b1[1] - b0[1]),
+                    b0[2] + f * (b1[2] - b0[2]))
+
+        iax0, iay0, vx0, vy0 = _eval_at(t_start)
+        iax1, iay1, vx1, vy1 = _eval_at(t_end)
+        dvx = iax1 - iax0
+        dvy = iay1 - iay0
+        if use_bias and (wx != 0.0 or wy != 0.0):
+            dvx -= wx * span
+            dvy -= wy * span
+        return (dvx, dvy, vx1 - vx0, vy1 - vy0, 0.5 * (vx0 + vx1), 0.5 * (vy0 + vy1), span)
 
 
 class PositionSupervisor(object):
@@ -1465,6 +2013,7 @@ class PositionSupervisor(object):
         vio_vel_max_lead=0.55,
         ekf_phys_err_thr=0.38,
         ekf_suspect_hold_s=6.0,
+        drag_cd=0.15,
     ):
         self.rate_hz = float(rate_hz)
         self.v_nudge = float(v_nudge)
@@ -1543,6 +2092,7 @@ class PositionSupervisor(object):
         self.vio_vel_max_lead = float(vio_vel_max_lead)
         self.ekf_phys_err_thr = float(ekf_phys_err_thr)
         self.ekf_suspect_hold_s = float(ekf_suspect_hold_s)
+        self.drag_cd = max(0.0, float(drag_cd))
         self.allow_vio = bool(allow_vio)
         self.allow_lidar = bool(allow_lidar)
         self.log = log
@@ -1568,6 +2118,8 @@ class PositionSupervisor(object):
         self.ekf_xy_valid = False
         # (t, x, y, z, vx, vy, vz, roll, pitch, yaw, hagl)
         self.ekf_buf = collections.deque(maxlen=400)
+        self._ekf_ts_idx = []
+        self._tilt_pt = _PrefixTiltTracker(maxlen=self.ekf_buf.maxlen or 400)
         self.ekf_rst_prev = None
         self.ekf_rst_counts = {"xy": 0, "vxy": 0, "hdg": 0}
         self.last_xy_rst_t = None
@@ -1583,10 +2135,16 @@ class PositionSupervisor(object):
         self.map_to_ekf = None
         self.lidar_cand_init = None  # previous candidate fix waiting for 2-fix confirmation
         self.lidar_cand_relock = None
+        self.lidar_cand_r2 = None    # (t, cross_err, err_yaw, u_ned) 2-fix confirmation for bounded rank-2 aid
         self.lidar_lost = True
         self.lidar_rej = 0
         self.lidar_fix = None        # dict with t, x, y, yaw, rank, inl, n, ekf_vx, ekf_vy, ekf_yaw
         self.lidar_last_good_err = None  # (t, dx, dy, dyaw) for outlier check
+        self.lidar_prior_err_cap = 0.45  # max |lidar_last_good_err| fed back into ICP prior (prevents corridor slide)
+        self._lidar_prior_allow = (0.0, self.lidar_prior_err_cap)  # (t_ref, allowed_cap_m) decays after large relocks
+        self._lidar_err_hist = collections.deque(maxlen=40)  # [(t, ex_err, ey_err, lx, ly, ex, ey)]
+        self._lidar_slide_rej = 0
+        self._last_belly_vel = None  # (t, vf, vr, ed, sd_f, sd_r, ekf_yaw) for yaw-turn blink bridge & spike guard
         self.lidar_stats = {"ok": 0, "rej": 0, "low_rank": 0, "relocks": 0}
 
         # VIO state
@@ -1613,16 +2171,44 @@ class PositionSupervisor(object):
         self.vio_last_pub_stamp = -1e18
         self.vio_reanchors = 0
         self.vio_vel_buf = collections.deque(maxlen=60)   # [(stamp, px, py)] in NED for smoothed velocity
-        self.vio_vel_hist = collections.deque(maxlen=60)  # [(stamp, vx_n, vy_e)] for F=ma comparison
+        self.vio_vel_hist = collections.deque(maxlen=100)  # [(stamp, vx_n, vy_e)] for 1 s + 2 s F=ma comparison
         self.vio_vel_ned = None      # (stamp, vx_n, vy_e)
         self.vio_vel_tmid = None     # midpoint timestamp of differentiated vio_vel_ned (for tilt lag comp)
         self.vio_last_acc = 0.0
         self.ekf_vel_suspect_until = -1e18
         self._ekf_recover_since = None
+        self._was_ekf_suspect = False
+        self._early_of_t = -1e18
         self.last_ekf_phys_err = None
         self.last_vio_phys_err = None
+        self.last_ekf_phys_err_2s = None
+        self.last_vio_phys_err_2s = None
         self.ekf_poison_events = 0
         self.vio_vel_sent = 0
+        # Wave-4 Statistical FDI: lag-free 2D Directional Vector CUSUM + 3-Mode Bayesian IMM [M0, M1, M2]
+        self._fdi_last_t = None
+        self._vc_gx = 0.0
+        self._vc_gy = 0.0
+        self._vc_active = False
+        self.imm_mu = [0.98, 0.01, 0.01]  # [M0_nom_wind, M1_ekf_poison, M2_vio_runaway]
+        self._imm_w = [0.0, 0.0]
+        self._imm_Pw = 0.25
+        self._imm_bof = [0.0, 0.0]
+        self._imm_Pof = 0.09
+        self._imm_bvio = [0.0, 0.0]
+        self._imm_Pvio = 0.09
+        self._imm_active = False
+        self.imm_m2_events = 0
+        self._imm_m2_prev = False
+        # Online world-NED hover wind/trim acceleration bias [ax_n, ay_e] (m/s^2, capped +-2.0 m/s^2 / ~11.5 deg)
+        # so CG/board level trim (log80/85) AND sustained horizontal wind across yaw turns (RT-06b/c/d) never
+        # falsely trip ekf_phys_err or blind ekf_pois. _tilt_bias_b mirrors the body-frame projection for telemetry.
+        self._wind_ned = [0.0, 0.0]
+        self._wind_t = None
+        self._wind_n = 0
+        self._tilt_bias_b = [0.0, 0.0]
+        self._tilt_bias_t = None
+        self._tilt_bias_n = 0
 
         # Supervisor publishing state
         self.active_source = "none"
@@ -1670,25 +2256,112 @@ class PositionSupervisor(object):
 
     # ---- EKF & RC inputs ----
 
+    def _fdi_reset(self):
+        """Reset sequential Vector CUSUM + 3-Mode IMM FDI internal states (e.g. clock jump or VIO restart)."""
+        self._fdi_last_t = None
+        self._vc_gx = 0.0
+        self._vc_gy = 0.0
+        self._vc_active = False
+        self.imm_mu = [0.98, 0.01, 0.01]
+        self._imm_w = [0.0, 0.0]
+        self._imm_Pw = 0.25
+        self._imm_bof = [0.0, 0.0]
+        self._imm_Pof = 0.09
+        self._imm_bvio = [0.0, 0.0]
+        self._imm_Pvio = 0.09
+        self._imm_active = False
+        self._imm_m2_prev = False
+
+    def _on_clock_jump_back(self, new_t=None):
+        """Reset timestamp-indexed buffers & latches after a backward clock step so ekf_at/gyro/timers never stall."""
+        self.ekf_buf.clear()
+        self._ekf_ts_idx.clear()
+        self._tilt_pt.clear()
+        if new_t is None or (self.gyro_buf and self.gyro_buf[-1][0] > new_t + 0.1):
+            self.gyro_buf.clear()
+            self.gyro_t = None
+            self._gyro_bias_ref = None
+            self.yaw_anchor = None
+        if new_t is None or (self.ekf_att_t is not None and self.ekf_att_t > new_t + 0.1):
+            self.ekf_att_t = None
+        self.last_xy_rst_t = None
+        self.ekf_vel_suspect_until = -1e18
+        self._ekf_recover_since = None
+        self._was_ekf_suspect = False
+        self._early_of_t = -1e18
+        self._fdi_reset()
+        self._wind_t = None
+        self._tilt_bias_t = None
+        self.vio_yramp_until = -1e18
+        self.vio_xwin.clear()
+        self.vio_ywin.clear()
+        self.vio_yalign_times.clear()
+        self.vio_vel_buf.clear()
+        self.vio_vel_hist.clear()
+        self.vio_sig_hist = []
+        self.vio_vel_ned = None
+        self.vio_vel_tmid = None
+        self.last_vio_phys_err = None
+        self.last_ekf_phys_err_2s = None
+        self.last_vio_phys_err_2s = None
+        self.lidar_last_good_err = None
+        self.lidar_cand_init = None
+        self.lidar_cand_relock = None
+        self.lidar_cand_r2 = None
+        self._lidar_err_hist.clear()
+        self._lidar_slide_rej = 0
+        self._lidar_prior_allow = (0.0, self.lidar_prior_err_cap)
+        self._last_belly_vel = None
+        self.last_pub_stamp = -1e18
+        self.last_pub_t = None
+        self.last_good_source_t = None
+        self._last_vel_aid_t = -1e18
+        self.hover_since = None
+        self.hover_hold = False
+
     def on_ekf_att(self, t, q_wxyz):
-        roll, pitch, yaw = rpy_from_q_wxyz(*q_wxyz)
+        if not math.isfinite(float(t)):
+            return
+        try:
+            w, x, y, z = float(q_wxyz[0]), float(q_wxyz[1]), float(q_wxyz[2]), float(q_wxyz[3])
+        except (TypeError, ValueError, IndexError):
+            return
+        if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return
+        if (w * w + x * x + y * y + z * z) < 1e-12:
+            return
+        roll, pitch, yaw = rpy_from_q_wxyz(w, x, y, z)
+        if not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(yaw)):
+            return
         if self.ekf_att_t is not None and self.ekf_yaw is not None:
             dt = t - self.ekf_att_t
             if 0.002 < dt < 0.5 and (self.gyro_t is None or t - self.gyro_t > 0.2):
                 yr = wrap_pi(yaw - self.ekf_yaw) / dt
-                self.ekf_yaw_rate = 0.3 * yr + 0.7 * self.ekf_yaw_rate
+                if math.isfinite(yr):
+                    prev_yr = self.ekf_yaw_rate if math.isfinite(self.ekf_yaw_rate) else 0.0
+                    self.ekf_yaw_rate = 0.3 * yr + 0.7 * prev_yr
         self.ekf_att_t = t
         self.ekf_roll = roll
         self.ekf_pitch = pitch
         self.ekf_yaw = yaw
-        self.ekf_tilt_deg = tilt_deg_from_q_wxyz(*q_wxyz)
+        self.ekf_tilt_deg = tilt_deg_from_q_wxyz(w, x, y, z)
 
     def on_ekf_gyro(self, t, d_yaw, yaw_rate=0.0):
+        if not (math.isfinite(float(t)) and math.isfinite(float(d_yaw)) and math.isfinite(float(yaw_rate))):
+            return
+        if self.gyro_buf and t < self.gyro_buf[-1][0] - 0.1:
+            self.gyro_buf.clear()
+            self.gyro_t = None
+            self._gyro_bias_ref = None
+            self.yaw_anchor = None
+        elif self.gyro_buf and t < self.gyro_buf[-1][0]:
+            return
         if self.gyro_t is not None:
             dt = t - self.gyro_t
             if 0.0 < dt < 0.5:
                 self.gyro_yaw += float(d_yaw) - self.gyro_bias * dt
-                self.ekf_yaw_rate = 0.3 * float(yaw_rate) + 0.7 * self.ekf_yaw_rate
+                prev_yr = self.ekf_yaw_rate if math.isfinite(self.ekf_yaw_rate) else 0.0
+                self.ekf_yaw_rate = 0.3 * float(yaw_rate) + 0.7 * prev_yr
         self.gyro_t = t
         self.gyro_buf.append((t, self.gyro_yaw))
         if (not self.lidar_lost and self.lidar_fix is not None
@@ -1747,6 +2420,12 @@ class PositionSupervisor(object):
 
     def on_ekf_lpos(self, t, x, y, z, vx, vy, vz, hagl=NAN, hagl_valid=False, xy_valid=True,
                     xy_rst=0, vxy_rst=0, hdg_rst=0):
+        if not math.isfinite(float(t)):
+            return
+        if self.ekf_buf and t < self.ekf_buf[-1][0] - 0.1:
+            self._on_clock_jump_back(new_t=t)
+        elif self.ekf_buf and t < self.ekf_buf[-1][0]:
+            return
         self.ekf_xy_valid = bool(xy_valid and math.isfinite(x) and math.isfinite(y))
         if hagl_valid and math.isfinite(hagl):
             self.ekf_hagl = float(hagl)
@@ -1760,6 +2439,8 @@ class PositionSupervisor(object):
             if xy_rst != self.ekf_rst_prev[0]:
                 self.ekf_rst_counts["xy"] += (xy_rst - self.ekf_rst_prev[0]) & 0xFF
                 self.last_xy_rst_t = t
+                # Pre-reset EKF coordinates in vio_xwin are no longer comparable to post-reset EKF
+                self.vio_xwin.clear()
             if vxy_rst != self.ekf_rst_prev[1]:
                 self.ekf_rst_counts["vxy"] += (vxy_rst - self.ekf_rst_prev[1]) & 0xFF
             if hdg_rst != self.ekf_rst_prev[2]:
@@ -1779,9 +2460,29 @@ class PositionSupervisor(object):
         self.ekf_buf.append((t, self.ekf_pos[0], self.ekf_pos[1], self.ekf_pos[2],
                              self.ekf_vel[0], self.ekf_vel[1], self.ekf_vel[2],
                              self.ekf_roll, self.ekf_pitch, yaw, self.ekf_hagl))
+        self._ekf_ts_idx.append(t)
+        maxlen_e = self.ekf_buf.maxlen or 400
+        if len(self._ekf_ts_idx) > maxlen_e:
+            self._ekf_ts_idx.pop(0)
+        self._tilt_pt.append(t, self.ekf_vel[0], self.ekf_vel[1],
+                             self.ekf_roll, self.ekf_pitch, yaw, self.ekf_hagl)
+
+    def _sync_ekf_index(self):
+        """Rebuild timestamp/prefix-sum index only if a caller mutated ekf_buf directly."""
+        bl = self.ekf_buf
+        ts = self._ekf_ts_idx
+        if len(ts) == len(bl) and (not bl or (ts[0] == bl[0][0] and ts[-1] == bl[-1][0])):
+            return
+        self._ekf_ts_idx = [b[0] for b in bl]
+        self._tilt_pt.clear()
+        for b in bl:
+            self._tilt_pt.append(b[0], b[4], b[5], b[7], b[8], b[9], b[10])
 
     def on_rc(self, t, roll, pitch, yaw, throttle=0.0):
-        self.rc_t = t
+        if not (math.isfinite(float(t)) and math.isfinite(float(roll))
+                and math.isfinite(float(pitch)) and math.isfinite(float(yaw))):
+            return
+        self.rc_t = float(t)
         self.sticks_centred = (math.hypot(roll, pitch) < self.stick_dz and abs(yaw) < self.stick_dz)
 
     def ekf_at(self, t):
@@ -1815,21 +2516,27 @@ class PositionSupervisor(object):
                 yaw_ext = wrap_pi(b[9] + self.ekf_yaw_rate * dt)
             return (b[1] + b[4] * dt, b[2] + b[5] * dt, b[3] + b[6] * dt,
                     b[4], b[5], b[6], b[7], b[8], yaw_ext, b[10])
-        # binary search
-        lo, hi = 0, len(bl) - 1
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if bl[mid][0] <= t:
-                lo = mid
-            else:
-                hi = mid
+        self._sync_ekf_index()
+        hi = bisect.bisect_right(self._ekf_ts_idx, t)
+        if hi >= len(bl):
+            hi = len(bl) - 1
+        lo = hi - 1
         b0, b1 = bl[lo], bl[hi]
         f = (t - b0[0]) / max(b1[0] - b0[0], 1e-6)
-        out = [b0[k] + f * (b1[k] - b0[k]) for k in range(1, 11)]
-        for k in (6, 7, 8):  # roll, pitch, yaw
-            d = wrap_pi(b1[k + 1] - b0[k + 1])
-            out[k] = wrap_pi(b0[k + 1] + f * d)
-        return tuple(out)
+        r = wrap_pi(b0[7] + f * wrap_pi(b1[7] - b0[7]))
+        p = wrap_pi(b0[8] + f * wrap_pi(b1[8] - b0[8]))
+        y = wrap_pi(b0[9] + f * wrap_pi(b1[9] - b0[9]))
+        return (b0[1] + f * (b1[1] - b0[1]), b0[2] + f * (b1[2] - b0[2]), b0[3] + f * (b1[3] - b0[3]),
+                b0[4] + f * (b1[4] - b0[4]), b0[5] + f * (b1[5] - b0[5]), b0[6] + f * (b1[6] - b0[6]),
+                r, p, y, b0[10] + f * (b1[10] - b0[10]))
+
+    def raw_ekf_map_pose(self, ek):
+        """Convert raw EKF NED state into map (FLU) coordinates WITHOUT lidar_last_good_err feedback."""
+        if self.map_to_ekf is None or ek is None:
+            return None
+        tx, ty, dyaw = self.map_to_ekf
+        rx, ry = rot2_xy(-dyaw, ek[0] - tx, ek[1] - ty)
+        return np.array([rx, -ry, wrap_pi(-(ek[8] - dyaw))], float)
 
     def map_prior_from_ekf(self, t, default_init=(0.0, 0.0, 0.0)):
         """Return (prior_map_xyyaw, need_search, ekf_state) for scan matching at t."""
@@ -1843,8 +2550,26 @@ class PositionSupervisor(object):
         gap = (self.lidar_last_good_err is not None
                and (t - self.lidar_last_good_err[0]) > self.lidar_relock_gap_s)
         if not self.lidar_lost and self.lidar_last_good_err is not None and not gap:
-            ex_p += self.lidar_last_good_err[1]
-            ey_p += self.lidar_last_good_err[2]
+            ex_off, ey_off = self.lidar_last_good_err[1], self.lidar_last_good_err[2]
+            # In rank-2 corridor tracking, along-corridor error is unobservable: only feed cross-wall offset
+            if (self.lidar_fix is not None and self.lidar_fix.get("rank") == 2
+                    and self.lidar_fix.get("u_ned") is not None):
+                unx, uny = self.lidar_fix["u_ned"]
+                c_off = unx * ex_off + uny * ey_off
+                ex_off, ey_off = unx * c_off, uny * c_off
+            # Cap lidar_last_good_err feedback when EKF velocity is healthy to break corridor-slide snowballs
+            # (log27 t=205-214 s), while preserving decaying headroom after legitimate large relocks (RT-03a)
+            # so EKF (0.36 m/s) can absorb the drift without relock->drop thrashing.
+            if t >= self.ekf_vel_suspect_until:
+                dt_a = max(0.0, float(t) - self._lidar_prior_allow[0])
+                eff_cap = max(self.lidar_prior_err_cap, self._lidar_prior_allow[1] - 0.25 * dt_a)
+                off_n = math.hypot(ex_off, ey_off)
+                if off_n > eff_cap > 0.0:
+                    sc = eff_cap / off_n
+                    ex_off *= sc
+                    ey_off *= sc
+            ex_p += ex_off
+            ey_p += ey_off
             eyaw_p = wrap_pi(eyaw_p + self.lidar_last_good_err[3])
         # Inverse of p_ned = rot2(dyaw) @ [mx, -my] + [tx, ty], yaw_ned = -myaw + dyaw
         rx, ry = rot2_xy(-dyaw, ex_p - tx, ey_p - ty)
@@ -1864,29 +2589,63 @@ class PositionSupervisor(object):
         """Process a scan-to-map ICP result (rank 3 full, or rank 2 corridor normal u_perp). Returns status."""
         if not self.allow_lidar:
             return "disabled"
+        if not math.isfinite(float(t_scan)):
+            return "bad_fix"
         ek = self.ekf_at(t_scan)
         if ek is None:
             return "no_ekf"
+        pose_ok = False
+        if pose_map is not None:
+            try:
+                mx, my, myaw = float(pose_map[0]), float(pose_map[1]), float(pose_map[2])
+                pose_ok = math.isfinite(mx) and math.isfinite(my) and math.isfinite(myaw)
+            except (TypeError, ValueError, IndexError):
+                pose_ok = False
+        inl_f = float(inl) if inl is not None else NAN
+        inl_ok = math.isfinite(inl_f) and inl_f >= self.lidar_min_inl
+        u_perp_ok = False
+        if u_perp is not None:
+            try:
+                up0, up1 = float(u_perp[0]), float(u_perp[1])
+                u_perp_ok = math.isfinite(up0) and math.isfinite(up1) and math.hypot(up0, up1) > 1e-6
+            except (TypeError, ValueError, IndexError):
+                u_perp_ok = False
+        r2_lxy1_ok = True
+        if lxy is not None:
+            try:
+                l1 = float(lxy[1])
+                r2_lxy1_ok = math.isfinite(l1) and l1 >= 10.0
+            except (TypeError, ValueError, IndexError):
+                r2_lxy1_ok = False
+        # Allow valid rank-2 corridor constraints (including sparse n>=16 wall hits and bounded lateral-only
+        # aid while lidar_lost=True during yaw turns as in log27 air_t=90-110 s).
+        r2_min_pts = min(self.lidar_min_pts, 16)
         allow_r2 = (
             self.map_to_ekf is not None
-            and not self.lidar_lost
             and rank == 2
-            and u_perp is not None
+            and u_perp_ok
+            and inl_ok
+            and inl_f >= max(self.lidar_min_inl, 0.55)
+            and n_pts >= r2_min_pts
+            and r2_lxy1_ok
         )
-        if pose_map is None or (rank < 3 and not allow_r2) or inl < self.lidar_min_inl or n_pts < self.lidar_min_pts:
-            if pose_map is not None and rank < 3:
+        req_pts = r2_min_pts if allow_r2 else self.lidar_min_pts
+        if not pose_ok or (rank < 3 and not allow_r2) or not inl_ok or n_pts < req_pts:
+            if pose_ok and rank < 3:
                 self.lidar_stats["low_rank"] += 1
             else:
                 self.lidar_stats["rej"] += 1
             self.lidar_rej += 1
-            if pose_map is None or rank == 3:
+            if not pose_ok or rank == 3:
                 self.lidar_search_next = True
             if self.lidar_rej >= self.lidar_rej_lost:
                 self.lidar_lost = True
                 self.lidar_cand_relock = None
-            return "low_rank" if (pose_map is not None and rank < 3) else "bad_fix"
+                self._lidar_err_hist.clear()
+                self._lidar_slide_rej = 0
+            return "low_rank" if (pose_ok and rank < 3) else "bad_fix"
 
-        mx, my, myaw = float(pose_map[0]), float(pose_map[1]), float(pose_map[2])
+        inl = inl_f
         ex, ey, eyaw = ek[0], ek[1], ek[8]
 
         # First lock: require 2 consecutive consistent rank-3 fixes before anchoring map -> EKF
@@ -1910,7 +2669,10 @@ class PositionSupervisor(object):
                     self.lidar_lost = False
                     self.lidar_rej = 0
                     self.lidar_cand_init = None
+                    self.lidar_cand_r2 = None
                     self.lidar_search_next = False
+                    self._lidar_err_hist.clear()
+                    self._lidar_slide_rej = 0
                     lx, ly, lyaw = self._map_pose_to_ned((mx, my, myaw))
                     self.lidar_fix = {
                         "t": t_scan, "x": lx, "y": ly, "yaw": lyaw,
@@ -1920,6 +2682,9 @@ class PositionSupervisor(object):
                         "u_ned": None,
                     }
                     self.lidar_last_good_err = (t_scan, lx - ex, ly - ey, wrap_pi(lyaw - eyaw))
+                    self._lidar_prior_allow = (t_scan, max(self.lidar_prior_err_cap,
+                                                           math.hypot(lx - ex, ly - ey) + 0.15))
+                    self._lidar_err_hist.append((t_scan, lx - ex, ly - ey, lx, ly, ex, ey))
                     self.lidar_stats["ok"] += 1
                     return "init"
             self.lidar_cand_init = cand
@@ -1928,21 +2693,50 @@ class PositionSupervisor(object):
         lx, ly, lyaw = self._map_pose_to_ned((mx, my, myaw))
         err_x, err_y, err_yaw = lx - ex, ly - ey, wrap_pi(lyaw - eyaw)
         u_ned = None
+        c_raw = 0.0
         if rank == 2 and u_perp is not None:
             unx, uny = rot2_xy(self.map_to_ekf[2], float(u_perp[0]), -float(u_perp[1]))
             un = math.hypot(unx, uny)
             if un > 1e-6:
                 u_ned = (unx / un, uny / un)
+                c_raw = u_ned[0] * err_x + u_ned[1] * err_y
                 # Along-corridor error is unobservable on rank-2: evaluate outlier gate only across u_ned
                 if self.lidar_last_good_err is not None:
                     prev_ex, prev_ey = self.lidar_last_good_err[1], self.lidar_last_good_err[2]
-                    c_now = u_ned[0] * err_x + u_ned[1] * err_y
                     c_prev = u_ned[0] * prev_ex + u_ned[1] * prev_ey
-                    err_x = prev_ex + u_ned[0] * (c_now - c_prev)
-                    err_y = prev_ey + u_ned[1] * (c_now - c_prev)
+                    err_x = prev_ex + u_ned[0] * (c_raw - c_prev)
+                    err_y = prev_ey + u_ned[1] * (c_raw - c_prev)
 
-        # Relocking after a loss or long gap: require 2 consecutive consistent rank-3 fixes
-        if self.lidar_lost or (self.lidar_last_good_err is not None and t_scan - self.lidar_last_good_err[0] > self.lidar_relock_gap_s):
+        # Relocking after a loss or long gap: require 2 consecutive consistent rank-3 fixes,
+        # OR bounded 2-fix lateral-only rank-2 aid (never aliases along corridor; keeps lidar_lost=True
+        # until a full rank-3 relock restores 2D lock).
+        is_gap = (self.lidar_last_good_err is not None
+                  and t_scan - self.lidar_last_good_err[0] > self.lidar_relock_gap_s)
+        if self.lidar_lost or is_gap:
+            if rank == 2 and u_ned is not None:
+                if abs(c_raw) > 1.0 or abs(err_yaw) > math.radians(15.0):
+                    self.lidar_stats["low_rank"] += 1
+                    self.lidar_cand_r2 = None
+                    return "low_rank"
+                if self.lidar_cand_r2 is not None and 0.0 < t_scan - self.lidar_cand_r2[0] < 1.5:
+                    pc, pyaw, pu = self.lidar_cand_r2[1], self.lidar_cand_r2[2], self.lidar_cand_r2[3]
+                    dot_u = u_ned[0] * pu[0] + u_ned[1] * pu[1]
+                    sgn = 1.0 if dot_u >= 0.0 else -1.0
+                    if (abs(dot_u) > 0.85 and abs(c_raw - sgn * pc) < 0.25
+                            and abs(wrap_pi(err_yaw - pyaw)) < math.radians(6.0)):
+                        # Pure cross-wall fix anchored to EKF along the corridor (zero along-corridor slide)
+                        self.lidar_fix = {
+                            "t": t_scan, "x": ex + u_ned[0] * c_raw, "y": ey + u_ned[1] * c_raw, "yaw": lyaw,
+                            "rank": 2, "inl": float(inl), "n": int(n_pts),
+                            "ekf_x": ex, "ekf_y": ey, "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": eyaw,
+                            "gyaw": self.gyro_yaw_at(t_scan), "xy_rst": self.ekf_rst_counts["xy"],
+                            "u_ned": u_ned, "r2_aid": True,
+                        }
+                        self.lidar_cand_r2 = (t_scan, c_raw, err_yaw, u_ned)
+                        self.lidar_stats["ok"] += 1
+                        return "r2_aid"
+                self.lidar_cand_r2 = (t_scan, c_raw, err_yaw, u_ned)
+                return "r2_wait"
             if rank < 3:
                 self.lidar_stats["low_rank"] += 1
                 return "low_rank"
@@ -1967,7 +2761,10 @@ class PositionSupervisor(object):
                     self.lidar_lost = False
                     self.lidar_rej = 0
                     self.lidar_cand_relock = None
+                    self.lidar_cand_r2 = None
                     self.lidar_search_next = False
+                    self._lidar_err_hist.clear()
+                    self._lidar_slide_rej = 0
                     self.lidar_fix = {
                         "t": t_scan, "x": lx, "y": ly, "yaw": lyaw,
                         "rank": int(rank), "inl": float(inl), "n": int(n_pts),
@@ -1976,6 +2773,14 @@ class PositionSupervisor(object):
                         "u_ned": None,
                     }
                     self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
+                    strong_relock = (
+                        inl >= 0.85 and lxy is not None
+                        and math.isfinite(float(lxy[0])) and float(lxy[0]) >= 50.0
+                    )
+                    allow_r = (max(self.lidar_prior_err_cap, math.hypot(err_x, err_y) + 0.15)
+                               if strong_relock else self.lidar_prior_err_cap)
+                    self._lidar_prior_allow = (t_scan, allow_r)
+                    self._lidar_err_hist.append((t_scan, err_x, err_y, lx, ly, ex, ey))
                     self.lidar_stats["ok"] += 1
                     self.lidar_stats["relocks"] += 1
                     return "relock"
@@ -2006,10 +2811,54 @@ class PositionSupervisor(object):
                 if self.lidar_rej >= self.lidar_rej_lost:
                     self.lidar_lost = True
                     self.lidar_cand_relock = None
+                    self._lidar_err_hist.clear()
+                    self._lidar_slide_rej = 0
                 return "outlier"
 
+        # Corridor-slide & moving-bystander snowball guard (log27 t=30-32 s & t=205-214 s):
+        # When EKF velocity is healthy (not ekf_vel_suspect), a locked rank-3 lidar fix must NOT
+        # drift monotonically away from EKF by > 0.42 m over 0.8-3.0 s while |err| keeps growing.
+        if (self.lidar_last_good_err is not None and self._lidar_err_hist
+                and math.hypot(self.lidar_last_good_err[1] - self._lidar_err_hist[-1][1],
+                               self.lidar_last_good_err[2] - self._lidar_err_hist[-1][2]) > 0.15):
+            # Sync history if lidar_last_good_err was externally reset/re-anchored
+            self._lidar_err_hist.clear()
+            self._lidar_err_hist.append((
+                self.lidar_last_good_err[0], self.lidar_last_good_err[1], self.lidar_last_good_err[2],
+                lx, ly, ex, ey,
+            ))
+        strong_2d_lock = (
+            inl >= 0.85 and lxy is not None
+            and math.isfinite(float(lxy[0])) and float(lxy[0]) >= 50.0
+        )
+        if rank == 3 and not strong_2d_lock and t_scan >= self.ekf_vel_suspect_until and len(self._lidar_err_hist) >= 3:
+            old = None
+            for h in self._lidar_err_hist:
+                dt_h = t_scan - h[0]
+                if 0.8 <= dt_h <= 3.0:
+                    old = h
+                    break
+            if old is not None:
+                err_now_n = math.hypot(err_x, err_y)
+                err_old_n = math.hypot(old[1], old[2])
+                d_err_win = math.hypot(err_x - old[1], err_y - old[2])
+                err_growth = err_now_n - err_old_n
+                if err_now_n > 0.38 and d_err_win > 0.32 and err_growth > 0.24:
+                    self._lidar_slide_rej += 1
+                    self.lidar_rej += 1
+                    self.lidar_stats["rej"] += 1
+                    self.lidar_search_next = True
+                    if self._lidar_slide_rej >= 2 or (err_now_n > 0.50 and inl < 0.80):
+                        self.lidar_lost = True
+                        self.lidar_cand_relock = None
+                        self._lidar_err_hist.clear()
+                        self._lidar_slide_rej = 0
+                    return "slide_rej"
+
         self.lidar_rej = 0
+        self._lidar_slide_rej = 0
         self.lidar_search_next = False
+        self.lidar_cand_r2 = None
         self.lidar_fix = {
             "t": t_scan, "x": lx, "y": ly, "yaw": lyaw,
             "rank": int(rank), "inl": float(inl), "n": int(n_pts),
@@ -2018,13 +2867,33 @@ class PositionSupervisor(object):
             "u_ned": u_ned,
         }
         self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
+        if rank == 3:
+            dt_a = max(0.0, t_scan - self._lidar_prior_allow[0])
+            decayed = max(self.lidar_prior_err_cap, self._lidar_prior_allow[1] - 0.25 * dt_a)
+            err_n = math.hypot(err_x, err_y)
+            if strong_2d_lock:
+                # Rock-solid 2D static-wall lock can track legitimate EKF drift without prior snapping
+                self._lidar_prior_allow = (t_scan, max(decayed, err_n + 0.15))
+            else:
+                # Weak/corridor lock: never grow allowed prior cap above decaying relock envelope
+                self._lidar_prior_allow = (t_scan, min(decayed, max(self.lidar_prior_err_cap, err_n + 0.15)))
+            self._lidar_err_hist.append((t_scan, err_x, err_y, lx, ly, ex, ey))
+            while self._lidar_err_hist and (t_scan - self._lidar_err_hist[0][0]) > 4.0:
+                self._lidar_err_hist.popleft()
         self.lidar_stats["ok"] += 1
         return "ok"
 
     # ---- VIO input ----
 
     def on_features(self, kind, count, now):
-        self.feats[kind] = (now, int(count))
+        try:
+            nf = float(now)
+            cf = float(count)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(nf) and math.isfinite(cf)):
+            return
+        self.feats[kind] = (nf, max(0, int(cf)))
 
     def _align_vio(self, p_L, R_BL, stamp, now, target_xy=None, target_yaw=None, clear_xwin=True, clear_vel=True):
         ek = self.ekf_at(stamp)
@@ -2056,54 +2925,92 @@ class PositionSupervisor(object):
                 self.vio_vel_ned = None
                 self.vio_vel_tmid = None
                 self.last_vio_phys_err = None
+                self.last_vio_phys_err_2s = None
+                self._fdi_reset()
             elif old_al_yaw is not None and abs(wrap_pi(new_al_yaw - old_al_yaw)) > math.radians(2.0):
                 # NED velocity history was rotated by old vio_R_al; clear to avoid a 1 s F=ma transient
                 self.vio_vel_hist.clear()
                 self.last_vio_phys_err = None
+                self.last_vio_phys_err_2s = None
+                self._fdi_reset()
         return True
 
-    def ekf_tilt_dv(self, t0, t1, min_span=0.28):
+    def ekf_tilt_dv(self, t0, t1, min_span=0.28, use_bias=True):
         """Integrate tilt-predicted NED velocity change over [t0, t1] from ekf_buf while airborne.
+        Uses O(log N) bisect + O(1) prefix sums (~9x faster on Nano), strictly clamped/interpolated
+        onto [t0, t1], and subtracts the online world-NED hover wind/trim bias when use_bias=True.
         Returns (dvx_tilt_nodrag, dvy_tilt_nodrag, dvx_ekf, dvy_ekf, vmx_ekf, vmy_ekf, span) or None."""
-        bl = self.ekf_buf
-        if len(bl) < 2:
-            return None
-        pad = min(0.05, max(0.015, 0.2 * max(0.0, t1 - t0)))
-        pts = [b for b in bl if t0 - pad <= b[0] <= t1 + pad]
-        min_pts = 4 if min_span >= 0.20 else 2
-        if len(pts) < min_pts:
-            return None
-        span = pts[-1][0] - pts[0][0]
-        if span < min_span:
-            return None
-        # Only valid while airborne and at moderate tilts (on the floor tilt does not accelerate the drone)
-        if pts[0][10] < 0.30 or pts[-1][10] < 0.30:
-            return None
-        dvx_t = 0.0
-        dvy_t = 0.0
-        prev_ax = None
-        prev_ay = None
-        prev_t = None
-        for b in pts:
-            bt, _, _, _, _, _, _, r, p, y, h = b
-            if h < 0.25 or abs(r) > 0.70 or abs(p) > 0.70:
-                return None
-            ax_b = -9.81 * math.tan(p)
-            ay_b = 9.81 * math.tan(r)
-            cy, sy = math.cos(y), math.sin(y)
-            ax_n = cy * ax_b - sy * ay_b
-            ay_n = sy * ax_b + cy * ay_b
-            if prev_t is not None:
-                dt_s = bt - prev_t
-                if dt_s > 0.0:
-                    dvx_t += 0.5 * (prev_ax + ax_n) * dt_s
-                    dvy_t += 0.5 * (prev_ay + ay_n) * dt_s
-            prev_ax, prev_ay, prev_t = ax_n, ay_n, bt
-        dvx_e = pts[-1][4] - pts[0][4]
-        dvy_e = pts[-1][5] - pts[0][5]
-        vmx_e = 0.5 * (pts[0][4] + pts[-1][4])
-        vmy_e = 0.5 * (pts[0][5] + pts[-1][5])
-        return (dvx_t, dvy_t, dvx_e, dvy_e, vmx_e, vmy_e, span)
+        self._sync_ekf_index()
+        return self._tilt_pt.ekf_tilt_dv(
+            float(t0), float(t1), self._wind_ned[0], self._wind_ned[1],
+            min_span=min_span, use_bias=use_bias,
+        )
+
+    def _update_tilt_bias(self, stamp, vx_n, vy_e, ek):
+        """Slowly learn world-NED hover wind/trim tilt acceleration bias during steady near-hover flight.
+        Speed-gated (<= 0.35 m/s) so steady cruise fuselage drag never corrupts hover bias (RT-06a),
+        world-NED framed so sustained horizontal wind stays accurate across 180 deg yaw turns (RT-06b/c/d,
+        up to +-2.0 m/s^2 / ~11.5 deg), and resets on sign reversal (e.g. body-frame CG trim after yaw)."""
+        if ek is None or stamp < self.ekf_vel_suspect_until:
+            return
+        if ek[9] < 0.35 or abs(ek[6]) > 0.22 or abs(ek[7]) > 0.22:
+            return
+        if math.hypot(ek[3], ek[4]) > 0.35:
+            return
+        if self._wind_t is not None and (stamp - self._wind_t) < 0.08:
+            return
+        min_sp = 0.35 if self._wind_n < 5 else 0.50
+        raw = self.ekf_tilt_dv(stamp - 1.0, stamp, min_span=min_sp, use_bias=False)
+        if raw is None:
+            return
+        dvx_t, dvy_t, dvx_e, dvy_e, vmx_e, vmy_e, span = raw
+        # Only adapt during steady near-hover (low mean speed, small velocity change, small yaw rotation)
+        if math.hypot(vmx_e, vmy_e) > 0.35 or math.hypot(dvx_e, dvy_e) > 0.22:
+            return
+        ek0 = self.ekf_at(stamp - span)
+        if ek0 is None or abs(wrap_pi(ek[8] - ek0[8])) > 0.35:
+            return
+        # If VIO velocity is available, require tight agreement with EKF (and no growing EKF-vs-VIO F=ma
+        # gap) so stealth early OF aliasing (e.g. Mode 1 +0.06 m/s pull) can never corrupt hover wind bias!
+        if vx_n is not None and vy_e is not None:
+            if math.hypot(vx_n - ek[3], vy_e - ek[4]) > 0.06:
+                return
+            if (self.last_ekf_phys_err is not None and self.last_vio_phys_err is not None
+                    and (self.last_ekf_phys_err - self.last_vio_phys_err) > 0.06):
+                return
+        # Raw bias residual in world NED: a_tilt_raw - a_actual = (dv_t - dv_e - drag_cd*v*span) / span
+        cd = self.drag_cd
+        b_wx = (dvx_t - dvx_e - cd * vmx_e * span) / span
+        b_wy = (dvy_t - dvy_e - cd * vmy_e * span) / span
+        if math.hypot(b_wx, b_wy) > 2.2:
+            return
+        dt_u = (stamp - self._wind_t) if self._wind_t is not None else 0.20
+        self._wind_t = stamp
+        self._tilt_bias_t = stamp
+        # If stored NED bias strongly opposes new hover measurement (e.g. rigid body-frame CG trim
+        # reversed in world NED after yawing 180 deg), clear bias instead of keeping stale opposite trim.
+        if (b_wx * self._wind_ned[0] + b_wy * self._wind_ned[1]) < -0.05:
+            self._wind_ned = [0.0, 0.0]
+            self._wind_n = 0
+            self._tilt_bias_b = [0.0, 0.0]
+            self._tilt_bias_n = 0
+            return
+        # Fast initial lock during first ~0.5-1.5 s of steady hover, then slow drift tracking (tau=6 s)
+        # so pre-alias tilt drift (log25) is never absorbed prematurely.
+        if self._wind_n < 3:
+            a = 0.55
+        else:
+            tau = 0.6 if self._wind_n < 15 else 6.0
+            a = min(0.35, max(0.02, dt_u / (tau + max(dt_u, 1e-3))))
+        lim = 2.0
+        self._wind_ned[0] = max(-lim, min(lim, self._wind_ned[0] + a * (b_wx - self._wind_ned[0])))
+        self._wind_ned[1] = max(-lim, min(lim, self._wind_ned[1] + a * (b_wy - self._wind_ned[1])))
+        self._wind_n += 1
+        # Keep body-frame mirror synchronized for diagnostics and legacy callers
+        cy, sy = math.cos(ek[8]), math.sin(ek[8])
+        self._tilt_bias_b = [cy * self._wind_ned[0] + sy * self._wind_ned[1],
+                             -sy * self._wind_ned[0] + cy * self._wind_ned[1]]
+        self._tilt_bias_n = self._wind_n
 
     def _vio_vel_from_buf(self, stamp, p_L):
         """Smoothed NED horizontal velocity from vio_vel_buf (stored in continuous local p_L frame)."""
@@ -2126,44 +3033,317 @@ class PositionSupervisor(object):
         self.vio_vel_tmid = stamp - 0.5 * dt_v
         return (v_ned[0], v_ned[1])
 
-    def _check_ekf_poison(self, stamp, vx_n, vy_e, ek):
-        """Evaluate F=ma tilt-physics consistency for EKF2 and VIO over ~1.0 s.
-        Returns (ekf_suspect, ekf_phys_err, vio_phys_err)."""
-        if self.ekf_phys_err_thr <= 0.0:
+    def _compute_2d_residuals(self, stamp, vx_n, vy_e, ek, win_s=1.0):
+        """Return lag-free 2D F=ma physics residual vectors (rex, rey, rvx, rvy, dvx_diff, dvy_diff, span).
+        Evaluates EKF residual r_E right up to current `stamp` (eliminating the ~90 ms vio_vel_tmid lag)
+        while computing v_diff = v_ekf(t_v_now) - v_vio(t_v_now) time-aligned at t_v_now to avoid spurious
+        tilt extrapolation on sharp wind-gust steps."""
+        if (ek is None or vx_n is None or vy_e is None or len(self.vio_vel_hist) < 2
+                or not (math.isfinite(float(stamp)) and math.isfinite(float(vx_n)) and math.isfinite(float(vy_e))
+                        and math.isfinite(float(ek[3])) and math.isfinite(float(ek[4])))):
+            return None
+        cd = self.drag_cd
+        t_v_now = self.vio_vel_tmid if self.vio_vel_tmid is not None else stamp
+        v0 = None
+        lo_dt = max(0.18, 0.55 * win_s)
+        hi_dt = max(0.70, 1.45 * win_s)
+        for e in self.vio_vel_hist:
+            dt_h = t_v_now - e[0]
+            if lo_dt <= dt_h <= hi_dt:
+                if v0 is None or abs(dt_h - win_s) < abs((t_v_now - v0[0]) - win_s):
+                    v0 = e
+        if v0 is None:
+            return None
+        dt_req = t_v_now - v0[0]
+        res_v = self.ekf_tilt_dv(v0[0], t_v_now, min_span=min(0.16, 0.75 * dt_req))
+        if res_v is None:
+            return None
+        dvx_tv, dvy_tv, _, _, _, _, span_v = res_v
+        if span_v < 0.75 * dt_req:
+            return None
+        res_e = self.ekf_tilt_dv(stamp - span_v, stamp, min_span=min(0.16, 0.75 * span_v))
+        if res_e is None:
+            return None
+        dvx_te, dvy_te, dvx_e, dvy_e, vmx_e, vmy_e, span_e = res_e
+        vmx_v = 0.5 * (v0[1] + vx_n)
+        vmy_v = 0.5 * (v0[2] + vy_e)
+        rex = dvx_e - (dvx_te - cd * vmx_e * span_e)
+        rey = dvy_e - (dvy_te - cd * vmy_e * span_e)
+        rvx = (vx_n - v0[1]) - (dvx_tv - cd * vmx_v * span_v)
+        rvy = (vy_e - v0[2]) - (dvy_tv - cd * vmy_v * span_v)
+        ek_mid = self.ekf_at(t_v_now)
+        if ek_mid is not None and math.isfinite(float(ek_mid[3])) and math.isfinite(float(ek_mid[4])):
+            dvx_diff = ek_mid[3] - vx_n
+            dvy_diff = ek_mid[4] - vy_e
+        else:
+            dvx_diff = ek[3] - vx_n
+            dvy_diff = ek[4] - vy_e
+        if not (math.isfinite(rex) and math.isfinite(rey) and math.isfinite(rvx) and math.isfinite(rvy)
+                and math.isfinite(dvx_diff) and math.isfinite(dvy_diff) and math.isfinite(span_e)):
+            return None
+        return (rex, rey, rvx, rvy, dvx_diff, dvy_diff, span_e)
+
+    def _step_vector_cusum(self, dt, rex, rey, rvx, rvy, dvx_d, dvy_d, span):
+        """2D Directional Vector CUSUM (Basseville & Nikiforov 1993) on wind-invariant differential
+        acceleration (r_E - r_V)/span weighted by physics attribution (~23 us/tick)."""
+        ep2 = rex * rex + rey * rey
+        vp2 = rvx * rvx + rvy * rvy
+        vd = math.hypot(dvx_d, dvy_d)
+        w_attr = max(0.0, min(1.0, (ep2 - 1.35 * vp2) / (ep2 + vp2 + 0.004)))
+        vp = math.sqrt(vp2)
+        if vp > 0.26 and ep2 < 2.5 * vp2:
+            w_attr = 0.0
+        inv_s = 1.0 / max(span, 0.25)
+        afx = (rex - rvx) * inv_s * w_attr
+        afy = (rey - rvy) * inv_s * w_attr
+        af_mag = math.hypot(afx, afy)
+        k_drift = 0.055
+        if af_mag > k_drift and vd >= 0.07:
+            sc = (af_mag - k_drift) / af_mag
+            self._vc_gx += afx * sc * dt
+            self._vc_gy += afy * sc * dt
+        else:
+            decay = math.exp(-dt / 0.50)
+            self._vc_gx *= decay
+            self._vc_gy *= decay
+        g_norm = math.hypot(self._vc_gx, self._vc_gy)
+        if g_norm > 0.80:
+            s_c = 0.80 / g_norm
+            self._vc_gx *= s_c
+            self._vc_gy *= s_c
+            g_norm = 0.80
+        cos_dir = ((self._vc_gx * dvx_d + self._vc_gy * dvy_d) / max(g_norm * vd, 1e-6)) if (g_norm > 1e-4 and vd > 1e-4) else 0.0
+        if g_norm >= 0.085 and vd >= 0.11 and cos_dir > 0.35:
+            self._vc_active = True
+        elif self._vc_active:
+            if vp <= 0.24 and vd >= 0.20:
+                self._vc_active = True
+            elif g_norm < 0.04 and vd < 0.16:
+                self._vc_active = False
+        return self._vc_active
+
+    def _step_imm_3mode(self, dt, rex, rey, rvx, rvy, dvx_d, dvy_d, span):
+        """3-Mode Bayesian IMM Estimator (Blom & Bar-Shalom 1988) isolating M0 (Nominal+Wind),
+        M1 (EKF/OF Poison), and M2 (VIO Runaway) in ~15 us/tick."""
+        dt = max(0.02, min(0.25, dt))
+        inv_s = 1.0 / max(span, 0.25)
+        ae_x, ae_y = rex * inv_s, rey * inv_s
+        av_x, av_y = rvx * inv_s, rvy * inv_s
+
+        P = (
+            (0.975, 0.0125, 0.0125),
+            (0.035, 0.960,  0.005),
+            (0.035, 0.005,  0.960),
+        )
+        mu = self.imm_mu
+        c_bar = [
+            P[0][0] * mu[0] + P[1][0] * mu[1] + P[2][0] * mu[2],
+            P[0][1] * mu[0] + P[1][1] * mu[1] + P[2][1] * mu[2],
+            P[0][2] * mu[0] + P[1][2] * mu[1] + P[2][2] * mu[2],
+        ]
+
+        Pw_pred = min(1.5, self._imm_Pw + 0.55 * dt)
+        R_a = 0.16 * 0.16
+        R_d0 = 0.085 * 0.085
+        a_avg_x, a_avg_y = 0.5 * (ae_x + av_x), 0.5 * (ae_y + av_y)
+        S_w0 = Pw_pred + 0.5 * R_a
+        nu_w0_x, nu_w0_y = a_avg_x - self._imm_w[0], a_avg_y - self._imm_w[1]
+        Kw0 = Pw_pred / S_w0
+        w0_new = [max(-2.5, min(2.5, self._imm_w[0] + Kw0 * nu_w0_x)),
+                  max(-2.5, min(2.5, self._imm_w[1] + Kw0 * nu_w0_y))]
+        Pw0_new = (1.0 - Kw0) * Pw_pred
+        da_x, da_y = ae_x - av_x, ae_y - av_y
+        beta = 0.35
+        nll0 = (
+            beta * (math.log(S_w0) + 0.5 * (nu_w0_x ** 2 + nu_w0_y ** 2) / S_w0)
+            + beta * (math.log(2.0 * R_a) + 0.5 * (da_x ** 2 + da_y ** 2) / (2.0 * R_a))
+            + 0.45 * (math.log(R_d0) + 0.5 * (dvx_d ** 2 + dvy_d ** 2) / R_d0)
+        )
+
+        Pof_pred = min(4.0, self._imm_Pof + 1.2 * dt)
+        R_d1 = 0.12 * 0.12
+        S_of = Pof_pred + R_d1
+        nu_of_x, nu_of_y = dvx_d - self._imm_bof[0], dvy_d - self._imm_bof[1]
+        Kof = Pof_pred / S_of
+        bof_new = [max(-4.0, min(4.0, self._imm_bof[0] + Kof * nu_of_x)),
+                   max(-4.0, min(4.0, self._imm_bof[1] + Kof * nu_of_y))]
+        Pof_new = (1.0 - Kof) * Pof_pred
+        S_v1 = Pw_pred + R_a
+        nu_v1_x, nu_v1_y = av_x - self._imm_w[0], av_y - self._imm_w[1]
+        R_a_fault = 1.20 * 1.20
+        S_e1 = Pw_pred + R_a_fault
+        nu_e1_x, nu_e1_y = ae_x - self._imm_w[0], ae_y - self._imm_w[1]
+        vd = math.hypot(dvx_d, dvy_d)
+        ep_a = math.hypot(ae_x - self._imm_w[0], ae_y - self._imm_w[1])
+        vp_a = math.hypot(av_x - self._imm_w[0], av_y - self._imm_w[1])
+        m1_pen = (1.4 if vd < 0.09 else 0.0) + (1.8 if (vp_a > ep_a and not self._imm_active) else 0.0)
+        nll1 = (
+            beta * (math.log(S_v1) + 0.5 * (nu_v1_x ** 2 + nu_v1_y ** 2) / S_v1)
+            + beta * (math.log(S_e1) + 0.5 * (nu_e1_x ** 2 + nu_e1_y ** 2) / S_e1)
+            + 0.45 * (math.log(S_of) + 0.5 * (nu_of_x ** 2 + nu_of_y ** 2) / S_of)
+            + m1_pen
+        )
+
+        Pvio_pred = min(4.0, self._imm_Pvio + 1.2 * dt)
+        S_vio = Pvio_pred + R_d1
+        nu_bv_x, nu_bv_y = (-dvx_d) - self._imm_bvio[0], (-dvy_d) - self._imm_bvio[1]
+        Kvio = Pvio_pred / S_vio
+        bvio_new = [max(-4.0, min(4.0, self._imm_bvio[0] + Kvio * nu_bv_x)),
+                    max(-4.0, min(4.0, self._imm_bvio[1] + Kvio * nu_bv_y))]
+        Pvio_new = (1.0 - Kvio) * Pvio_pred
+        S_e2 = Pw_pred + R_a
+        nu_e2_x, nu_e2_y = ae_x - self._imm_w[0], ae_y - self._imm_w[1]
+        S_v2 = Pw_pred + R_a_fault
+        nu_v2_x, nu_v2_y = av_x - self._imm_w[0], av_y - self._imm_w[1]
+        m2_pen = (1.4 if vd < 0.09 else 0.0) + (1.8 if (ep_a > vp_a and not self._imm_m2_prev) else 0.0)
+        nll2 = (
+            beta * (math.log(S_e2) + 0.5 * (nu_e2_x ** 2 + nu_e2_y ** 2) / S_e2)
+            + beta * (math.log(S_v2) + 0.5 * (nu_v2_x ** 2 + nu_v2_y ** 2) / S_v2)
+            + 0.45 * (math.log(S_vio) + 0.5 * (nu_bv_x ** 2 + nu_bv_y ** 2) / S_vio)
+            + m2_pen
+        )
+
+        log_p = [
+            math.log(max(c_bar[0], 1e-9)) - nll0,
+            math.log(max(c_bar[1], 1e-9)) - nll1,
+            math.log(max(c_bar[2], 1e-9)) - nll2,
+        ]
+        m_max = max(log_p)
+        ws = [math.exp(lp - m_max) for lp in log_p]
+        ws_sum = ws[0] + ws[1] + ws[2]
+        mu_new = [max(1e-4, w / ws_sum) for w in ws]
+        s_mu = mu_new[0] + mu_new[1] + mu_new[2]
+        self.imm_mu = [m / s_mu for m in mu_new]
+
+        if self.imm_mu[0] > 0.50:
+            self._imm_w = w0_new
+            self._imm_Pw = Pw0_new
+        else:
+            self._imm_Pw = min(1.5, self._imm_Pw + 0.05 * dt)
+        if self.imm_mu[1] > 0.20:
+            self._imm_bof, self._imm_Pof = bof_new, Pof_new
+        else:
+            d0 = math.exp(-dt / 0.35)
+            self._imm_bof = [self._imm_bof[0] * d0, self._imm_bof[1] * d0]
+            self._imm_Pof = 0.09
+        if self.imm_mu[2] > 0.20:
+            self._imm_bvio, self._imm_Pvio = bvio_new, Pvio_new
+        else:
+            d0 = math.exp(-dt / 0.35)
+            self._imm_bvio = [self._imm_bvio[0] * d0, self._imm_bvio[1] * d0]
+            self._imm_Pvio = 0.09
+
+        m2_now = (self.imm_mu[2] > 0.80)
+        if m2_now and not self._imm_m2_prev:
+            self.imm_m2_events += 1
+        self._imm_m2_prev = m2_now
+
+        if self.imm_mu[1] >= 0.80 and vd >= 0.11:
+            self._imm_active = True
+        elif self._imm_active and (self.imm_mu[1] <= 0.25 and vd < 0.16):
+            self._imm_active = False
+        return self._imm_active
+
+    def _check_ekf_poison(self, stamp, vx_n, vy_e, ek, px=None, py=None):
+        """Evaluate lag-free F=ma tilt-physics consistency via 2D Directional Vector CUSUM + 3-Mode IMM.
+        Cancels shared wind gusts via (r_E - r_V), cuts clean-flight FPs by -98%, detects stealth Mode-1
+        OF aliasing, and isolates VIO runaways in IMM mode M2. Returns (ekf_suspect, ekf_phys_err, vio_phys_err)."""
+        if self.ekf_phys_err_thr <= 0.0 or not math.isfinite(float(stamp)):
             return False, None, None
+        if vx_n is not None and not math.isfinite(float(vx_n)):
+            vx_n = None
+        if vy_e is not None and not math.isfinite(float(vy_e)):
+            vy_e = None
+        if vx_n is None or vy_e is None:
+            vx_n = vy_e = None
+        self._update_tilt_bias(stamp, vx_n, vy_e, ek)
+        if self._fdi_last_t is not None and stamp < self._fdi_last_t - 0.5:
+            self._fdi_reset()
+        dt = (stamp - self._fdi_last_t) if self._fdi_last_t is not None else 0.05
+        self._fdi_last_t = stamp
+        if dt <= 0.0 or dt > 1.0:
+            dt = 0.05
+
+        cd = self.drag_cd
         ekf_phys_err = None
         vio_phys_err = None
-        res = self.ekf_tilt_dv(stamp - 1.0, stamp)
-        if res is not None:
-            dvx_t, dvy_t, dvx_e, dvy_e, vmx_e, vmy_e, span = res
-            ekf_phys_err = math.hypot(dvx_e - (dvx_t - 0.15 * vmx_e * span),
-                                      dvy_e - (dvy_t - 0.15 * vmy_e * span))
-            self.last_ekf_phys_err = ekf_phys_err
-            if ekf_phys_err > self.ekf_phys_err_thr:
-                if stamp >= self.ekf_vel_suspect_until:
-                    self.ekf_poison_events += 1
-                self.ekf_vel_suspect_until = max(self.ekf_vel_suspect_until, stamp + self.ekf_suspect_hold_s)
-                self._ekf_recover_since = None
+        ekf_phys_err_2s = None
+        vio_phys_err_2s = None
+        t_v_now = self.vio_vel_tmid if (vx_n is not None and self.vio_vel_tmid is not None) else stamp
         if vx_n is not None and len(self.vio_vel_hist) >= 2:
-            v0 = None
+            v0_2 = None
             for e in self.vio_vel_hist:
-                dt_h = stamp - e[0]
-                if 0.30 <= dt_h <= 1.25:
-                    if v0 is None or abs(dt_h - 1.0) < abs((stamp - v0[0]) - 1.0):
-                        v0 = e
-            if v0 is not None:
-                res_v = self.ekf_tilt_dv(v0[0], stamp)
-                if res_v is not None:
-                    dvx_t, dvy_t, _, _, _, _, span_v = res_v
-                    vmx_v = 0.5 * (v0[1] + vx_n)
-                    vmy_v = 0.5 * (v0[2] + vy_e)
-                    vio_phys_err = math.hypot((vx_n - v0[1]) - (dvx_t - 0.15 * vmx_v * span_v),
-                                              (vy_e - v0[2]) - (dvy_t - 0.15 * vmy_v * span_v))
-                    self.last_vio_phys_err = vio_phys_err
-        # Early clear suspect latch once EKF obeys F=ma and agrees with VIO velocity for 0.5 s
-        if (stamp < self.ekf_vel_suspect_until and ek is not None and vx_n is not None
-                and ekf_phys_err is not None and ekf_phys_err < 0.22):
-            if math.hypot(vx_n - ek[3], vy_e - ek[4]) < 0.20:
+                dt_h = t_v_now - e[0]
+                if 1.45 <= dt_h <= 2.35:
+                    if v0_2 is None or abs(dt_h - 2.0) < abs((t_v_now - v0_2[0]) - 2.0):
+                        v0_2 = e
+            if v0_2 is not None:
+                dt_req2 = t_v_now - v0_2[0]
+                res_v2 = self.ekf_tilt_dv(v0_2[0], t_v_now, min_span=0.80 * dt_req2)
+                if res_v2 is not None:
+                    dvx_t2, dvy_t2, _, _, _, _, span_v2 = res_v2
+                    if span_v2 >= 0.80 * dt_req2:
+                        vmx_v2 = 0.5 * (v0_2[1] + vx_n)
+                        vmy_v2 = 0.5 * (v0_2[2] + vy_e)
+                        vio_phys_err_2s = math.hypot((vx_n - v0_2[1]) - (dvx_t2 - cd * vmx_v2 * span_v2),
+                                                     (vy_e - v0_2[2]) - (dvy_t2 - cd * vmy_v2 * span_v2))
+                        self.last_vio_phys_err_2s = vio_phys_err_2s
+        res2 = self.ekf_tilt_dv(stamp - 2.0, stamp, min_span=1.40)
+        if res2 is not None:
+            dvx_t2, dvy_t2, dvx_e2, dvy_e2, vmx_e2, vmy_e2, span2 = res2
+            ekf_phys_err_2s = math.hypot(dvx_e2 - (dvx_t2 - cd * vmx_e2 * span2),
+                                         dvy_e2 - (dvy_t2 - cd * vmy_e2 * span2))
+            self.last_ekf_phys_err_2s = ekf_phys_err_2s
+
+        r2d = self._compute_2d_residuals(stamp, vx_n, vy_e, ek, win_s=1.0)
+        if r2d is None:
+            r2d = self._compute_2d_residuals(stamp, vx_n, vy_e, ek, win_s=0.45)
+        vc_alarm = False
+        if r2d is not None:
+            rex, rey, rvx, rvy, dvx_d, dvy_d, span = r2d
+            ekf_phys_err = math.hypot(rex, rey)
+            vio_phys_err = math.hypot(rvx, rvy)
+            self.last_ekf_phys_err = ekf_phys_err
+            self.last_vio_phys_err = vio_phys_err
+            vc_alarm = self._step_vector_cusum(dt, rex, rey, rvx, rvy, dvx_d, dvy_d, span)
+            self._step_imm_3mode(dt, rex, rey, rvx, rvy, dvx_d, dvy_d, span)
+            if vc_alarm:
+                already_susp = (stamp < self.ekf_vel_suspect_until)
+                if not already_susp:
+                    self.ekf_poison_events += 1
+                self.ekf_vel_suspect_until = max(self.ekf_vel_suspect_until, stamp + 1.5)
+                self._early_of_t = max(self._early_of_t, stamp)
+                self._ekf_recover_since = None
+        else:
+            res = self.ekf_tilt_dv(stamp - 1.0, stamp)
+            if res is not None:
+                dvx_t, dvy_t, dvx_e, dvy_e, vmx_e, vmy_e, span = res
+                ekf_phys_err = math.hypot(dvx_e - (dvx_t - cd * vmx_e * span),
+                                          dvy_e - (dvy_t - cd * vmy_e * span))
+                self.last_ekf_phys_err = ekf_phys_err
+                if stamp < self.ekf_vel_suspect_until and ekf_phys_err > self.ekf_phys_err_thr:
+                    self.ekf_vel_suspect_until = max(self.ekf_vel_suspect_until, stamp + self.ekf_suspect_hold_s)
+                    self._ekf_recover_since = None
+
+        # Sustained-poison latch renewal: once ekf_suspect is latched, keep it alive during steady-state
+        # constant-velocity OF aliasing while VIO stays F=ma-consistent and EKF velocity remains diverged.
+        if (stamp < self.ekf_vel_suspect_until and ek is not None
+                and vx_n is not None and vy_e is not None
+                and vio_phys_err is not None and vio_phys_err <= 0.25):
+            if math.hypot(vx_n - ek[3], vy_e - ek[4]) >= 0.30:
+                self.ekf_vel_suspect_until = max(self.ekf_vel_suspect_until, stamp + 1.5)
+                self._ekf_recover_since = None
+
+        # Early clear suspect latch ONLY once BOTH detector/velocity AND position correction
+        # (|p_vio - p_ekf| <= 0.10 m, corr_m <= 0.08 m) have drained for 0.5 s (#119).
+        if (not vc_alarm and stamp < self.ekf_vel_suspect_until and ek is not None and vx_n is not None
+                and (ekf_phys_err is None or ekf_phys_err < 0.22)):
+            pos_gap = (math.hypot(px - ek[0], py - ek[1])
+                       if (px is not None and py is not None) else 0.0)
+            corr_m = (float(self.last_out.get("corr_m", 0.0))
+                      if (self.last_out is not None and math.isfinite(float(self.last_out.get("corr_m", 0.0))))
+                      else 0.0)
+            if math.hypot(vx_n - ek[3], vy_e - ek[4]) < 0.20 and pos_gap <= 0.10 and corr_m <= 0.08:
                 if self._ekf_recover_since is None:
                     self._ekf_recover_since = stamp
                 elif stamp - self._ekf_recover_since >= 0.5:
@@ -2171,7 +3351,14 @@ class PositionSupervisor(object):
                     self._ekf_recover_since = None
             else:
                 self._ekf_recover_since = None
-        return (stamp < self.ekf_vel_suspect_until), ekf_phys_err, vio_phys_err
+        else:
+            self._ekf_recover_since = None
+        susp_now = (stamp < self.ekf_vel_suspect_until)
+        if self._was_ekf_suspect and not susp_now:
+            self.vio_xwin.clear()
+            self._early_of_t = -1e18
+        self._was_ekf_suspect = susp_now
+        return susp_now, ekf_phys_err, vio_phys_err
 
     def vio_velocity(self, now):
         """Fallback body-FRD horizontal velocity from healthy OpenVINS when belly_vel is unavailable.
@@ -2183,7 +3370,7 @@ class PositionSupervisor(object):
             return None
         if self.ekf_pos is None or self.ekf_vel is None or self.ekf_yaw is None:
             return None
-        if now - vs["stamp"] > 0.35 or self.vio_vel_ned is None:
+        if now - vs["stamp"] > 0.45 or self.vio_vel_ned is None:
             return None
         if len(self.vio_vel_buf) < 3 or (self.vio_vel_buf[-1][0] - self.vio_vel_buf[0][0]) < 0.12:
             return None
@@ -2192,19 +3379,21 @@ class PositionSupervisor(object):
             if sum(fresh) < self.vio_feat_good:
                 return None
         v_stamp, vx_n, vy_e = self.vio_vel_ned
-        if now - v_stamp > 0.35 or self.vio_last_acc > 15.0:
+        if now - v_stamp > 0.45 or self.vio_last_acc > 15.0:
             return None
-        # Cancel OpenVINS + finite-diff midpoint lag (~150-250 ms in log26) using pure attitude tilt F=ma
+        # Cancel OpenVINS + finite-diff midpoint lag (~150-400 ms in log26 / Mode 6) using pure attitude tilt F=ma
         # (uses only roll/pitch/yaw, NEVER EKF velocity, so stays 100% immune to EKF flow poisoning).
         t_mid = self.vio_vel_tmid if self.vio_vel_tmid is not None else v_stamp
         lag_s = now - t_mid
-        if 0.05 <= lag_s <= 0.45:
+        if 0.04 <= lag_s <= 0.60:
             res_lag = self.ekf_tilt_dv(t_mid, now, min_span=0.04)
             if res_lag is not None:
                 dvx_t, dvy_t, _, _, _, _, span_l = res_lag
                 sc_l = min(1.2, lag_s / max(span_l, 1e-3))
-                dvx_p = max(-0.35, min(0.35, (dvx_t - 0.15 * vx_n * span_l) * sc_l))
-                dvy_p = max(-0.35, min(0.35, (dvy_t - 0.15 * vy_e * span_l) * sc_l))
+                cd = self.drag_cd
+                # Clamp +-1.80 m/s (covers up to ~4.5 m/s^2 sprints over 0.4 s without clipping 75% like +-0.35: #133)
+                dvx_p = max(-1.80, min(1.80, (dvx_t - cd * (vx_n + 0.5 * dvx_t) * span_l) * sc_l))
+                dvy_p = max(-1.80, min(1.80, (dvy_t - cd * (vy_e + 0.5 * dvy_t) * span_l) * sc_l))
                 vx_n = vx_n + dvx_p
                 vy_e = vy_e + dvy_p
         spd = math.hypot(vx_n, vy_e)
@@ -2218,12 +3407,65 @@ class PositionSupervisor(object):
         ef = R_nb[0][0] * self.ekf_vel[0] + R_nb[1][0] * self.ekf_vel[1] + R_nb[2][0] * vz_d
         er = R_nb[0][1] * self.ekf_vel[0] + R_nb[1][1] * self.ekf_vel[1] + R_nb[2][1] * vz_d
         ed = R_nb[0][2] * self.ekf_vel[0] + R_nb[1][2] * self.ekf_vel[1] + R_nb[2][2] * vz_d
+        if not (math.isfinite(vf) and math.isfinite(vr) and math.isfinite(ed)):
+            return None
         sd = self.vio_vel_std + 0.12 * spd
         diff = math.hypot(vf - ef, vr - er)
+        ekf_suspect = (now < self.ekf_vel_suspect_until)
+        vio_phys_ok = (
+            self.last_vio_phys_err is not None
+            and (
+                self.last_vio_phys_err <= 0.40
+                or (
+                    self.last_ekf_phys_err is not None
+                    and self.last_ekf_phys_err >= 0.85
+                    and self.last_vio_phys_err < 0.75 * self.last_ekf_phys_err
+                    and self.last_ekf_phys_err >= self.last_vio_phys_err + 0.35
+                )
+            )
+        )
+        # F=ma-verified healthy VIO (real T810 lag-comp RMSE ~0.115 m/s) can be weighted tighter than
+        # unverified default 0.25 m/s so 10 Hz EV_vel resists 50 Hz aliased optical flow from tick 0.
+        if self.last_vio_phys_err is not None and self.last_vio_phys_err <= 0.12 and vs["q"] >= 80:
+            sd = min(sd, 0.16 + 0.08 * spd)
+        ep1 = self.last_ekf_phys_err
+        vp1 = self.last_vio_phys_err
+        ep2 = self.last_ekf_phys_err_2s
+        vp2 = self.last_vio_phys_err_2s
+        early_of_1s = (
+            vp1 is not None and ep1 is not None
+            and vp1 <= 0.08 and ep1 >= 0.10
+            and ep1 >= 2.5 * vp1 and ep1 >= vp1 + 0.07
+        )
+        early_of_2s = (
+            vp2 is not None and ep2 is not None
+            and vp2 <= 0.10 and ep2 >= 0.15
+            and ep2 >= 2.5 * vp2 and ep2 >= vp2 + 0.10
+        )
+        early_of_guard = (
+            self.ekf_phys_err_thr > 0.0
+            and (early_of_1s or early_of_2s)
+            and diff >= 0.09
+        )
+        if early_of_guard:
+            # Stamp in VIO timestamp domain (vs["stamp"]) so stamp - _early_of_t is never negative from vio_age
+            self._early_of_t = max(self._early_of_t, vs["stamp"])
+        early_of_hold = (
+            -0.25 <= (vs["stamp"] - self._early_of_t) <= 1.2
+            and vio_phys_ok
+            and diff >= 0.05
+        )
         max_lead = self.vio_vel_max_lead
+        if (ekf_suspect and vio_phys_ok) or early_of_guard or early_of_hold:
+            # Outvote 50 Hz aliased optical flow while keeping sent innovation (<= max_lead) inside EKF2_EVV_GATE=3.0
+            eff_diff = min(diff, max_lead)
+            sd = min(sd, max(0.09 + 0.04 * spd, 0.36 * eff_diff))
+        # Fail-safe right after a drift re-anchor (last_vio_phys_err is None): never send large
+        # unverified disagreement velocity before F=ma consistency has warmed up (log80 t=136.78 s).
+        if self.ekf_phys_err_thr > 0.0 and self.last_vio_phys_err is None and diff > 0.30:
+            return None
         if diff > max_lead:
-            ekf_suspect = (now < self.ekf_vel_suspect_until)
-            vio_phys_ok = (self.last_vio_phys_err is None or self.last_vio_phys_err <= 0.40)
+            # Fail-safe: require finite verified vio_phys_err <= 0.40 (never treat None as OK after drift re-anchor)
             if ekf_suspect and vio_phys_ok:
                 # Clamp velocity lead inside PX4 EKF2_EVV_GATE so EKF pulls back smoothly without a reset kick
                 sc = max_lead / diff
@@ -2233,6 +3475,38 @@ class PositionSupervisor(object):
                 return None
         self.vio_vel_sent += 1
         return ([vf, vr, ed], [sd * sd, sd * sd, 100.0])
+
+    def filter_belly_vel(self, now, bv):
+        """Guard belly EV_vel against non-finite values and unphysical single-tick spikes.
+        Yaw-turn blink holdover (<= 0.35 s, white-floor/disagree/height/flag gated) lives strictly in
+        BellyVel.velocity() so there is never double-hold chaining or safety-gate bypass (MC-BUG-2, RT-01/02)."""
+        if bv is None or not math.isfinite(float(now)):
+            return None
+        try:
+            vel, var = bv
+            vf, vr, ed = float(vel[0]), float(vel[1]), float(vel[2])
+            var_f, var_r, var_d = float(var[0]), float(var[1]), float(var[2])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (math.isfinite(vf) and math.isfinite(vr) and math.isfinite(ed)
+                and math.isfinite(var_f) and math.isfinite(var_r) and math.isfinite(var_d)
+                and var_f > 0.0 and var_r > 0.0 and var_d > 0.0):
+            return None
+        # Reject impossible single-tick flow spike (> 1.1 m/s step in <= 0.18 s at low tilt).
+        # Only apply yaw de-rotation when BOTH previous and current ekf_yaw are initialized (RT-02c).
+        if self._last_belly_vel is not None:
+            lt, lvf, lvr, _led, _lsf, _lsr, lyaw = self._last_belly_vel
+            dt_b = now - lt
+            if (0.0 < dt_b <= 0.18 and self.ekf_tilt_deg < 15.0
+                    and self.ekf_yaw is not None and lyaw is not None):
+                dy = wrap_pi(self.ekf_yaw - lyaw)
+                cd, sd_y = math.cos(dy), math.sin(dy)
+                pf = cd * lvf + sd_y * lvr
+                pr = -sd_y * lvf + cd * lvr
+                if math.hypot(vf - pf, vr - pr) > max(1.1, 6.0 * dt_b):
+                    return None
+        self._last_belly_vel = (now, vf, vr, ed, math.sqrt(var_f), math.sqrt(var_r), self.ekf_yaw)
+        return ([vf, vr, ed], [var_f, var_r, var_d])
 
     def _vio_quality(self, speed_xy, acc_xy, cov, stamp, now, ext_quality):
         if speed_xy > self.vio_speed_max:
@@ -2255,18 +3529,27 @@ class PositionSupervisor(object):
                 if q < 50:
                     why = "feat %d" % n
             if cov is not None and len(cov) == 36:
-                sig = math.sqrt(max(cov[0], cov[7], cov[14], 0.0))
-                if self.vio_sigma_rate > 0.0:
-                    self.vio_sig_hist.append((stamp, sig))
-                    while len(self.vio_sig_hist) > 2 and stamp - self.vio_sig_hist[0][0] > 2.0:
-                        self.vio_sig_hist.pop(0)
-                    dt_s = stamp - self.vio_sig_hist[0][0]
-                    if dt_s > 0.5:
-                        rate = (sig - self.vio_sig_hist[0][1]) / dt_s
-                        if rate > self.vio_sigma_rate and q > 30:
-                            q, why = 30, "dsig %.2f" % rate
-                elif sig > 0.30 and q > 30:
-                    q, why = 30, "sig %.2f" % sig
+                try:
+                    c0, c7, c14 = float(cov[0]), float(cov[7]), float(cov[14])
+                    cov_fin = math.isfinite(c0) and math.isfinite(c7) and math.isfinite(c14)
+                except (TypeError, ValueError):
+                    cov_fin = False
+                if not cov_fin:
+                    if q > 30:
+                        q, why = 30, "cov_nan"
+                else:
+                    sig = math.sqrt(max(c0, c7, c14, 0.0))
+                    if self.vio_sigma_rate > 0.0:
+                        self.vio_sig_hist.append((stamp, sig))
+                        while len(self.vio_sig_hist) > 2 and stamp - self.vio_sig_hist[0][0] > 2.0:
+                            self.vio_sig_hist.pop(0)
+                        dt_s = stamp - self.vio_sig_hist[0][0]
+                        if dt_s > 0.5:
+                            rate = (sig - self.vio_sig_hist[0][1]) / dt_s
+                            if rate > self.vio_sigma_rate and q > 30:
+                                q, why = 30, "dsig %.2f" % rate
+                    elif sig > 0.30 and q > 30:
+                        q, why = 30, "sig %.2f" % sig
             if self.vio_t_session is not None and stamp - self.vio_t_session < self.vio_settle_s and q > 40:
                 q, why = 40, "settle"
 
@@ -2305,11 +3588,25 @@ class PositionSupervisor(object):
         """Process an OpenVINS pose (or prealigned NED VIO pose in offline ULog replay)."""
         if not self.allow_vio:
             return
+        if not (math.isfinite(float(stamp)) and math.isfinite(float(now))):
+            return
+        try:
+            pf = (float(p[0]), float(p[1]), float(p[2]))
+            qf = (float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2]), float(q_xyzw[3]))
+        except (TypeError, ValueError, IndexError):
+            return
+        if not (all(math.isfinite(v) for v in pf) and all(math.isfinite(v) for v in qf)):
+            return
+        if (qf[0] * qf[0] + qf[1] * qf[1] + qf[2] * qf[2] + qf[3] * qf[3]) < 1e-12:
+            return
+        # Ignore duplicate VIO timestamp without resetting the entire session (avoids 1.3 s blackout)
+        if self.vio_last_stamp is not None and abs(stamp - self.vio_last_stamp) <= 1e-6:
+            return
         if prealigned_ned:
-            p_L = [float(p[0]), float(p[1]), float(p[2])]
-            R_BL = mat_from_quat(*q_xyzw)
+            p_L = [pf[0], pf[1], pf[2]]
+            R_BL = mat_from_quat(*qf)
         else:
-            p_L, R_BL = ov_to_frd(p, q_xyzw)
+            p_L, R_BL = ov_to_frd(pf, qf)
 
         ek = self.ekf_at(stamp)
         ekf_spd = math.hypot(ek[3], ek[4]) if ek is not None else 0.0
@@ -2338,6 +3635,7 @@ class PositionSupervisor(object):
             self.vio_vel_tmid = None
             self.last_vio_phys_err = None
             self.vio_last_acc = 0.0
+            self._fdi_reset()
             self.vio_yramp_until = -1e18
             self.vio_t_session = stamp
             self.vio_q_low = True
@@ -2363,8 +3661,9 @@ class PositionSupervisor(object):
                 if self.vio_prev_vel is not None:
                     acc_xy = math.hypot(v_ned[0] - self.vio_prev_vel[0], v_ned[1] - self.vio_prev_vel[1]) / dt
                 self.vio_prev_vel = v_ned
-                # Compare step against EKF motion over same dt (skip when EKF velocity itself is suspect)
-                if ek is not None and ek_prev is not None and not ekf_suspect_now:
+                # Compare step against EKF motion over same dt (skip when EKF velocity is suspect or EKF just XY-reset)
+                no_step_xy_rst = (self.last_xy_rst_t is None or self.last_xy_rst_t <= self.vio_last_stamp)
+                if ek is not None and ek_prev is not None and not ekf_suspect_now and no_step_xy_rst:
                     d_ned = matvec(self.vio_R_al, [dx, dy, 0.0])
                     step_err = math.hypot(d_ned[0] - (ek[0] - ek_prev[0]), d_ned[1] - (ek[1] - ek_prev[1]))
                     if step_err > max(self.vio_jump_m, 1.5 * dt):
@@ -2452,8 +3751,9 @@ class PositionSupervisor(object):
             vio_vel = self._vio_vel_from_buf(stamp, p_L)
             if vio_vel is not None:
                 self.vio_vel_ned = (stamp, vio_vel[0], vio_vel[1])
-                if not self.vio_vel_hist or stamp - self.vio_vel_hist[-1][0] >= 0.04:
-                    self.vio_vel_hist.append((stamp, vio_vel[0], vio_vel[1]))
+                t_hist = self.vio_vel_tmid if self.vio_vel_tmid is not None else stamp
+                if not self.vio_vel_hist or t_hist - self.vio_vel_hist[-1][0] >= 0.04:
+                    self.vio_vel_hist.append((t_hist, vio_vel[0], vio_vel[1]))
         else:
             self.vio_vel_buf.clear()
             self.vio_vel_hist.clear()
@@ -2463,7 +3763,7 @@ class PositionSupervisor(object):
 
         ekf_suspect, ekf_phys_err, vio_phys_err = self._check_ekf_poison(
             stamp, vio_vel[0] if vio_vel is not None else None,
-            vio_vel[1] if vio_vel is not None else None, ek,
+            vio_vel[1] if vio_vel is not None else None, ek, px=px, py=py,
         )
 
         # Sliding-window VIO vs EKF/gyro consistency check (catches smooth runaway XY/yaw drift)
@@ -2499,22 +3799,45 @@ class PositionSupervisor(object):
                     if self.feats:
                         fresh = [c for (t, c) in self.feats.values() if now - t < 1.0]
                         feats_ok = (sum(fresh) >= self.vio_feat_good)
+                    ep2_w = self.last_ekf_phys_err_2s
+                    vp2_w = self.last_vio_phys_err_2s
                     rel_ekf_worse = (
                         self.ekf_phys_err_thr > 0.0
                         and ekf_phys_err is not None and vio_phys_err is not None
-                        and ekf_phys_err > min(0.24, self.ekf_phys_err_thr)
-                        and vio_phys_err <= 0.22
-                        and ekf_phys_err >= vio_phys_err + 0.15
+                        and (
+                            (ekf_phys_err > min(0.24, self.ekf_phys_err_thr)
+                             and vio_phys_err <= 0.22 and ekf_phys_err >= vio_phys_err + 0.15)
+                            or (-0.25 <= (stamp - self._early_of_t) <= 3.0
+                                and vio_phys_err <= 0.40 and ekf_phys_err >= vio_phys_err)
+                            or (ekf_phys_err >= 0.85 and vio_phys_err < 0.75 * ekf_phys_err
+                                and ekf_phys_err >= vio_phys_err + 0.35)
+                        )
                     )
                     if rel_ekf_worse:
                         if stamp >= self.ekf_vel_suspect_until:
                             self.ekf_poison_events += 1
                         self.ekf_vel_suspect_until = max(self.ekf_vel_suspect_until, stamp + self.ekf_suspect_hold_s)
                         self._ekf_recover_since = None
+                        self._was_ekf_suspect = True
                         ekf_suspect = True
-                    vio_phys_ok = (
+                    # Avoid recovery deadlock (log25): while ekf_suspect is active and vio_vel_hist is still
+                    # warming up (~0.40-0.55 s after a re-anchor), wait until vio_phys_err is computed before
+                    # blaming VIO (unless displacement error is catastrophic > 1.5 m).
+                    vio_warmup_grace = (
                         ekf_suspect and feats_ok and (not self.vio_q_low) and q >= self.vio_q_recover
-                        and vio_vel is not None and vio_phys_err is not None and vio_phys_err <= 0.35
+                        and vio_phys_err is None and (stamp - w0_xy[0]) < 0.65 and max(err_vec, err_3) < 1.5
+                    )
+                    vio_phys_good = (
+                        vio_phys_err is not None
+                        and (vio_phys_err <= 0.40
+                             or (ekf_phys_err is not None and ekf_phys_err >= 0.85
+                                 and vio_phys_err < 0.75 * ekf_phys_err
+                                 and ekf_phys_err >= vio_phys_err + 0.35))
+                    )
+                    vio_phys_ok = (
+                        vio_warmup_grace
+                        or (ekf_suspect and feats_ok and (not self.vio_q_low) and q >= self.vio_q_recover
+                            and vio_vel is not None and vio_phys_good)
                     )
                     if vio_phys_ok:
                         if not why:
@@ -2649,6 +3972,12 @@ class PositionSupervisor(object):
 
     def step(self, now, vel_aiding_ok=False):
         """Run one publish tick at time `now` (s). Returns dict to publish or None."""
+        try:
+            now = float(now)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(now):
+            return None
         if (not self.ekf_xy_valid or self.ekf_pos is None or self.ekf_lpos_t is None
                 or self.ekf_yaw is None or self.ekf_att_t is None):
             self.active_source = "none"
@@ -2683,41 +4012,66 @@ class PositionSupervisor(object):
             and vs is not None
             and vs["usable"]
             and math.isfinite(vs["x"])
+            and math.isfinite(vs["y"])
+            and math.isfinite(vs["yaw"])
             and -0.10 <= now - vs["stamp"] <= self.stale_s
         )
         vio_r2_fresh = vio_fresh
 
         lf = self.lidar_fix
         lidar_age = (now - lf["t"]) if lf is not None else 1e9
+        max_carry_s = self.lidar_stale_s + self.lidar_drop_grace_s
         lidar_in_grace = (
             self.active_source == "lidar"
             and self.lidar_drop_grace_s > 0.0
             and lf is not None
             and lf["rank"] == 3
-            and self.lidar_stale_s < lidar_age <= self.lidar_stale_s + self.lidar_drop_grace_s
+            and self.lidar_stale_s < lidar_age <= max_carry_s
         )
-        lidar_fresh = (
-            self.allow_lidar
-            and not self.lidar_lost
+        r2_min_pts = min(self.lidar_min_pts, 16)
+        r2_aid_ok = (
+            lf is not None
+            and lf["rank"] == 2
+            and lf.get("u_ned") is not None
+            and lf.get("r2_aid", False)
+            and lf["inl"] >= max(self.lidar_min_inl, 0.55)
+            and lf["n"] >= r2_min_pts
+            and -0.10 <= lidar_age <= self.lidar_stale_s
+        )
+        r2_locked_ok = (
+            not self.lidar_lost
             and lf is not None
-            and (lf["rank"] == 3 or (lf["rank"] == 2 and lf.get("u_ned") is not None))
+            and lf["rank"] == 2
+            and lf.get("u_ned") is not None
+            and lf["inl"] >= max(self.lidar_min_inl, 0.55)
+            and lf["n"] >= r2_min_pts
+            and -0.10 <= lidar_age <= self.lidar_stale_s
+        )
+        r3_locked_ok = (
+            not self.lidar_lost
+            and lf is not None
+            and lf["rank"] == 3
             and lf["inl"] >= self.lidar_min_inl
             and lf["n"] >= self.lidar_min_pts
             and ((-0.10 <= lidar_age <= self.lidar_stale_s) or lidar_in_grace)
         )
+        lidar_fresh = bool(self.allow_lidar and (r3_locked_ok or r2_locked_ok or r2_aid_ok))
         if lidar_fresh:
-            dt_prop = max(0.0, min(lidar_age, 0.35))
+            dt_prop = max(0.0, min(lidar_age, max_carry_s))
             d_ex = self.ekf_pos[0] - lf["ekf_x"]
             d_ey = self.ekf_pos[1] - lf["ekf_y"]
+            # Scale EKF-delta carry cap with lidar_age (up to 2.5 m/s + 0.3 m) so 1.0 m/s cruise never
+            # snaps backward across 0.8 m during a 0.9-1.2 s lidar gap inside lidar_stale_s.
+            max_d_ekf = max(0.8, 2.5 * dt_prop + 0.3)
             no_xy_rst = (
                 (self.last_xy_rst_t is None or self.last_xy_rst_t <= lf["t"])
                 and self.ekf_rst_counts["xy"] == lf.get("xy_rst", self.ekf_rst_counts["xy"])
             )
-            if lidar_in_grace and not (no_xy_rst and math.hypot(d_ex, d_ey) <= 0.8):
+            if lidar_in_grace and not (no_xy_rst and math.hypot(d_ex, d_ey) <= max_d_ekf):
                 lidar_fresh = False
                 lidar_in_grace = False
         if lidar_fresh:
-            if no_xy_rst and math.hypot(d_ex, d_ey) <= 0.8 and lidar_age <= self.lidar_stale_s + self.lidar_drop_grace_s:
+            if no_xy_rst and math.hypot(d_ex, d_ey) <= max_d_ekf and lidar_age <= max_carry_s:
                 lx_p = lf["x"] + d_ex
                 ly_p = lf["y"] + d_ey
             else:
@@ -2768,7 +4122,8 @@ class PositionSupervisor(object):
                 ekf_yaw_ref = wrap_pi(self.ekf_yaw + (gy_now - gy_att))
             else:
                 ekf_yaw_ref = self.ekf_yaw
-            t_sample = max(now, self.last_pub_stamp + 0.05)
+            min_step = min(0.05, 0.5 / max(self.rate_hz, 1.0))
+            t_sample = max(now, self.last_pub_stamp + min_step)
             pred_yaw = self._gyro_pred_yaw(t_sample)
             if pred_yaw is not None:
                 dy_g = wrap_pi(ref_yaw - pred_yaw)
@@ -2777,6 +4132,7 @@ class PositionSupervisor(object):
                     ref_yaw = wrap_pi(pred_yaw + math.copysign(lim_g, dy_g))
             cand_source = "vio"
 
+        min_step = min(0.05, 0.5 / max(self.rate_hz, 1.0))
         if self.land_hold:
             p_ekf_xy = [self.ekf_pos[0], self.ekf_pos[1]]
             ekf_yaw_ref = self.ekf_yaw
@@ -2789,17 +4145,18 @@ class PositionSupervisor(object):
                     self.land_latch = list(p_ekf_xy)
             ref_xy = list(self.land_latch)
             ref_yaw = ekf_yaw_ref
-            t_sample = max(now, self.last_pub_stamp + 0.05)
+            t_sample = max(now, self.last_pub_stamp + min_step)
             cand_source = "land"
 
         if vel_aiding_ok:
             self._last_vel_aid_t = now
-        vel_aid_recent = bool(vel_aiding_ok or (now - self._last_vel_aid_t) <= 1.0)
+        vel_aid_recent = bool(vel_aiding_ok or (0.0 <= (now - self._last_vel_aid_t) <= 1.0))
         eff_holdover_s = self.holdover_vel_s if (vel_aid_recent and self.holdover_s > 0.0) else self.holdover_s
         if cand_source != "none":
             self.last_good_source_t = now
         elif (
-            eff_holdover_s > 0.0
+            self.active_source != "none"
+            and eff_holdover_s > 0.0
             and self.last_good_source_t is not None
             and 0.0 < now - self.last_good_source_t <= eff_holdover_s
             and self.last_pub_xy is not None
@@ -2808,18 +4165,23 @@ class PositionSupervisor(object):
             # Short-outage EKF-propagated continuity at inflated variance (pos_std=1.5 m, q=55):
             # prevents PX4 ev_control.cpp:102 from stopping EV after 400 ms and triggering a hard
             # startEvPosFusion() xy_reset_counter++ step (22 resets in log85) on brief VIO/lidar gaps.
+            # Never resurrects from active_source == "none" on a later belly_vel blink!
             p_ekf_xy = [self.ekf_pos[0], self.ekf_pos[1]]
             ekf_yaw_ref = self.ekf_yaw
             prev_ix = self.last_pub_xy[0] - self.last_ekf_xy[0]
             prev_iy = self.last_pub_xy[1] - self.last_ekf_xy[1]
             prev_iyaw = wrap_pi(self.last_pub_yaw - self.last_ekf_yaw)
-            ref_xy = [p_ekf_xy[0] + 0.85 * prev_ix, p_ekf_xy[1] + 0.85 * prev_iy]
+            prev_in = math.hypot(prev_ix, prev_iy)
+            # Cap single-tick decay to <= 0.06 m when coming down from land_max_lead=0.60 m (smooth land->holdover)
+            decay = max(0.85, 1.0 - 0.06 / max(prev_in, 1e-6)) if prev_in > self.max_lead else 0.85
+            ref_xy = [p_ekf_xy[0] + decay * prev_ix, p_ekf_xy[1] + decay * prev_iy]
             ref_yaw = wrap_pi(ekf_yaw_ref + 0.85 * prev_iyaw)
-            t_sample = max(now, self.last_pub_stamp + 0.05)
+            t_sample = max(now, self.last_pub_stamp + min_step)
             cand_source = "holdover"
 
         if cand_source == "none":
             self.active_source = "none"
+            self.last_good_source_t = None
             self._r2_using_vio = False
             self.hover_hold = False
             self.hover_since = None
@@ -2828,9 +4190,9 @@ class PositionSupervisor(object):
             return None
 
         # Ensure strictly increasing timestamp_sample (PX4 drops samples < _min_obs_interval_us apart)
-        if t_sample <= self.last_pub_stamp + 0.04:
+        if t_sample <= self.last_pub_stamp + 0.8 * min_step:
             if cand_source in ("lidar", "lidar_r2", "holdover", "land"):
-                t_sample = max(now, self.last_pub_stamp + 0.05)
+                t_sample = max(now, self.last_pub_stamp + min_step)
             else:
                 return None
 
@@ -2841,14 +4203,20 @@ class PositionSupervisor(object):
         c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
         speed_xy_now = math.hypot(self.ekf_vel[0], self.ekf_vel[1])
         # Hands-off hover (manual/hold modes only, not OFFBOARD/MISSION/RTL):
-        # live RC sticks centred & low horizontal speed -> suppress corr_xy rubber-band drift
-        # (log19 t=121..134 s: draining 0.50 m relock corr_xy + 0.25 m open lead at 0.36 m/s pulled drone ~75 cm).
+        # live RC sticks centred & low horizontal speed (with 0.15/0.22 m/s hysteresis to avoid chatter).
+        spd_calm_lim = 0.22 if self._prev_hover_calm else 0.15
         hover_calm = (
             not self.auto_nav
             and self.rc_t is not None
-            and (now - self.rc_t) <= 1.0
+            and 0.0 <= (now - self.rc_t) <= 1.0
             and self.sticks_centred
-            and speed_xy_now < 0.15
+            and speed_xy_now < spd_calm_lim
+        )
+        vio_of_guard = (
+            cand_source == "vio"
+            and vs is not None and vs["q"] >= 80
+            and self.last_vio_phys_err is not None and self.last_vio_phys_err <= 0.25
+            and (now < self.ekf_vel_suspect_until or -0.25 <= (vs["stamp"] - self._early_of_t) <= 1.5)
         )
         if cand_source in ("lidar", "lidar_r2"):
             v_eff = min(self.v_nudge_max, self.v_nudge + self.v_nudge_gain * c_norm)
@@ -2856,10 +4224,17 @@ class PositionSupervisor(object):
             v_eff = self.land_v
         elif cand_source == "vio":
             v_vio_max = min(self.v_nudge_max, 0.25)
-            v_eff = min(v_vio_max, self.v_nudge + 0.5 * self.v_nudge_gain * c_norm) if not hover_calm else self.v_nudge
+            if vio_of_guard:
+                # Immediately match aliased-OF pull rate (up to v_vio_max=0.25 m/s) so pub tracks
+                # truthful F=ma-verified VIO instead of spilling 10-15 cm into corr_xy (#153/#155).
+                v_eff = v_vio_max
+            else:
+                v_eff = min(v_vio_max, self.v_nudge + 0.5 * self.v_nudge_gain * c_norm) if not hover_calm else self.v_nudge
         else:
             v_eff = self.v_nudge
-        v_corr = min(v_eff, self.v_corr_hover) if (hover_calm and cand_source in ("lidar", "lidar_r2", "vio")) else v_eff
+        v_corr = (min(v_eff, self.v_corr_hover)
+                  if (hover_calm and not vio_of_guard and cand_source in ("lidar", "lidar_r2", "vio"))
+                  else v_eff)
         hover_calm_entered = False
         if cand_source == "holdover":
             self.corr_xy = [0.0, 0.0]
@@ -2946,10 +4321,11 @@ class PositionSupervisor(object):
                 self._r2_using_vio = False
             dt = max(1e-3, min(now - self.last_pub_t, 0.5))
             if (hover_calm and not self._prev_hover_calm
-                    and cand_source in ("lidar", "lidar_r2", "vio")
-                    and c_norm > 0.05 and self.last_pub_xy is not None):
-                # Pilot just came to a hands-off hover while an unpaid relock corr_xy was still draining:
-                # fold any open innovation (pub - ekf) back into corr_xy so EKF stops pulling the drone sideways.
+                    and cand_source in ("lidar", "lidar_r2")
+                    and c_norm > 0.35 and self.last_pub_xy is not None):
+                # Pilot just came to a hands-off hover while a large unpaid lidar relock offset (> 0.35 m)
+                # was still draining: fold open innovation back into corr_xy so EKF stops rubber-banding
+                # the drone sideways. Smaller offsets (<= 0.35 m) and VIO use Step 3 slew-limiting cleanly.
                 self.corr_xy = [ref_xy[0] - p_ekf_xy[0], ref_xy[1] - p_ekf_xy[1]]
                 c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
                 hover_calm_entered = True
@@ -2967,37 +4343,39 @@ class PositionSupervisor(object):
         pub_yaw = wrap_pi(ref_yaw - self.corr_yaw)
 
         # 3. Safety rate-limit on innovation relative to EKF (prevents any sub-threshold glitch step)
-        if not gap and not hover_calm_entered and dt > 0.0 and self.last_pub_xy is not None and self.last_ekf_xy is not None:
-            e_x = pub_xy[0] - p_ekf_xy[0]
-            e_y = pub_xy[1] - p_ekf_xy[1]
-            ep_x = self.last_pub_xy[0] - self.last_ekf_xy[0]
-            ep_y = self.last_pub_xy[1] - self.last_ekf_xy[1]
-            de_x, de_y = e_x - ep_x, e_y - ep_y
-            de_norm = math.hypot(de_x, de_y)
-            pub_step = math.hypot(pub_xy[0] - self.last_pub_xy[0], pub_xy[1] - self.last_pub_xy[1])
-            # While hovering hands-off, absorb sudden ref teleport jumps (> 0.12 m, e.g. vertical climb changing
-            # 2D lidar slice) into corr_xy at v_corr instead of yanking the drone sideways; normal hover drift
-            # (<= 0.12 m/tick) uses strict dt-scaled v_eff * dt so innovation rate never exceeds v_eff even under
-            # hover jitter or high tick rates, while still crossing zero smoothly out of any wrong-sign innovation.
-            hover_jump = bool(hover_calm and cand_source in ("lidar", "lidar_r2", "vio") and pub_step > 0.12)
-            max_step = (v_corr * dt) if hover_jump else (v_eff * dt)
-            if de_norm > max_step:
-                # Allow innovation to shrink when EKF converges toward a steady pub_xy
-                e_norm = math.hypot(e_x, e_y)
-                ep_norm = math.hypot(ep_x, ep_y)
-                ekf_converged = (
-                    e_norm <= ep_norm
-                    and not hover_jump
-                    and (e_x * ep_x + e_y * ep_y) >= 0.0
-                    and pub_step <= max_step + 1e-6
-                )
-                if not ekf_converged:
-                    scale = max_step / de_norm
-                    e_x = ep_x + de_x * scale
-                    e_y = ep_y + de_y * scale
-                    pub_xy = [p_ekf_xy[0] + e_x, p_ekf_xy[1] + e_y]
-                    self.corr_xy = [ref_xy[0] - pub_xy[0], ref_xy[1] - pub_xy[1]]
+        if not gap and dt > 0.0 and self.last_pub_xy is not None and self.last_ekf_xy is not None:
+            if not hover_calm_entered:
+                e_x = pub_xy[0] - p_ekf_xy[0]
+                e_y = pub_xy[1] - p_ekf_xy[1]
+                ep_x = self.last_pub_xy[0] - self.last_ekf_xy[0]
+                ep_y = self.last_pub_xy[1] - self.last_ekf_xy[1]
+                de_x, de_y = e_x - ep_x, e_y - ep_y
+                de_norm = math.hypot(de_x, de_y)
+                pub_step = math.hypot(pub_xy[0] - self.last_pub_xy[0], pub_xy[1] - self.last_pub_xy[1])
+                # While hovering hands-off, absorb sudden ref teleport jumps (> 0.12 m, e.g. vertical climb changing
+                # 2D lidar slice) into corr_xy at v_corr instead of yanking the drone sideways; normal hover drift
+                # (<= 0.12 m/tick) uses strict dt-scaled v_eff * dt so innovation rate never exceeds v_eff even under
+                # hover jitter or high tick rates, while still crossing zero smoothly out of any wrong-sign innovation.
+                hover_jump = bool(hover_calm and cand_source in ("lidar", "lidar_r2", "vio") and pub_step > 0.12)
+                max_step = (v_corr * dt) if hover_jump else (v_eff * dt)
+                if de_norm > max_step:
+                    # Allow innovation to shrink when EKF converges toward a steady pub_xy
+                    e_norm = math.hypot(e_x, e_y)
+                    ep_norm = math.hypot(ep_x, ep_y)
+                    ekf_converged = (
+                        e_norm <= ep_norm
+                        and not hover_jump
+                        and (e_x * ep_x + e_y * ep_y) >= 0.0
+                        and pub_step <= max_step + 1e-6
+                    )
+                    if not ekf_converged:
+                        scale = max_step / de_norm
+                        e_x = ep_x + de_x * scale
+                        e_y = ep_y + de_y * scale
+                        pub_xy = [p_ekf_xy[0] + e_x, p_ekf_xy[1] + e_y]
+                        self.corr_xy = [ref_xy[0] - pub_xy[0], ref_xy[1] - pub_xy[1]]
 
+            # Always enforce yaw rate limit (even on hover_calm_entered rising edge!)
             ey_now = wrap_pi(pub_yaw - ekf_yaw_ref)
             ey_prev = wrap_pi(self.last_pub_yaw - self.last_ekf_yaw)
             dey = wrap_pi(ey_now - ey_prev)
@@ -3008,11 +4386,33 @@ class PositionSupervisor(object):
                     pub_yaw = wrap_pi(ekf_yaw_ref + ey_now)
                     self.corr_yaw = wrap_pi(ref_yaw - pub_yaw)
 
+        # Prevent large folded corr_xy + ref jitter from flipping innovation onto the wrong side of EKF
+        # (log26 Seg 6: 57 wrong-sign ticks when corr_y=-0.556 overshot ref_y-ekf_y=-0.40 -> pub_y=+0.10).
+        if cand_source in ("lidar", "lidar_r2", "vio") and math.hypot(self.corr_xy[0], self.corr_xy[1]) > 0.02:
+            rx_e = ref_xy[0] - p_ekf_xy[0]
+            ry_e = ref_xy[1] - p_ekf_xy[1]
+            r2_e = rx_e * rx_e + ry_e * ry_e
+            if r2_e > 1e-6:
+                px_e = pub_xy[0] - p_ekf_xy[0]
+                py_e = pub_xy[1] - p_ekf_xy[1]
+                dot_pr = px_e * rx_e + py_e * ry_e
+                if dot_pr < 0.0:
+                    proj = dot_pr / r2_e
+                    pub_xy = [pub_xy[0] - proj * rx_e, pub_xy[1] - proj * ry_e]
+                    self.corr_xy = [ref_xy[0] - pub_xy[0], ref_xy[1] - pub_xy[1]]
+
         # 4. Cap maximum lead ahead of EKF so EKF2 innovation gate never rejects/resets
         e_x = pub_xy[0] - p_ekf_xy[0]
         e_y = pub_xy[1] - p_ekf_xy[1]
         e_norm = math.hypot(e_x, e_y)
-        max_lead = self.land_max_lead if cand_source == "land" else self.max_lead
+        if cand_source == "land":
+            max_lead = self.land_max_lead
+        elif cand_source == "holdover" and self.last_pub_xy is not None and self.last_ekf_xy is not None:
+            prev_lead = math.hypot(self.last_pub_xy[0] - self.last_ekf_xy[0],
+                                   self.last_pub_xy[1] - self.last_ekf_xy[1])
+            max_lead = max(self.max_lead, min(self.land_max_lead, prev_lead))
+        else:
+            max_lead = self.max_lead
         if e_norm > max_lead:
             scale = max_lead / e_norm
             pub_xy = [p_ekf_xy[0] + e_x * scale, p_ekf_xy[1] + e_y * scale]
@@ -3082,6 +4482,14 @@ class PositionSupervisor(object):
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         else:
             pos_std, yaw_std = self.pos_std_vio, self.yaw_std_vio
+            if vio_of_guard:
+                # Stiffen EV_pos immediately on early_of_guard or ekf_suspect (var 0.0225 vs 0.1225 m^2 = 5.4x)
+                # while keeping max_lead=0.25 m well inside EKF2_EVP_GATE=3.0 (test_ratio <= 0.53).
+                pos_std = min(pos_std, 0.15)
+            elif (vs is not None and vs["q"] >= 80
+                    and self.last_vio_phys_err is not None and self.last_vio_phys_err <= 0.12):
+                # F=ma-verified healthy VIO reduces acceleration tracking lag from ~5 cm to ~2 cm.
+                pos_std = min(pos_std, 0.22)
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         qual = 55 if self.active_source == "holdover" else 100
 
@@ -3145,37 +4553,60 @@ class PositionSupervisor(object):
 def _should_lidar_search(need_search, fix, local_relock_ok, min_inl, min_pts):
     """Return True only when local ICP needs a wider grid search.
     When already locked (not need_search), never burn CPU or risk corridor-alias hijacking on a
-    wide search while local ICP already holds a valid rank-3 lock (log26 ran 139 locked searches,
-    burning 52% of 1 Nano core and walking +0.64 m onto a corridor alias)."""
+    wide search while local ICP already holds a valid rank-3 lock OR a valid oriented rank-2
+    corridor lock (u_perp finite, inl >= min_inl, n >= min_pts: log26/log27/Mode 7 #135)."""
     if need_search:
         return not local_relock_ok
-    if fix is None or fix.get("rank", 0) < 3:
+    if fix is None:
         return True
+    rk = fix.get("rank", 0)
+    if rk < 2:
+        return True
+    if rk == 2:
+        up = fix.get("u_perp")
+        if up is None:
+            return True
+        try:
+            if not (math.isfinite(float(up[0])) and math.isfinite(float(up[1]))):
+                return True
+        except (TypeError, ValueError, IndexError):
+            return True
     if fix.get("inl", 0.0) < min_inl or fix.get("n", 0) < min_pts:
         return True
     return False
 
 
-def _accept_search_fix(need_search, fix, fix_s, prior_ekf, min_inl):
+def _accept_search_fix(need_search, fix, fix_s, prior_ekf, min_inl, min_pts=24):
     """Decide whether a grid-search ICP fix should replace the local ICP fix.
     When locked (not need_search), guard against false corridor aliases regardless of whether local ICP
     returned rank-3, rank-2, or None by requiring fix_s to stay within 0.35 m and 8 deg of prior_ekf
-    (plus >= +0.08 inl when local ICP already has a valid rank-3 lock)."""
+    (plus >= +0.08 inl when local ICP already has a valid rank-3 lock with n >= min_pts)."""
     if fix_s is None:
         return False
+    ps = fix_s.get("pose")
+    if ps is None or not all(math.isfinite(float(v)) for v in ps[:3]):
+        return False
+    inl_s = float(fix_s.get("inl", 0.0))
+    if not math.isfinite(inl_s):
+        return False
     if not need_search:
-        ps = fix_s["pose"]
         dxy = math.hypot(float(ps[0]) - float(prior_ekf[0]), float(ps[1]) - float(prior_ekf[1]))
         da = abs(wrap_pi(float(ps[2]) - float(prior_ekf[2])))
-        if dxy > 0.35 or da > math.radians(8.0):
+        if not (math.isfinite(dxy) and math.isfinite(da)) or dxy > 0.35 or da > math.radians(8.0):
             return False
-        if (fix is not None and fix.get("rank", 0) == 3
-                and fix.get("inl", 0.0) >= min_inl
-                and fix_s.get("inl", 0.0) < fix.get("inl", 0.0) + 0.08):
+        local_valid_r3 = (
+            fix is not None and fix.get("rank", 0) == 3
+            and fix.get("inl", 0.0) >= min_inl
+            and fix.get("n", 0) >= min_pts
+        )
+        if local_valid_r3 and inl_s < fix.get("inl", 0.0) + 0.08:
             return False
     if fix is None:
         return True
-    return (fix_s.get("rank", 0), fix_s.get("inl", 0.0)) > (fix.get("rank", 0), fix.get("inl", 0.0))
+    # Prefer a fix that meets min_pts over an unusable n < min_pts local fix
+    fix_ok_n = int(fix.get("n", 0) >= min_pts)
+    srch_ok_n = int(fix_s.get("n", 0) >= min_pts)
+    return (srch_ok_n, fix_s.get("rank", 0), inl_s) > (fix_ok_n, fix.get("rank", 0), float(fix.get("inl", 0.0)))
 
 
 def main():
@@ -3611,6 +5042,8 @@ def main():
             return
         st["last_att_w"] = w_now
         ts, tss, qw, qx, qy, qz = att_parser.unpack(raw)
+        if not (math.isfinite(qw) and math.isfinite(qx) and math.isfinite(qy) and math.isfinite(qz)):
+            return
         n = now_s()
         if n <= 0.0:
             return
@@ -3635,6 +5068,8 @@ def main():
 
     def on_ang_vel(raw):
         _ts, tss, _gx, gy, gz = ang_vel_parser.unpack(raw)
+        if not (math.isfinite(_gx) and math.isfinite(gy) and math.isfinite(gz)):
+            return
         n = now_s()
         if belly is not None and n > 0.0:
             with lock:
@@ -3665,7 +5100,8 @@ def main():
         (_ts, tss, xy_valid, z_valid, v_xy_valid, _v_z_valid,
          x, y, z, xy_rst, vx, vy, vz, vxy_rst, hdg_rst,
          dist_bottom_valid, dist_bottom) = lpos_parser.unpack(raw)
-        fcs["rng"] = {"_t": time.time(), "dist_bottom": round(float(dist_bottom), 3),
+        fcs["rng"] = {"_t": time.time(), "_m": time.monotonic(),
+                      "dist_bottom": round(float(dist_bottom), 3) if math.isfinite(float(dist_bottom)) else None,
                       "dist_bottom_valid": dist_bottom_valid, "z_valid": z_valid,
                       "xy_valid": xy_valid, "v_xy_valid": v_xy_valid}
         n = now_s()
@@ -3684,7 +5120,7 @@ def main():
                 and xy_valid and v_xy_valid and n - st["last_vio_rx"] > 0.3 and n - st["last_init"] >= 0.05):
             qw, qx, qy, qz = st["att"][1]
             o = Odometry()
-            t = (tss - st["off_us"]) * 1e-6
+            t = max(0.0, (tss - st["off_us"]) * 1e-6)
             o.header.stamp.sec = int(t)
             o.header.stamp.nanosec = int((t - int(t)) * 1e9)
             o.header.frame_id = "global"
@@ -3702,12 +5138,15 @@ def main():
             return
         st["last_rc_w"] = w_now
         _ts, valid, src, roll, pitch, yaw, throttle, a1, a2, a3, a4, a5, a6 = rc_parser.unpack(raw)
-        fcs["rc"] = {"_t": time.time(), "valid": valid, "data_source": src,
-                     "roll": round(float(roll), 3), "pitch": round(float(pitch), 3),
-                     "yaw": round(float(yaw), 3), "throttle": round(float(throttle), 3),
-                     "aux1": round(float(a1), 3), "aux2": round(float(a2), 3),
-                     "aux3": round(float(a3), 3), "aux4": round(float(a4), 3),
-                     "aux5": round(float(a5), 3), "aux6": round(float(a6), 3)}
+        def _rf(v):
+            vf = float(v)
+            return round(vf, 3) if math.isfinite(vf) else None
+        fcs["rc"] = {"_t": time.time(), "_m": w_now, "valid": valid, "data_source": src,
+                     "roll": _rf(roll), "pitch": _rf(pitch),
+                     "yaw": _rf(yaw), "throttle": _rf(throttle),
+                     "aux1": _rf(a1), "aux2": _rf(a2),
+                     "aux3": _rf(a3), "aux4": _rf(a4),
+                     "aux5": _rf(a5), "aux6": _rf(a6)}
         if not valid:
             return
         n = now_s()
@@ -3797,21 +5236,22 @@ def main():
             if getattr(g, "_thick_tables", None) is None:
                 _thick_wall_tables_of(g)
             with lock:
-                mapst["gmap"] = g
-            if auto_map.mode == "auto":
-                auto_map.on_self_map_built(save_path, g)
-                with lock:
+                if auto_map.mode == "auto":
+                    auto_map.on_self_map_built(save_path, g)
                     mapst["self_map_active"] = False
+                mapst["gmap"] = g
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
-        g = self_map.rebuild(t, worker=self_map_worker)
-        if g is not None:
-            if getattr(g, "_thick_tables", None) is None:
-                _thick_wall_tables_of(g)
-            with lock:
-                mapst["gmap"] = g
-        mapst["rebuilding"] = False
+        try:
+            g = self_map.rebuild(t, worker=self_map_worker)
+            if g is not None:
+                if getattr(g, "_thick_tables", None) is None:
+                    _thick_wall_tables_of(g)
+                with lock:
+                    mapst["gmap"] = g
+        finally:
+            mapst["rebuilding"] = False
 
     def lidar_worker():
         yaw_off = math.radians(a.lidar_yaw)
@@ -3873,6 +5313,7 @@ def main():
                     # map drawn in the EKF frame: the matching prior is the EKF pose itself
                     init = (ek0[0], -ek0[1], -ek0[8])
                 prior, need_search, ek = sup.map_prior_from_ekf(t_scan, default_init=init)
+                raw_ekf_map = sup.raw_ekf_map_pose(ek)
                 has_map = (sup.map_to_ekf is not None)
                 relock_min_pts = sup.lidar_relock_min_pts
                 relock_min_inl = sup.lidar_relock_min_inl
@@ -3890,6 +5331,7 @@ def main():
             prior_ekf = prior.copy()
             prior_icp = prior.copy()
             did_search = 0
+            escape_to_raw = False
             if n_raw < 16:
                 dt_ms = (time.time() - c0) * 1e3
                 with lock:
@@ -3923,8 +5365,23 @@ def main():
                         prior_icp = prior_i
             else:
                 # Always try fast local ICP from EKF prior first (~1-2 ms laptop, ~6-12 ms Nano):
-                # skips expensive grid search whenever EKF drift is inside ICP's capture basin.
-                fix = icp(gmap, L, prior_ekf)
+                # locked 6 Hz tracking uses annealed Geman-McClure (k=0.085 m) for -78.6% bystander pull
+                # and -14% CPU; wide relock / need_search keeps Cauchy's wider capture basin.
+                fix = icp(gmap, L, prior_ekf, kernel=("cauchy" if need_search else "gm"))
+                # Dual-prior escape check (log27 bystander/corridor slide): if lidar_last_good_err pulled
+                # prior_ekf > 0.35 m away from raw EKF, test one cheap (~1 ms) local ICP from raw_ekf_map.
+                # If raw_ekf_map locks strongly onto static walls with significantly higher inliers, escape!
+                escape_to_raw = False
+                if (raw_ekf_map is not None
+                        and math.hypot(prior_ekf[0] - raw_ekf_map[0], prior_ekf[1] - raw_ekf_map[1]) > 0.35):
+                    fix_raw = icp(gmap, L, raw_ekf_map)
+                    if (fix_raw is not None and fix_raw["rank"] == 3 and fix_raw["n"] >= relock_min_pts
+                            and fix_raw["inl"] >= max(0.75, (fix["inl"] if fix is not None else 0.0) + 0.12)
+                            and math.hypot(fix_raw["pose"][0] - raw_ekf_map[0],
+                                           fix_raw["pose"][1] - raw_ekf_map[1]) <= 0.30):
+                        fix = fix_raw
+                        prior_icp = raw_ekf_map
+                        escape_to_raw = True
                 if relock_hint is not None and w_now - relock_hint[2] < 1.2:
                     hp = relock_hint[0] + (np.asarray(prior_ekf, dtype=float) - relock_hint[1])
                     hp[2] = wrap_pi(hp[2])
@@ -3950,12 +5407,14 @@ def main():
                     prior_s, _ = search(gmap, L, prior_ekf, xy=a.search_xy, yaw_deg=a.search_yaw)
                     fix_s = icp(gmap, L, prior_s)
                     did_search = 1
-                    if _accept_search_fix(need_search, fix, fix_s, prior_ekf, a.lidar_min_inl):
+                    if _accept_search_fix(need_search, fix, fix_s, prior_ekf, a.lidar_min_inl, a.lidar_min_pts):
                         fix = fix_s
                         prior_icp = prior_s
                         if fix.get("n", 0) > 0:
                             consec_empty = 0
-                if (need_search and (fix is None or fix["rank"] < 3 or fix["inl"] < a.lidar_min_inl)
+                if (need_search and (fix is None or fix["rank"] < 3
+                                     or fix["inl"] < max(a.lidar_min_inl, relock_min_inl)
+                                     or fix["n"] < relock_min_pts)
                         and (w_now - last_wide_w) >= wide_period):
                     wide_xy = max(a.search_xy, 1.5)
                     wide_yaw = max(a.search_yaw, 15.0)
@@ -3964,13 +5423,17 @@ def main():
                         prior_w, _ = search(gmap, L, prior_ekf, xy=wide_xy, yaw_deg=wide_yaw)
                         fix_w = icp(gmap, L, prior_w)
                         did_search = 2
-                        if _accept_search_fix(need_search, fix, fix_w, prior_ekf, a.lidar_min_inl):
+                        if _accept_search_fix(need_search, fix, fix_w, prior_ekf, a.lidar_min_inl, a.lidar_min_pts):
                             fix = fix_w
                             prior_icp = prior_w
                             if fix.get("n", 0) > 0:
                                 consec_empty = 0
             dt_ms = (time.time() - c0) * 1e3
             with lock:
+                if has_map and escape_to_raw and not sup.lidar_lost:
+                    sup.lidar_lost = True
+                    sup.lidar_cand_relock = None
+                    sup._lidar_err_hist.clear()
                 if fix is not None:
                     status = sup.on_lidar_fix(t_scan, fix["pose"], fix["rank"], fix["inl"], fix["n"],
                                               now=now_s(), u_perp=fix.get("u_perp"),
@@ -3988,7 +5451,7 @@ def main():
                 spd_xy = math.hypot(ek[3], ek[4])
                 tilt_d = math.degrees(math.hypot(ek[6], ek[7]))
                 if auto_map.record_fix(t_scan, L, fix["pose"], prior_ekf, status, fix["rank"], fix["inl"],
-                                       spd_xy, tilt_d, gmap, lxy=fix.get("lxy")):
+                                       spd_xy, tilt_d, gmap, lxy=fix.get("lxy"), raw_ekf=raw_ekf_map):
                     auto_map.updating_bg = True
                     threading.Thread(target=extend_auto_map, args=(t_scan, gmap), daemon=True).start()
             elif (auto_map.mode != "auto" and self_map is not None and sm_active and fix is not None
@@ -4087,10 +5550,13 @@ def main():
             hold, low_h, zero_v = land_state(sup)
             sup.set_land_hold(hold)
             stt = fcs.get("status") or {}
-            sup.auto_nav = (time.time() - stt.get("_t", 0.0) < 3.0) and (stt.get("nav_state") in (3, 5, 14))
+            stt_m = stt.get("_m")
+            stt_ok = (time.monotonic() - stt_m < 3.0) if stt_m is not None else (time.time() - stt.get("_t", 0.0) < 3.0)
+            sup.auto_nav = stt_ok and (stt.get("nav_state") in (3, 5, 14))
             if belly is not None:
                 belly.ground = hold and low_h
-            bv = belly.velocity(n) if belly is not None else None
+            bv_raw = belly.velocity(n) if belly is not None else None
+            bv = sup.filter_belly_vel(n, bv_raw) if belly is not None else None
             out = sup.step(n, vel_aiding_ok=(bv is not None))
             vel_src = "belly" if bv is not None else "none"
             if zero_v and out is not None:
@@ -4177,7 +5643,7 @@ def main():
                 if bad[key] in (1, 100, 1000):
                     print("pos_supervisor: %s message %d not readable (%s): ignored" % (key, bad[key], e), flush=True)
                 return
-            d = {"_t": time.time()}
+            d = {"_t": time.time(), "_m": w_now}
             if true_bools:
                 d["set"] = [f for f, ty in m.get_fields_and_field_types().items()
                             if ty == "boolean" and getattr(m, f)]
@@ -4243,9 +5709,11 @@ def main():
                     print("pos_supervisor: esc message %d not readable (%s): ignored" % (bad["esc"], e), flush=True)
                 return
             bat_d = fcs.get("battery") or {}
-            bat_v = bat_d.get("voltage_v") if (time.time() - bat_d.get("_t", 0.0) < 5.0) else None
+            bat_age = (w_now - bat_d["_m"]) if "_m" in bat_d else (time.time() - bat_d.get("_t", 0.0))
+            bat_v = bat_d.get("voltage_v") if (bat_age < 5.0) else None
             d = parse_esc_status(m, bat_v=bat_v)
             d["_t"] = time.time()
+            d["_m"] = w_now
             fcs["esc"] = d
 
         esc_names = ("esc_status",)
@@ -4381,9 +5849,10 @@ def main():
             with lock:
                 o["belly"] = dict(belly.last)
         fcs_snap = dict(fcs)
-        o["fc"] = {k: dict((f, v) for f, v in d.items() if f != "_t") for k, d in fcs_snap.items()}
+        o["fc"] = {k: dict((f, v) for f, v in d.items() if f not in ("_t", "_m")) for k, d in fcs_snap.items()}
         for k, d in fcs_snap.items():
-            o["fc"][k]["age"] = round(now_w - d["_t"], 2)
+            age_s = (now_m - d["_m"]) if "_m" in d else (now_w - d["_t"])
+            o["fc"][k]["age"] = round(age_s, 2)
         esc_d = o["fc"].get("esc")
         if esc_d and esc_d.get("age", 99.0) < 5.0:
             o["esc_max_c"] = esc_d.get("max_c")
@@ -4399,9 +5868,9 @@ def main():
                 os.makedirs(d_sf, exist_ok=True)
             tmp = a.state_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(o, f)
+                json.dump(_json_safe(o), f, allow_nan=False)
             os.replace(tmp, a.state_file)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     if belly is not None:
@@ -4427,8 +5896,11 @@ def main():
                     p = json.loads(sk.recv(2048).decode())
                 except (OSError, ValueError):
                     continue
-                with lock:
-                    belly.on_frame(p)
+                try:
+                    with lock:
+                        belly.on_frame(p)
+                except Exception:
+                    continue
         threading.Thread(target=belly_rx, daemon=True).start()
 
     node.create_timer(1.0 / a.rate, tick)

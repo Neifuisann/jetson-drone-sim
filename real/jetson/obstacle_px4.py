@@ -66,33 +66,56 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 UNKNOWN = 65535
 CLEAR = UNKNOWN - 1
 NB, INC = 72, 5.0
+_LB_CACHE = {}
+_LB_CACHE_MAX = 32
 
 
 def lidar_bins(ranges, a0, da, roll, pitch, hagl, yaw_off=0.0, mount_z=0.07, rmin=0.15, rmax=8.0,
                floor_margin=0.15, kth=2):
     """LaserScan ranges -> 72 uint16 cm, bin 0 ahead, clockwise positive. kth nearest echo per bin."""
+    if not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(hagl) and
+            math.isfinite(a0) and math.isfinite(da) and math.isfinite(yaw_off) and
+            math.isfinite(rmin) and math.isfinite(rmax) and math.isfinite(floor_margin) and rmax > 0.0):
+        return np.full(NB, UNKNOWN, np.int64)
     r = np.asarray(ranges, np.float64)
-    a = a0 + da * np.arange(len(r)) + yaw_off
-    echo = np.isfinite(r) & (r > rmin) & (r < rmax)
-    r = np.where(echo, r, 0.0)
-    x, y = r * np.cos(a), r * np.sin(a)
-    # levelled height of each echo relative to the lidar (z up): Ry(pitch) Rx(roll), FLU body
-    z = -math.sin(pitch) * x + math.cos(pitch) * math.sin(roll) * y
-    keep = echo & (z + hagl + mount_z > floor_margin)
-    az = (-np.degrees(a)) % 360.0  # FRD azimuth, clockwise
-    b = np.floor(az / INC + 0.5).astype(int) % NB
-    out = np.full(NB, int(rmax * 100) + 1, np.int64)  # no echo = clear
-    seen = np.bincount(b, minlength=NB) > 0
-    out[~seen] = UNKNOWN  # no beam at all fell in the bin
-    if keep.any():
-        bk, rk = b[keep], np.hypot(x, y)[keep]
-        order = np.lexsort((rk, bk))
-        bs, rs = bk[order], rk[order]
-        cnt = np.bincount(bs, minlength=NB)
-        start = np.concatenate(([0], np.cumsum(cnt)[:-1]))
-        ok = cnt > 0
-        idx = start[ok] + np.minimum(kth - 1, cnt[ok] - 1)
-        out[ok] = np.clip(rs[idx] * 100, 0, rmax * 100).astype(np.int64)
+    n = r.size
+    if n == 0:
+        return np.full(NB, UNKNOWN, np.int64)
+    key = (n, float(a0), float(da), float(yaw_off))
+    cached = _LB_CACHE.get(key)
+    if cached is None:
+        a = a0 + da * np.arange(n, dtype=np.float64) + yaw_off
+        ca, sa = np.cos(a), np.sin(a)
+        b = np.floor(((-np.degrees(a)) % 360.0) / INC + 0.5).astype(np.int32) % NB
+        if len(_LB_CACHE) >= _LB_CACHE_MAX:
+            _LB_CACHE.clear()
+        cached = (ca, sa, b)
+        _LB_CACHE[key] = cached
+    ca, sa, b = cached
+    fin = np.isfinite(r)
+    echo = fin & (r > rmin) & (r < rmax)
+    # Only rays that genuinely saw clear space (>= rmax, +inf, or 0 no-return) mark a bin clear;
+    # bins where every beam hit the floor, was blocked within rmin, or had negative/-inf/NaN stay UNKNOWN.
+    clear_ray = (r == 0.0) | (fin & (r >= rmax)) | np.isposinf(r)
+    out = np.full(NB, UNKNOWN, np.int64)
+    if clear_ray.any():
+        out[np.bincount(b[clear_ray], minlength=NB) > 0] = int(rmax * 100) + 1
+    if echo.any():
+        re, cae, sae, be = r[echo], ca[echo], sa[echo], b[echo]
+        xe, ye = re * cae, re * sae
+        # levelled height of each echo relative to the lidar (z up): Ry(pitch) Rx(roll), FLU body
+        z = -math.sin(pitch) * xe + math.cos(pitch) * math.sin(roll) * ye
+        keep = (z + hagl + mount_z) > floor_margin
+        if keep.any():
+            bk, rk = be[keep], np.hypot(xe[keep], ye[keep])
+            order = np.lexsort((rk, bk))
+            bs, rs = bk[order], rk[order]
+            cnt = np.bincount(bs, minlength=NB)
+            start = np.concatenate(([0], np.cumsum(cnt)[:-1]))
+            ok = cnt > 0
+            k_idx = max(0, int(kth) - 1)
+            idx = start[ok] + np.minimum(k_idx, cnt[ok] - 1)
+            out[ok] = np.clip(rs[idx] * 100, 0, rmax * 100).astype(np.int64)
     return out
 
 
@@ -103,7 +126,10 @@ def rebin_depth(d2, off_deg, inc_deg, n, rmax_cm):
     if n <= 0:
         return out
     v = np.asarray(d2[:n], np.int64)
-    b = np.floor(((off_deg + np.arange(n, dtype=np.float64) * inc_deg) % 360.0) / INC + 0.5).astype(np.int64) % NB
+    n_eff = len(v)
+    if n_eff <= 0:
+        return out
+    b = np.floor(((off_deg + np.arange(n_eff, dtype=np.float64) * inc_deg) % 360.0) / INC + 0.5).astype(np.int64) % NB
     n_sub = np.bincount(b, minlength=NB)
     is_unk = (v == UNKNOWN)
     is_clr = (~is_unk) & (v > rmax_cm)
@@ -156,17 +182,32 @@ class ObstacleFilter:
         self.hold_s = float(hold_s)
         self.release_cms = float(release_cms)
         self.snap_cm = float(snap_cm)
-        self.mem = np.full(NB, float(UNKNOWN), np.float64)
-        self.ts = np.full(NB, -1e9, np.float64)
+        self.mem = [float(UNKNOWN)] * NB
+        self.ts = [-1e9] * NB
         self.last_yaw = None
         self.yaw_accum_deg = 0.0
         self.last_t = None
         self._last_mono = None
 
     def update(self, obs_u16, yaw_rad, t):
-        obs = np.asarray(obs_u16, np.float64)
+        obs_l = obs_u16.tolist() if hasattr(obs_u16, "tolist") else obs_u16
+        n_obs = len(obs_l)
+        max_cm = self.max_cm
+        max_p1 = int(max_cm + 1.0)
+        unk = float(UNKNOWN)
+        unk_thr = unk - 0.5
         if self.hold_s <= 0.0 and self.alpha >= 1.0:
-            return obs.astype(np.uint16)
+            out = [UNKNOWN] * NB
+            lim = NB if n_obs >= NB else n_obs
+            for i in range(lim):
+                ov = float(obs_l[i])
+                if math.isfinite(ov) and 0.0 <= ov < unk_thr:
+                    rv = int(round(ov))
+                    out[i] = 0 if rv < 0 else (max_p1 if rv > max_p1 else rv)
+            return np.array(out, dtype=np.uint16)
+
+        m = self.mem
+        ts = self.ts
         yaw_ok = yaw_rad is not None and math.isfinite(yaw_rad)
         if self.last_yaw is not None and yaw_ok:
             yaw_f = float(yaw_rad)
@@ -174,17 +215,29 @@ class ObstacleFilter:
             self.yaw_accum_deg += dyaw
             shift = int(round(self.yaw_accum_deg / INC))
             if shift != 0:
-                self.mem = np.roll(self.mem, -shift)
-                self.ts = np.roll(self.ts, -shift)
+                s = shift % NB
+                m = m[s:] + m[:s]
+                ts = ts[s:] + ts[:s]
+                self.mem = m
+                self.ts = ts
                 self.yaw_accum_deg -= shift * INC
         if yaw_ok:
             self.last_yaw = float(yaw_rad)
         if t is not None and math.isfinite(t):
             t_val = float(t)
-            if self.last_t is not None and t_val < self.last_t - 0.5:
-                # Backward clock jump (e.g., Jetson clock sync while running): rebase held timestamps so
-                # hold_exp = (t_val - self.ts) >= hold_s never freezes stale obstacles indefinitely.
-                self.ts[:] = t_val
+            if self.last_t is not None and t_val < self.last_t:
+                if t_val < self.last_t - 0.5:
+                    # Large backward clock jump (e.g., Jetson clock sync while running): rebase held
+                    # timestamps so hold_exp = (t_val - self.ts) >= hold_s never freezes obstacles.
+                    for i in range(NB):
+                        ts[i] = t_val
+                else:
+                    # Small backward clock step/slew: shift held timestamps back by the same delta so
+                    # repeated small steps never leave self.ts arbitrarily far in the future.
+                    d_b = t_val - self.last_t
+                    for i in range(NB):
+                        nt = ts[i] + d_b
+                        ts[i] = nt if nt < t_val else t_val
                 dt = 0.0
             else:
                 dt = max(0.0, min(t_val - self.last_t, 0.5)) if self.last_t is not None else 0.0
@@ -197,41 +250,45 @@ class ObstacleFilter:
             t_val = (self.last_t + dt) if self.last_t is not None else 0.0
             self.last_t = t_val
 
-        m = self.mem
-        o = obs
-        o_unk = o >= (UNKNOWN - 0.5)
-        hold_exp = (t_val - self.ts) >= self.hold_s
+        alpha = self.alpha
+        oma = 1.0 - alpha
+        hold_s = self.hold_s
+        snap_cm = self.snap_cm
         step_rel = self.release_cms * dt
+        out = [UNKNOWN] * NB
+        for i in range(NB):
+            ov = float(obs_l[i]) if i < n_obs else unk
+            mv = m[i]
+            if not math.isfinite(ov) or ov < 0.0 or ov >= unk_thr:
+                # Unknown observation: clear immediately if mem > max_cm, else release linearly once hold_s expired
+                if mv > max_cm:
+                    mv = unk
+                    m[i] = unk
+                elif (t_val - ts[i]) >= hold_s:
+                    nxt = mv + step_rel
+                    mv = unk if nxt > max_cm else nxt
+                    m[i] = mv
+            else:
+                # Known observation: fast attack / EMA tracking / delayed smooth release
+                if mv >= unk_thr or (mv > max_cm and ov <= max_cm) or ov < (mv - snap_cm):
+                    mv = ov
+                    m[i] = mv
+                    ts[i] = t_val
+                elif ov <= max_cm and abs(ov - mv) <= snap_cm:
+                    mv = alpha * ov + oma * mv
+                    m[i] = mv
+                    ts[i] = t_val
+                elif (t_val - ts[i]) >= hold_s:
+                    nxt = mv + step_rel
+                    mv = ov if ov < nxt else nxt
+                    m[i] = mv
+            if mv < unk_thr:
+                rv = int(round(mv))
+                out[i] = 0 if rv < 0 else (max_p1 if rv > max_p1 else rv)
+        return np.array(out, dtype=np.uint16)
 
-        # Unknown observation: clear immediately if mem > max_cm, else release linearly once hold_s expired
-        if o_unk.any():
-            u_clr = o_unk & (m > self.max_cm)
-            u_rel = o_unk & (~u_clr) & hold_exp
-            m[u_clr] = float(UNKNOWN)
-            if u_rel.any():
-                nxt = m[u_rel] + step_rel
-                m[u_rel] = np.where(nxt > self.max_cm, float(UNKNOWN), nxt)
 
-        # Known observation: fast attack / EMA tracking / delayed smooth release
-        known = ~o_unk
-        if known.any():
-            fast = known & ((m >= UNKNOWN - 0.5) | ((m > self.max_cm) & (o <= self.max_cm)) | (o < (m - self.snap_cm)))
-            ema = known & (~fast) & (o <= self.max_cm) & (np.abs(o - m) <= self.snap_cm)
-            rel = known & (~fast) & (~ema) & hold_exp
-            if fast.any():
-                m[fast] = o[fast]
-                self.ts[fast] = t_val
-            if ema.any():
-                m[ema] = self.alpha * o[ema] + (1.0 - self.alpha) * m[ema]
-                self.ts[ema] = t_val
-            if rel.any():
-                m[rel] = np.minimum(o[rel], m[rel] + step_rel)
-
-        out = np.where(m >= UNKNOWN - 0.5, float(UNKNOWN), np.clip(np.round(m), 0.0, self.max_cm + 1.0))
-        return out.astype(np.uint16)
-
-
-def write_state(path, st, bins, lidar_ok, depth_ok):
+def write_state(path, st, bins, lidar_ok, depth_ok, max_cm=800):
     """Small JSON for bench_ctl.py (5 Hz); never let a full disk or a race stop the obstacle feed."""
     now = time.time()
     now_m = time.monotonic()
@@ -251,7 +308,7 @@ def write_state(path, st, bins, lidar_ok, depth_ok):
     min_cm = None
     min_deg = None
     for idx, val in enumerate(bins_i):
-        if 0 < val < UNKNOWN and (min_cm is None or val < min_cm):
+        if 0 < val <= max_cm and (min_cm is None or val < min_cm):
             min_cm = val
             min_deg = int(round(idx * INC))
     o = {"t": now, "bins": bins_i, "inc_deg": INC, "lidar": lidar_ok, "depth": depth_ok,
@@ -266,7 +323,7 @@ def write_state(path, st, bins, lidar_ok, depth_ok):
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w") as f:
             json.dump(o, f)
         os.replace(tmp, path)
@@ -361,8 +418,18 @@ def main():
         w_now = time.monotonic()
         if not (a.sim and st["off_n"] < 100) and w_now - st["t_att_w"] < dec_att:
             return
+        try:
+            ts, _tss, w, x, y, z = att_parser.unpack(raw)
+        except (ValueError, IndexError, Exception):
+            return
+        if not (math.isfinite(w) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return
+        n2 = w * w + x * x + y * y + z * z
+        if n2 < 1e-12:
+            return
+        inv_n = 1.0 / math.sqrt(n2)
+        w, x, y, z = w * inv_n, x * inv_n, y * inv_n, z * inv_n
         st["t_att_w"] = w_now
-        ts, _tss, w, x, y, z = att_parser.unpack(raw)
         if a.sim and st["off_n"] < 100:
             n = now_s()
             if n > 0:
@@ -378,33 +445,50 @@ def main():
         w_now = time.monotonic()
         if w_now - st["t_lpos_w"] < dec_lpos:
             return
+        try:
+            tup = lpos_parser.unpack(raw)
+        except (ValueError, IndexError, Exception):
+            return
         st["t_lpos_w"] = w_now
-        tup = lpos_parser.unpack(raw)
-        if tup[15] and math.isfinite(tup[16]):
+        if tup[15] and math.isfinite(tup[16]) and tup[16] >= 0.0:
             st["hagl"] = tup[16]
 
     def on_scan(m):
         st["h_lidar"].append(time.monotonic())
         # FRD roll/pitch -> FLU for the levelling: roll same sign, pitch opposite (nose up positive in FLU y)
         st["lidar"] = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
-                                 st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin, kth=a.lidar_kth)
+                                 st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin,
+                                 floor_margin=a.floor_margin, kth=a.lidar_kth)
         st["t_lidar"] = now_s()
         publish()
 
     def on_depth(raw):
         st["h_depth_in"].append(time.monotonic())
         t = now_s()
+        if t < st["t_depth"]:
+            # Backward clock jump: rebase depth gating & drop stale pre-jump persistence buffer
+            st["t_depth"] = -1e9
+            st["depth"] = None
+            st["prev_depth"] = None
+            st["prev_depth_yaw"] = None
+        if t < st["t_prev"]:
+            st["t_prev"] = -1e9
         want_proc = (t - st["t_depth"] >= 1.0 / a.depth_rate)
         want_prev = bool(a.state_file and t - st["t_prev"] >= 0.10)
         if not want_proc and not want_prev:
             return
-        _stamp, h, w, enc, data = parse_image(raw)
-        if enc == "32FC1":
-            d = data.view(np.float32).reshape(h, w)
-            du = np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0).astype(np.uint16)
-        elif enc == "16UC1":
-            du = data.view(np.uint16).reshape(h, w)
-        else:
+        try:
+            _stamp, h, w, enc, data = parse_image(raw)
+            if h <= 0 or w <= 0:
+                return
+            if enc == "32FC1":
+                d = data.view(np.float32).reshape(h, w)
+                du = np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0).astype(np.uint16)
+            elif enc == "16UC1":
+                du = data.view(np.uint16).reshape(h, w)
+            else:
+                return
+        except (ValueError, IndexError, TypeError, Exception):
             return
         if want_prev:
             st["t_prev"] = t
@@ -413,13 +497,15 @@ def main():
             st["prev_b64"] = (base64.b64encode(small.tobytes()).decode(), small.shape[1], small.shape[0])
         if not want_proc:
             return
-        if st.get("ob") is None:
+        if st.get("ob") is None or st.get("ob_shape") != (h, w):
             # --fx is for 640 x 480; other sizes scale it (the sim's 424 x 240 at 87 deg: fx 223)
             fx = a.fx * w / 640.0 if not a.sim else (w / 2.0) / math.tan(math.radians(43.5))
             st["ob"] = Obstacles(fx=fx, fy=fx, cx=w / 2.0, cy=h / 2.0, w=w, h=h,
                                  step=max(1, w // 160), rmin=a.depth_rmin, above=a.above,
                                  floor_margin=a.floor_margin, kth=a.depth_kth, min_pts=a.depth_min_pts,
                                  mount_pitch_deg=a.cam_pitch, cam_dz=a.cam_z)
+            st["ob_shape"] = (h, w)
+            st["prev_depth"] = None
         ob = st["ob"]
         d2 = ob.distances(du, st["roll"], st["pitch"], st["hagl"])
         raw_bins = rebin_depth(d2, ob.off, ob.inc, ob.n, int(ob.rmax * 100))
@@ -427,6 +513,8 @@ def main():
         if st["yaw"] is not None and st["prev_depth_yaw"] is not None:
             dy = st["yaw"] - st["prev_depth_yaw"]
             dyaw_deg = math.degrees(math.atan2(math.sin(dy), math.cos(dy)))
+        if t - st["t_depth"] > 1.0:
+            st["prev_depth"] = None
         st["depth"] = persist_depth(raw_bins, st["prev_depth"], dyaw_deg) if a.depth_persist > 1 else raw_bins
         st["prev_depth"] = raw_bins
         st["prev_depth_yaw"] = st["yaw"]
@@ -438,10 +526,13 @@ def main():
         if st["off_us"] is None:
             return
         t = now_s()
+        if t < st["t_pub"]:
+            # Backward wall-clock jump: reset publish gate so obstacle stream never deadlocks
+            st["t_pub"] = -1e9
         if t - st["t_pub"] < 1.0 / a.rate:
             return
-        lid = st["lidar"] if t - st["t_lidar"] < 0.5 else None
-        dep = st["depth"] if t - st["t_depth"] < 0.5 else None
+        lid = st["lidar"] if 0.0 <= t - st["t_lidar"] < 0.5 else None
+        dep = st["depth"] if 0.0 <= t - st["t_depth"] < 0.5 else None
         if lid is None and dep is None:
             return
         merged = merge(lid, dep)
@@ -500,10 +591,11 @@ def main():
             return
         t = now_s()
         w_now = time.monotonic()
-        if t - st["t_pub"] >= 1.0 or w_now - st["t_state"] < 0.08:
+        if not (0.0 <= t - st["t_pub"] < 1.0) or w_now - st["t_state"] < 0.08:
             return
         st["t_state"] = w_now
-        write_state(a.state_file, st, st["last_bins"], t - st["t_lidar"] < 0.5, t - st["t_depth"] < 0.5)
+        write_state(a.state_file, st, st["last_bins"],
+                    0.0 <= t - st["t_lidar"] < 0.5, 0.0 <= t - st["t_depth"] < 0.5)
 
     from rclpy.clock import Clock, ClockType
     node.create_timer(5.0, report, clock=Clock(clock_type=ClockType.STEADY_TIME))

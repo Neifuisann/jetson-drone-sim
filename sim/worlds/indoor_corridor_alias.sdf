@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mode 3 + Flight #7 (log27) corridor realism world: 40 x 4.4 m (x in [-10, +30], y in [-2.2, +2.2]).
+     Section A (x in [-10, +7]): 0.70 m periodic pilaster/alcove rank=3 corridor with +-0.70 m aliases (log26).
+     Section B (x in [+7.5, +30]): smooth flat parallel-wall rank=2 zone (pure core x in [+15, +22]) for
+     +353 deg yaw-in-place spin & lidar_last_good_err corridor-slide tests (log27).
+     World name must match the file name. -->
+<sdf version="1.9">
+  <world name="indoor_corridor_alias">
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type="adiabatic"/>
+    <scene>
+      <grid>false</grid>
+      <ambient>0.6 0.6 0.6 1</ambient>
+      <background>0.7 0.7 0.7 1</background>
+      <shadows>false</shadows>
+    </scene>
+    <include>
+      <uri>model://indoor_corridor_alias_room</uri>
+    </include>
+    <light name="ceiling_light" type="directional">
+      <pose>0 0 10 0 0 0</pose>
+      <cast_shadows>false</cast_shadows>
+      <intensity>1</intensity>
+      <direction>0.2 0.3 -0.9</direction>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+    </light>
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>0</elevation>
+    </spherical_coordinates>
+  </world>
+</sdf>

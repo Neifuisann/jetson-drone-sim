@@ -35,8 +35,10 @@ for the FC and OpenVINS waits for its IMU. A missing adapter makes vio_bench.sh 
 Log: journalctl -u vio-autostart (RAM only with journald Storage=volatile).
 """
 import argparse
+import errno
 import glob
 import json
+import math
 import os
 import subprocess
 import time
@@ -66,8 +68,12 @@ def log(msg):
 
 
 def uptime():
-    with open("/proc/uptime") as f:
-        return float(f.read().split()[0])
+    try:
+        with open("/proc/uptime") as f:
+            val = float(f.read().split()[0])
+            return val if math.isfinite(val) else SUPERVISOR_WAIT_S + 1.0
+    except (OSError, ValueError, IndexError):
+        return SUPERVISOR_WAIT_S + 1.0
 
 
 def container_running():
@@ -83,8 +89,13 @@ def d430_present():
     for vf in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         d = os.path.dirname(vf)
         try:
-            if open(vf).read().strip() == "8086" and "realsense" in open(os.path.join(d, "product")).read().lower():
-                return True
+            with open(vf) as fv:
+                vid = fv.read().strip()
+            if vid != "8086":
+                continue
+            with open(os.path.join(d, "product")) as fp:
+                if "realsense" in fp.read().lower():
+                    return True
         except OSError:
             pass
     return False
@@ -113,17 +124,24 @@ def depth_supervisor_settled():
     if "NO_AUTOSTART" in line[0] and not os.path.exists(NO_AUTOSTART):
         return True  # the cron line itself skips the supervisor while autostart is on
     try:
-        pid = int(open(DEPTH_LOCK).read().strip())
+        with open(DEPTH_LOCK) as f:
+            pid = int(f.read().strip())
+        if pid <= 0:
+            return False
         os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except OSError as e:
+        # kill -0 on a root-owned process returns EPERM for a normal user: it IS running (docs/gotchas.md)
+        return getattr(e, "errno", None) == errno.EPERM
+    except ValueError:
         return False
 
 
 def read_json(path):
     try:
         with open(path) as f:
-            return json.load(f)
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else None
     except (OSError, ValueError):
         return None
 
@@ -131,7 +149,18 @@ def read_json(path):
 def recent_apply():
     """An /apply began < 30 s ago: bench_ctl.py touches APPLY_MARK before it stops the old container
     (data/.vio_args.json is written only after the stop, too late: both started VIO at once, 2026-12-08)."""
-    for dt in (time.time() - mtime(APPLY_MARK), time.time() - float((read_json(ARGS_FILE) or {}).get("t", 0) or 0)):
+    now = time.time()
+    args = read_json(ARGS_FILE) or {}
+    t_args = 0.0
+    raw_t = args.get("t", 0)
+    if raw_t is not None and not isinstance(raw_t, bool):
+        try:
+            v = float(raw_t)
+            if math.isfinite(v):
+                t_args = v
+        except (TypeError, ValueError):
+            t_args = 0.0
+    for dt in (now - mtime(APPLY_MARK), now - t_args):
         if 0 <= dt < APPLY_GRACE_S:
             return True
     return False
@@ -158,8 +187,12 @@ def settings(first):
             # /apply that is not ours, "none" included); before any pick exists, the last applied map.
             cfg = dict(DEFAULT)
             pick = read_json(PICK_FILE)
-            last = (pick if pick is not None else (read_json(ARGS_FILE) or {})).get("lidar_map") or ""
-            if last and os.path.basename(last) == last and os.path.isfile(os.path.join(WS, "data", last)):
+            raw_last = (pick if pick is not None else (read_json(ARGS_FILE) or {})).get("lidar_map")
+            last = raw_last.strip() if isinstance(raw_last, str) else ""
+            if last.lower() in ("auto", "none"):
+                cfg["lidar_map"] = last.lower()
+                src += " + picked lidar map (%s)" % last.lower() if pick is not None else " + last lidar map (%s)" % last.lower()
+            elif last and os.path.basename(last) == last and ".." not in last and os.path.isfile(os.path.join(WS, "data", last)):
                 cfg["lidar_map"] = last
                 src += " + picked lidar map" if pick is not None else " + last lidar map"
             elif last:
@@ -174,7 +207,8 @@ def apply(body):
     data = json.dumps(dict(body, autostart=True)).encode()  # bench_ctl.py: not a person's map pick
     req = urllib.request.Request(CTL + "/apply", data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read().decode() or "{}")
+        obj = json.loads(r.read().decode() or "{}")
+        return obj if isinstance(obj, dict) else {"ok": False, "msg": "unexpected non-dict response"}
 
 
 def main():
@@ -184,57 +218,70 @@ def main():
     first = True      # first start since boot (this service starts once per boot)
     started_at = None
     fails = 0
-    next_try = 0.0
+    next_try = None
     last_wait = None
     while True:
-        if os.path.exists(NO_AUTOSTART):
-            why = "off: %s exists" % NO_AUTOSTART
-        elif os.path.exists(USER_STOP):
-            why = "off: VIO was stopped by hand (Start VIO again, or reboot)"
-        elif container_running():
-            why = None
-            if a.dry_run:
-                log("VIO is running: nothing to do")
-                return
-            if started_at is not None and time.time() - started_at >= HEALTHY_S and fails:
-                log("VIO ran %.0f s: backoff reset" % (time.time() - started_at))
-                fails = 0
-        elif recent_apply():
-            why = "waiting: an /apply is in progress"
-        elif not d430_present():
-            why = "waiting: no D430 on USB"
-        elif not ctl_up():
-            why = "waiting: bench_ctl.py not answering on :8093"
-        elif first and not depth_supervisor_settled():
-            why = "waiting: boot depth supervisor not started yet"
-        elif time.time() < next_try:
-            why = "waiting: retry in %.0f s" % (next_try - time.time())
-        else:
-            body, src = settings(first)
-            if a.dry_run:
-                log("would start VIO (%s): %s" % (src, json.dumps(body)))
-                return
-            if started_at is not None:
-                ran = time.time() - started_at
-                if ran < HEALTHY_S:
+        try:
+            now_m = time.monotonic()
+            if os.path.exists(NO_AUTOSTART):
+                why = "off: %s exists" % NO_AUTOSTART
+            elif os.path.exists(USER_STOP):
+                why = "off: VIO was stopped by hand (Start VIO again, or reboot)"
+            elif container_running():
+                why = None
+                if a.dry_run:
+                    log("VIO is running: nothing to do")
+                    return
+                if started_at is not None and now_m - started_at >= HEALTHY_S and fails:
+                    log("VIO ran %.0f s: backoff reset" % (now_m - started_at))
+                    fails = 0
+            elif recent_apply():
+                why = "waiting: an /apply is in progress"
+            elif not d430_present():
+                why = "waiting: no D430 on USB"
+            elif not ctl_up():
+                why = "waiting: bench_ctl.py not answering on :8093"
+            elif first and not depth_supervisor_settled():
+                why = "waiting: boot depth supervisor not started yet"
+            elif next_try is not None and now_m < next_try:
+                why = "waiting: retry in %.0f s" % (next_try - now_m)
+            else:
+                body, src = settings(first)
+                if a.dry_run:
+                    log("would start VIO (%s): %s" % (src, json.dumps(body)))
+                    return
+                if started_at is not None:
+                    ran = now_m - started_at
+                    if ran < HEALTHY_S:
+                        fails += 1
+                    log("VIO is not running (last start held %.0f s)" % ran)
+                ok = False
+                try:
+                    r = apply(body)
+                    ok = isinstance(r, dict) and r.get("ok", True) is not False
+                    msg = r.get("msg") if isinstance(r, dict) else str(r)
+                    log("start VIO (%s, %s): %s" % (src, json.dumps(body), msg))
+                    if not ok:
+                        fails += 1
+                except Exception as e:
+                    log("start VIO failed: %s" % e)
                     fails += 1
-                log("VIO is not running (last start held %.0f s)" % ran)
-            try:
-                r = apply(body)
-                log("start VIO (%s, %s): %s" % (src, json.dumps(body), r.get("msg")))
-            except Exception as e:
-                log("start VIO failed: %s" % e)
-                fails += 1
-            first = False
-            started_at = time.time()
-            next_try = time.time() + BACKOFF[min(fails, len(BACKOFF) - 1)]
-            why = None
-        if a.dry_run and why:
-            log(why)
-            return
-        if why and why != last_wait and not why.startswith("waiting: retry"):
-            log(why)
-        last_wait = why
+                now_after = time.monotonic()
+                if ok:
+                    first = False
+                    started_at = now_after
+                next_try = now_after + BACKOFF[min(fails, len(BACKOFF) - 1)]
+                why = None
+            if a.dry_run and why:
+                log(why)
+                return
+            if why and why != last_wait and not why.startswith("waiting: retry"):
+                log(why)
+            last_wait = why
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as e:
+            log("vio_autostart loop error: %s" % e)
         time.sleep(2)
 
 

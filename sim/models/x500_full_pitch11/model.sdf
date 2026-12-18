@@ -1,0 +1,260 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Mode 5 realism variant of x500_full: identical frame and sensors except RealSense D430
+  (camera_link) is pitched DOWN by 11 deg (+0.19198622 rad around FLU +Y) to match the real
+  Kakute H7 drone's 10-12 deg D430 downward mount (docs/vio-px4.md).
+
+  Pair with OpenVINS config sim/openvins_fc_pitch11 (exact matching T_cam_imu) and airframe
+  sim/airframes/4051_gz_x500_full_pitch11. sim/models/x500_full stays untouched for backward compat.
+-->
+<sdf version='1.9'>
+  <model name='x500_full_pitch11'>
+    <self_collide>false</self_collide>
+    <!-- Real drone's airframe (2.8 kg, 30 cm square, 3115 motors), see sim/tools/make_frame.py -->
+    <include merge='true'>
+      <uri>model://quad_frame</uri>
+    </include>
+
+    <!-- ===== MTF-01P: optical flow (PMW3901-class, 42 deg FOV, 50 Hz) ===== -->
+    <include merge='true'>
+      <uri>model://optical_flow</uri>
+      <pose relative_to="base_link">-0.10 0 -0.1 0 0 0</pose>
+    </include>
+    <joint name="optical_flow_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>flow_link</child> <!-- PX4 name: flow_link / sensor optical_flow -->
+      <pose relative_to="base_link">-0.10 0 -0.1 0 1.5707 0</pose>
+    </joint>
+
+    <!-- ===== MTF-01P: ToF rangefinder, facing down ===== -->
+    <joint name="rangefinder_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>lidar_sensor_link</child>
+    </joint>
+    <link name="lidar_sensor_link"> <!-- PX4 name: lidar_sensor_link / sensor lidar -->
+      <pose relative_to="base_link">-0.10 0 -0.12 0 1.57 0</pose>
+      <inertial>
+        <mass>0.001</mass>
+        <inertia>
+          <ixx>0.00001</ixx>
+          <iyy>0.00001</iyy>
+          <izz>0.00001</izz>
+          <ixy>0.0</ixy>
+          <ixz>0.0</ixz>
+          <iyz>0.0</iyz>
+        </inertia>
+      </inertial>
+      <sensor name='lidar' type='gpu_lidar'>
+        <gz_frame_id>lidar_sensor_link</gz_frame_id>
+        <pose>0 0 0 3.14 0 0</pose>
+        <update_rate>50</update_rate>
+        <ray>
+          <scan>
+            <horizontal>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>1</samples>
+              <resolution>1</resolution>
+              <min_angle>0</min_angle>
+              <max_angle>0</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.02</min>
+            <max>12.0</max>
+            <resolution>0.01</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+        </ray>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+
+    <!-- ===== YDLidar S2 Pro: 360-degree 2D lidar, above the propeller plane ===== -->
+    <joint name="lidar_2d_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>link</child>
+    </joint>
+    <link name="link"> <!-- PX4 name: link / sensor lidar_2d_v2 -->
+      <pose relative_to="base_link">0 0 0.20 0 0 0</pose>
+      <inertial>
+        <mass>0.19</mass>
+        <inertia>
+          <ixx>0.0001</ixx>
+          <iyy>0.0001</iyy>
+          <izz>0.00015</izz>
+          <ixy>0.0</ixy>
+          <ixz>0.0</ixz>
+          <iyz>0.0</iyz>
+        </inertia>
+      </inertial>
+      <visual name="lidar_2d_visual">
+        <pose>0 0 0.02 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.035</radius>
+            <length>0.04</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.05 0.05 0.05 1</ambient>
+          <diffuse>0.05 0.05 0.05 1</diffuse>
+        </material>
+      </visual>
+      <sensor name="lidar_2d_v2" type="gpu_lidar">
+        <gz_frame_id>link</gz_frame_id>
+        <pose>0 0 0.03 0 0 0</pose>
+        <ray>
+          <scan>
+            <horizontal>
+              <samples>360</samples>
+              <resolution>1</resolution>
+              <min_angle>-3.14159265</min_angle>
+              <max_angle>3.12413936</max_angle>
+            </horizontal>
+          </scan>
+          <range>
+            <min>0.12</min>
+            <max>8.0</max>
+            <resolution>0.01</resolution>
+          </range>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.02</stddev>
+          </noise>
+        </ray>
+        <always_on>1</always_on>
+        <update_rate>10</update_rate>
+        <visualize>false</visualize>
+      </sensor>
+    </link>
+
+    <!-- ===== RealSense D430 + D4 board: depth + stereo IR, pitched DOWN 11 deg (+0.19198622 rad) ===== -->
+    <joint name="camera_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>camera_link</child>
+    </joint>
+    <link name="camera_link">
+      <pose relative_to="base_link">0.14 0 0.10 0 0.19198622 0</pose>
+      <inertial>
+        <mass>0.03</mass>
+        <inertia>
+          <ixx>0.00002</ixx>
+          <iyy>0.000005</iyy>
+          <izz>0.00002</izz>
+          <ixy>0.0</ixy>
+          <ixz>0.0</ixz>
+          <iyz>0.0</iyz>
+        </inertia>
+      </inertial>
+      <visual name="camera_visual">
+        <geometry>
+          <box>
+            <size>0.012 0.09 0.02</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.6 0.6 0.65 1</ambient>
+          <diffuse>0.6 0.6 0.65 1</diffuse>
+        </material>
+      </visual>
+      <sensor name="depth" type="depth_camera">
+        <gz_frame_id>camera_link</gz_frame_id>
+        <pose>0 0.025 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>1.518</horizontal_fov>
+          <image>
+            <width>424</width>
+            <height>240</height>
+            <format>R_FLOAT32</format>
+          </image>
+          <clip>
+            <near>0.2</near>
+            <far>10.0</far>
+          </clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>false</visualize>
+        <topic>camera/depth/image</topic>
+      </sensor>
+      <sensor name="infra1" type="camera">
+        <gz_frame_id>camera_link</gz_frame_id>
+        <pose>0 0.025 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>1.592</horizontal_fov>
+          <image>
+            <width>424</width>
+            <height>240</height>
+            <format>L8</format>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>50</far>
+          </clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>false</visualize>
+        <topic>camera/infra1/image</topic>
+      </sensor>
+      <sensor name="infra2" type="camera">
+        <gz_frame_id>camera_link</gz_frame_id>
+        <pose>0 -0.025 0 0 0 0</pose>
+        <camera>
+          <horizontal_fov>1.592</horizontal_fov>
+          <image>
+            <width>424</width>
+            <height>240</height>
+            <format>L8</format>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>50</far>
+          </clip>
+        </camera>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>false</visualize>
+        <topic>camera/infra2/image</topic>
+      </sensor>
+      <sensor name="camera_imu" type="imu">
+        <gz_frame_id>camera_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>250</update_rate>
+        <topic>camera/imu</topic>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.0039</stddev><bias_mean>0.002</bias_mean><bias_stddev>0.001</bias_stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.027</stddev><bias_mean>0.02</bias_mean><bias_stddev>0.01</bias_stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
+    </link>
+
+    <!-- Ground-truth pose of the model origin for scoring estimators (scripts/vio_eval.py). -->
+    <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
+      <dimensions>3</dimensions>
+      <odom_publish_frequency>100</odom_publish_frequency>
+      <odom_topic>/sim/ground_truth/odom</odom_topic>
+      <odom_covariance_topic>/sim/ground_truth/odom_cov</odom_covariance_topic>
+      <tf_topic>/sim/ground_truth/tf</tf_topic>
+    </plugin>
+  </model>
+</sdf>

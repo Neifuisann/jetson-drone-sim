@@ -100,20 +100,62 @@ def _read_json_safe(path):
 
 
 def ingest_vio_json(executive, vj, t_sample):
-    """Ingest pos_supervisor.py .vio_px4.json snapshot (source/q/lag + fc.esc / top-level ESC fields).
+    """Ingest pos_supervisor.py / vio_px4.py .vio_px4.json snapshot (source/q/lag/att_deg + ESC fields).
 
-    Compatible with both pos_supervisor.py f14a730 (fc.esc.{max_c,temps_c,edt_suspect} and
-    top-level esc_max_c/esc_temps_c/esc_edt_suspect) and older schemas (fc.esc.esc_max_c).
+    Compatible with pos_supervisor.py (source + fc.esc.{age,max_c,temps_c,edt_suspect} + top-level
+    esc_max_c/esc_temps_c/esc_edt_suspect + att_deg), legacy vio_px4.py (no 'source' key), and older
+    schemas (fc.esc.esc_max_c).
     """
     if not isinstance(vj, dict):
         return False
+    raw_q = vj.get("q", 0)
+    raw_lag = vj.get("lag_ms", 0.0)
+    if "source" in vj:
+        src = vj.get("source") or "none"
+    else:
+        # Legacy vio_px4.py omits 'source' and writes q + waiting_fc directly.
+        try:
+            q_num = float(raw_q) if raw_q is not None else 0.0
+        except (TypeError, ValueError):
+            q_num = 0.0
+        src = "vio" if (math.isfinite(q_num) and q_num > 0.0 and not vj.get("waiting_fc")) else "none"
     executive.update_vio(
         t_sample,
-        quality=vj.get("q", 0),
-        lag_ms=vj.get("lag_ms", 0.0) if vj.get("lag_ms") is not None else 0.0,
-        source=vj.get("source", "none"),
+        quality=raw_q if raw_q is not None else 0,
+        lag_ms=raw_lag if raw_lag is not None else 0.0,
+        source=src,
+        ekf_vel_suspect=bool(vj.get("ekf_vel_suspect")),
     )
-    fc_esc = (vj.get("fc") or {}).get("esc") or {}
+    att_deg = vj.get("att_deg")
+    if isinstance(att_deg, (list, tuple)) and len(att_deg) >= 2 and hasattr(executive, "update_attitude"):
+        try:
+            r_deg = float(att_deg[0])
+            p_deg = float(att_deg[1])
+            if math.isfinite(r_deg) and math.isfinite(p_deg):
+                executive.update_attitude(t_sample, math.radians(r_deg), math.radians(p_deg))
+        except (TypeError, ValueError):
+            pass
+    fc_raw = vj.get("fc")
+    fc_dict = fc_raw if isinstance(fc_raw, dict) else {}
+    esc_raw = fc_dict.get("esc")
+    has_fc_esc = isinstance(esc_raw, dict) and bool(esc_raw)
+    fc_esc = esc_raw if has_fc_esc else {}
+    fc_esc_fresh = has_fc_esc
+    esc_age_s = 0.0
+    if fc_esc_fresh and "age" in fc_esc and fc_esc.get("age") is not None:
+        try:
+            esc_age_s = float(fc_esc.get("age"))
+            if not math.isfinite(esc_age_s) or esc_age_s < 0.0 or esc_age_s > executive.cfg.max_esc_age_s:
+                fc_esc_fresh = False
+        except (TypeError, ValueError):
+            fc_esc_fresh = False
+    if has_fc_esc and not fc_esc_fresh:
+        # pos_supervisor.py also populates top-level esc_max_c/esc_temps_c for age < 5.0 s:
+        # never fall through to top-level fields with age=0 when fc.esc explicitly failed freshness!
+        return True
+    if not fc_esc_fresh:
+        fc_esc = {}
+        esc_age_s = 0.0
     edt_suspect = bool(fc_esc.get("edt_suspect") or vj.get("esc_edt_suspect"))
     temps = fc_esc.get("temps_c") or fc_esc.get("esc_temps_c") or vj.get("esc_temps_c")
     max_c = fc_esc.get("max_c")
@@ -121,11 +163,57 @@ def ingest_vio_json(executive, vj, t_sample):
         max_c = fc_esc.get("esc_max_c")
     if max_c is None:
         max_c = vj.get("esc_max_c")
-    if temps:
-        executive.update_esc(t_sample, temps, edt_suspect=edt_suspect)
+    t_esc = float(t_sample) - esc_age_s
+    if isinstance(temps, (list, tuple)) and temps:
+        executive.update_esc(t_esc, temps, edt_suspect=edt_suspect)
     elif max_c is not None:
-        executive.update_esc(t_sample, [max_c], edt_suspect=edt_suspect)
+        executive.update_esc(t_esc, [max_c], edt_suspect=edt_suspect)
     return True
+
+
+def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=None, read_obs=True):
+    """Read pos_supervisor (.vio_px4.json) and obstacle_px4 (.obstacles.json) snapshots from tmpfs.
+
+    Guards against stale snapshots (>= 5.0 s), corrupt future timestamps (> now_wall + 2.0 s),
+    and backward wall-clock jumps (< prev - 2.0 s). Returns (vio_ingested, obs_ingested).
+    """
+    if now_wall is None:
+        now_wall = time.time()
+    vio_ok = False
+    obs_ok = False
+    if vio_path:
+        vj = _read_json_safe(vio_path)
+        if isinstance(vj, dict):
+            try:
+                vt = float(vj.get("t"))
+            except (TypeError, ValueError):
+                vt = float("nan")
+            if math.isfinite(vt) and (vt - now_wall) <= 2.0:
+                if vt < last_shm.get("vio_t", 0.0) - 2.0:
+                    last_shm["vio_t"] = 0.0
+                if vt > last_shm.get("vio_t", 0.0):
+                    age_w = max(0.0, now_wall - vt)
+                    if age_w < 5.0:
+                        last_shm["vio_t"] = vt
+                        vio_ok = ingest_vio_json(executive, vj, t_now - age_w)
+    if obs_path and read_obs:
+        oj = _read_json_safe(obs_path)
+        if isinstance(oj, dict):
+            try:
+                ot = float(oj.get("t"))
+            except (TypeError, ValueError):
+                ot = float("nan")
+            if math.isfinite(ot) and (ot - now_wall) <= 2.0:
+                if ot < last_shm.get("obs_t", 0.0) - 2.0:
+                    last_shm["obs_t"] = 0.0
+                if ot > last_shm.get("obs_t", 0.0):
+                    age_w = max(0.0, now_wall - ot)
+                    bins = oj.get("bins")
+                    if age_w < 5.0 and isinstance(bins, list) and len(bins) == OBS_NB:
+                        last_shm["obs_t"] = ot
+                        executive.update_obstacles(t_now - age_w, bins)
+                        obs_ok = True
+    return vio_ok, obs_ok
 
 
 class LocalPositionExtParser(object):
@@ -287,7 +375,13 @@ class CommandBridge(object):
                     self.staged_mission = norm
                 if self.staged_mission is None:
                     return 400, {"ok": False, "msg": "no mission uploaded/staged", "state": self.exec.state}
-                # Apply mission geofence relative to base limits (can tighten per mission, never stick or widen)
+                # Apply mission geofence relative to base limits; restore on start failure so rejected
+                # missions never leak narrowed geofence limits onto executive config.
+                prev_gf = (
+                    float(self.exec.cfg.geofence_radius_m),
+                    float(self.exec.cfg.min_agl_m),
+                    float(self.exec.cfg.max_agl_m),
+                )
                 gf = self.staged_mission.get("geofence") or {}
                 self.exec.cfg.geofence_radius_m = min(
                     self._base_geofence_r, float(gf.get("radius_m", self._base_geofence_r)))
@@ -297,6 +391,8 @@ class CommandBridge(object):
                     self._base_max_agl_m, float(gf.get("max_agl_m", self._base_max_agl_m)))
                 nav = MissionNav(self.staged_mission, planner_cfg=self.planner_cfg, payload_hook=self.payload_hook)
                 ok, msg = self.exec.start_mission(t, nav)
+                if not ok:
+                    self.exec.cfg.geofence_radius_m, self.exec.cfg.min_agl_m, self.exec.cfg.max_agl_m = prev_gf
                 return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state}
 
             if path == "/mission/pause":
@@ -312,14 +408,29 @@ class CommandBridge(object):
                 return 200, {"ok": ok, "msg": msg, "state": self.exec.state}
 
             if path == "/rth/start":
-                if self.exec.state not in ("ACTIVE_MISSION", "PAUSED"):
+                raw_h = req.get("height_m", 1.05)
+                try:
+                    height_m = float(raw_h)
+                except (TypeError, ValueError):
+                    return 400, {"ok": False, "msg": "invalid height_m", "state": self.exec.state}
+                if not math.isfinite(height_m):
+                    return 400, {"ok": False, "msg": "non-finite height_m", "state": self.exec.state}
+                prev_gf = (
+                    float(self.exec.cfg.geofence_radius_m),
+                    float(self.exec.cfg.min_agl_m),
+                    float(self.exec.cfg.max_agl_m),
+                )
+                if self.exec.state not in ("ACTIVE_MISSION", "HOLDING"):
                     self.exec.cfg.geofence_radius_m = self._base_geofence_r
                     self.exec.cfg.min_agl_m = self._base_min_agl_m
                     self.exec.cfg.max_agl_m = self._base_max_agl_m
-                height_m = float(req.get("height_m", 1.05))
                 use_bc = bool(req.get("use_breadcrumbs", True))
                 ok, msg = self.exec.start_rth(t, height_m=height_m, use_breadcrumbs=use_bc, reason="http_rth_start")
-                return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state}
+                if not ok:
+                    self.exec.cfg.geofence_radius_m, self.exec.cfg.min_agl_m, self.exec.cfg.max_agl_m = prev_gf
+                    code = 400 if "invalid RTH height_m" in msg else 409
+                    return code, {"ok": False, "msg": msg, "state": self.exec.state}
+                return 200, {"ok": True, "msg": msg, "state": self.exec.state}
 
             if path == "/home/set":
                 ok, msg = self.exec.set_home(
@@ -345,7 +456,7 @@ def start_ipc_server(bridge, host="127.0.0.1", port=14680):
             pass
 
         def _reply(self, code, obj):
-            body = json.dumps(obj).encode("utf-8")
+            body = json.dumps(obj, allow_nan=False).encode("utf-8")
             try:
                 self.send_response(int(code))
                 self.send_header("Content-Type", "application/json")
@@ -363,11 +474,21 @@ def start_ipc_server(bridge, host="127.0.0.1", port=14680):
 
         def do_POST(self):
             path = self.path.split("?")[0]
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._reply(400, {"ok": False, "msg": "invalid Content-Length"})
+                return
+            if n < 0 or n > 2 * 1024 * 1024:
+                self._reply(413 if n > 0 else 400, {"ok": False, "msg": "invalid Content-Length"})
+                return
             try:
                 req = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n > 0 else {}
             except ValueError:
                 self._reply(400, {"ok": False, "msg": "invalid JSON body"})
+                return
+            if not isinstance(req, dict):
+                self._reply(400, {"ok": False, "msg": "JSON body must be an object"})
                 return
             code, obj = bridge.handle("POST", path, req)
             self._reply(code, obj)
@@ -430,7 +551,9 @@ def main():
             fc_clk["mono"] = time.monotonic()
 
     def now_s():
-        return node.get_clock().now().nanoseconds * 1e-9
+        if args.sim:
+            return node.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
 
     def now_us():
         if fc_clk["ts_us"] > 0:
@@ -603,22 +726,15 @@ def main():
         if w - last_shm["read_w"] < 0.09:
             return
         last_shm["read_w"] = w
-        now_wall = time.time()
-        if args.vio_state:
-            vj = _read_json_safe(args.vio_state)
-            if isinstance(vj, dict) and vj.get("t", 0.0) > last_shm["vio_t"]:
-                age_w = max(0.0, now_wall - float(vj.get("t", 0.0)))
-                if age_w < 5.0:
-                    last_shm["vio_t"] = float(vj["t"])
-                    ingest_vio_json(executive, vj, t_now - age_w)
-        if args.obs_state and not args.obs_topic:
-            oj = _read_json_safe(args.obs_state)
-            if isinstance(oj, dict) and oj.get("t", 0.0) > last_shm["obs_t"]:
-                age_w = max(0.0, now_wall - float(oj.get("t", 0.0)))
-                bins = oj.get("bins")
-                if age_w < 5.0 and isinstance(bins, list) and len(bins) == OBS_NB:
-                    last_shm["obs_t"] = float(oj["t"])
-                    executive.update_obstacles(t_now - age_w, bins)
+        ingest_shm_files(
+            executive,
+            args.vio_state,
+            args.obs_state,
+            t_now,
+            last_shm,
+            now_wall=time.time(),
+            read_obs=(not args.obs_topic),
+        )
 
     def tick():
         if poll is not None:

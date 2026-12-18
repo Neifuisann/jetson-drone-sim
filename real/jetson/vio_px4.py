@@ -95,28 +95,80 @@ def cloud_count(b):
     """width x height of a serialized (CDR) sensor_msgs/PointCloud2, without decoding the points:
     encapsulation (4) + stamp (8) + frame_id (uint32 length incl. NUL, bytes, pad to 4) + height + width."""
     import struct
-    e = "<" if b[1] == 1 else ">"
+    if not b or len(b) < 16:
+        return 0
+    e = "<" if (b[1] & 1) else ">"
     n = struct.unpack_from(e + "I", b, 12)[0]
     o = 16 + n
     o += (-(o - 4)) % 4  # CDR alignment is relative to the end of the encapsulation header
+    if o < 16 or o + 8 > len(b):
+        return 0
     h, w = struct.unpack_from(e + "II", b, o)
-    return h * w
+    return int(h) * int(w)
+
+
+def _ros_stamp(t):
+    """Convert float seconds -> ROS 2 (int32 sec, uint32 nanosec in [0, 999999999])."""
+    if not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0.0:
+        return 0, 0
+    sec = int(math.floor(t))
+    nsec = int(round((t - sec) * 1e9))
+    if nsec >= 1000000000:
+        sec += nsec // 1000000000
+        nsec = nsec % 1000000000
+    elif nsec < 0:
+        nsec = 0
+    if sec > 2147483647:
+        sec = 2147483647
+    return sec, nsec
+
+
+def _sanitize_json(obj):
+    """Recursively replace non-finite floats with None so json.dump(..., allow_nan=False) never fails."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def quat_wxyz(R):
-    """Rotation matrix (list of rows) -> Hamilton quaternion w, x, y, z."""
-    tr = R[0][0] + R[1][1] + R[2][2]
-    if tr > 0:
-        s = math.sqrt(tr + 1.0) * 2
-        return 0.25 * s, (R[2][1] - R[1][2]) / s, (R[0][2] - R[2][0]) / s, (R[1][0] - R[0][1]) / s
-    if R[0][0] > R[1][1] and R[0][0] > R[2][2]:
-        s = math.sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2
-        return (R[2][1] - R[1][2]) / s, 0.25 * s, (R[0][1] + R[1][0]) / s, (R[0][2] + R[2][0]) / s
-    if R[1][1] > R[2][2]:
-        s = math.sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2
-        return (R[0][2] - R[2][0]) / s, (R[0][1] + R[1][0]) / s, 0.25 * s, (R[1][2] + R[2][1]) / s
-    s = math.sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2
-    return (R[1][0] - R[0][1]) / s, (R[0][2] + R[2][0]) / s, (R[1][2] + R[2][1]) / s, 0.25 * s
+    """Rotation matrix (list of rows) -> unit Hamilton quaternion (w, x, y, z); identity fallback if degenerate."""
+    try:
+        r00, r01, r02 = float(R[0][0]), float(R[0][1]), float(R[0][2])
+        r10, r11, r12 = float(R[1][0]), float(R[1][1]), float(R[1][2])
+        r20, r21, r22 = float(R[2][0]), float(R[2][1]), float(R[2][2])
+    except (TypeError, ValueError, IndexError):
+        return 1.0, 0.0, 0.0, 0.0
+    if not all(math.isfinite(v) for v in (r00, r01, r02, r10, r11, r12, r20, r21, r22)):
+        return 1.0, 0.0, 0.0, 0.0
+    tr = r00 + r11 + r22
+    if tr > 0.0:
+        s = math.sqrt(max(tr + 1.0, 0.0)) * 2.0
+        if s <= 1e-12:
+            return 1.0, 0.0, 0.0, 0.0
+        q = (0.25 * s, (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s)
+    elif r00 > r11 and r00 > r22:
+        s = math.sqrt(max(1.0 + r00 - r11 - r22, 0.0)) * 2.0
+        if s <= 1e-12:
+            return 1.0, 0.0, 0.0, 0.0
+        q = ((r21 - r12) / s, 0.25 * s, (r01 + r10) / s, (r02 + r20) / s)
+    elif r11 > r22:
+        s = math.sqrt(max(1.0 + r11 - r00 - r22, 0.0)) * 2.0
+        if s <= 1e-12:
+            return 1.0, 0.0, 0.0, 0.0
+        q = ((r02 - r20) / s, (r01 + r10) / s, 0.25 * s, (r12 + r21) / s)
+    else:
+        s = math.sqrt(max(1.0 + r22 - r00 - r11, 0.0)) * 2.0
+        if s <= 1e-12:
+            return 1.0, 0.0, 0.0, 0.0
+        q = ((r10 - r01) / s, (r02 + r20) / s, (r12 + r21) / s, 0.25 * s)
+    n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if not math.isfinite(n) or n <= 1e-12:
+        return 1.0, 0.0, 0.0, 0.0
+    return q[0] / n, q[1] / n, q[2] / n, q[3] / n
 
 
 def yaw_from_q(w, x, y, z):
@@ -127,30 +179,116 @@ class Px4Bridge(Bridge):
     """Bridge whose output is a list of dicts for VehicleOdometry instead of MAVLink frames."""
 
     def __init__(self, pos_std=0.15, vel_std=0.25, q_recover=65, q_hold=0.5, vel_deriv3=False,
-                 defer_align=True, **kw):
+                 defer_align=True, realign_cooldown_s=1.0, **kw):
         kw.setdefault("flow_check", False)
         Bridge.__init__(self, **kw)
         self.pos_std, self.vel_std = pos_std, vel_std
         self.q_recover, self.q_hold = q_recover, q_hold
         self.vel_deriv3 = vel_deriv3
         self.defer_align = defer_align
+        self.realign_cooldown_s = max(0.0, float(realign_cooldown_s))
         self._q_low = False
         self._t_q_ok = None
         self._hyst_sess = 0
         self.odo = []
 
+    def on_pose(self, stamp, p, q_xyzw, cov, now):
+        """Validate pose/quaternion/covariance finiteness and rate-limit divergence realign storms."""
+        try:
+            st_f = float(stamp)
+            now_f = float(now)
+            p_f = (float(p[0]), float(p[1]), float(p[2]))
+            q_f = (float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2]), float(q_xyzw[3]))
+        except (TypeError, ValueError, IndexError):
+            self.stats["poses"] += 1
+            self._q_low = True
+            self._t_q_ok = None
+            return
+        q_norm = math.sqrt(q_f[0] * q_f[0] + q_f[1] * q_f[1] + q_f[2] * q_f[2] + q_f[3] * q_f[3])
+        if not (math.isfinite(st_f) and math.isfinite(now_f)
+                and all(math.isfinite(v) for v in p_f)
+                and all(math.isfinite(v) for v in q_f)
+                and math.isfinite(q_norm) and q_norm > 1e-6):
+            self.stats["poses"] += 1
+            self._q_low = True
+            self._t_q_ok = None
+            return
+        q_unit = (q_f[0] / q_norm, q_f[1] / q_norm, q_f[2] / q_norm, q_f[3] / q_norm)
+
+        # Sanitize covariance to 36 finite floats so NaN/Inf never leaks into sigma or ori_var
+        if cov is not None and len(cov) == 36:
+            cov_clean = []
+            for idx, v in enumerate(cov):
+                vf = float(v)
+                if math.isfinite(vf):
+                    cov_clean.append(vf)
+                else:
+                    cov_clean.append(1e-4 if (idx % 7 == 0) else 0.0)
+        else:
+            cov_clean = [1e-4 if (i % 7 == 0) else 0.0 for i in range(36)]
+
+        # Drop sub-0.1ms duplicate timestamps that would blow up deriv3() / 2-step secant velocity
+        if self.last_stamp is not None and 0.0 < (st_f - self.last_stamp) < 1e-4:
+            self.stats["poses"] += 1
+            return
+
+        # Guard backward wall-clock jumps on session timers
+        if self.t_session is not None and now_f < self.t_session:
+            self.t_session = now_f
+        if self.t_good is not None and now_f < self.t_good:
+            self.t_good = now_f
+
+        # Prevent 5-15 Hz session-realign storms during sustained divergence (repeated large jumps
+        # or force_realign firing within realign_cooldown_s of the last session start)
+        in_cooldown = (self.t_session is not None and self.realign_cooldown_s > 0.0
+                       and 0.0 <= (now_f - self.t_session) < self.realign_cooldown_s)
+        if in_cooldown:
+            if self.force_realign:
+                self.force_realign = False
+            if (self.last_stamp is not None and st_f > self.last_stamp
+                    and (st_f - self.last_stamp) <= self.gap_s and self.hist):
+                p_L = (p_f[0], -p_f[1], -p_f[2])
+                dt = st_f - self.hist[-1][0]
+                jump = math.sqrt(sum((p_L[i] - self.hist[-1][1][i]) ** 2 for i in range(3)))
+                if jump > max(0.5, self.speed_max * 2.0 * dt):
+                    self.stats["poses"] += 1
+                    self.last_stamp = st_f
+                    self._q_low = True
+                    self._t_q_ok = None
+                    return
+
+        Bridge.on_pose(self, st_f, p_f, q_unit, cov_clean, now_f)
+
     def align(self, p_L, R_BL, stamp, now):
+        if self.fc_yaw is None or not math.isfinite(self.fc_yaw):
+            return False
         if self.defer_align and self.feats:
-            fresh = [c for (t, c) in self.feats.values() if now - t < 0.5]
+            fresh = [c for (t, c) in self.feats.values() if 0.0 <= (now - t) < 0.5]
             if sum(fresh) < self.feat_min:
                 return False
-        return Bridge.align(self, p_L, R_BL, stamp, now)
+        # Do not let a future fc_pos timestamp (after a backward clock jump) look fresh to Bridge.align
+        saved_fc_pos = None
+        if self.fc_pos is not None:
+            t_fp, fp_p, fp_v = self.fc_pos
+            if (now < t_fp or not all(math.isfinite(v) for v in fp_p)
+                    or not all(math.isfinite(v) for v in fp_v)):
+                saved_fc_pos = self.fc_pos
+                self.fc_pos = None
+        try:
+            return Bridge.align(self, p_L, R_BL, stamp, now)
+        finally:
+            if saved_fc_pos is not None:
+                self.fc_pos = saved_fc_pos
 
     def quality(self, vel, cov, stamp, now):
         if self.sessions != self._hyst_sess:
             self._hyst_sess = self.sessions
             self._q_low = False
             self._t_q_ok = None
+        if not all(math.isfinite(v) for v in vel):
+            self._q_low = True
+            self._t_q_ok = None
+            return -1, "non-finite vel"
         q, why = Bridge.quality(self, vel, cov, stamp, now)
         if q < 0:
             self._q_low = True
@@ -163,7 +301,7 @@ class Px4Bridge(Bridge):
                     self._t_q_ok = None
             else:
                 if q >= self.q_recover:
-                    if self._t_q_ok is None:
+                    if self._t_q_ok is None or stamp < self._t_q_ok:
                         self._t_q_ok = stamp
                     if stamp - self._t_q_ok >= self.q_hold:
                         self._q_low = False
@@ -180,15 +318,27 @@ class Px4Bridge(Bridge):
         return q, why
 
     def send_odometry(self, stamp, pos, R, vel_L, cov, quality):
-        if not self.vel_deriv3 and len(self.hist) == 3 and self.R_al is not None and self.hist[2][0] > self.hist[0][0]:
+        if not self.vel_deriv3 and len(self.hist) == 3 and self.R_al is not None and (self.hist[2][0] - self.hist[0][0]) >= 1e-4:
             dt2 = self.hist[2][0] - self.hist[0][0]
             vel_L = matvec(self.R_al, [(self.hist[2][1][i] - self.hist[0][1][i]) / dt2 for i in range(3)])
         # R: body FRD -> aligned local FRD; vel_L in the local frame -> body
         vb = [sum(R[j][i] * vel_L[j] for j in range(3)) for i in range(3)]
-        ori = [max(cov[(3 + i) * 7], 1e-6) if len(cov) == 36 else 1e-4 for i in range(3)]
-        self.odo.append({"stamp": stamp, "pos": list(pos), "q": quat_wxyz(R), "vel_body": vb,
-                         "pos_var": [self.pos_std ** 2] * 3, "ori_var": ori,
-                         "vel_var": [self.vel_std ** 2] * 3, "reset_counter": self.reset_counter,
+        ori = [max(float(cov[(3 + i) * 7]), 1e-6)
+               if (len(cov) == 36 and math.isfinite(cov[(3 + i) * 7])) else 1e-4
+               for i in range(3)]
+        pos_l = [float(v) for v in pos]
+        q_out = quat_wxyz(R)
+        pos_var = [self.pos_std ** 2] * 3
+        vel_var = [self.vel_std ** 2] * 3
+        if not (math.isfinite(stamp)
+                and all(math.isfinite(v) for v in pos_l)
+                and all(math.isfinite(v) for v in q_out)
+                and all(math.isfinite(v) for v in vb)
+                and all(math.isfinite(v) for v in ori)):
+            return
+        self.odo.append({"stamp": stamp, "pos": pos_l, "q": q_out, "vel_body": vb,
+                         "pos_var": pos_var, "ori_var": ori,
+                         "vel_var": vel_var, "reset_counter": self.reset_counter,
                          "quality": max(0, min(100, int(quality)))})
 
     def write_log(self, now, stamp, pos, vel, yaw, q, why):
@@ -276,51 +426,71 @@ def main():
                    feat_min=a.feat_min, feat_good=a.feat_good, log=log,
                    sigma_rate=a.sigma_rate, realign_after=a.realign_after, speed_max=a.speed_max)
     st = {"off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18, "t_print": 0.0, "pub": 0,
-          "lag": [], "truth_t": -1.0, "att": None, "last_pose": -1e9, "last_init": -1e9,
-          "last_att_w": -1e9, "last_rc_w": -1e9,
-          "s_hist": collections.deque(maxlen=400), "s_t0": time.time()}
+          "lag": [], "truth_t": None, "att": None, "last_pose": None, "last_init": None,
+          "last_att_w": None, "last_rc_w": None,
+          "s_hist": collections.deque(maxlen=400), "s_t0": time.monotonic()}
     fcs = {}  # FC status topics (see keep() below), newest message of each
 
     def now_s():
         return node.get_clock().now().nanoseconds * 1e-9
 
+    def age_clock():
+        return now_s() if a.sim else time.monotonic()
+
     def on_att(raw):
         # vehicle_attitude runs ~99 Hz (unthrottled on PX4); raw CDR + 25 Hz decimation cuts CPU drastically
         w_now = time.monotonic()
-        if not (a.sim and st["off_n"] < 100) and w_now - st["last_att_w"] < 0.04:
+        if (not (a.sim and st["off_n"] < 100)
+                and st["last_att_w"] is not None and 0.0 <= (w_now - st["last_att_w"]) < 0.04):
             return
         st["last_att_w"] = w_now
         ts, tss, qw, qx, qy, qz = att_parser.unpack(raw)
+        if not all(math.isfinite(v) for v in (ts, tss, qw, qx, qy, qz)):
+            return
+        qn = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+        if not math.isfinite(qn) or qn <= 1e-6:
+            return
+        qw, qx, qy, qz = qw / qn, qx / qn, qy / qn, qz / qn
         n = now_s()
-        if a.sim and st["off_n"] < 100 and n > 0:
+        if a.sim and st["off_n"] < 100 and math.isfinite(n) and n > 0:
             st["off_max"] = max(st["off_max"], ts - n * 1e6)
             st["off_n"] += 1
             if st["off_n"] >= 20:
                 st["off_us"] = st["off_max"]
-        br.on_fc("ATTITUDE", 1, 1, {"yaw": yaw_from_q(qw, qx, qy, qz)}, n)
-        st["att"] = (tss, (qw, qx, qy, qz))
+        yaw = yaw_from_q(qw, qx, qy, qz)
+        if math.isfinite(yaw):
+            br.on_fc("ATTITUDE", 1, 1, {"yaw": yaw}, n)
+            st["att"] = (tss, (qw, qx, qy, qz))
 
     def on_lpos(raw):
         (_ts, tss, xy_valid, z_valid, v_xy_valid, _v_z_valid,
          x, y, z, _xy_rst, vx, vy, vz, _vxy_rst, _hdg_rst,
          dist_bottom_valid, dist_bottom) = lpos_parser.unpack(raw)
-        fcs["rng"] = {"_t": time.time(), "dist_bottom": round(float(dist_bottom), 3),
+        db = round(float(dist_bottom), 3) if math.isfinite(dist_bottom) else None
+        fcs["rng"] = {"_t": time.monotonic(), "dist_bottom": db,
                       "dist_bottom_valid": dist_bottom_valid, "z_valid": z_valid,
                       "xy_valid": xy_valid, "v_xy_valid": v_xy_valid}
-        if not (xy_valid and math.isfinite(x)):
+        if not (xy_valid and all(math.isfinite(v) for v in (x, y, z, vx, vy, vz))):
             return
         now = now_s()
         br.on_fc("LOCAL_POSITION_NED", 1, 1, {"x": x, "y": y, "z": z, "vx": vx, "vy": vy, "vz": vz}, now)
+        t_age = age_clock()
+        if st["last_pose"] is not None and t_age < st["last_pose"]:
+            st["last_pose"] = None
+        if st["last_init"] is not None and t_age < st["last_init"]:
+            st["last_init"] = None
+        pose_silent = (st["last_pose"] is None or (t_age - st["last_pose"]) > 0.3)
+        init_ready = (st["last_init"] is None or (t_age - st["last_init"]) >= 0.05)
         if (pub_init is not None and st["att"] is not None and st["off_us"] is not None and v_xy_valid
-                and now - st["last_pose"] > 0.3 and now - st["last_init"] >= 0.05):
+                and pose_silent and init_ready):
             # FC state as an OpenVINS start state: global frame north-west-up, body FLU (the FC IMU as
             # px4_imu_to_ros.py / fc_mavlink_imu.py publish it). NED/FRD -> NWU/FLU = conjugation by a
             # 180 deg turn about x: q (w, x, y, z) -> (w, x, -y, -z), vectors (x, -y, -z).
             qw, qx, qy, qz = st["att"][1]
             o = Odometry()
-            t = (tss - st["off_us"]) * 1e-6
-            o.header.stamp.sec = int(t)
-            o.header.stamp.nanosec = int((t - int(t)) * 1e9)
+            sec_i, nsec_i = _ros_stamp((tss - st["off_us"]) * 1e-6)
+            o.header.stamp.sec = sec_i
+            o.header.stamp.nanosec = nsec_i
             o.header.frame_id = "global"
             o.child_frame_id = "imu"
             o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = x, -y, -z
@@ -328,29 +498,39 @@ def main():
             o.pose.pose.orientation.z, o.pose.pose.orientation.w = float(-qz), float(qw)
             o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.linear.z = vx, -vy, -vz
             pub_init.publish(o)
-            st["last_init"] = now
+            st["last_init"] = t_age
 
     def on_rc(raw):
         w_now = time.monotonic()
-        if w_now - st["last_rc_w"] < 0.18:
+        if st["last_rc_w"] is not None and 0.0 <= (w_now - st["last_rc_w"]) < 0.18:
             return
         st["last_rc_w"] = w_now
         _ts, valid, src, roll, pitch, yaw, th, a1, a2, a3, a4, a5, a6 = rc_parser.unpack(raw)
-        fcs["rc"] = {"_t": time.time(), "valid": valid, "data_source": src,
-                     "roll": round(float(roll), 3), "pitch": round(float(pitch), 3),
-                     "yaw": round(float(yaw), 3), "throttle": round(float(th), 3),
-                     "aux1": round(float(a1), 3), "aux2": round(float(a2), 3), "aux3": round(float(a3), 3),
-                     "aux4": round(float(a4), 3), "aux5": round(float(a5), 3), "aux6": round(float(a6), 3)}
+        fcs["rc"] = {"_t": w_now, "valid": valid, "data_source": src,
+                     "roll": round(float(roll), 3) if math.isfinite(roll) else None,
+                     "pitch": round(float(pitch), 3) if math.isfinite(pitch) else None,
+                     "yaw": round(float(yaw), 3) if math.isfinite(yaw) else None,
+                     "throttle": round(float(th), 3) if math.isfinite(th) else None,
+                     "aux1": round(float(a1), 3) if math.isfinite(a1) else None,
+                     "aux2": round(float(a2), 3) if math.isfinite(a2) else None,
+                     "aux3": round(float(a3), 3) if math.isfinite(a3) else None,
+                     "aux4": round(float(a4), 3) if math.isfinite(a4) else None,
+                     "aux5": round(float(a5), 3) if math.isfinite(a5) else None,
+                     "aux6": round(float(a6), 3) if math.isfinite(a6) else None}
 
     def flush():
         if st["off_us"] is None:
             br.odo = []
             return
         for o in br.odo:
-            msg = VehicleOdometry()
             t_now = now_s()
-            msg.timestamp = int(t_now * 1e6 + st["off_us"])
-            msg.timestamp_sample = int(o["stamp"] * 1e6 + st["off_us"])
+            ts_f = t_now * 1e6 + st["off_us"]
+            tss_f = o["stamp"] * 1e6 + st["off_us"]
+            if not (math.isfinite(ts_f) and math.isfinite(tss_f)):
+                continue
+            msg = VehicleOdometry()
+            msg.timestamp = max(0, int(ts_f))
+            msg.timestamp_sample = max(0, int(tss_f))
             msg.pose_frame = VehicleOdometry.POSE_FRAME_NED if a.frame == "ned" else VehicleOdometry.POSE_FRAME_FRD
             msg.position = [float(v) for v in o["pos"]]
             msg.q = [float(v) for v in o["q"]]
@@ -365,13 +545,14 @@ def main():
             pub.publish(msg)
             lag = t_now - o["stamp"]
             st["pub"] += 1
-            st["lag"].append(lag)
-            st["s_hist"].append((time.time(), lag))
+            if math.isfinite(lag):
+                st["lag"].append(lag)
+                st["s_hist"].append((time.monotonic(), lag))
         br.odo = []
 
     def on_pose(m):
         n = now_s()
-        st["last_pose"] = n
+        st["last_pose"] = age_clock()
         p, o = m.pose.pose.position, m.pose.pose.orientation
         br.on_pose(m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, (p.x, p.y, p.z),
                    (o.x, o.y, o.z, o.w), list(m.pose.covariance), n)
@@ -380,9 +561,10 @@ def main():
     def on_truth(m):
         # ground truth (world ENU, body FLU) as if it were OpenVINS output (gravity-aligned, z up)
         n = now_s()
-        st["last_pose"] = n
+        st["last_pose"] = age_clock()
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
-        if t - st["truth_t"] < 1.0 / a.rate:
+        rate = max(float(a.rate), 0.1)
+        if st["truth_t"] is not None and 0.0 <= (t - st["truth_t"]) < 1.0 / rate:
             return
         st["truth_t"] = t
         p, o = m.pose.pose.position, m.pose.pose.orientation
@@ -419,13 +601,13 @@ def main():
 
     def keep(key, fields=None, true_bools=False):
         def cb(m):
-            d = {"_t": time.time()}
+            d = {"_t": time.monotonic()}
             if true_bools:  # failsafe_flags: only the names that are set
                 d["set"] = [f for f, ty in m.get_fields_and_field_types().items()
                             if ty == "boolean" and getattr(m, f)]
             for f in fields or ():
                 v = getattr(m, f)
-                d[f] = round(float(v), 3) if isinstance(v, float) else v
+                d[f] = (round(float(v), 3) if math.isfinite(v) else None) if isinstance(v, float) else v
             fcs[key] = d
         return cb
 
@@ -483,19 +665,23 @@ def main():
 
     def write_state():
         now = time.time()
-        while st["s_hist"] and now - st["s_hist"][0][0] > 2.0:
+        now_m = time.monotonic()
+        while st["s_hist"] and (now_m - st["s_hist"][0][0] > 2.0 or now_m < st["s_hist"][0][0]):
             st["s_hist"].popleft()
-        win = min(2.0, max(now - st["s_t0"], 0.2))
-        lag = sorted(x[1] for x in st["s_hist"])
+        win = min(2.0, max(now_m - st["s_t0"], 0.2))
+        lag = sorted(x[1] for x in st["s_hist"] if math.isfinite(x[1]))
         o = {"t": now, "rate_hz": round(len(st["s_hist"]) / win, 1),
              "lag_ms": round(lag[len(lag) // 2] * 1e3) if lag else None,
              "session": br.sessions, "waiting_fc": st["off_us"] is None}
         if br.last:
-            o.update({"q": br.last["q"], "why": br.last["why"], "vio_pos": [round(v, 3) for v in br.last["pos"]],
-                      "vio_yaw": round(br.last["yaw"], 3)})
+            o.update({"q": br.last["q"], "why": br.last["why"],
+                      "vio_pos": [round(v, 3) if math.isfinite(v) else None for v in br.last["pos"]],
+                      "vio_yaw": round(br.last["yaw"], 3) if math.isfinite(br.last["yaw"]) else None})
         if br.fc_pos:
-            o.update({"ekf_age": round(now_s() - br.fc_pos[0], 2),
-                      "ekf_pos": [round(v, 3) for v in br.fc_pos[1]], "ekf_vel": [round(v, 3) for v in br.fc_pos[2]]})
+            ekf_age = now_s() - br.fc_pos[0]
+            o.update({"ekf_age": round(ekf_age, 2) if math.isfinite(ekf_age) else None,
+                      "ekf_pos": [round(v, 3) if math.isfinite(v) else None for v in br.fc_pos[1]],
+                      "ekf_vel": [round(v, 3) if math.isfinite(v) else None for v in br.fc_pos[2]]})
         if st["att"] is not None:
             w, x, y, z = st["att"][1]
             o["att_deg"] = [round(math.degrees(math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))), 1),
@@ -503,14 +689,15 @@ def main():
                             round(math.degrees(yaw_from_q(w, x, y, z)), 1)]
         o["fc"] = {k: dict((f, v) for f, v in d.items() if f != "_t") for k, d in fcs.items()}
         for k, d in fcs.items():
-            o["fc"][k]["age"] = round(now - d["_t"], 2)
+            o["fc"][k]["age"] = round(max(0.0, now_m - d["_t"]), 2)
+        o_clean = _sanitize_json(o)
         try:
             d_sf = os.path.dirname(a.state_file)
             if d_sf:
                 os.makedirs(d_sf, exist_ok=True)
             tmp = a.state_file + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(o, f)
+                json.dump(o_clean, f, allow_nan=False)
             os.replace(tmp, a.state_file)
         except OSError:
             pass
@@ -525,6 +712,11 @@ def main():
         pass
     finally:
         node.destroy_node()
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

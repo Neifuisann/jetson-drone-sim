@@ -63,7 +63,11 @@ RTH_DEFAULTS = {
     'cruise_height_m': 1.05,
     'land_handoff_h_m': 0.30,
     'fallback_land_handoff_h_m': 0.60,
+    'fallback_min_hover_h_m': 0.55,
     'fallback_center_tol_m': 0.15,
+    'fallback_center_timeout_s': 8.0,
+    'map_max_offset_m': 1.50,
+    'spot_verify_s': 0.10,
     'clear_home_max_err_m': 0.30,
     'clear_home_min_h_m': 0.50,
     'allow_clear_home_land': True,
@@ -79,6 +83,8 @@ RTH_DEFAULTS = {
     'replan_period_s': 0.45,
     'block_hold_s': 2.0,
     'stagnation_timeout_s': 36.0,
+    'climb_over_timeout_s': 12.0,
+    'align_timeout_s': 25.0,
     'max_climb_over_h_m': 2.20,
     'climb_over_step_m': 0.80,
     'breadcrumb_reach_m': 0.35,
@@ -187,19 +193,40 @@ class HomeStore(object):
         return True
 
     def update(self, t, armed, landed, pos_ned, yaw, h, pos_valid=True, h_valid=True):
-        pos_ok = (pos_valid and pos_ned is not None and len(pos_ned) >= 2
-                  and np.isfinite(pos_ned[:2]).all() and np.isfinite(yaw))
-        n = float(pos_ned[0]) if pos_ok else 0.0
-        e = float(pos_ned[1]) if pos_ok else 0.0
-        d = float(pos_ned[2]) if (pos_ok and len(pos_ned) >= 3 and np.isfinite(pos_ned[2])) else 0.0
-        h_g = float(h) if (h_valid and h is not None and np.isfinite(h) and 0.05 < float(h) < 1.2) else 0.196
+        try:
+            t_f = float(t)
+        except (TypeError, ValueError):
+            t_f = 0.0
+        pos_ok = False
+        n = e = d = 0.0
+        yaw_f = 0.0
+        if pos_valid and pos_ned is not None and len(pos_ned) >= 2 and yaw is not None:
+            try:
+                n_v, e_v, y_v = float(pos_ned[0]), float(pos_ned[1]), float(yaw)
+                if math.isfinite(n_v) and math.isfinite(e_v) and math.isfinite(y_v):
+                    pos_ok = True
+                    n, e, yaw_f = n_v, e_v, y_v
+                    if len(pos_ned) >= 3 and pos_ned[2] is not None:
+                        d_v = float(pos_ned[2])
+                        if math.isfinite(d_v):
+                            d = d_v
+            except (TypeError, ValueError):
+                pos_ok = False
+        h_g = 0.196
+        if h_valid and h is not None:
+            try:
+                h_v = float(h)
+                if math.isfinite(h_v) and 0.05 < h_v < 1.2:
+                    h_g = h_v
+            except (TypeError, ValueError):
+                pass
 
         if not armed:
             if self._was_armed and landed:
                 self._rearm_refresh = True
             if pos_ok and landed:
-                self._last_ground = {'t': float(t), 'n': n, 'e': e, 'd': d,
-                                     'yaw': float(wrap(yaw)), 'h_ground': h_g}
+                self._last_ground = {'t': t_f, 'n': n, 'e': e, 'd': d,
+                                     'yaw': float(wrap(yaw_f)), 'h_ground': h_g}
             self._was_armed = False
             return self.record()
 
@@ -213,16 +240,16 @@ class HomeStore(object):
                 src = 'arming' if (not self._was_armed and landed) else (
                     'liftoff' if not landed else 'arming_delayed')
                 self._rec = {
-                    'n': n, 'e': e, 'd': d, 'yaw': float(wrap(yaw)),
-                    'h_ground': h_g, 't_set': float(t), 'valid': True, 'source': src,
+                    'n': n, 'e': e, 'd': d, 'yaw': float(wrap(yaw_f)),
+                    'h_ground': h_g, 't_set': t_f, 'valid': True, 'source': src,
                 }
                 self._frozen = True
             elif (not landed and self._last_ground is not None
-                  and 0.0 <= float(t) - self._last_ground['t'] <= 2.5):
+                  and 0.0 <= t_f - self._last_ground['t'] <= 2.5):
                 g = self._last_ground
                 self._rec = {
                     'n': g['n'], 'e': g['e'], 'd': g['d'], 'yaw': g['yaw'],
-                    'h_ground': g['h_ground'], 't_set': float(t),
+                    'h_ground': g['h_ground'], 't_set': t_f,
                     'valid': True, 'source': 'pre_arm_ground',
                 }
                 self._frozen = True
@@ -251,14 +278,17 @@ class HomeStore(object):
     def load_shm(self, path='/dev/shm/drone_vio/.rth_home.json'):
         if not os.path.exists(path):
             return False
-        with open(path) as f:
-            rec = json.load(f)
-        if not isinstance(rec, dict) or not rec.get('valid'):
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+            if not isinstance(rec, dict) or not rec.get('valid'):
+                return False
+            return self.set_explicit(
+                rec.get('t_set', 0.0), rec['n'], rec['e'], rec.get('d', 0.0),
+                rec.get('yaw', 0.0), rec.get('h_ground', 0.196),
+                source=rec.get('source', 'shm'))
+        except (OSError, ValueError, KeyError, TypeError):
             return False
-        return self.set_explicit(
-            rec.get('t_set', 0.0), rec['n'], rec['e'], rec.get('d', 0.0),
-            rec.get('yaw', 0.0), rec.get('h_ground', 0.196),
-            source=rec.get('source', 'shm'))
 
 
 class BreadcrumbTrail(object):
@@ -336,6 +366,12 @@ class _ObstacleMap(object):
         return int(round(x / self.res)), int(round(y / self.res))
 
     def update(self, t, pos, yaw, bins, clear):
+        t = float(t)
+        if t < self.last_t:
+            # Backward clock jump (e.g. NTP/field_start.sh sync): reset timestamp baseline
+            # and drop future-stamped cells so the obstacle map never freezes.
+            self.cells = {k: v for k, v in self.cells.items() if v[0] <= t}
+            self.last_t = t - 1.0
         if t - self.last_t < 0.08:
             return
         self.last_t = t
@@ -353,7 +389,7 @@ class _ObstacleMap(object):
             cut_sh = t - min(self.ttl, 15.0)
             drop = []
             for key, info in self.cells.items():
-                t_seen, depth_seen, is_shadow, hits = info
+                t_seen, depth_seen, is_shadow, hits = info[:4]
                 if t_seen < (cut_sh if is_shadow else cut):
                     drop.append(key)
                     continue
@@ -388,39 +424,56 @@ class _ObstacleMap(object):
                 continue
             cn, ce = float(ca[k]), float(sa[k])
             in_depth = bool(_DEPTH_CONE_MASK[k])
-            c = (int(round((px + d * cn) / res)),
-                 int(round((py + d * ce) / res)))
+            hx = px + d * cn
+            hy = py + d * ce
+            c = (int(round(hx / res)),
+                 int(round(hy / res)))
             prev = self.cells.get(c)
             depth_seen = in_depth or (prev[1] if prev is not None else False)
             prev_hits = prev[3] if (prev is not None and not prev[2]) else 0
             hits = max(2 if d <= 2.2 else 1, prev_hits + 1)
-            self.cells[c] = [t, depth_seen, False, hits]
+            self.cells[c] = [t, depth_seen, False, hits, hx, hy]
             if in_depth and 0.30 < d < 3.00 and hits >= 2:
                 for extra in (0.20, 0.40, 0.60, 0.80, 1.00):
                     rs = d + extra
-                    cs = (int(round((px + rs * cn) / res)),
-                          int(round((py + rs * ce) / res)))
+                    sx = px + rs * cn
+                    sy = py + rs * ce
+                    cs = (int(round(sx / res)),
+                          int(round(sy / res)))
                     ps = self.cells.get(cs)
                     if ps is None or ps[2]:
-                        self.cells[cs] = [t, True, True, 2]
+                        self.cells[cs] = [t, True, True, 2, sx, sy]
 
     def merge_depth_memory(self, t, pos, yaw, bins, clear, max_age=15.0):
         """Merge recently observed forward-depth cells (e.g. low tables below
-        lidar plane) into side/rear bins so neither direct_clear nor the safety
-        shield forgets a low obstacle while the drone turns sideways to round it."""
+        lidar plane) into side/rear bins so neither direct_clear nor landing-spot
+        verification forgets a low obstacle while the drone turns away.
+        Never projects synthetic is_shadow cells, never preserves future-stamped
+        cells across backward clock jumps, and never overwrites UNKNOWN_CM (65535)."""
         if not self.cells:
+            return bins, clear
+        tf = float(t)
+        if self.last_t > -1e8 and tf < self.last_t - 0.5:
+            # Backward clock jump during acquire/descend (when update() does not run):
+            # purge future-stamped cells immediately so stale obstacles never freeze.
+            self.cells.clear()
+            self.last_t = tf
             return bins, clear
         px, py = float(pos[0]), float(pos[1])
         res = self.res
         out_bins = bins.copy()
         out_clear = clear.copy()
         rad_to_bin = 36.0 / math.pi
-        cut = float(t) - float(max_age)
+        cut = tf - float(max_age)
         for (ix, iy), info in self.cells.items():
-            if not info[1] or info[3] < 2 or info[0] < cut:
+            # Skip non-depth cells, synthetic occlusion shadows (info[2]),
+            # low-confidence single hits, expired cells, and future-stamped cells.
+            if not info[1] or info[2] or info[3] < 2 or info[0] < cut or info[0] > tf + 0.5:
                 continue
-            dx = ix * res - px
-            dy = iy * res - py
+            cx = info[4] if len(info) >= 6 else (ix * res)
+            cy = info[5] if len(info) >= 6 else (iy * res)
+            dx = cx - px
+            dy = cy - py
             d2 = dx * dx + dy * dy
             if d2 > 16.0 or d2 < 0.04:  # within 0.2..4.0 m
                 continue
@@ -431,7 +484,7 @@ class _ObstacleMap(object):
             k = int(round((ang_rel % (2.0 * math.pi)) * rad_to_bin)) % NB
             d = math.sqrt(d2)
             cm = int(round(d * 100.0))
-            if out_bins[k] == UNKNOWN_CM or d < out_clear[k]:
+            if out_bins[k] != UNKNOWN_CM and d < out_clear[k]:
                 out_bins[k] = cm
                 out_clear[k] = d
         return out_bins, out_clear
@@ -711,6 +764,7 @@ class Return(object):
         self.lost = None
         self.map_lost = None
         self.events = []
+        self._seen_events = 0
 
         # Outbound breadcrumbs stored as home-relative offsets [(dn, de), ...]
         # with index 0 = home (0, 0) and index -1 = outbound start.
@@ -730,6 +784,14 @@ class Return(object):
         self._last_progress_t = None
         self._recover_verify_t = None
         self._climb_target = None
+        self._climb_start_t = None
+        self._align_start_t = None
+        self._detour_unk_t = None
+        self._spot_clear_since = None
+        self._spot_clear_n = 0
+        self._fallback_start_t = None
+        self._turn_dir = 0  # +1 CW / -1 CCW hysteresis latch across +-180 deg yaw branch cut
+        self._turn_target = None  # 'transit' vs 'home_heading' so target switches clear latch cleanly
 
         # Telemetry snapshot for .offboard.json
         self.last_home_dist = None
@@ -737,6 +799,33 @@ class Return(object):
         self.last_pad_ids = []
         self._prev_vxy = np.zeros(2, dtype=np.float64)
         self._prev_t = None
+
+    def _yaw_cmd_with_hysteresis(self, err, max_rate, target_mode=None):
+        """Hysteretic S1 yaw-rate command preventing +-180 deg branch-cut limit cycles.
+
+        Latches a monotonic turn direction (+1 CW / -1 CCW) when |err| >= 2.35 rad (135 deg)
+        and holds it until |err| < 2.00 rad (115 deg), so small target bearing jitter across
+        the +-180 deg discontinuity cannot flip yaw_rate sign at 20 Hz.
+        """
+        try:
+            err_f = float(err)
+            mr_f = float(max_rate)
+        except (TypeError, ValueError):
+            return 0.0
+        if not (math.isfinite(err_f) and math.isfinite(mr_f)) or mr_f <= 0.0:
+            return 0.0
+        if target_mode is not None and target_mode != self._turn_target:
+            self._turn_dir = 0
+            self._turn_target = target_mode
+        if abs(err_f) >= 2.35:
+            if self._turn_dir == 0:
+                self._turn_dir = 1 if err_f >= 0.0 else -1
+            return float(self._turn_dir * mr_f)
+        if abs(err_f) < 2.00:
+            self._turn_dir = 0
+        if self._turn_dir != 0:
+            return float(self._turn_dir * mr_f)
+        return float(np.clip(err_f, -mr_f, mr_f))
 
     def set_breadcrumbs(self, breadcrumbs, home_ne=None):
         """Load outbound NED breadcrumbs [(n0, e0), ...]; index 0 is home."""
@@ -805,6 +894,12 @@ class Return(object):
                     return cand
         return goal_pos if self._crumb_idx == 0 else self._rel_crumbs[self._crumb_idx]
 
+    def _spot_verified(self, t):
+        """Return True iff 360-deg lidar+depth landing spot stayed clear for >= spot_verify_s (>= 2 ticks)."""
+        if self._spot_clear_since is None or self._spot_clear_n < 2:
+            return False
+        return (float(t) - self._spot_clear_since) >= float(self.cfg['spot_verify_s']) - 1e-6
+
     def _handle_dead_end(self, t, h, overhead, reason_detail):
         """Backtrack if possible, climb over ONLY if overhead=True, else hold."""
         if overhead and h + 0.15 < self.cfg['max_climb_over_h_m']:
@@ -812,6 +907,7 @@ class Return(object):
                                      self.cfg['max_climb_over_h_m'])
             self.target_height = self._climb_target
             self.phase = 'climb_over'
+            self._climb_start_t = t
             self._detour_wps = []
             self._last_progress_t = t
             self._emit('climb-over detour to %.2f m' % self._climb_target)
@@ -871,11 +967,37 @@ class Return(object):
         self.last_pad_ids = list(fix.get('ids', [])) if fix else []
 
         if (not fresh or home is None or bins is None or len(bins) != NB
-                or not np.isfinite([home[0], home[1], yaw, h]).all()
-                or not np.isfinite(bins).all()
-                or h < 0.12
-                or (mapped is not None and not np.isfinite(mapped).all())):
+                or len(home) < 2
+                or not np.isfinite([self.height, self.target_height, self.heading]).all()):
             return self.stop('stale or invalid inputs')
+        try:
+            if (not np.isfinite([float(home[0]), float(home[1]), float(yaw), float(h), float(t)]).all()
+                    or not np.isfinite(np.asarray(bins, dtype=np.float64)).all()
+                    or float(h) < 0.12):
+                return self.stop('stale or invalid inputs')
+            if mapped is not None:
+                if len(mapped) < 2 or not np.isfinite([float(mapped[0]), float(mapped[1])]).all():
+                    return self.stop('stale or invalid inputs')
+        except (TypeError, ValueError, IndexError):
+            return self.stop('stale or invalid inputs')
+        if t < self._last_plan_t:
+            self._last_plan_t = -1e9
+        if self._prev_t is not None and t < self._prev_t - 0.5:
+            self._prev_t = t
+            self._map.cells.clear()
+            self._map.last_t = -1e9
+        # Rebase any active timer stamped in the future so backward clock jumps
+        # (e.g. -500 s NTP/FC reboot) never trap acquire / timeout / recovery timers.
+        for _attr in ('arrival', 'block', '_dead_end_t', '_last_progress_t',
+                      'lost', 'map_lost', '_recover_verify_t',
+                      '_climb_start_t', '_align_start_t', '_spot_clear_since',
+                      '_fallback_start_t', '_detour_unk_t'):
+            _tv = getattr(self, _attr, None)
+            if _tv is not None and _tv > t + 0.05:
+                setattr(self, _attr, t)
+        if self.phase == 'recover' and getattr(self, 'until', None) is not None:
+            if self.until > t + cfg['recover_timeout_s'] + 0.5:
+                self.until = t + cfg['recover_timeout_s']
 
         # Range-discontinuity recovery climb (ONLY when overhead clearance is verified).
         if self.phase == 'recover':
@@ -906,6 +1028,8 @@ class Return(object):
 
         if (self.phase == 'descend' and self.prev_h is not None
                 and abs(h - self.prev_h) > cfg['range_jump_m']):
+            self._spot_clear_since = None
+            self._spot_clear_n = 0
             if not overhead:
                 return self.stop('range edge, overhead unknown')
             self.phase = 'recover'
@@ -919,6 +1043,8 @@ class Return(object):
         if (self.phase == 'acquire' and self.prev_h is not None
                 and abs(h - self.prev_h) > cfg['range_jump_m'] + 0.03):
             # Range discontinuity before descent: wait/reject rather than descending onto edge.
+            self._spot_clear_since = None
+            self._spot_clear_n = 0
             self.prev_h = h
             return self.stop('range edge at acquire')
 
@@ -936,37 +1062,49 @@ class Return(object):
         distance = float(np.linalg.norm(goal_vec))
         self.last_home_dist = distance
 
-        # Update persistent 2D obstacle map during transit phases, and project
-        # remembered depth-only cells (low tables) onto side/rear bins.
-        if self.phase in ('face', 'retrace', 'return', 'detour', 'climb_over'):
+        # Update persistent 2D obstacle map during transit + align, and ALWAYS project
+        # remembered depth-only cells (low tables) onto side/rear bins through landing!
+        if self.phase in ('face', 'retrace', 'return', 'detour', 'climb_over', 'align'):
             self._map.update(t, cur, yaw, bins_arr, clear)
+        if self.phase in ('face', 'retrace', 'return', 'detour', 'climb_over', 'align', 'acquire', 'descend'):
             bins_arr, clear = self._map.merge_depth_memory(t, cur, yaw, bins_arr, clear)
 
         # Controlled climb-over phase (only reachable when overhead=True).
         if self.phase == 'climb_over':
             if not overhead:
                 return self.stop('climb-over aborted, overhead unknown')
+            if self._climb_start_t is None or t < self._climb_start_t:
+                self._climb_start_t = t
+            if (t - self._climb_start_t) > cfg['climb_over_timeout_s']:
+                return self.stop('climb-over timeout')
             if h >= self._climb_target - 0.05:
                 self.phase = 'return'
+                self._climb_start_t = None
+                self._map.cells.clear()
                 self._detour_wps = []
                 self._last_plan_t = -1e9
                 self._last_progress_t = t
                 return np.zeros(4, dtype=np.float64)
             v[2] = -cfg['climb_speed_ms']
+            v, _, _ = self._apply_safety_shield(v, dirs, bins_arr, clear, cfg['standoff_m'])
+            self._prev_vxy = v[:2].copy()
             return v
 
         # Transit phases: face, retrace, return, detour.
         if self.phase in ('face', 'retrace', 'return', 'detour'):
             standoff = cfg['standoff_m']
-            # Return smoothly to nominal cruise height once near home after a climb-over.
-            if self.target_height > self.height and distance < 2.0:
+            # After a climb-over, stay elevated until horizontally over home so we never
+            # stop and descend back into/onto the barrier we just climbed over!
+            if self.target_height > self.height and distance < max(cfg['home_reach_m'], 0.25):
                 self.target_height = self.height
             v[2] = float(np.clip(h - self.target_height,
                                  -cfg['climb_speed_ms'], cfg['climb_speed_ms']))
 
             if distance < cfg['home_reach_m'] and abs(h - self.height) < cfg['height_reach_m']:
                 self.phase = 'align'
+                self._align_start_t = t
                 self._detour_wps = []
+                self._turn_dir = 0
             else:
                 # Track progress for stagnation / dead-end detection (ignore initial in-place face turn).
                 if self.phase == 'face' or self._best_goal_dist is None or distance < self._best_goal_dist - 0.15:
@@ -992,12 +1130,19 @@ class Return(object):
                 direct_unk = False
                 if direct_dist > 0.10:
                     u_dir = direct_vec / direct_dist
+                    # Require modest clearance hysteresis when exiting 'detour' back to direct
+                    # retrace/return so 5-deg lidar bin quantization cannot 20 Hz chatter.
+                    exit_hyst = 0.20 if (self.phase == 'detour' and direct_dist > 0.80) else 0.0
                     s_dir, direct_unk = corridor_clearance(dirs, bins_arr, clear, u_dir, standoff)
                     if direct_unk:
                         direct_clear = False
-                    elif s_dir < min(direct_dist - 0.05, 2.8):
+                    elif s_dir < min(direct_dist - 0.05, 2.8) + exit_hyst:
                         direct_clear = False
-                    elif not self._map.segment_clear(cur, nav_target, standoff - 0.05, max_dist=min(direct_dist, 3.2)):
+                    elif not self._map.segment_clear(
+                        cur, nav_target,
+                        standoff + (0.05 if exit_hyst > 0.0 else -0.05),
+                        max_dist=min(direct_dist, 3.2),
+                    ):
                         direct_clear = False
 
                 # Decide between direct return/retrace and A* detour.
@@ -1113,13 +1258,15 @@ class Return(object):
                     )
                     if near_home_creep:
                         err_h = wrap(self.heading - yaw)
-                        v[3] = float(np.clip(err_h, -cfg['yaw_rate_max_rads'], cfg['yaw_rate_max_rads']))
+                        v[3] = self._yaw_cmd_with_hysteresis(
+                            err_h, cfg['yaw_rate_max_rads'], target_mode='home_heading')
                         if abs(v[2]) < 0.08:
                             v[:2] = limit(step_vec * 0.90, 0.24)
                     else:
                         wanted = math.atan2(step_vec[1], step_vec[0])
                         err = wrap(wanted - yaw)
-                        v[3] = float(np.clip(err, -cfg['yaw_rate_max_rads'], cfg['yaw_rate_max_rads']))
+                        v[3] = self._yaw_cmd_with_hysteresis(
+                            err, cfg['yaw_rate_max_rads'], target_mode='transit')
                         # Turn to face travel direction so forward D430 depth cone leads motion.
                         yaw_gate = (cfg['face_yaw_tol_rad'] if self.phase == 'face'
                                     else cfg['move_yaw_tol_rad'])
@@ -1138,27 +1285,65 @@ class Return(object):
         # goal_vec (360-deg lidar-map home when available) so flow bias during the
         # ~12 s 180-deg turn cannot walk the vehicle off-pad toward nearby obstacles.
         if self.phase == 'align':
+            if self._align_start_t is None or t < self._align_start_t:
+                self._align_start_t = t
+            if (t - self._align_start_t) > cfg['align_timeout_s']:
+                return self.stop('align timeout')
+            if bool(np.all((bins_arr != UNKNOWN_CM) & (clear >= cfg['standoff_m']))):
+                if self._spot_clear_since is None or t < self._spot_clear_since:
+                    self._spot_clear_since = t
+                    self._spot_clear_n = 1
+                else:
+                    self._spot_clear_n += 1
+            else:
+                self._spot_clear_since = None
+                self._spot_clear_n = 0
             v[:2] = limit(goal_vec * 0.8, cfg['land_xy_speed_ms'])
             v[2] = float(np.clip(h - self.height, -cfg['climb_speed_ms'], cfg['climb_speed_ms']))
             err = wrap(self.heading - yaw)
-            v[3] = float(np.clip(err, -cfg['yaw_rate_max_rads'], cfg['yaw_rate_max_rads']))
+            v[3] = self._yaw_cmd_with_hysteresis(
+                err, cfg['yaw_rate_max_rads'], target_mode='home_heading')
             if abs(err) < cfg['align_yaw_tol_rad'] and abs(h - self.height) < cfg['height_reach_m']:
                 self.phase = 'acquire'
                 self.arrival = t
+                self._align_start_t = None
+                self._turn_dir = 0
+                self._turn_target = None
 
         # Precision landing acquisition and descent (3-tier policy):
         #   Tier 1 (Pad locked): precision visual descent to land_handoff_h_m (0.30 m) -> AUTO_LAND.
         #   Tier 2 (Lidar-map fallback): center at >= 0.60 m (safe optical-flow height),
         #     commit straight to continuous AUTO_LAND at fallback_land_handoff_h_m (0.60 m)
-        #     without hovering in ground effect (< 0.55 m).
+        #     without ever lingering/hovering below fallback_min_hover_h_m (0.55 m).
         #   Tier 3 (No pad & no map, clear spot): if allow_clear_home_land, all 72 bins
-        #     known & >= standoff_m, h >= 0.50 m, and |home_vec| <= 0.30 m -> center at
-        #     >= 0.60 m and commit straight to continuous AUTO_LAND on EKF home.
+        #     (including remembered depth-only cells) known & >= standoff_m for >= spot_verify_s,
+        #     h >= 0.50 m, and |home_vec| <= 0.30 m -> center at >= 0.55 m and commit straight
+        #     to continuous AUTO_LAND on EKF home without hovering low.
         if self.phase in ('acquire', 'descend'):
-            if np.any(clear < cfg['standoff_m']):
+            all_clear = bool(np.all((bins_arr != UNKNOWN_CM) & (clear >= cfg['standoff_m'])))
+            if not all_clear:
+                self._spot_clear_since = None
+                self._spot_clear_n = 0
                 return self.stop('descent clearance unknown or obstructed')
+            if self._spot_clear_since is None or t < self._spot_clear_since:
+                self._spot_clear_since = t
+                self._spot_clear_n = 1
+            else:
+                self._spot_clear_n += 1
+
+            mapped_vec = None
+            if mapped is not None:
+                mv = np.asarray(mapped, dtype=np.float64)[:2]
+                if np.isfinite(mv).all() and float(np.linalg.norm(mv)) <= cfg['map_max_offset_m']:
+                    mapped_vec = mv
+
             if not self.fallback and fix and fix.get('locked'):
-                land_goal = np.array([fix['n'], fix['e']], dtype=np.float64)
+                if 'n' not in fix or 'e' not in fix or fix['n'] is None or fix['e'] is None:
+                    return self.stop('implausible pad fix')
+                try:
+                    land_goal = np.array([float(fix['n']), float(fix['e'])], dtype=np.float64)
+                except (TypeError, ValueError):
+                    return self.stop('implausible pad fix')
                 max_pad_off = min(1.35, max(cfg['pad_max_offset_m'], 1.35 * h))
                 if not np.isfinite(land_goal).all() or float(np.linalg.norm(land_goal)) > max_pad_off:
                     return self.stop('implausible pad fix')
@@ -1166,26 +1351,42 @@ class Return(object):
                 self._landing_tier = 'pad'
                 if self.lock is None:
                     self.lock = t
-            elif self.phase == 'acquire' and (t - self.arrival) < cfg['acquire_timeout_s']:
-                self._prev_vxy = np.zeros(2, dtype=np.float64)
-                return v
             elif self.lock is not None:
                 # Losing an established pad lock freezes descent immediately; never
-                # silently downgrade to map/EKF landing after losing an active pad lock.
+                # silently downgrade to map/EKF landing after losing an active pad lock,
+                # and never let acquire_timeout_s delay pad_lost_timeout_s.
                 if self.lost is None:
                     self.lost = t
                 if (t - self.lost) > cfg['pad_lost_timeout_s']:
                     return self.stop('pad lost')
                 self._prev_vxy = np.zeros(2, dtype=np.float64)
                 return v
-            elif mapped is not None and not self._ekf_home_fallback:
-                # Tier 2: Takeoff lidar-map fallback (no low-altitude hover < 0.60 m).
+            elif (self.phase == 'acquire'
+                  and (t - self.arrival) < cfg['acquire_timeout_s']
+                  and h >= cfg['fallback_min_hover_h_m']):
+                # Hold XY gently onto home/mapped at safe optical-flow height (>= 0.55 m)
+                # during the acquire window so drift cannot walk > 0.30 m off home.
+                hold_vec = mapped_vec if mapped_vec is not None else home_vec
+                v[:2] = limit(hold_vec * 0.8, cfg['land_xy_speed_ms'])
+                v[2] = 0.0
+                v, _, _ = self._apply_safety_shield(v, dirs, bins_arr, clear, cfg['standoff_m'])
+                self._prev_vxy = v[:2].copy()
+                return v
+            elif (self.phase == 'acquire'
+                  and (t - self.arrival) < cfg['acquire_timeout_s']
+                  and h < cfg['clear_home_min_h_m']):
+                # Never hover/linger below 0.50 m optical-flow floor waiting for a missing pad.
+                return self.stop('altitude too low for no-pad hover')
+            elif mapped_vec is not None and not self._ekf_home_fallback:
+                # Tier 2: Takeoff lidar-map fallback (no low-altitude hover < 0.55 m).
                 self.map_lost = None
                 if not self.fallback:
                     self._emit('No pad lock. Landing at lidar-map home.')
+                if self._fallback_start_t is None or t < self._fallback_start_t:
+                    self._fallback_start_t = t
                 self.fallback = True
                 self._landing_tier = 'map'
-                land_goal = np.asarray(mapped, dtype=np.float64)[:2]
+                land_goal = mapped_vec
             else:
                 if self.fallback and not self._ekf_home_fallback:
                     # Transient ICP drop during established Tier-2 descent: freeze briefly first.
@@ -1194,15 +1395,16 @@ class Return(object):
                     if (t - self.map_lost) <= cfg['map_lost_timeout_s']:
                         self._prev_vxy = np.zeros(2, dtype=np.float64)
                         return v
-                all_clear = bool(np.all((bins_arr != UNKNOWN_CM) & (clear >= cfg['standoff_m'])))
                 home_err = float(np.linalg.norm(home_vec))
                 if (cfg['allow_clear_home_land'] and all_clear
                         and h >= cfg['clear_home_min_h_m']
                         and home_err <= cfg['clear_home_max_err_m']):
                     # Tier 3: No pad/map, verified clear 360-deg spot near EKF home ->
-                    # center at safe height (>= 0.60 m) and commit straight to AUTO_LAND.
+                    # center at safe height (>= 0.55 m) and commit straight to AUTO_LAND.
                     if not self._ekf_home_fallback:
                         self._emit('No pad/map — landing spot clear, committing AUTO_LAND on EKF home')
+                    if self._fallback_start_t is None or t < self._fallback_start_t:
+                        self._fallback_start_t = t
                     self.fallback = True
                     self._ekf_home_fallback = True
                     self._landing_tier = 'ekf_clear'
@@ -1212,31 +1414,70 @@ class Return(object):
 
             v[:2] = limit(land_goal * 0.9, cfg['land_xy_speed_ms'])
             land_err = float(np.linalg.norm(land_goal))
+            spot_ok = self._spot_verified(t)
+            fb_timed_out = (self._fallback_start_t is not None
+                            and (t - self._fallback_start_t) > cfg['fallback_center_timeout_s'])
             if self._ekf_home_fallback:
-                # Tier 3: center at safe height (>= 0.60 m) and commit directly to AUTO_LAND
-                # without ever hovering at low altitude.
+                # Tier 3: center at safe height (>= 0.55 m) and commit directly to AUTO_LAND
+                # without ever lingering in low hover where optical flow degrades.
                 v[2] = 0.0
-                if land_err <= cfg['fallback_center_tol_m']:
-                    self.phase = 'land'
-                    self._prev_vxy = np.zeros(2, dtype=np.float64)
-                    return np.zeros(4, dtype=np.float64)
-            elif self.fallback:
-                # Tier 2: lidar-map fallback — center at >= 0.60 m, descend smoothly down to
-                # fallback_land_handoff_h_m (0.60 m), and commit directly to AUTO_LAND
-                # (never pause/hover in ground effect < 0.55 m chasing ICP jitter).
-                fb_h = cfg['fallback_land_handoff_h_m']
-                fb_tol = cfg['fallback_center_tol_m']
-                if self.phase == 'descend' and h <= fb_h and land_err <= 0.20:
-                    self.phase = 'land'
-                    self._prev_vxy = np.zeros(2, dtype=np.float64)
-                    return np.zeros(4, dtype=np.float64)
-                if land_err <= fb_tol:
-                    if h <= fb_h:
+                if h < cfg['fallback_min_hover_h_m']:
+                    if land_err <= cfg['clear_home_max_err_m']:
+                        if spot_ok:
+                            self.phase = 'land'
+                            self._prev_vxy = np.zeros(2, dtype=np.float64)
+                            return np.zeros(4, dtype=np.float64)
+                    else:
+                        return self.stop('low altitude fallback uncentered')
+                elif land_err <= cfg['fallback_center_tol_m']:
+                    if spot_ok:
                         self.phase = 'land'
                         self._prev_vxy = np.zeros(2, dtype=np.float64)
                         return np.zeros(4, dtype=np.float64)
-                    self.phase = 'descend'
-                    v[2] = cfg['descend_speed_ms']
+                elif fb_timed_out:
+                    if land_err <= cfg['clear_home_max_err_m'] and spot_ok:
+                        self.phase = 'land'
+                        self._prev_vxy = np.zeros(2, dtype=np.float64)
+                        return np.zeros(4, dtype=np.float64)
+                    return self.stop('fallback centering timeout')
+            elif self.fallback:
+                # Tier 2: lidar-map fallback — center at >= 0.60 m, descend smoothly down to
+                # fallback_land_handoff_h_m (0.60 m), and commit directly to AUTO_LAND
+                # (never pause/hover below fallback_min_hover_h_m = 0.55 m chasing ICP jitter).
+                fb_h = cfg['fallback_land_handoff_h_m']
+                fb_min_h = cfg['fallback_min_hover_h_m']
+                fb_tol = cfg['fallback_center_tol_m']
+                if h <= fb_min_h:
+                    if land_err <= cfg['clear_home_max_err_m']:
+                        if spot_ok:
+                            self.phase = 'land'
+                            self._prev_vxy = np.zeros(2, dtype=np.float64)
+                            return np.zeros(4, dtype=np.float64)
+                        v[2] = 0.0
+                    else:
+                        return self.stop('low altitude fallback uncentered')
+                elif self.phase == 'descend' and h <= fb_h + 0.03 and land_err <= 0.20:
+                    if spot_ok:
+                        self.phase = 'land'
+                        self._prev_vxy = np.zeros(2, dtype=np.float64)
+                        return np.zeros(4, dtype=np.float64)
+                    v[2] = 0.0
+                elif land_err <= fb_tol:
+                    if h <= fb_h + 0.03:
+                        if spot_ok:
+                            self.phase = 'land'
+                            self._prev_vxy = np.zeros(2, dtype=np.float64)
+                            return np.zeros(4, dtype=np.float64)
+                        v[2] = 0.0
+                    else:
+                        self.phase = 'descend'
+                        v[2] = min(cfg['descend_speed_ms'], max(0.08, (h - fb_h) * 1.5))
+                elif fb_timed_out:
+                    if land_err <= cfg['clear_home_max_err_m'] and spot_ok and h >= cfg['clear_home_min_h_m']:
+                        self.phase = 'land'
+                        self._prev_vxy = np.zeros(2, dtype=np.float64)
+                        return np.zeros(4, dtype=np.float64)
+                    return self.stop('fallback centering timeout')
                 elif self.phase == 'descend':
                     v[2] = 0.0
             else:
@@ -1272,10 +1513,12 @@ class Return(object):
             v, dirs, bins_arr, clear, cfg['standoff_m'])
         self._prev_vxy = v[:2].copy()
         if blocked_unk and self.phase in ('face', 'retrace', 'return', 'detour'):
-            if self.block is None:
-                self.block = t
-            elif t - self.block > cfg['block_hold_s']:
+            if self._detour_unk_t is None or t < self._detour_unk_t:
+                self._detour_unk_t = t
+            elif (t - self._detour_unk_t) > cfg['block_hold_s']:
                 return self.stop('forward sector unknown')
+        else:
+            self._detour_unk_t = None
         return v
 
     def step_exec(self, obs):
@@ -1323,6 +1566,9 @@ class Return(object):
         else:
             mode = 'vel_ned'
 
+        new_events = list(self.events[self._seen_events:])
+        self._seen_events = len(self.events)
+
         return {
             'mode': mode,
             'vn': float(v[0]),
@@ -1340,7 +1586,7 @@ class Return(object):
             'request_hold': self.phase == 'hold',
             'request_rth': False,
             'done': self.phase in ('land', 'cancel'),
-            'events': list(self.events),
+            'events': new_events,
             'meta': self.status_dict(),
         }
 
@@ -1379,28 +1625,31 @@ class RthHandoverGate(object):
         self.stream_active = False
         self.prestream_t0 = None
         self.mode_req_t0 = None
+        self._mode_cmd_t = None
         self.mode_cmd_sent = False
         self.ack_ok = False
         self.hold_pose = None
         self._prev_sticks = None
         self._prev_t = None
         self._request_latched = False
+        self._land_req_t0 = None
+        self._land_cmd_t = None
+        self._land_accepted = False
         self.nav = None
 
     def _stick_moving_fast(self, t, sticks):
         if sticks is None:
             return False
         s = np.asarray(sticks, dtype=np.float64)
-        if not np.isfinite(s).all():
+        if s.size == 0 or not np.isfinite(s).all():
             return True
-        if float(np.max(np.abs(s[:2]))) >= self.stick_override_thresh:
+        if float(np.max(np.abs(s[:4]))) >= self.stick_override_thresh:
             return True
-        if len(s) >= 4 and abs(s[3]) >= self.stick_override_thresh:
-            return True
-        if self._prev_sticks is not None and self._prev_t is not None:
+        if self._prev_sticks is not None and self._prev_t is not None and len(self._prev_sticks) >= len(s[:4]):
             dt = float(t) - self._prev_t
             if 1e-4 < dt < 0.5:
-                rate = float(np.max(np.abs(s[:2] - self._prev_sticks[:2]))) / dt
+                n_ax = min(4, len(s), len(self._prev_sticks))
+                rate = float(np.max(np.abs(s[:n_ax] - self._prev_sticks[:n_ax]))) / dt
                 if rate >= self.man_override_spd:
                     return True
         return False
@@ -1409,11 +1658,10 @@ class RthHandoverGate(object):
         if sticks is None:
             return False
         s = np.asarray(sticks, dtype=np.float64)
-        if len(s) < 4 or not np.isfinite(s).all():
+        if len(s) < 4 or not np.isfinite(s[:4]).all():
             return False
-        # Roll, pitch, yaw centered around 0; throttle centered around 0 (or 0.5 if [0..1]).
-        return (abs(s[0]) <= self.stick_deadband and abs(s[1]) <= self.stick_deadband
-                and abs(s[3]) <= self.stick_deadband)
+        # All 4 primary stick axes (roll, pitch, yaw, throttle) must be centered within deadband.
+        return bool(np.all(np.abs(s[:4]) <= self.stick_deadband))
 
     def check_entry(self, armed, landed, nav_state, sb_pos, home_rec, pos_valid,
                     sensors_fresh, sticks, h):
@@ -1442,6 +1690,13 @@ class RthHandoverGate(object):
         """Request RTH entry. Never arms. Fails cleanly if preconditions unmet."""
         ok, fails = self.check_entry(
             armed, landed, nav_state, sb_pos, home_rec, pos_valid, sensors_fresh, sticks, h)
+        if (pos_ned is None or len(pos_ned) < 2
+                or not np.isfinite([pos_ned[0], pos_ned[1], yaw, cruise_height]).all()
+                or (len(pos_ned) >= 3 and not math.isfinite(float(pos_ned[2])))
+                or float(cruise_height) < 0.25):
+            ok = False
+            if 'local_pos_invalid' not in fails:
+                fails.append('local_pos_invalid')
         if not ok:
             self.state = 'REJECTED'
             self.reason = ','.join(fails)
@@ -1458,8 +1713,12 @@ class RthHandoverGate(object):
         self.stream_active = True
         self.prestream_t0 = float(t)
         self.mode_req_t0 = None
+        self._mode_cmd_t = None
         self.mode_cmd_sent = False
         self.ack_ok = False
+        self._land_req_t0 = None
+        self._land_cmd_t = None
+        self._land_accepted = False
         self._request_latched = True
         self._prev_sticks = np.asarray(sticks, dtype=np.float64).copy()
         self._prev_t = float(t)
@@ -1504,6 +1763,15 @@ class RthHandoverGate(object):
             self._prev_t = t
             return out
 
+        try:
+            hb_age = float(fc_hb_age)
+        except (TypeError, ValueError):
+            hb_age = float('nan')
+        if not math.isfinite(t) or not math.isfinite(hb_age):
+            self._abort('invalid_timestamp_or_hb', cancelled=False)
+            out['state'], out['reason'] = self.state, self.reason
+            return out
+
         # Check heartbeat / arming / pilot takeover in all active/entering states.
         if not armed:
             self._abort('disarmed', cancelled=True)
@@ -1528,7 +1796,7 @@ class RthHandoverGate(object):
         self._prev_sticks = None if sticks is None else np.asarray(sticks, dtype=np.float64).copy()
         self._prev_t = t
 
-        if fc_hb_age > self.sensor_timeout_s:
+        if hb_age > self.sensor_timeout_s:
             self._abort('fc_heartbeat_lost', cancelled=False)
             out['state'], out['reason'] = self.state, self.reason
             return out
@@ -1548,6 +1816,7 @@ class RthHandoverGate(object):
             if t - self.prestream_t0 >= self.prestream_s:
                 self.state = 'WAIT_OFFBOARD'
                 self.mode_req_t0 = t
+                self._mode_cmd_t = t
                 self.mode_cmd_sent = True
                 # PX4 VEHICLE_CMD_DO_SET_MODE (176), param1=1 (custom), param2=6 (OFFBOARD)
                 out['send_cmd'] = ('DO_SET_MODE', 1, 6, 0)
@@ -1555,6 +1824,10 @@ class RthHandoverGate(object):
             return out
 
         if self.state == 'WAIT_OFFBOARD':
+            if nav_state not in (self.NAV_POSCTL, self.NAV_OFFBOARD):
+                self._abort('pilot_takeover_during_wait', cancelled=True)
+                out['state'], out['reason'] = self.state, self.reason
+                return out
             out['stream_active'] = True
             out['control_mode'] = 'position'
             out['setpoint'] = {
@@ -1569,6 +1842,12 @@ class RthHandoverGate(object):
                 out['stream_active'] = False
                 out['control_mode'] = 'none'
                 out['setpoint'] = None
+                if nav_state == self.NAV_OFFBOARD:
+                    out['send_cmd'] = ('DO_SET_MODE', 1, 3, 0)
+            elif (not self.ack_ok and nav_state != self.NAV_OFFBOARD
+                  and self._mode_cmd_t is not None and (t - self._mode_cmd_t) >= 0.4):
+                out['send_cmd'] = ('DO_SET_MODE', 1, 6, 0)
+                self._mode_cmd_t = t
             out['state'], out['reason'] = self.state, self.reason
             return out
 
@@ -1583,6 +1862,8 @@ class RthHandoverGate(object):
                 self._abort(rth_out['reason'] or 'cancelled', cancelled=True)
             elif rth_out['request_land']:
                 self.state = 'LANDING'
+                self._land_req_t0 = t
+                self._land_cmd_t = t
                 self.stream_active = True
                 out['stream_active'] = True
                 out['control_mode'] = 'velocity'
@@ -1619,16 +1900,24 @@ class RthHandoverGate(object):
         if self.state == 'LANDING':
             if nav_state == self.NAV_AUTO_LAND:
                 # Auto.Land active on FC -> stop Offboard streaming.
+                self._land_accepted = True
                 self.stream_active = False
                 if landed:
                     self.state = 'DONE'
-            elif nav_state != self.NAV_OFFBOARD:
+            elif self._land_accepted or nav_state != self.NAV_OFFBOARD:
                 self._abort('pilot_takeover_during_land', cancelled=True)
             else:
-                # Keep zero velocity stream briefly while FC switches to AUTO_LAND.
-                out['stream_active'] = True
-                out['control_mode'] = 'velocity'
-                out['setpoint'] = {'vn': 0.0, 've': 0.0, 'vd': 0.0, 'yaw_rate': 0.0}
+                if self._land_req_t0 is not None and (t - self._land_req_t0) > self.ack_timeout_s:
+                    self._abort('land_mode_timeout', cancelled=False)
+                    out['send_cmd'] = ('DO_SET_MODE', 1, 3, 0)
+                else:
+                    # Keep zero velocity stream briefly while FC switches to AUTO_LAND.
+                    out['stream_active'] = True
+                    out['control_mode'] = 'velocity'
+                    out['setpoint'] = {'vn': 0.0, 've': 0.0, 'vd': 0.0, 'yaw_rate': 0.0}
+                    if self._land_cmd_t is not None and (t - self._land_cmd_t) >= 0.4:
+                        out['send_cmd'] = ('DO_SET_MODE', 1, 4, 6)
+                        self._land_cmd_t = t
             out['state'], out['reason'] = self.state, self.reason
             return out
 

@@ -43,6 +43,15 @@ see docs/dual-imu-health.md and docs/journal/2026-12_dual-imu-health.md):
   gyro_freeze_s = 1.5
       In 26 real flights, airborne mean_gyro is never bit-identical across consecutive samples
       (max 0 consecutive repeats). Frozen gyro while other IMU varies -> immediate fault -> rth_now.
+  BldcPropSlipMonitor (Wave-5 SOTA BLDC eRPM + BDShot Link Early-Warning):
+      Fits Bangura & Mahony (IEEE T-RO 2017) R + 2.180166e-4*R^2 = 2121.93*V*(u_f + 0.01262)
+      with slow fault-frozen per-motor trim b_k (LOFO RMSE 72.1 RPM = 1.20% over 215,741 samples).
+      Asymmetric two-sided CUSUM + BDShot error-rate/frozen-RPM channel detects log134 M2 link
+      loss at -242 ms pre-fault and M3 secondary CW prop slip at +57 ms (0 FP over 1,516.8 s).
+  GoertzelResonanceMonitor (Wave-5 SOTA Goertzel 1958 Modal CUSUM + Antoni 2006 SK Shock):
+      Monitors Tarot T810 41-46 Hz pitch & 61-67 Hz roll structural modes (aliased into 34-47 Hz
+      at ~100 Hz DDS/ULog rate, or direct + 58-72 Hz at >=160 Hz) with 2/2 TP on log19/log20
+      (2.6-3.8 s) and 0/14 FP across 51.0 min of clean flights, plus Antoni SK > 15 shock mode.
 
 Python 3.6 compatible; stdlib + numpy only for core logic, zero pymavlink, atomic /dev/shm JSON.
 """
@@ -53,6 +62,7 @@ import math
 import os
 import struct
 import sys
+import threading
 import time
 
 import numpy as np
@@ -60,6 +70,14 @@ import numpy as np
 GRAVITY_M_S2 = 9.80665
 DEFAULT_STATE_FILE = "/dev/shm/drone_vio/.imu_health.json"
 _HDR_LE = b"\x00\x01\x00\x00"
+
+
+def _finite_nonneg(x):
+    return x if (math.isfinite(x) and x > 0.0) else 0.0
+
+
+def _finite3(v):
+    return math.isfinite(v[0]) and math.isfinite(v[1]) and math.isfinite(v[2])
 
 
 class ImuStatusSample(object):
@@ -162,12 +180,12 @@ class ImuStatusSample(object):
 
     @property
     def accel_std_m_s2(self):
-        v = max(0.0, self.var_accel[0]) + max(0.0, self.var_accel[1]) + max(0.0, self.var_accel[2])
+        v = _finite_nonneg(self.var_accel[0]) + _finite_nonneg(self.var_accel[1]) + _finite_nonneg(self.var_accel[2])
         return math.sqrt(v)
 
     @property
     def gyro_var_sum(self):
-        return max(0.0, self.var_gyro[0]) + max(0.0, self.var_gyro[1]) + max(0.0, self.var_gyro[2])
+        return _finite_nonneg(self.var_gyro[0]) + _finite_nonneg(self.var_gyro[1]) + _finite_nonneg(self.var_gyro[2])
 
 
 class DualImuHealthConfig(object):
@@ -259,6 +277,7 @@ class DualImuHealthMonitor(object):
 
     def __init__(self, config=None):
         self.cfg = config if config is not None else DualImuHealthConfig()
+        self._lock = threading.RLock()
         self._icm = None
         self._bmi = None
         self._first_sample_t = None
@@ -334,131 +353,178 @@ class DualImuHealthMonitor(object):
 
     def reset_flight(self):
         """Reset per-flight latches and baselines on a fresh arm."""
-        self._takeoff_t = None
-        self._last_airborne_t = None
-        self._vib_baseline_buf = []
-        self._vib_baseline = None
-        self._flight_icm_clips = 0
-        self._last_icm_clip_delta = 0
-        self._vib_status = "ok"
-        self._vib_warn_since = None
-        self._vib_crit_since = None
-        self._vib_rel_warn_since = None
-        self._vib_rel_crit_since = None
-        self._vib_ratio_since = None
-        self._vib_std_crit_since = None
-        self._vib_ok_since = None
-        self._impact_detected = False
-        self._impact_reason = ""
-        self._impact_count = 0
-        self._touchdown_detected = False
-        self._touchdown_hard = False
-        self._gyro_status = "ok"
-        self._gyro_diff_buf.clear()
-        self._gyro_bias_buf.clear()
-        self._gyro_bias_sum = [0.0, 0.0, 0.0]
-        self._gyro_diff_rads = 0.0
-        self._gyro_bias_delta_rads = 0.0
-        self._gyro_warn_since = None
-        self._gyro_fault_since = None
-        self._gyro_ok_since = None
-        self._gyro_frozen = False
-        self._icm_freeze_since = None
-        self._icm_freeze_count = 0
-        self._bmi_freeze_since = None
-        self._bmi_freeze_count = 0
-        self._flight_gyro_err_delta = 0
+        with self._lock:
+            self._takeoff_t = None
+            self._last_airborne_t = None
+            self._vib_baseline_buf = []
+            self._vib_baseline = None
+            self._flight_icm_clips = 0
+            self._last_icm_clip_delta = 0
+            self._vib_status = "ok"
+            self._vib_warn_since = None
+            self._vib_crit_since = None
+            self._vib_rel_warn_since = None
+            self._vib_rel_crit_since = None
+            self._vib_ratio_since = None
+            self._vib_std_crit_since = None
+            self._vib_ok_since = None
+            self._impact_detected = False
+            self._impact_reason = ""
+            self._impact_count = 0
+            self._touchdown_detected = False
+            self._touchdown_hard = False
+            self._gyro_status = "ok"
+            self._gyro_diff_buf.clear()
+            self._gyro_bias_buf.clear()
+            self._gyro_bias_sum = [0.0, 0.0, 0.0]
+            self._gyro_diff_rads = 0.0
+            self._gyro_bias_delta_rads = 0.0
+            self._gyro_warn_since = None
+            self._gyro_fault_since = None
+            self._gyro_ok_since = None
+            self._gyro_frozen = False
+            self._icm_freeze_since = None
+            self._icm_freeze_count = 0
+            self._bmi_freeze_since = None
+            self._bmi_freeze_count = 0
+            self._flight_gyro_err_delta = 0
 
     def set_flight_state(self, armed, landed, t_s=None):
         """Update vehicle armed/landed state."""
-        armed_b = bool(armed)
-        landed_b = bool(landed)
-        if armed_b and not self._armed:
-            self.reset_flight()
-            self._cal_locked = True
-        elif not armed_b and self._armed:
-            self._cal_locked = False
-        self._armed = armed_b
-        self._landed = landed_b
-        if t_s is not None:
-            t_f = float(t_s)
-            if self._first_sample_t is None:
-                self._first_sample_t = t_f
-            if armed_b and not landed_b:
-                if self._takeoff_t is None:
-                    self._takeoff_t = t_f
-                self._last_airborne_t = t_f
+        with self._lock:
+            armed_b = bool(armed)
+            landed_b = bool(landed)
+            if armed_b and not self._armed:
+                self.reset_flight()
+                self._cal_locked = True
+            elif not armed_b and self._armed:
+                self._cal_locked = False
+            self._armed = armed_b
+            self._landed = landed_b
+            if t_s is not None:
+                t_f = float(t_s)
+                if math.isfinite(t_f):
+                    if self._first_sample_t is None or t_f < self._first_sample_t - 0.5:
+                        self._first_sample_t = t_f
+                    if self._last_airborne_t is not None and t_f < self._last_airborne_t - 0.5:
+                        self._last_airborne_t = None
+                    if self._takeoff_t is not None and t_f < self._takeoff_t - 0.5:
+                        self._takeoff_t = t_f if (armed_b and not landed_b) else None
+                    if armed_b and not landed_b:
+                        if self._takeoff_t is None:
+                            self._takeoff_t = t_f
+                        self._last_airborne_t = t_f
 
     def update_highrate_accel(self, t_s, ax, ay, az):
         """Optional high-rate (50-250 Hz) primary accel peak excess tracker."""
         del t_s
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+            return
         mag = math.sqrt(ax * ax + ay * ay + az * az)
         excess = abs(mag - GRAVITY_M_S2)
-        if excess > self._hf_accel_excess:
-            self._hf_accel_excess = excess
+        if math.isfinite(excess):
+            with self._lock:
+                if excess > self._hf_accel_excess:
+                    self._hf_accel_excess = excess
+
+    def _on_slot_swap(self):
+        """Re-sync ICM-specific baselines and clear inverted-sign diff buffers after auto-route swap."""
+        if self._icm is not None:
+            self._prev_icm_clip_total = self._icm.accel_clip_total
+            self._prev_icm_vib = _finite_nonneg(self._icm.accel_vibration_metric)
+        else:
+            self._prev_icm_clip_total = None
+            self._prev_icm_vib = 0.0
+        self._last_icm_clip_delta = 0
+        self._cal_gyro_buf.clear()
+        self._cal_accel_buf.clear()
+        self._gyro_bias_cal = (0.0, 0.0, 0.0)
+        self._accel_bias_cal = (0.0, 0.0, 0.0)
+        self._gyro_diff_buf.clear()
+        self._gyro_bias_buf.clear()
+        self._gyro_bias_sum = [0.0, 0.0, 0.0]
+        self._gyro_diff_rads = 0.0
+        self._gyro_inst_diff_rads = 0.0
+        self._gyro_bias_delta_rads = 0.0
+        self._icm_prev_gyro = None
+        self._bmi_prev_gyro = None
+        self._icm_freeze_since = None
+        self._icm_freeze_count = 0
+        self._bmi_freeze_since = None
+        self._bmi_freeze_count = 0
+        self._last_paired_icm_t = -1.0
+        self._last_paired_bmi_t = -1.0
+        self._last_accel_diff_shock = 0.0
 
     def _maybe_auto_route(self, slot, sample):
         if self._auto_routed:
             return
         r = sample.accel_raw_rate_hz
-        if r <= 0.0:
+        if not math.isfinite(r) or r <= 0.0:
             return
         if slot == 0 and r < 1000.0 and self._bmi is not None and self._bmi.accel_raw_rate_hz > 1000.0:
             self._slot_map = {0: "bmi", 1: "icm"}
             self._icm, self._bmi = self._bmi, self._icm
             self._auto_routed = True
+            self._on_slot_swap()
         elif slot == 1 and r > 1000.0 and self._icm is not None and self._icm.accel_raw_rate_hz < 1000.0:
             self._slot_map = {0: "bmi", 1: "icm"}
             self._icm, self._bmi = self._bmi, self._icm
             self._auto_routed = True
+            self._on_slot_swap()
         elif self._icm is not None and self._bmi is not None:
             if self._icm.accel_raw_rate_hz > 1000.0 and 0.0 < self._bmi.accel_raw_rate_hz < 1000.0:
                 self._auto_routed = True
 
     def update_imu(self, slot, sample):
         """Ingest one VehicleImuStatus sample for slot 0 (ICM) or slot 1 (BMI)."""
-        role = self._slot_map.get(int(slot), "icm" if int(slot) == 0 else "bmi")
-        if role == "icm":
-            if self._icm is not None:
-                self._prev_icm_vib = self._icm.accel_vibration_metric
-            clip_tot = sample.accel_clip_total
-            if self._prev_icm_clip_total is None:
-                self._last_icm_clip_delta = 0
+        t_s = float(sample.timestamp_s)
+        if not math.isfinite(t_s):
+            return
+        with self._lock:
+            role = self._slot_map.get(int(slot), "icm" if int(slot) == 0 else "bmi")
+            if role == "icm":
+                if self._icm is not None:
+                    self._prev_icm_vib = _finite_nonneg(self._icm.accel_vibration_metric)
+                clip_tot = sample.accel_clip_total
+                if self._prev_icm_clip_total is not None:
+                    self._last_icm_clip_delta += max(0, clip_tot - self._prev_icm_clip_total)
+                self._prev_icm_clip_total = clip_tot
+                self._icm = sample
             else:
-                self._last_icm_clip_delta = max(0, clip_tot - self._prev_icm_clip_total)
-            self._prev_icm_clip_total = clip_tot
-            self._icm = sample
-        else:
-            self._bmi = sample
+                self._bmi = sample
 
-        self._maybe_auto_route(int(slot), sample)
+            self._maybe_auto_route(int(slot), sample)
 
-        # Track airborne timestamps using sample clock if set_flight_state didn't have t_s
-        t_s = sample.timestamp_s
-        if self._first_sample_t is None:
-            self._first_sample_t = t_s
-        if self._armed and not self._landed:
-            if self._takeoff_t is None:
-                self._takeoff_t = t_s
-            self._last_airborne_t = t_s
+            # Track airborne timestamps using sample clock if set_flight_state didn't have t_s
+            if self._first_sample_t is None or t_s < self._first_sample_t - 0.5:
+                self._first_sample_t = t_s
+            if self._last_airborne_t is not None and t_s < self._last_airborne_t - 0.5:
+                self._last_airborne_t = None
+            if self._takeoff_t is not None and t_s < self._takeoff_t - 0.5:
+                self._takeoff_t = t_s if (self._armed and not self._landed) else None
+            if self._armed and not self._landed:
+                if self._takeoff_t is None:
+                    self._takeoff_t = t_s
+                self._last_airborne_t = t_s
 
-        # Track cumulative gyro driver errors while armed
-        if self._icm is not None and self._bmi is not None:
-            err_sum = self._icm.gyro_error_count + self._bmi.gyro_error_count
-            if self._prev_gyro_err_sum is not None and self._armed:
-                self._flight_gyro_err_delta += max(0, err_sum - self._prev_gyro_err_sum)
-            self._prev_gyro_err_sum = err_sum
-            self._pair_dual_imu(t_s)
+            # Track cumulative gyro driver errors while armed
+            if self._icm is not None and self._bmi is not None:
+                err_sum = self._icm.gyro_error_count + self._bmi.gyro_error_count
+                if self._prev_gyro_err_sum is not None and self._armed:
+                    self._flight_gyro_err_delta += max(0, err_sum - self._prev_gyro_err_sum)
+                self._prev_gyro_err_sum = err_sum
+                self._pair_dual_imu(t_s)
 
     def _pair_dual_imu(self, t_s):
         """Pair asynchronous ICM and BMI updates immediately when timestamps align."""
         cfg = self.cfg
         icm = self._icm
         bmi = self._bmi
-        if icm is None or bmi is None:
+        if icm is None or bmi is None or not math.isfinite(t_s):
             return
         skew_s = abs(icm.timestamp_s - bmi.timestamp_s)
-        if skew_s > cfg.gyro_pair_max_skew_s:
+        if not math.isfinite(skew_s) or skew_s > cfg.gyro_pair_max_skew_s:
             return
         if (
             icm.timestamp_s == self._last_paired_icm_t
@@ -472,170 +538,187 @@ class DualImuHealthMonitor(object):
         mg_b = bmi.mean_gyro
         ma_i_v = icm.mean_accel
         ma_b_v = bmi.mean_accel
+        gyro_ok = _finite3(mg_i) and _finite3(mg_b)
+        accel_ok = _finite3(ma_i_v) and _finite3(ma_b_v)
         airborne = bool(self._armed and not self._landed)
 
-        # Update static offset calibration ONLY while disarmed and still
+        # Update static offset calibration ONLY while disarmed, still, and finite
         if (
-            not self._cal_locked
+            gyro_ok
+            and not self._cal_locked
             and not self._armed
             and _norm3(mg_i) < cfg.ground_still_gyro_max
             and _norm3(mg_b) < cfg.ground_still_gyro_max
         ):
             self._cal_gyro_buf.append((mg_i[0] - mg_b[0], mg_i[1] - mg_b[1], mg_i[2] - mg_b[2]))
-            self._cal_accel_buf.append((ma_i_v[0] - ma_b_v[0], ma_i_v[1] - ma_b_v[1], ma_i_v[2] - ma_b_v[2]))
             if len(self._cal_gyro_buf) >= 3:
                 self._gyro_bias_cal = (
                     _median_list([v[0] for v in self._cal_gyro_buf]),
                     _median_list([v[1] for v in self._cal_gyro_buf]),
                     _median_list([v[2] for v in self._cal_gyro_buf]),
                 )
-                self._accel_bias_cal = (
-                    _median_list([v[0] for v in self._cal_accel_buf]),
-                    _median_list([v[1] for v in self._cal_accel_buf]),
-                    _median_list([v[2] for v in self._cal_accel_buf]),
-                )
+            if accel_ok:
+                self._cal_accel_buf.append((ma_i_v[0] - ma_b_v[0], ma_i_v[1] - ma_b_v[1], ma_i_v[2] - ma_b_v[2]))
+                if len(self._cal_accel_buf) >= 3:
+                    self._accel_bias_cal = (
+                        _median_list([v[0] for v in self._cal_accel_buf]),
+                        _median_list([v[1] for v in self._cal_accel_buf]),
+                        _median_list([v[2] for v in self._cal_accel_buf]),
+                    )
 
-        bg = self._gyro_bias_cal
-        dx = (mg_i[0] - mg_b[0]) - bg[0]
-        dy = (mg_i[1] - mg_b[1]) - bg[1]
-        dz = (mg_i[2] - mg_b[2]) - bg[2]
-        self._gyro_inst_diff_rads = math.sqrt(dx * dx + dy * dy + dz * dz)
-        self._gyro_diff_buf.append((t_s, dx, dy, dz))
+        if gyro_ok:
+            # On backward clock jump, drop pre-jump future samples from rolling windows
+            if self._gyro_diff_buf and t_s < self._gyro_diff_buf[-1][0] - 0.5:
+                self._gyro_diff_buf.clear()
+            if self._gyro_bias_buf and t_s < self._gyro_bias_buf[-1][0] - 0.5:
+                self._gyro_bias_buf.clear()
+                self._gyro_bias_sum = [0.0, 0.0, 0.0]
 
-        if len(self._gyro_bias_buf) == self._gyro_bias_buf.maxlen:
-            old = self._gyro_bias_buf[0]
-            self._gyro_bias_sum[0] -= old[1]
-            self._gyro_bias_sum[1] -= old[2]
-            self._gyro_bias_sum[2] -= old[3]
-        self._gyro_bias_buf.append((t_s, dx, dy, dz))
-        self._gyro_bias_sum[0] += dx
-        self._gyro_bias_sum[1] += dy
-        self._gyro_bias_sum[2] += dz
+            bg = self._gyro_bias_cal
+            dx = (mg_i[0] - mg_b[0]) - bg[0]
+            dy = (mg_i[1] - mg_b[1]) - bg[1]
+            dz = (mg_i[2] - mg_b[2]) - bg[2]
+            self._gyro_inst_diff_rads = math.sqrt(dx * dx + dy * dy + dz * dz)
+            self._gyro_diff_buf.append((t_s, dx, dy, dz))
+            self._gyro_bias_buf.append((t_s, dx, dy, dz))
 
-        # Prune sliding time windows
-        cutoff_g = t_s - cfg.gyro_window_s
-        while len(self._gyro_diff_buf) > 1 and self._gyro_diff_buf[0][0] < cutoff_g:
-            self._gyro_diff_buf.popleft()
-        cutoff_b = t_s - cfg.gyro_bias_window_s
-        while len(self._gyro_bias_buf) > 1 and self._gyro_bias_buf[0][0] < cutoff_b:
-            old = self._gyro_bias_buf.popleft()
-            self._gyro_bias_sum[0] -= old[1]
-            self._gyro_bias_sum[1] -= old[2]
-            self._gyro_bias_sum[2] -= old[3]
-
-        n_g = len(self._gyro_diff_buf)
-        if n_g >= cfg.gyro_min_samples:
-            mx = _median_list([v[1] for v in self._gyro_diff_buf])
-            my = _median_list([v[2] for v in self._gyro_diff_buf])
-            mz = _median_list([v[3] for v in self._gyro_diff_buf])
-            self._gyro_diff_rads = math.sqrt(mx * mx + my * my + mz * mz)
-        else:
-            self._gyro_diff_rads = 0.0
-
-        n_b = len(self._gyro_bias_buf)
-        if n_b >= cfg.gyro_min_samples:
-            inv_nb = 1.0 / float(n_b)
-            bx = self._gyro_bias_sum[0] * inv_nb
-            by = self._gyro_bias_sum[1] * inv_nb
-            bz = self._gyro_bias_sum[2] * inv_nb
-            self._gyro_bias_delta_rads = math.sqrt(bx * bx + by * by + bz * bz)
-        else:
-            self._gyro_bias_delta_rads = 0.0
-
-        # Gyro freeze detection while airborne
-        if airborne:
-            if self._icm_prev_gyro is not None:
-                p0 = self._icm_prev_gyro
-                icm_delta = math.sqrt(
-                    (mg_i[0] - p0[0]) ** 2 + (mg_i[1] - p0[1]) ** 2 + (mg_i[2] - p0[2]) ** 2
-                )
-            else:
-                icm_delta = 1.0
-            if self._bmi_prev_gyro is not None:
-                p1 = self._bmi_prev_gyro
-                bmi_delta = math.sqrt(
-                    (mg_b[0] - p1[0]) ** 2 + (mg_b[1] - p1[1]) ** 2 + (mg_b[2] - p1[2]) ** 2
-                )
-            else:
-                bmi_delta = 1.0
-
-            icm_active = (icm_delta > cfg.gyro_other_active_delta) or (
-                icm.gyro_var_sum > cfg.gyro_other_active_var
-            )
-            bmi_active = (bmi_delta > cfg.gyro_other_active_delta) or (
-                bmi.gyro_var_sum > cfg.gyro_other_active_var
-            )
-
-            if (
-                self._icm_prev_gyro is not None
-                and icm_delta < cfg.gyro_freeze_eps
-                and icm.gyro_var_sum < 1e-8
-                and bmi_active
+            # Prune sliding time windows (both old and post-backward-jump future entries)
+            cutoff_g = t_s - cfg.gyro_window_s
+            while len(self._gyro_diff_buf) > 1 and (
+                self._gyro_diff_buf[0][0] < cutoff_g or self._gyro_diff_buf[0][0] > t_s + 0.5
             ):
-                if self._icm_freeze_since is None:
-                    self._icm_freeze_since = t_s
-                self._icm_freeze_count += 1
+                self._gyro_diff_buf.popleft()
+            cutoff_b = t_s - cfg.gyro_bias_window_s
+            while len(self._gyro_bias_buf) > 1 and (
+                self._gyro_bias_buf[0][0] < cutoff_b or self._gyro_bias_buf[0][0] > t_s + 0.5
+            ):
+                self._gyro_bias_buf.popleft()
+
+            n_g = len(self._gyro_diff_buf)
+            if n_g >= cfg.gyro_min_samples:
+                mx = _median_list([v[1] for v in self._gyro_diff_buf])
+                my = _median_list([v[2] for v in self._gyro_diff_buf])
+                mz = _median_list([v[3] for v in self._gyro_diff_buf])
+                self._gyro_diff_rads = math.sqrt(mx * mx + my * my + mz * mz)
+            else:
+                self._gyro_diff_rads = 0.0
+
+            n_b = len(self._gyro_bias_buf)
+            if n_b >= cfg.gyro_min_samples:
+                sx = sy = sz = 0.0
+                for v in self._gyro_bias_buf:
+                    sx += v[1]
+                    sy += v[2]
+                    sz += v[3]
+                self._gyro_bias_sum = [sx, sy, sz]
+                inv_nb = 1.0 / float(n_b)
+                bx = sx * inv_nb
+                by = sy * inv_nb
+                bz = sz * inv_nb
+                self._gyro_bias_delta_rads = math.sqrt(bx * bx + by * by + bz * bz)
+            else:
+                self._gyro_bias_delta_rads = 0.0
+
+            # Gyro freeze detection while airborne
+            if airborne:
+                if self._icm_prev_gyro is not None:
+                    p0 = self._icm_prev_gyro
+                    icm_delta = math.sqrt(
+                        (mg_i[0] - p0[0]) ** 2 + (mg_i[1] - p0[1]) ** 2 + (mg_i[2] - p0[2]) ** 2
+                    )
+                else:
+                    icm_delta = 1.0
+                if self._bmi_prev_gyro is not None:
+                    p1 = self._bmi_prev_gyro
+                    bmi_delta = math.sqrt(
+                        (mg_b[0] - p1[0]) ** 2 + (mg_b[1] - p1[1]) ** 2 + (mg_b[2] - p1[2]) ** 2
+                    )
+                else:
+                    bmi_delta = 1.0
+
+                icm_active = (icm_delta > cfg.gyro_other_active_delta) or (
+                    icm.gyro_var_sum > cfg.gyro_other_active_var
+                )
+                bmi_active = (bmi_delta > cfg.gyro_other_active_delta) or (
+                    bmi.gyro_var_sum > cfg.gyro_other_active_var
+                )
+
+                if (
+                    self._icm_prev_gyro is not None
+                    and icm_delta < cfg.gyro_freeze_eps
+                    and icm.gyro_var_sum < 1e-8
+                    and bmi_active
+                ):
+                    if self._icm_freeze_since is None or t_s < self._icm_freeze_since:
+                        self._icm_freeze_since = t_s
+                    self._icm_freeze_count += 1
+                else:
+                    self._icm_freeze_since = None
+                    self._icm_freeze_count = 0
+
+                if (
+                    self._bmi_prev_gyro is not None
+                    and bmi_delta < cfg.gyro_freeze_eps
+                    and bmi.gyro_var_sum < 1e-8
+                    and icm_active
+                ):
+                    if self._bmi_freeze_since is None or t_s < self._bmi_freeze_since:
+                        self._bmi_freeze_since = t_s
+                    self._bmi_freeze_count += 1
+                else:
+                    self._bmi_freeze_since = None
+                    self._bmi_freeze_count = 0
+
+                icm_frz = (
+                    self._icm_freeze_since is not None
+                    and self._icm_freeze_count >= cfg.gyro_freeze_min_samples
+                    and (t_s - self._icm_freeze_since) >= cfg.gyro_freeze_s
+                )
+                bmi_frz = (
+                    self._bmi_freeze_since is not None
+                    and self._bmi_freeze_count >= cfg.gyro_freeze_min_samples
+                    and (t_s - self._bmi_freeze_since) >= cfg.gyro_freeze_s
+                )
+                if icm_frz or bmi_frz:
+                    self._gyro_frozen = True
             else:
                 self._icm_freeze_since = None
                 self._icm_freeze_count = 0
-
-            if (
-                self._bmi_prev_gyro is not None
-                and bmi_delta < cfg.gyro_freeze_eps
-                and bmi.gyro_var_sum < 1e-8
-                and icm_active
-            ):
-                if self._bmi_freeze_since is None:
-                    self._bmi_freeze_since = t_s
-                self._bmi_freeze_count += 1
-            else:
                 self._bmi_freeze_since = None
                 self._bmi_freeze_count = 0
 
-            icm_frz = (
-                self._icm_freeze_since is not None
-                and self._icm_freeze_count >= cfg.gyro_freeze_min_samples
-                and (t_s - self._icm_freeze_since) >= cfg.gyro_freeze_s
-            )
-            bmi_frz = (
-                self._bmi_freeze_since is not None
-                and self._bmi_freeze_count >= cfg.gyro_freeze_min_samples
-                and (t_s - self._bmi_freeze_since) >= cfg.gyro_freeze_s
-            )
-            if icm_frz or bmi_frz:
-                self._gyro_frozen = True
-        else:
-            self._icm_freeze_since = None
-            self._icm_freeze_count = 0
-            self._bmi_freeze_since = None
-            self._bmi_freeze_count = 0
+            self._icm_prev_gyro = mg_i
+            self._bmi_prev_gyro = mg_b
 
-        self._icm_prev_gyro = mg_i
-        self._bmi_prev_gyro = mg_b
-
-        ba = self._accel_bias_cal
-        adx = (ma_i_v[0] - ma_b_v[0]) - ba[0]
-        ady = (ma_i_v[1] - ma_b_v[1]) - ba[1]
-        adz = (ma_i_v[2] - ma_b_v[2]) - ba[2]
-        self._last_accel_diff_shock = math.sqrt(adx * adx + ady * ady + adz * adz)
+        if accel_ok:
+            ba = self._accel_bias_cal
+            adx = (ma_i_v[0] - ma_b_v[0]) - ba[0]
+            ady = (ma_i_v[1] - ma_b_v[1]) - ba[1]
+            adz = (ma_i_v[2] - ma_b_v[2]) - ba[2]
+            self._last_accel_diff_shock = math.sqrt(adx * adx + ady * ady + adz * adz)
 
     def _is_recently_airborne(self, t_s):
         if self._armed and not self._landed:
             return True
         if self._last_airborne_t is not None:
-            return (t_s - self._last_airborne_t) <= self.cfg.impact_recently_airborne_s
+            dt = t_s - self._last_airborne_t
+            return 0.0 <= dt <= self.cfg.impact_recently_airborne_s
         return False
 
     @staticmethod
     def _timer_active(since, now_s, hold_s, cond):
         if cond:
-            if since is None:
+            if since is None or now_s < since:
                 since = now_s
             return since, (now_s - since) >= hold_s
         return None, False
 
     def step(self, t_s=None):
         """Evaluate all dual-IMU health monitors and return the JSON-ready status dict."""
+        with self._lock:
+            return self._step_locked(t_s)
+
+    def _step_locked(self, t_s=None):
         t_perf0 = time.perf_counter()
         cfg = self.cfg
 
@@ -649,16 +732,19 @@ class DualImuHealthMonitor(object):
             else:
                 t_s = 0.0
         t_s = float(t_s)
+        if not math.isfinite(t_s):
+            t_s = 0.0
 
         icm = self._icm
         bmi = self._bmi
-        icm_age = (t_s - icm.timestamp_s) if icm is not None else 999.0
-        bmi_age = (t_s - bmi.timestamp_s) if bmi is not None else 999.0
+        icm_age = (t_s - icm.timestamp_s) if (icm is not None and math.isfinite(icm.timestamp_s)) else 999.0
+        bmi_age = (t_s - bmi.timestamp_s) if (bmi is not None and math.isfinite(bmi.timestamp_s)) else 999.0
         dual_ok = (
             icm is not None
             and bmi is not None
-            and icm_age <= cfg.stream_stale_s
-            and bmi_age <= cfg.stream_stale_s
+            and abs(icm_age) <= cfg.stream_stale_s
+            and abs(bmi_age) <= cfg.stream_stale_s
+            and abs(icm.timestamp_s - bmi.timestamp_s) <= cfg.stream_stale_s
         )
         if dual_ok:
             self._ever_dual_ok = True
@@ -677,9 +763,10 @@ class DualImuHealthMonitor(object):
         airborne = bool(self._armed and not self._landed)
         recently_air = self._is_recently_airborne(t_s)
 
-        icm_vib = icm.accel_vibration_metric if icm is not None else 0.0
-        bmi_vib = bmi.accel_vibration_metric if bmi is not None else 0.0
-        vib_ratio = icm_vib / max(bmi_vib, cfg.vib_ratio_bmi_floor) if icm is not None else 0.0
+        icm_vib_ok = icm is not None and math.isfinite(icm.accel_vibration_metric)
+        icm_vib = _finite_nonneg(icm.accel_vibration_metric) if icm is not None else 0.0
+        bmi_vib = _finite_nonneg(bmi.accel_vibration_metric) if bmi is not None else 0.0
+        vib_ratio = icm_vib / max(bmi_vib, cfg.vib_ratio_bmi_floor) if icm_vib_ok else 0.0
         icm_std = icm.accel_std_m_s2 if icm is not None else 0.0
         bmi_std = bmi.accel_std_m_s2 if bmi is not None else 0.0
 
@@ -693,24 +780,24 @@ class DualImuHealthMonitor(object):
         # 1. Dual-IMU gyro & accel pairing (also runs inside update_imu())
         # ------------------------------------------------------------------
         icm_mean_excess = 0.0
-        if icm is not None:
+        if icm is not None and _finite3(icm.mean_accel):
             ma_i = icm.mean_accel
             icm_mean_excess = abs(math.sqrt(ma_i[0] * ma_i[0] + ma_i[1] * ma_i[1] + ma_i[2] * ma_i[2]) - GRAVITY_M_S2)
 
         if dual_ok:
             self._pair_dual_imu(t_s)
-        accel_diff_shock = self._last_accel_diff_shock if dual_ok else 0.0
+        accel_diff_shock = self._last_accel_diff_shock if (dual_ok and math.isfinite(self._last_accel_diff_shock)) else 0.0
 
         # ------------------------------------------------------------------
         # 2. Fast High-G Impact / Collision & Touchdown Detector (ICM vs BMI)
         # ------------------------------------------------------------------
-        hf_excess = self._hf_accel_excess
+        hf_excess = _finite_nonneg(self._hf_accel_excess)
         self._hf_accel_excess = 0.0
         std_excess = max(0.0, icm_std - 20.0)
         impulse_m_s2 = max(icm_mean_excess, accel_diff_shock, hf_excess, std_excess)
         self._last_touchdown_impulse = impulse_m_s2
 
-        vib_jump = icm_vib - self._prev_icm_vib if icm is not None else 0.0
+        vib_jump = (icm_vib - self._prev_icm_vib) if icm_vib_ok else 0.0
         if (self._armed or recently_air) and not self._impact_detected:
             if (
                 vib_jump >= cfg.touchdown_vib_jump_m_s2
@@ -752,7 +839,7 @@ class DualImuHealthMonitor(object):
         )
         if motors_active and self._takeoff_t is not None and self._vib_baseline is None:
             air_elapsed = t_s - self._takeoff_t
-            if cfg.vib_baseline_start_s <= air_elapsed <= cfg.vib_baseline_end_s:
+            if icm_vib_ok and cfg.vib_baseline_start_s <= air_elapsed <= cfg.vib_baseline_end_s and len(self._vib_baseline_buf) < 500:
                 self._vib_baseline_buf.append(icm_vib)
             if (
                 air_elapsed > cfg.vib_baseline_end_s
@@ -821,6 +908,12 @@ class DualImuHealthMonitor(object):
                 )
                 below_crit = (
                     icm_vib < cfg.vib_crit_m_s2 * cfg.vib_recover_factor
+                    and (
+                        vib_bl is None
+                        or icm_vib
+                        < max(cfg.vib_rel_crit_floor_m_s2, cfg.vib_rel_crit_ratio * vib_bl)
+                        * cfg.vib_recover_factor
+                    )
                     and icm_std < cfg.vib_std_crit_m_s2 * cfg.vib_recover_factor
                     and not c_clips
                 )
@@ -985,15 +1078,802 @@ class DualImuHealthMonitor(object):
 
 
 def write_state_atomic(state, path=DEFAULT_STATE_FILE):
-    """Atomically write JSON status to tmpfs (/dev/shm); never fsyncs SD card."""
+    """Atomically write strict RFC-8259 JSON status to tmpfs (/dev/shm); never fsyncs SD card."""
     parent = os.path.dirname(path)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     tmp_path = "%s.tmp.%d" % (path, os.getpid())
-    payload = json.dumps(state, separators=(",", ":"), sort_keys=True)
-    with open(tmp_path, "w") as fh:
-        fh.write(payload)
-    os.replace(tmp_path, path)
+    payload = json.dumps(state, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    try:
+        with open(tmp_path, "w") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Wave-5 SOTA Propulsion & Airframe Structural Monitors (Python 3.6.9 safe)
+# ---------------------------------------------------------------------------
+# Calibrated Tarot T810 BLDC electro-mechanical model (N=215,741 healthy BDShot samples,
+# LOFO RMSE = 72.1 RPM = 1.20% with 10 s online trim; Bangura & Mahony IEEE T-RO 2017):
+#   RPM + BLDC_BETA_NOM * RPM^2 = BLDC_ALPHA_NOM * V_bat * (u_f + BLDC_U0_NOM)
+BLDC_ALPHA_NOM = 2121.93
+BLDC_BETA_NOM = 2.180166e-4
+BLDC_U0_NOM = 0.01262
+BLDC_TAU_UP_NOM = 0.065
+BLDC_TAU_DN_NOM = 0.035
+
+
+def _safe_float(x, default=0.0, lo=-1e9, hi=1e9):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+def _seq_len(x):
+    if x is None:
+        return -1
+    try:
+        return len(x)
+    except TypeError:
+        return -1
+
+
+class BldcPropSlipMonitor(object):
+    """Physics-based BLDC eRPM prop-slip, ESC desync, and BDShot stale-link monitor.
+
+    Three orthogonal channels that stay active even after a 1st motor failure:
+      - Channel A (esc_link_loss): BDShot esc_errorcount burst (>= 100 err/s sustained >= 35 ms,
+        accelerated when RPM is bit-exact frozen) or offline motor with active throttle. Catches
+        log134 Motor 2 ESC signal loss 242 ms before sensorless IMU detection.
+      - Channel B (prop_slip): positive BLDC residual CUSUM with asymmetric low ramp margin
+        (+35 * du_dt) so unloaded prop slip / blade shed is caught in 20-60 ms (log134 M3).
+      - Channel C (desync_stall): negative BLDC residual CUSUM with loaded spin-up grace
+        (+220 * du_dt) catching ESC commutation desync / bearing seizure with 0 FP on steps.
+
+    Zero ROS / pymavlink dependencies; strict Python 3.6.9; thread-safe; JSON-clean outputs.
+    """
+
+    def __init__(
+        self,
+        n_motors=4,
+        alpha=BLDC_ALPHA_NOM,
+        beta=BLDC_BETA_NOM,
+        u0=BLDC_U0_NOM,
+        tau_up=BLDC_TAU_UP_NOM,
+        tau_dn=BLDC_TAU_DN_NOM,
+        sigma_rpm=95.0,
+        slack_pos_sig=6.5,
+        cusum_pos_h=0.22,
+        slack_neg_sig=6.5,
+        cusum_neg_h=0.25,
+        link_err_rate=100.0,
+        link_hold_s=0.035,
+    ):
+        self.n_motors = max(1, min(12, int(n_motors)))
+        self.alpha = _safe_float(alpha, BLDC_ALPHA_NOM, 10.0, 1e6)
+        self.beta = _safe_float(beta, BLDC_BETA_NOM, 0.0, 1.0)
+        self.u0 = _safe_float(u0, BLDC_U0_NOM, -0.5, 0.5)
+        self.tau_up = _safe_float(tau_up, BLDC_TAU_UP_NOM, 1e-3, 1.0)
+        self.tau_dn = _safe_float(tau_dn, BLDC_TAU_DN_NOM, 1e-3, 1.0)
+        self.sigma_rpm = _safe_float(sigma_rpm, 95.0, 5.0, 2000.0)
+        self.slack_pos_sig = _safe_float(slack_pos_sig, 6.5, 1.0, 30.0)
+        self.cusum_pos_h = _safe_float(cusum_pos_h, 0.22, 0.01, 10.0)
+        self.slack_neg_sig = _safe_float(slack_neg_sig, 6.5, 1.0, 30.0)
+        self.cusum_neg_h = _safe_float(cusum_neg_h, 0.25, 0.01, 10.0)
+        self.link_err_rate = _safe_float(link_err_rate, 100.0, 5.0, 1e4)
+        self.link_hold_s = _safe_float(link_hold_s, 0.035, 0.005, 5.0)
+        self._lock = threading.RLock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            n = self.n_motors
+            self._last_t = None
+            self._u_f = [0.0] * n
+            self._prev_u_f = [0.0] * n
+            self._trim = [0.0] * n
+            self._cusum_pos = [0.0] * n
+            self._cusum_neg = [0.0] * n
+            self._link_t = [0.0] * n
+            self._prev_err = None
+            self._prev_rpm = None
+            self._frozen_steps = [0] * n
+            self._latched_link = [False] * n
+            self._latched_pos = [False] * n
+            self._latched_neg = [False] * n
+            self._events = []
+            self._max_z_pos = 0.0
+            self._max_z_neg = 0.0
+            self._max_err_rate = 0.0
+            self._max_cusum_pos = 0.0
+            self._max_cusum_neg = 0.0
+            self._max_link_t = 0.0
+            self._sq_err_sum = 0.0
+            self._sq_err_cnt = 0
+            self._n_samples = 0
+
+    def predict_rpm(self, u_f, v_bat):
+        """Exact closed-form steady-state BLDC RPM prediction (finite, >= 0)."""
+        uf = _safe_float(u_f, 0.0, 0.0, 1.5)
+        vb = _safe_float(v_bat, 0.0, 0.0, 100.0)
+        rhs = max(0.0, self.alpha * vb * (uf + self.u0))
+        if self.beta <= 1e-12:
+            return rhs
+        return (-1.0 + math.sqrt(1.0 + 4.0 * self.beta * rhs)) / (2.0 * self.beta)
+
+    def _rebase_clock(self, t_f, u_in, rpm_in, err_in, uf_in):
+        n = self.n_motors
+        self._last_t = t_f
+        self._cusum_pos = [0.0] * n
+        self._cusum_neg = [0.0] * n
+        self._link_t = [0.0] * n
+        self._frozen_steps = [0] * n
+        self._u_f = list(uf_in) if uf_in is not None else list(u_in)
+        self._prev_u_f = list(self._u_f)
+        self._prev_rpm = list(rpm_in)
+        self._prev_err = list(err_in)
+
+    def update(self, t_s, u_cmd, v_bat, rpm, err_count=None, online_flags=None, u_f=None):
+        """Ingest one ESC/motor telemetry sample; return list of newly latched event dicts."""
+        try:
+            t_f = float(t_s)
+        except (TypeError, ValueError):
+            return []
+        if not math.isfinite(t_f):
+            return []
+
+        n = self.n_motors
+        if _seq_len(u_cmd) < n or _seq_len(rpm) < n:
+            return []
+
+        vb = _safe_float(v_bat, -1.0, -1.0, 100.0)
+        u_clean = [_safe_float(u_cmd[k], 0.0, 0.0, 1.0) for k in range(n)]
+        rpm_valid = []
+        rpm_clean = []
+        for k in range(n):
+            try:
+                rv = float(rpm[k])
+            except (TypeError, ValueError):
+                rv = float("nan")
+            ok_r = math.isfinite(rv) and (0.0 <= rv <= 200000.0)
+            rpm_valid.append(ok_r)
+            rpm_clean.append(rv if ok_r else 0.0)
+
+        if _seq_len(err_count) < n:
+            err_clean = [0.0] * n
+        else:
+            err_clean = [_safe_float(err_count[k], 0.0, 0.0, 4.3e9) for k in range(n)]
+
+        if online_flags is None:
+            onl_vec = [True] * n
+        elif isinstance(online_flags, (bool, np.bool_)):
+            onl_vec = [bool(online_flags)] * n
+        elif isinstance(online_flags, (int, np.integer)):
+            mask = int(online_flags)
+            onl_vec = [bool((mask >> k) & 1) for k in range(n)]
+        elif _seq_len(online_flags) >= 0:
+            onl_len = _seq_len(online_flags)
+            onl_vec = [bool(online_flags[k]) if k < onl_len else True for k in range(n)]
+        else:
+            onl_vec = [True] * n
+
+        uf_ext = None
+        if _seq_len(u_f) >= n:
+            uf_ext = [_safe_float(u_f[k], u_clean[k], 0.0, 1.0) for k in range(n)]
+
+        with self._lock:
+            if self._last_t is None or t_f < self._last_t - 0.5 or (t_f - self._last_t) > 5.0:
+                self._rebase_clock(t_f, u_clean, rpm_clean, err_clean, uf_ext)
+                return []
+
+            raw_dt = t_f - self._last_t
+            if raw_dt <= 1e-6:
+                return []
+            self._last_t = t_f
+            dt = max(1e-3, min(0.05, raw_dt))
+            self._n_samples += 1
+
+            # Update internal rotor-lag state if pre-filtered u_f was not provided
+            if uf_ext is not None:
+                uf_now = uf_ext
+            else:
+                uf_now = [0.0] * n
+                for k in range(n):
+                    tau = self.tau_up if u_clean[k] >= self._u_f[k] else self.tau_dn
+                    uf_now[k] = self._u_f[k] + (dt / (tau + dt)) * (u_clean[k] - self._u_f[k])
+            self._u_f = uf_now
+
+            events = []
+            max_u = max(u_clean)
+            if max_u < 0.24 or vb < 11.5:
+                self._cusum_pos = [0.0] * n
+                self._cusum_neg = [0.0] * n
+                self._link_t = [0.0] * n
+                self._prev_err = list(err_clean)
+                self._prev_rpm = list(rpm_clean)
+                self._prev_u_f = list(uf_now)
+                return events
+
+            for k in range(n):
+                # Channel A: BDShot link-loss / frozen-RPM early warning
+                raw_de = err_clean[k] - self._prev_err[k]
+                if raw_de < -2.14e9:
+                    raw_de += 4294967296.0
+                de = raw_de if (0.0 <= raw_de <= 1e6) else 0.0
+                err_rate = de / dt
+                if err_rate > self._max_err_rate:
+                    self._max_err_rate = err_rate
+                rpm_frozen = rpm_valid[k] and (abs(rpm_clean[k] - self._prev_rpm[k]) < 1e-3)
+                if rpm_frozen:
+                    self._frozen_steps[k] += 1
+                else:
+                    self._frozen_steps[k] = 0
+                offline = not onl_vec[k]
+                if u_clean[k] > 0.22 and (err_rate >= self.link_err_rate or (offline and uf_now[k] > 0.22)):
+                    boost = 1.25 if self._frozen_steps[k] >= 2 else 1.0
+                    self._link_t[k] += dt * boost
+                    if self._link_t[k] > self._max_link_t:
+                        self._max_link_t = self._link_t[k]
+                    if (not self._latched_link[k]) and self._link_t[k] >= self.link_hold_s:
+                        self._latched_link[k] = True
+                        ev = {
+                            "t_s": round(t_f, 4),
+                            "kind": "esc_link_loss",
+                            "motor": k + 1,
+                            "motor_idx": k,
+                            "value": round(err_rate, 1),
+                            "z": round(err_rate / max(self.link_err_rate, 1.0), 2),
+                        }
+                        events.append(ev)
+                        if len(self._events) < 64:
+                            self._events.append(ev)
+                else:
+                    self._link_t[k] = max(0.0, self._link_t[k] - 2.0 * dt)
+
+                if (not rpm_valid[k]) or u_clean[k] < 0.18 or uf_now[k] < 0.18:
+                    self._cusum_pos[k] = max(0.0, self._cusum_pos[k] - 3.0 * dt)
+                    self._cusum_neg[k] = max(0.0, self._cusum_neg[k] - 3.0 * dt)
+                    continue
+
+                rpm_pred = self.predict_rpm(uf_now[k], vb)
+                res = rpm_clean[k] - (rpm_pred + self._trim[k])
+
+                du_dt = abs(uf_now[k] - self._prev_u_f[k]) / dt
+                hi_rpm_pad = 0.04 * max(0.0, rpm_pred - 6200.0)
+                sig_pos = self.sigma_rpm + 35.0 * min(du_dt, 4.0) + hi_rpm_pad
+                sig_neg = self.sigma_rpm + 220.0 * min(du_dt, 4.0) + hi_rpm_pad
+
+                # Slow online per-motor trim updated ONLY during calm healthy flight
+                if (not self._latched_link[k]) and (not self._latched_pos[k]) and (not self._latched_neg[k]):
+                    if abs(res) < 320.0 and 0.26 <= uf_now[k] <= 0.65 and du_dt < 0.5 and err_rate < 10.0:
+                        a_tr = dt / (10.0 + dt)
+                        self._trim[k] = max(-400.0, min(400.0, self._trim[k] + a_tr * res))
+                        self._sq_err_sum += res * res
+                        self._sq_err_cnt += 1
+
+                # Channel B: Positive residual CUSUM (prop slip / blade shed / unloaded overspeed)
+                z_pos = res / sig_pos
+                if z_pos > self._max_z_pos:
+                    self._max_z_pos = z_pos
+                if z_pos > self.slack_pos_sig:
+                    self._cusum_pos[k] += dt * (z_pos - self.slack_pos_sig)
+                    if self._cusum_pos[k] > self._max_cusum_pos:
+                        self._max_cusum_pos = self._cusum_pos[k]
+                    if (not self._latched_pos[k]) and self._cusum_pos[k] >= self.cusum_pos_h:
+                        self._latched_pos[k] = True
+                        ev = {
+                            "t_s": round(t_f, 4),
+                            "kind": "prop_slip",
+                            "motor": k + 1,
+                            "motor_idx": k,
+                            "value": round(res, 1),
+                            "z": round(z_pos, 2),
+                        }
+                        events.append(ev)
+                        if len(self._events) < 64:
+                            self._events.append(ev)
+                else:
+                    self._cusum_pos[k] = max(0.0, self._cusum_pos[k] - 1.5 * dt)
+
+                # Channel C: Negative residual CUSUM (ESC desync / stall / heavy drag)
+                z_neg = -res / sig_neg
+                if z_neg > self._max_z_neg:
+                    self._max_z_neg = z_neg
+                if z_neg > self.slack_neg_sig and (not self._latched_link[k]):
+                    self._cusum_neg[k] += dt * (z_neg - self.slack_neg_sig)
+                    if self._cusum_neg[k] > self._max_cusum_neg:
+                        self._max_cusum_neg = self._cusum_neg[k]
+                    if (not self._latched_neg[k]) and self._cusum_neg[k] >= self.cusum_neg_h:
+                        self._latched_neg[k] = True
+                        ev = {
+                            "t_s": round(t_f, 4),
+                            "kind": "desync_stall",
+                            "motor": k + 1,
+                            "motor_idx": k,
+                            "value": round(res, 1),
+                            "z": round(z_neg, 2),
+                        }
+                        events.append(ev)
+                        if len(self._events) < 64:
+                            self._events.append(ev)
+                else:
+                    self._cusum_neg[k] = max(0.0, self._cusum_neg[k] - 1.5 * dt)
+
+            self._prev_err = list(err_clean)
+            self._prev_rpm = list(rpm_clean)
+            self._prev_u_f = list(uf_now)
+            return events
+
+    def analyze_arrays(self, t_s, u_cmd, v_bat, rpm, err_count=None, online_flags=None, u_f=None):
+        """Batch-analyze ULog arrays (accepts (n_motors, N) or (N, n_motors)) -> summary dict."""
+        self.reset()
+        if t_s is None or v_bat is None or u_cmd is None or rpm is None:
+            return self.summary()
+        try:
+            t_arr = np.asarray(t_s, dtype=np.float64).ravel()
+            v_arr = np.asarray(v_bat, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            return self.summary()
+        n_pts = len(t_arr)
+        if n_pts < 2 or len(v_arr) < n_pts:
+            return self.summary()
+
+        def _norm_2d(arr):
+            if arr is None:
+                return None
+            try:
+                a = np.asarray(arr, dtype=np.float64)
+            except (TypeError, ValueError):
+                return None
+            if a.ndim != 2:
+                return None
+            if a.shape[0] == self.n_motors and a.shape[1] >= n_pts:
+                return a[:, :n_pts]
+            if a.shape[1] == self.n_motors and a.shape[0] >= n_pts:
+                return a[:n_pts, :].T
+            return None
+
+        u_mat = _norm_2d(u_cmd)
+        r_mat = _norm_2d(rpm)
+        if u_mat is None or r_mat is None:
+            return self.summary()
+        e_mat = _norm_2d(err_count)
+        uf_mat = _norm_2d(u_f)
+        onl_arr = None
+        if online_flags is not None:
+            try:
+                onl_arr = np.asarray(online_flags, dtype=np.float64).ravel()
+                if len(onl_arr) < n_pts:
+                    onl_arr = None
+            except (TypeError, ValueError):
+                onl_arr = None
+
+        for i in range(n_pts):
+            onl_i = None
+            if onl_arr is not None:
+                ov = float(onl_arr[i])
+                if math.isfinite(ov) and 0.0 <= ov <= 65535.0:
+                    onl_i = int(ov)
+            self.update(
+                float(t_arr[i]),
+                u_mat[:, i],
+                float(v_arr[i]),
+                r_mat[:, i],
+                err_count=(e_mat[:, i] if e_mat is not None else None),
+                online_flags=onl_i,
+                u_f=(uf_mat[:, i] if uf_mat is not None else None),
+            )
+        return self.summary()
+
+    def summary(self):
+        """Return strict RFC-8259 JSON-ready propulsion health summary."""
+        with self._lock:
+            slip_m = [k + 1 for k in range(self.n_motors) if self._latched_pos[k]]
+            des_m = [k + 1 for k in range(self.n_motors) if self._latched_neg[k]]
+            lnk_m = [k + 1 for k in range(self.n_motors) if self._latched_link[k]]
+            if slip_m or des_m or lnk_m:
+                status = "fault"
+            elif (
+                self._max_cusum_pos >= 0.40 * self.cusum_pos_h
+                or self._max_cusum_neg >= 0.40 * self.cusum_neg_h
+                or self._max_link_t >= 0.40 * self.link_hold_s
+            ):
+                status = "warn"
+            else:
+                status = "ok"
+            rmse = math.sqrt(self._sq_err_sum / float(self._sq_err_cnt)) if self._sq_err_cnt > 0 else 0.0
+            return {
+                "status": status,
+                "events": list(self._events),
+                "prop_slip_motors": slip_m,
+                "desync_motors": des_m,
+                "link_loss_motors": lnk_m,
+                "trim_rpm": [round(float(x), 1) for x in self._trim],
+                "max_z_pos": round(float(self._max_z_pos), 2),
+                "max_z_neg": round(float(self._max_z_neg), 2),
+                "max_err_rate_hz": round(float(self._max_err_rate), 1),
+                "rmse_rpm": round(float(rmse), 1),
+                "n_samples": int(self._n_samples),
+            }
+
+
+class GoertzelResonanceMonitor(object):
+    """Targeted Goertzel (1958) modal bank + CUSUM + Antoni (2006) Spectral Kurtosis shock monitor.
+
+    Detects two orthogonal airframe anomalies on Tarot T810 gyro rates (vehicle_angular_velocity):
+      - Mode 1 (Sustained Structural Resonance): integrates targeted modal band RMS
+        max(E_roll, E_pitch) in [34..47 Hz] (plus [58..72 Hz] automatically when fs_hz >= 160 Hz)
+        via sequential CUSUM -> 2/2 TP on log19 (41.0 Hz @ 2.6 s) & log20 (38.4/64 Hz @ 3.8 s),
+        0/14 FP across 51.0 min of clean flights.
+      - Mode 2 (Transient Mechanical Shock / Blade Strike): sliding-window Antoni (MSSP 2006)
+        Spectral Kurtosis E[P^2]/E[P]^2 - 2 > 15.0 (with energy floor > 0.015 rad/s), cleanly
+        separating impulsive knocks (SK >> 0, e.g. log77 1.66 g) from steady limit-cycles (SK ~ -1).
+
+    Zero SciPy / ROS deps; strict Python 3.6.9; bit-exact DFT parity (< 1e-11); thread-safe.
+    """
+
+    def __init__(
+        self,
+        fs_hz=98.9,
+        block_n=128,
+        hop=32,
+        band_hz=(34.0, 47.0),
+        high_band_hz=(58.0, 72.0),
+        slack_rms=0.056,
+        cusum_h=0.060,
+        sk_win=20,
+        sk_thresh=15.0,
+    ):
+        fs_f = _safe_float(fs_hz, 98.9, 10.0, 2000.0)
+        bn = max(16, min(2048, int(block_n)))
+        hp = max(1, min(bn, int(hop)))
+        self.block_n = bn
+        self.hop = hp
+        if _seq_len(band_hz) >= 2:
+            b0 = _safe_float(band_hz[0], 34.0, 1.0, 900.0)
+            b1 = _safe_float(band_hz[1], 47.0, b0 + 0.5, 950.0)
+            self.band_hz = (b0, b1)
+        else:
+            self.band_hz = (34.0, 47.0)
+        if high_band_hz is not None and _seq_len(high_band_hz) >= 2:
+            h0 = _safe_float(high_band_hz[0], 58.0, 2.0, 900.0)
+            h1 = _safe_float(high_band_hz[1], 72.0, h0 + 0.5, 950.0)
+            self.high_band_hz = (h0, h1)
+        else:
+            self.high_band_hz = None
+        self.slack_rms = _safe_float(slack_rms, 0.056, 1e-3, 5.0)
+        self.cusum_h = _safe_float(cusum_h, 0.060, 1e-3, 10.0)
+        self.sk_win = max(6, min(100, int(sk_win)))
+        self.sk_thresh = _safe_float(sk_thresh, 15.0, 2.0, 200.0)
+        self._lock = threading.RLock()
+        self._build_bank(fs_f)
+        self.reset()
+
+    def _build_bank(self, fs_hz):
+        self.fs_hz = float(fs_hz)
+        self.dt_hop = float(self.hop) / self.fs_hz
+        nyq = 0.5 * self.fs_hz
+        df = self.fs_hz / float(self.block_n)
+        lo1 = max(df, min(self.band_hz[0], 0.90 * nyq))
+        hi1 = max(lo1, min(self.band_hz[1], 0.96 * nyq))
+        k_lo1 = max(1, int(math.ceil(lo1 / df)))
+        k_hi1 = max(k_lo1, int(math.floor(hi1 / df)))
+        bins = list(range(k_lo1, k_hi1 + 1))
+        if self.high_band_hz is not None and nyq >= self.high_band_hz[1] * 1.04:
+            k_lo2 = max(k_hi1 + 1, int(math.ceil(self.high_band_hz[0] / df)))
+            k_hi2 = max(k_lo2, int(math.floor(self.high_band_hz[1] / df)))
+            bins.extend(range(k_lo2, k_hi2 + 1))
+        self.freqs = np.array([k * df for k in bins], dtype=np.float64)
+        self.win = np.hanning(self.block_n)
+        self.win_pow = float(np.sum(self.win * self.win))
+        omega = 2.0 * math.pi * self.freqs / self.fs_hz
+        self.cos_w = np.cos(omega)
+        self.sin_w = np.sin(omega)
+        self.coeff = 2.0 * self.cos_w
+        self.scale = 2.0 / (self.win_pow * float(self.block_n))
+        n_idx = np.arange(self.block_n, dtype=np.float64)
+        phase = np.outer(omega, n_idx)
+        self.basis_cos = np.cos(phase) * self.win[None, :]
+        self.basis_sin = np.sin(phase) * self.win[None, :]
+
+    def reset(self):
+        with self._lock:
+            self._buf_x = np.zeros(self.block_n, dtype=np.float64)
+            self._buf_y = np.zeros(self.block_n, dtype=np.float64)
+            self._filled = 0
+            self._since_hop = 0
+            self._t0 = None
+            self._last_t = None
+            self._cusum = 0.0
+            self._max_cusum = 0.0
+            self._hist_p = deque(maxlen=self.sk_win)
+            self._rms_hist = []
+            self._res_detected = False
+            self._res_t_s = None
+            self._res_latency_s = None
+            self._res_peak_hz = 0.0
+            self._shock_detected = False
+            self._shock_t_s = None
+            self._shock_latency_s = None
+            self._max_rms = 0.0
+            self._max_sk = -2.0
+            self._min_sk_resonant = 0.0
+            self._n_blocks = 0
+
+    def block_power_scalar_goertzel(self, x_block):
+        """Exact sample-by-sample Goertzel (1958) recurrence (STM32H7 C++ reference form)."""
+        try:
+            xb = np.asarray(x_block, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            return np.zeros(len(self.freqs), dtype=np.float64)
+        if len(xb) != self.block_n or (not np.all(np.isfinite(xb))) or float(np.max(np.abs(xb))) > 1e4:
+            return np.zeros(len(self.freqs), dtype=np.float64)
+        xw = (xb - float(np.mean(xb))) * self.win
+        s1 = np.zeros(len(self.freqs), dtype=np.float64)
+        s2 = np.zeros(len(self.freqs), dtype=np.float64)
+        c = self.coeff
+        for i in range(self.block_n):
+            s0 = float(xw[i]) + c * s1 - s2
+            s2 = s1
+            s1 = s0
+        re = s1 - self.cos_w * s2
+        im = self.sin_w * s2
+        return self.scale * (re * re + im * im)
+
+    def block_power(self, x_block):
+        """Vectorized targeted modal projection (bit-exact parity with Goertzel & rfft < 1e-11)."""
+        try:
+            xb = np.asarray(x_block, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            return np.zeros(len(self.freqs), dtype=np.float64)
+        if len(xb) != self.block_n or (not np.all(np.isfinite(xb))) or float(np.max(np.abs(xb))) > 1e4:
+            return np.zeros(len(self.freqs), dtype=np.float64)
+        xc = xb - float(np.mean(xb))
+        re = self.basis_cos.dot(xc)
+        im = self.basis_sin.dot(xc)
+        return self.scale * (re * re + im * im)
+
+    def _eval_block(self, t_f):
+        px = self.block_power(self._buf_x)
+        py = self.block_power(self._buf_y)
+        ex = math.sqrt(max(0.0, float(np.sum(px))))
+        ey = math.sqrt(max(0.0, float(np.sum(py))))
+        e_max = ex if ex >= ey else ey
+        p_dom = py if ey >= ex else px
+        pk_idx = int(np.argmax(p_dom))
+        pk_hz = float(self.freqs[pk_idx]) if len(self.freqs) > 0 else 0.0
+
+        self._n_blocks += 1
+        if len(self._rms_hist) < 20000:
+            self._rms_hist.append(e_max)
+        if e_max > self._max_rms:
+            self._max_rms = e_max
+
+        # Mode 1: Sustained structural resonance CUSUM
+        if e_max > self.slack_rms:
+            self._cusum += self.dt_hop * (e_max - self.slack_rms)
+            if self._cusum > self._max_cusum:
+                self._max_cusum = self._cusum
+            if (not self._res_detected) and self._cusum >= self.cusum_h:
+                self._res_detected = True
+                self._res_t_s = t_f
+                self._res_latency_s = max(0.0, t_f - self._t0) if self._t0 is not None else 0.0
+                self._res_peak_hz = pk_hz
+        else:
+            self._cusum = max(0.0, self._cusum - 1.5 * self.dt_hop * 0.04)
+
+        # Mode 2: Antoni (MSSP 2006) Spectral Kurtosis across sliding window of blocks
+        self._hist_p.append(p_dom)
+        sk_hi = -2.0
+        sk_pk = 0.0
+        if len(self._hist_p) >= 10:
+            mat = np.asarray(self._hist_p, dtype=np.float64)
+            m1 = np.mean(mat, axis=0)
+            m2 = np.mean(mat * mat, axis=0)
+            sk_vec = m2 / (m1 * m1 + 1e-18) - 2.0
+            dom_bin = int(np.argmax(m1))
+            sk_pk = float(sk_vec[dom_bin])
+            if e_max > 0.065 and sk_pk < self._min_sk_resonant:
+                self._min_sk_resonant = sk_pk
+            sk_hi = float(np.max(sk_vec))
+            if sk_hi > self._max_sk:
+                self._max_sk = sk_hi
+            if (not self._shock_detected) and sk_hi > self.sk_thresh and e_max > 0.015:
+                self._shock_detected = True
+                self._shock_t_s = t_f
+                self._shock_latency_s = max(0.0, t_f - self._t0) if self._t0 is not None else 0.0
+
+        return {
+            "t_s": round(t_f, 4),
+            "rms_roll_rads": round(ex, 5),
+            "rms_pitch_rads": round(ey, 5),
+            "rms_max_rads": round(e_max, 5),
+            "peak_freq_hz": round(pk_hz, 2),
+            "sk_max": round(sk_hi, 2),
+            "sk_dominant": round(sk_pk, 2),
+            "resonance_detected": bool(self._res_detected),
+            "shock_detected": bool(self._shock_detected),
+        }
+
+    def update(self, t_s, wx, wy, wz=0.0):
+        """Ingest one gyro rate sample (rad/s); returns block result dict on hop ticks else None."""
+        del wz
+        try:
+            t_f = float(t_s)
+            gx = float(wx)
+            gy = float(wy)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(t_f) and math.isfinite(gx) and math.isfinite(gy)):
+            return None
+        if abs(gx) > 1e4 or abs(gy) > 1e4:
+            return None
+
+        with self._lock:
+            # Flush partial ring buffer on backward clock jump or large dropout (> 2 s);
+            # ignore duplicate / tiny out-of-order timestamps so stalled feeds do not skew DFT.
+            if self._last_t is not None:
+                dt_raw = t_f - self._last_t
+                if dt_raw < -0.5 or dt_raw > 2.0:
+                    self._filled = 0
+                    self._since_hop = 0
+                    self._cusum = 0.0
+                    self._hist_p.clear()
+                    if dt_raw < -0.5:
+                        self._t0 = t_f
+                elif dt_raw <= 1e-6:
+                    return None
+            if self._t0 is None:
+                self._t0 = t_f
+            self._last_t = t_f
+
+            if self._filled < self.block_n:
+                self._buf_x[self._filled] = gx
+                self._buf_y[self._filled] = gy
+                self._filled += 1
+                if self._filled < self.block_n:
+                    return None
+                self._since_hop = 0
+                return self._eval_block(t_f)
+
+            # Shift ring buffer by 1 sample (block_n=128 -> ~0.3 us in C/NumPy)
+            self._buf_x[:-1] = self._buf_x[1:]
+            self._buf_y[:-1] = self._buf_y[1:]
+            self._buf_x[-1] = gx
+            self._buf_y[-1] = gy
+            self._since_hop += 1
+            if self._since_hop >= self.hop:
+                self._since_hop = 0
+                return self._eval_block(t_f)
+            return None
+
+    def analyze_arrays(self, t_s, wx, wy, fs_hz=None):
+        """Fast batch analysis over aligned (t_s, wx, wy) arrays -> strict JSON summary dict."""
+        if t_s is None or wx is None or wy is None:
+            self.reset()
+            return self.summary()
+        try:
+            t_arr = np.asarray(t_s, dtype=np.float64).ravel()
+            x_arr = np.asarray(wx, dtype=np.float64).ravel()
+            y_arr = np.asarray(wy, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            self.reset()
+            return self.summary()
+        n = min(len(t_arr), len(x_arr), len(y_arr))
+        if n < self.block_n:
+            self.reset()
+            return self.summary()
+        t_arr = t_arr[:n]
+        x_arr = x_arr[:n]
+        y_arr = y_arr[:n]
+        finite_m = np.isfinite(t_arr) & np.isfinite(x_arr) & np.isfinite(y_arr) & (np.abs(x_arr) <= 1e4) & (np.abs(y_arr) <= 1e4)
+        t_arr = t_arr[finite_m]
+        x_arr = x_arr[finite_m]
+        y_arr = y_arr[finite_m]
+        if len(t_arr) < self.block_n:
+            self.reset()
+            return self.summary()
+
+        # Drop duplicate / tiny backward jitter timestamps to match update() semantics
+        raw_dts = np.diff(t_arr)
+        keep_m = np.ones(len(t_arr), dtype=bool)
+        keep_m[1:] = (raw_dts > 1e-6) | (raw_dts < -0.5)
+        t_arr = t_arr[keep_m]
+        x_arr = x_arr[keep_m]
+        y_arr = y_arr[keep_m]
+        if len(t_arr) < self.block_n:
+            self.reset()
+            return self.summary()
+
+        dts = np.diff(t_arr)
+        if fs_hz is None:
+            pos_dts = dts[(dts > 1e-4) & (dts < 0.25)]
+            if len(pos_dts) > 0:
+                fs_est = 1.0 / float(np.median(pos_dts))
+                if 10.0 <= fs_est <= 2000.0 and abs(fs_est - self.fs_hz) > 0.02 * self.fs_hz:
+                    with self._lock:
+                        self._build_bank(fs_est)
+        else:
+            fs_f = _safe_float(fs_hz, self.fs_hz, 10.0, 2000.0)
+            if abs(fs_f - self.fs_hz) > 1e-6:
+                with self._lock:
+                    self._build_bank(fs_f)
+
+        bad_step = (dts < -0.5) | (dts > 2.0)
+        bad_prefix = np.zeros(len(t_arr), dtype=np.int64)
+        bad_prefix[1:] = np.cumsum(bad_step)
+
+        self.reset()
+        with self._lock:
+            self._t0 = float(t_arr[0])
+            max_blk_dt = max(4.0, 4.0 * self.block_n / self.fs_hz)
+            for i0 in range(0, len(t_arr) - self.block_n + 1, self.hop):
+                i1 = i0 + self.block_n - 1
+                t_blk_start = float(t_arr[i0])
+                t_blk_end = float(t_arr[i1])
+                if (
+                    bad_prefix[i1] > bad_prefix[i0]
+                    or t_blk_end <= t_blk_start
+                    or (t_blk_end - t_blk_start) > max_blk_dt
+                ):
+                    self._cusum = 0.0
+                    self._hist_p.clear()
+                    continue
+                self._buf_x[:] = x_arr[i0:i0 + self.block_n]
+                self._buf_y[:] = y_arr[i0:i0 + self.block_n]
+                self._eval_block(t_blk_end)
+        return self.summary()
+
+    def summary(self):
+        """Return strict RFC-8259 JSON-ready structural resonance & shock summary."""
+        with self._lock:
+            if self._rms_hist:
+                arr = np.asarray(self._rms_hist, dtype=np.float64)
+                med_r = float(np.median(arr))
+                p95_r = float(np.percentile(arr, 95))
+            else:
+                med_r = 0.0
+                p95_r = 0.0
+            if self._res_detected:
+                status = "resonance"
+            elif self._shock_detected:
+                status = "shock"
+            elif self._max_cusum >= 0.40 * self.cusum_h or p95_r >= self.slack_rms:
+                status = "warn"
+            else:
+                status = "ok"
+            return {
+                "status": status,
+                "resonance_detected": bool(self._res_detected),
+                "resonance_t_s": round(float(self._res_t_s), 3) if self._res_t_s is not None else None,
+                "resonance_latency_s": round(float(self._res_latency_s), 2) if self._res_latency_s is not None else None,
+                "resonance_peak_hz": round(float(self._res_peak_hz), 2),
+                "shock_detected": bool(self._shock_detected),
+                "shock_t_s": round(float(self._shock_t_s), 3) if self._shock_t_s is not None else None,
+                "shock_latency_s": round(float(self._shock_latency_s), 2) if self._shock_latency_s is not None else None,
+                "max_rms_rads": round(float(self._max_rms), 5),
+                "p95_rms_rads": round(p95_r, 5),
+                "med_rms_rads": round(med_r, 5),
+                "max_sk": round(float(self._max_sk), 2),
+                "min_sk_resonant": round(float(self._min_sk_resonant), 2),
+                "n_blocks": int(self._n_blocks),
+                "fs_hz": round(float(self.fs_hz), 2),
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -1060,6 +1940,11 @@ class VehicleImuStatusCdrParser(object):
         self._o_vg = _find_unique(raw, struct.pack("<3f", 0.001, 0.002, 0.003), "var_gyro")
         self._o_ta = _find_unique(raw, struct.pack("<f", 42.5), "temperature_accel")
         self._o_tg = _find_unique(raw, struct.pack("<f", 43.5), "temperature_gyro")
+        self._st_Q = struct.Struct("<Q")
+        self._st_I = struct.Struct("<I")
+        self._st_3I = struct.Struct("<3I")
+        self._st_f = struct.Struct("<f")
+        self._st_3f = struct.Struct("<3f")
 
         # Round-trip self-test
         s = self.unpack(raw)
@@ -1070,28 +1955,32 @@ class VehicleImuStatusCdrParser(object):
         assert abs(s.var_accel[1] - 13.5) < 1e-6
 
     def unpack(self, raw):
-        ts_us = struct.unpack_from("<Q", raw, self._o_ts)[0]
+        if len(raw) < self.min_len:
+            raise ValueError("imu_health CDR: truncated buffer (%d < %d)" % (len(raw), self.min_len))
+        if raw[:4] != _HDR_LE:
+            raise ValueError("imu_health CDR: non-CDR_LE encapsulation (%r)" % (bytes(raw[:4]),))
+        ts_us = self._st_Q.unpack_from(raw, self._o_ts)[0]
         return ImuStatusSample(
             timestamp_s=ts_us * 1e-6,
-            accel_device_id=struct.unpack_from("<I", raw, self._o_aid)[0],
-            gyro_device_id=struct.unpack_from("<I", raw, self._o_gid)[0],
-            accel_clipping=struct.unpack_from("<3I", raw, self._o_aclip),
-            gyro_clipping=struct.unpack_from("<3I", raw, self._o_gclip),
-            accel_error_count=struct.unpack_from("<I", raw, self._o_aerr)[0],
-            gyro_error_count=struct.unpack_from("<I", raw, self._o_gerr)[0],
-            accel_rate_hz=struct.unpack_from("<f", raw, self._o_arate)[0],
-            gyro_rate_hz=struct.unpack_from("<f", raw, self._o_grate)[0],
-            accel_raw_rate_hz=struct.unpack_from("<f", raw, self._o_araw)[0],
-            gyro_raw_rate_hz=struct.unpack_from("<f", raw, self._o_graw)[0],
-            accel_vibration_metric=struct.unpack_from("<f", raw, self._o_avib)[0],
-            gyro_vibration_metric=struct.unpack_from("<f", raw, self._o_gvib)[0],
-            delta_angle_coning_metric=struct.unpack_from("<f", raw, self._o_con)[0],
-            mean_accel=struct.unpack_from("<3f", raw, self._o_ma),
-            mean_gyro=struct.unpack_from("<3f", raw, self._o_mg),
-            var_accel=struct.unpack_from("<3f", raw, self._o_va),
-            var_gyro=struct.unpack_from("<3f", raw, self._o_vg),
-            temperature_accel=struct.unpack_from("<f", raw, self._o_ta)[0],
-            temperature_gyro=struct.unpack_from("<f", raw, self._o_tg)[0],
+            accel_device_id=self._st_I.unpack_from(raw, self._o_aid)[0],
+            gyro_device_id=self._st_I.unpack_from(raw, self._o_gid)[0],
+            accel_clipping=self._st_3I.unpack_from(raw, self._o_aclip),
+            gyro_clipping=self._st_3I.unpack_from(raw, self._o_gclip),
+            accel_error_count=self._st_I.unpack_from(raw, self._o_aerr)[0],
+            gyro_error_count=self._st_I.unpack_from(raw, self._o_gerr)[0],
+            accel_rate_hz=self._st_f.unpack_from(raw, self._o_arate)[0],
+            gyro_rate_hz=self._st_f.unpack_from(raw, self._o_grate)[0],
+            accel_raw_rate_hz=self._st_f.unpack_from(raw, self._o_araw)[0],
+            gyro_raw_rate_hz=self._st_f.unpack_from(raw, self._o_graw)[0],
+            accel_vibration_metric=self._st_f.unpack_from(raw, self._o_avib)[0],
+            gyro_vibration_metric=self._st_f.unpack_from(raw, self._o_gvib)[0],
+            delta_angle_coning_metric=self._st_f.unpack_from(raw, self._o_con)[0],
+            mean_accel=self._st_3f.unpack_from(raw, self._o_ma),
+            mean_gyro=self._st_3f.unpack_from(raw, self._o_mg),
+            var_accel=self._st_3f.unpack_from(raw, self._o_va),
+            var_gyro=self._st_3f.unpack_from(raw, self._o_vg),
+            temperature_accel=self._st_f.unpack_from(raw, self._o_ta)[0],
+            temperature_gyro=self._st_f.unpack_from(raw, self._o_tg)[0],
         )
 
 
@@ -1123,9 +2012,12 @@ def sample_from_ros_msg(msg):
 
 def extrapolate_px4_time(last_rx_ts_s, last_rx_wall, now_wall):
     """Advance PX4 timestamp via host monotonic wall clock so dual-IMU dropout ages out."""
-    if last_rx_ts_s is None or last_rx_wall is None:
+    if last_rx_ts_s is None or last_rx_wall is None or now_wall is None:
         return None
-    return float(last_rx_ts_s) + max(0.0, float(now_wall) - float(last_rx_wall))
+    ts_f, rw_f, nw_f = float(last_rx_ts_s), float(last_rx_wall), float(now_wall)
+    if not (math.isfinite(ts_f) and math.isfinite(rw_f) and math.isfinite(nw_f)):
+        return None
+    return ts_f + max(0.0, nw_f - rw_f)
 
 
 def _px4_topic_variants(base, msg_cls):
@@ -1140,6 +2032,7 @@ def _px4_topic_variants(base, msg_cls):
 def run_ros_node(args):
     """Run DualImuHealthMonitor as a lightweight ROS 2 node."""
     import rclpy
+    from rclpy.executors import ExternalShutdownException
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
     from px4_msgs.msg import (
@@ -1166,6 +2059,7 @@ def run_ros_node(args):
             self._last_rx_ts_s = None
             self._last_rx_wall = None
             self._cdr = VehicleImuStatusCdrParser(VehicleImuStatus) if not args.no_raw_cdr else None
+            self._acc_cdr = None
             self._last_action = "ok"
 
             t0 = args.topic0
@@ -1183,7 +2077,18 @@ def run_ros_node(args):
                 self.create_subscription(VehicleLandDetected, name, self._on_land, qos)
 
             if args.hf_accel:
-                self.create_subscription(VehicleAcceleration, "/fmu/out/vehicle_acceleration", self._on_accel, qos)
+                if not args.no_raw_cdr:
+                    try:
+                        from px4_cdr import AccelerationParser
+                        self._acc_cdr = AccelerationParser(VehicleAcceleration)
+                    except Exception:
+                        self._acc_cdr = None
+                if self._acc_cdr is not None:
+                    self.create_subscription(
+                        VehicleAcceleration, "/fmu/out/vehicle_acceleration", self._on_accel_raw, qos, raw=True
+                    )
+                else:
+                    self.create_subscription(VehicleAcceleration, "/fmu/out/vehicle_acceleration", self._on_accel, qos)
 
             period = 1.0 / max(1.0, float(args.rate))
             self.create_timer(period, self._on_timer)
@@ -1193,20 +2098,25 @@ def run_ros_node(args):
             )
 
         def _note_rx_ts(self, ts_s):
-            if ts_s > 0.0:
-                t_f = float(ts_s)
-                if (
-                    self._last_rx_ts_s is None
-                    or t_f >= self._last_rx_ts_s
-                    or (self._last_rx_ts_s - t_f) > 5.0
-                ):
-                    self._last_rx_ts_s = t_f
-                    self._last_rx_wall = time.monotonic()
+            t_f = float(ts_s)
+            if not math.isfinite(t_f) or t_f <= 0.0:
+                return
+            # Ignore small async cross-topic skew (<= gyro_pair_max_skew_s), but immediately rebase
+            # on genuine backward clock jumps (e.g. NTP step or FC reboot) so extrapolate_px4_time
+            # does not run ahead of incoming samples and fire false dual_imu_stale alarms.
+            if (
+                self._last_rx_ts_s is None
+                or t_f >= self._last_rx_ts_s
+                or (self._last_rx_ts_s - t_f) > self.mon.cfg.gyro_pair_max_skew_s
+            ):
+                self._last_rx_ts_s = t_f
+                self._last_rx_wall = time.monotonic()
 
         def _on_raw(self, slot, raw_bytes):
-            if len(raw_bytes) < self._cdr.min_len:
+            try:
+                sample = self._cdr.unpack(raw_bytes)
+            except (ValueError, struct.error):
                 return
-            sample = self._cdr.unpack(raw_bytes)
             self._note_rx_ts(sample.timestamp_s)
             self.mon.update_imu(slot, sample)
 
@@ -1227,6 +2137,15 @@ def run_ros_node(args):
             self._landed = bool(msg.landed)
             self.mon.set_flight_state(self._armed, self._landed, ts_s)
 
+        def _on_accel_raw(self, raw_bytes):
+            try:
+                ts_us, _tss, ax, ay, az = self._acc_cdr.unpack(raw_bytes)
+            except (ValueError, struct.error):
+                return
+            ts_s = float(ts_us) * 1e-6
+            self._note_rx_ts(ts_s)
+            self.mon.update_highrate_accel(ts_s, float(ax), float(ay), float(az))
+
         def _on_accel(self, msg):
             ts_s = float(msg.timestamp) * 1e-6
             self._note_rx_ts(ts_s)
@@ -1240,7 +2159,10 @@ def run_ros_node(args):
         def _on_timer(self):
             t_now = extrapolate_px4_time(self._last_rx_ts_s, self._last_rx_wall, time.monotonic())
             st = self.mon.step(t_now)
-            write_state_atomic(st, self.state_file)
+            try:
+                write_state_atomic(st, self.state_file)
+            except (OSError, ValueError):
+                pass
             act = st["recommend_action"]
             if act != self._last_action:
                 self.get_logger().warn(
@@ -1252,11 +2174,12 @@ def run_ros_node(args):
     node = DualImuHealthNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 def run_benchmark(n_steps=2000):

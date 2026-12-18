@@ -1,0 +1,37 @@
+%YAML:1.0
+# D430 IR pair pitched DOWN 11 deg (+0.19198622 rad around base_link FLU +Y) against the flight
+# controller's IMU (/fmu_imu from scripts/px4_imu_to_ros.py), for sim/models/x500_full_pitch11.
+# IMU axes = base_link FLU at the frame centre. camera_link is at (0.14, 0, 0.10) with R_imu_camlink = Ry(+11 deg);
+# infra1 is +25 mm left (+Y) and infra2 -25 mm right (-Y) inside camera_link (invariant under Ry).
+# T_cam_imu maps IMU-frame points into the camera optical frame (x right, y down, z forward):
+#   R_cam_imu = [[0, -1, 0], [0, 0, -1], [1, 0, 0]] @ Ry(+11 deg)^T
+#             = [[0, -1, 0], [-sin(11), 0, -cos(11)], [cos(11), 0, -sin(11)]]
+#   t_cam_imu = -R_cam_imu @ p_cam_in_imu
+cam0:
+  T_cam_imu:
+    - [0.00000000, -1.00000000, 0.00000000, 0.02500000]
+    - [-0.19080900, 0.00000000, -0.98162718, 0.12487598]
+    - [0.98162718, 0.00000000, -0.19080900, -0.11834691]
+    - [0.00000000, 0.00000000, 0.00000000, 1.00000000]
+  cam_overlaps: [1]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [207.5518, 207.5518, 212.0, 120.0]
+  resolution: [424, 240]
+  rostopic: /camera/infra1/image_rect_raw
+  timeshift_cam_imu: 0.0
+cam1:
+  T_cam_imu:
+    - [0.00000000, -1.00000000, 0.00000000, -0.02500000]
+    - [-0.19080900, 0.00000000, -0.98162718, 0.12487598]
+    - [0.98162718, 0.00000000, -0.19080900, -0.11834691]
+    - [0.00000000, 0.00000000, 0.00000000, 1.00000000]
+  cam_overlaps: [0]
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [207.5518, 207.5518, 212.0, 120.0]
+  resolution: [424, 240]
+  rostopic: /camera/infra2/image_rect_raw
+  timeshift_cam_imu: 0.0

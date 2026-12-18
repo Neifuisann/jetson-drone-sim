@@ -19,32 +19,70 @@
 # The card's driver is loaded with wfb-ng's power options (rtw_tx_pwr_by_rate=0
 # rtw_tx_pwr_lmt_enable=0); this script reloads it when it is still in Wi-Fi mode, so the Jetson
 # has no Wi-Fi client while the link runs. Back to Wi-Fi: sudo bash wifi_mode.sh wifi (stops this).
-set -e
-[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-[ -f /etc/default/wfb-link ] && . /etc/default/wfb-link
+set -euo pipefail
+# shellcheck source=/dev/null
+if [ -f /etc/default/wfb-link ]; then . /etc/default/wfb-link; fi
 CH=${WFB_CHANNEL:-165}
 MCS=${WFB_MCS:-1}
 KEY=${WFB_KEY:-/home/neifui/wfb/drone.key}
-LINK=${WFB_LINK_ID:-7669}   # any number, the same on both ends (keeps other wfb-ng links apart)
+LINK=${WFB_LINK_ID:-7669}   # any decimal number, the same on both ends (keeps other wfb-ng links apart)
+TXP=${WFB_TXPOWER:-1000}
 BIN=${WFB_BIN:-/usr/local/bin}
-LOG=/run/wfb; mkdir -p $LOG; chmod 755 $LOG
-WFB_OPTS="rtw_tx_pwr_by_rate=0 rtw_tx_pwr_lmt_enable=0"
+
+# wfb-ng parses -p/-i with atoi: decimal only (0x20 silently became port 0, docs/gotchas.md)
+require_decimal() {
+  local name=$1 val=$2
+  case "$val" in
+    ''|*[!0-9]*) echo "wfb_drone.sh: $name must be a decimal integer, got '$val' (wfb-ng atoi rejects hex)" >&2; exit 1 ;;
+  esac
+}
+require_decimal WFB_CHANNEL "$CH"
+require_decimal WFB_MCS "$MCS"
+require_decimal WFB_LINK_ID "$LINK"
+require_decimal WFB_TXPOWER "$TXP"
+
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+LOG=/run/wfb; mkdir -p "$LOG"; chmod 755 "$LOG"
+WFB_OPTS=(rtw_tx_pwr_by_rate=0 rtw_tx_pwr_lmt_enable=0)
 [ -f "$KEY" ] || { echo "no key $KEY (laptop: wfb_keygen; copy drone.key here)"; exit 1; }
+for b in wfb_tx wfb_rx wfb_tun; do
+  [ -x "$BIN/$b" ] || { echo "missing executable $BIN/$b"; exit 1; }
+done
 
 nic() {
+  local i drv
   for i in /sys/class/net/*; do
-    [ "$(basename "$(readlink "$i/device/driver" 2>/dev/null)")" = rtl88x2eu ] && { basename "$i"; return 0; }
+    [ -e "$i/device/driver" ] || continue
+    drv=$(basename "$(readlink "$i/device/driver" 2>/dev/null || true)")
+    case "$drv" in
+      rtl88x2eu|8812eu) basename "$i"; return 0 ;;
+    esac
   done
   return 0
 }
-wait_nic() { for _ in $(seq 30); do IF=$(nic); [ -n "$IF" ] && return 0; sleep 1; done; echo "no RTL8812EU interface"; exit 1; }
+wait_nic() {
+  local _
+  for _ in $(seq 30); do
+    IF=$(nic)
+    [ -n "$IF" ] && return 0
+    sleep 1
+  done
+  echo "no RTL8812EU interface"
+  exit 1
+}
 
 wait_nic
-if [ "$(cat /sys/module/8812eu/parameters/rtw_tx_pwr_lmt_enable 2>/dev/null)" != 0 ]; then
+if [ "$(cat /sys/module/8812eu/parameters/rtw_tx_pwr_lmt_enable 2>/dev/null || true)" != 0 ]; then
   echo "reloading 8812eu with the wfb-ng power options"
   nmcli dev set "$IF" managed no 2>/dev/null || true
   systemctl stop wifi-watchdog 2>/dev/null || true   # it would reload the card in our gap
-  modprobe -r 8812eu || true; sleep 1; modprobe 8812eu $WFB_OPTS
+  modprobe -r 8812eu 2>/dev/null || true
+  sleep 1
+  if ! modprobe 8812eu "${WFB_OPTS[@]}"; then
+    systemctl start wifi-watchdog 2>/dev/null || true
+    echo "modprobe 8812eu failed" >&2
+    exit 1
+  fi
   systemctl start wifi-watchdog 2>/dev/null || true  # leaves a card in wfb mode alone
   wait_nic; sleep 2
 fi
@@ -53,27 +91,65 @@ ip link set "$IF" down
 iw dev "$IF" set monitor otherbss
 ip link set "$IF" up
 iw dev "$IF" set channel "$CH" HT20
-TXP=${WFB_TXPOWER:-1000}
 iw dev "$IF" set txpower fixed "$TXP" || echo "could not set txpower $TXP mBm"
 echo "wfb link on $IF, channel $CH, MCS $MCS, txpower $TXP mBm"
 
 # wfb-ng parses -p/-i with atoi: decimal only (0x20 silently became port 0)
-RADIO="-B 20 -G long -S 1 -L 1 -M $MCS -i $LINK"
-pids=""
+RADIO=(-B 20 -G long -S 1 -L 1 -M "$MCS" -i "$LINK")
+pids=()
+pid_names=()
 # append mode, so trimming the file below does not leave the writer's offset past its end
-run() { name=$1; shift; : > "$LOG/$name.log"; "$@" >> "$LOG/$name.log" 2>&1 & pids="$pids $!"; }
+run() {
+  local name=$1
+  shift
+  : > "$LOG/$name.log"
+  "$@" >> "$LOG/$name.log" 2>&1 &
+  pids+=("$!")
+  pid_names+=("$name")
+}
 # drone -> laptop video; belly_cam.sh sends RTP to UDP 5602
-run video_tx  $BIN/wfb_tx -K "$KEY" -p 0 -u 5602 -k 8 -n 12 $RADIO -l 1000 "$IF"
+run video_tx  "$BIN/wfb_tx" -K "$KEY" -p 0 -u 5602 -k 8 -n 12 "${RADIO[@]}" -l 1000 "$IF"
 # tunnel: wfb_tun reads/writes the tun device; to wfb_tx on 5801, from wfb_rx on 5800
-run tun_tx    $BIN/wfb_tx -K "$KEY" -p 32 -u 5801 -k 1 -n 2 $RADIO -l 1000 "$IF"
-run tun_rx    $BIN/wfb_rx -K "$KEY" -p 160 -i $LINK -c 127.0.0.1 -u 5800 -l 1000 "$IF"
-run tun       $BIN/wfb_tun -t wfb-tun -a 10.5.0.2/24 -c 127.0.0.1 -u 5801 -l 5800
+run tun_tx    "$BIN/wfb_tx" -K "$KEY" -p 32 -u 5801 -k 1 -n 2 "${RADIO[@]}" -l 1000 "$IF"
+run tun_rx    "$BIN/wfb_rx" -K "$KEY" -p 160 -i "$LINK" -c 127.0.0.1 -u 5800 -l 1000 "$IF"
+run tun       "$BIN/wfb_tun" -t wfb-tun -a 10.5.0.2/24 -c 127.0.0.1 -u 5801 -l 5800
 # keep the tx logs short: they print a stats line every second (bench_ctl.py reads the tail)
-( while sleep 600; do for f in $LOG/*.log; do tail -n 200 "$f" > "$f.tmp" && cat "$f.tmp" > "$f" && rm -f "$f.tmp"; done; done ) &
-pids="$pids $!"
-trap 'kill $pids 2>/dev/null; exit 0' INT TERM
-# any child dying ends the service; systemd restarts it
-wait -n
-echo "a wfb process exited: $(for p in $pids; do kill -0 $p 2>/dev/null || echo $p; done)"
-kill $pids 2>/dev/null || true
+(
+  trap 'kill 0 2>/dev/null || true; exit 0' INT TERM
+  while true; do
+    sleep 600 &
+    wait $! || break
+    for f in "$LOG"/*.log; do
+      [ -f "$f" ] || continue
+      if tail -n 200 "$f" > "$f.tmp" && cat "$f.tmp" > "$f"; then
+        rm -f "$f.tmp"
+      else
+        rm -f "$f.tmp"
+      fi
+    done
+  done
+) &
+pids+=("$!")
+pid_names+=("log_trim")
+
+cleanup() {
+  if [ ${#pids[@]} -gt 0 ]; then
+    kill "${pids[@]}" 2>/dev/null || true
+    wait "${pids[@]}" 2>/dev/null || true
+  fi
+}
+trap 'cleanup; exit 0' INT TERM
+
+# any child dying ends the service; systemd restarts it.
+# Guard wait -n with || so set -e does not abort before killing and reaping sibling processes.
+rc=0
+wait -n || rc=$?
+dead=()
+for idx in "${!pids[@]}"; do
+  if ! kill -0 "${pids[$idx]}" 2>/dev/null; then
+    dead+=("${pid_names[$idx]}(${pids[$idx]})")
+  fi
+done
+echo "a wfb process exited (rc $rc): ${dead[*]:-unknown}"
+cleanup
 exit 1

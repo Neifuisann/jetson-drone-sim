@@ -61,22 +61,37 @@ def channel_loss(V_bus, I_dc_ch, D_elec, f_pwm_hz, R_ds_mohm=0.95, Q_g_nc=65.0,
                  t_sw_ns=110.0, t_dead_ns=625.0, V_f=0.85, comp_pwm=True,
                  chatter=0.026, L_pp_uh=30.0, R_mot_ohm=0.065):
     """Per-channel BLDC inverter + motor ripple loss model (Watts)."""
+    vals = (V_bus, I_dc_ch, D_elec, f_pwm_hz, R_ds_mohm, Q_g_nc,
+            t_sw_ns, t_dead_ns, V_f, chatter, L_pp_uh, R_mot_ohm)
+    if not all(math.isfinite(float(v)) for v in vals):
+        raise ValueError("channel_loss requires finite numeric inputs")
+    if float(f_pwm_hz) <= 0.0:
+        raise ValueError("f_pwm_hz must be > 0 (got %s)" % f_pwm_hz)
+    if float(L_pp_uh) <= 0.0:
+        raise ValueError("L_pp_uh must be > 0 (got %s)" % L_pp_uh)
+    V_bus = max(0.0, float(V_bus))
+    I_dc_ch = max(0.0, float(I_dc_ch))
+    D_elec = max(0.0, min(1.0, float(D_elec)))
+    f_pwm_hz = float(f_pwm_hz)
+    chatter = max(0.0, float(chatter))
+
     I_ph = I_dc_ch / max(D_elec, 0.15)
-    dI_pp = V_bus * D_elec * (1.0 - D_elec) / (f_pwm_hz * L_pp_uh * 1e-6)
+    dI_pp = V_bus * D_elec * (1.0 - D_elec) / (f_pwm_hz * float(L_pp_uh) * 1e-6)
     I_rip_rms = dI_pp / math.sqrt(12.0)
     I_chat_rms = chatter * 45.0
     I_ph_rms = math.sqrt(I_ph ** 2 + I_rip_rms ** 2 + I_chat_rms ** 2)
 
-    R_hot = (R_ds_mohm * 1e-3) * 1.25  # +25% silicon R_ds(on) at ~75 C
+    R_hot = (max(0.0, float(R_ds_mohm)) * 1e-3) * 1.25  # +25% silicon R_ds(on) at ~75 C
     P_cond = 2.0 * (I_ph_rms ** 2) * R_hot
-    P_sw = (0.5 * V_bus * I_ph * (t_sw_ns * 1e-9) + V_bus * 80e-9 + 1.2e-9 * V_bus ** 2) * f_pwm_hz
-    P_dead = (2.0 * f_pwm_hz * (t_dead_ns * 1e-9) * V_f * I_ph) if comp_pwm else ((1.0 - D_elec) * V_f * I_ph)
-    P_gate = V_bus * (2.0 * Q_g_nc * 1e-9 * f_pwm_hz)
+    P_sw = (0.5 * V_bus * I_ph * (max(0.0, float(t_sw_ns)) * 1e-9) + V_bus * 80e-9 + 1.2e-9 * V_bus ** 2) * f_pwm_hz
+    P_dead = (2.0 * f_pwm_hz * (max(0.0, float(t_dead_ns)) * 1e-9) * max(0.0, float(V_f)) * I_ph) if comp_pwm else (
+        (1.0 - D_elec) * max(0.0, float(V_f)) * I_ph)
+    P_gate = V_bus * (2.0 * max(0.0, float(Q_g_nc)) * 1e-9 * f_pwm_hz)
     P_chat = 0.5 * (I_chat_rms ** 2) * (R_hot + 0.012)
     P_idle = V_bus * 0.027  # AT32F421 (25 mA) + FD6288Q (2 mA) via linear LDO from V_bus
 
-    P_mot_rip = (I_rip_rms ** 2) * R_mot_ohm
-    P_mot_dc = (I_ph ** 2) * R_mot_ohm
+    P_mot_rip = (I_rip_rms ** 2) * max(0.0, float(R_mot_ohm))
+    P_mot_dc = (I_ph ** 2) * max(0.0, float(R_mot_ohm))
     P_act = P_cond + P_sw + P_dead + P_gate + P_chat
     return {
         "I_ph": I_ph, "dI_pp": dI_pp, "I_rip_rms": I_rip_rms,
@@ -88,6 +103,8 @@ def channel_loss(V_bus, I_dc_ch, D_elec, f_pwm_hz, R_ds_mohm=0.95, Q_g_nc=65.0,
 
 def decode_am32_settings(block):
     """Decode key thermal/PWM fields from a 192-byte AM32 EEPROM settings block."""
+    if len(block) <= OFF_AUTO_ADVANCE:
+        raise ValueError("AM32 settings block too short (%d bytes, need >= %d)" % (len(block), OFF_AUTO_ADVANCE + 1))
     adv = int(block[OFF_ADVANCE_LEVEL])
     deg = (adv - 10) * 0.9375 if 10 <= adv <= 42 else (adv * 7.5 if adv < 4 else float("nan"))
     vpwm_map = {0: "fixed", 1: "range", 2: "by_rpm"}
@@ -108,6 +125,8 @@ def decode_am32_settings(block):
 def patch_am32_pwm_settings(block, pwm_khz=None, variable_pwm=None, comp_pwm=1,
                             advance_level=None, auto_advance=None):
     """Return a new 192-byte AM32 EEPROM block with updated PWM frequency / timing."""
+    if len(block) <= OFF_AUTO_ADVANCE:
+        raise ValueError("AM32 settings block too short (%d bytes, need >= %d)" % (len(block), OFF_AUTO_ADVANCE + 1))
     out = bytearray(block)
     if pwm_khz is not None:
         if not (8 <= int(pwm_khz) <= 144):
@@ -118,6 +137,8 @@ def patch_am32_pwm_settings(block, pwm_khz=None, variable_pwm=None, comp_pwm=1,
             raise ValueError("variable_pwm must be 0 (fixed), 1 (range), or 2 (by_rpm)")
         out[OFF_VARIABLE_PWM] = int(variable_pwm)
     if comp_pwm is not None:
+        if int(comp_pwm) not in (0, 1):
+            raise ValueError("comp_pwm must be 0 or 1")
         out[OFF_COMP_PWM] = int(comp_pwm)
     if advance_level is not None:
         if not (10 <= int(advance_level) <= 42):
@@ -128,8 +149,114 @@ def patch_am32_pwm_settings(block, pwm_khz=None, variable_pwm=None, comp_pwm=1,
     return bytes(out)
 
 
-def validate_flights(f_pwm_hz=24000, r_th=R_TH_70A_STAGNANT, c_th=C_TH_70A_CORE):
+def integrate_thermal_ode(t, V_t, I_t, rpm_t, f_pwm_hz=24000.0,
+                          r_th=R_TH_70A_STAGNANT, c_th=C_TH_70A_CORE, chatter=0.026):
+    """Unconditionally stable 1st-order thermal RC ODE integration (exact exponential step).
+    Immune to backward dt <= 0, huge SD dropout gaps (> 2*tau), and NaN sensor samples."""
+    if not (math.isfinite(r_th) and r_th > 0.0 and math.isfinite(c_th) and c_th > 0.0):
+        raise ValueError("r_th and c_th must be finite and > 0")
+    t = np.asarray(t, dtype=np.float64)
+    V_t = np.asarray(V_t, dtype=np.float64)
+    I_t = np.asarray(I_t, dtype=np.float64)
+    rpm_t = np.asarray(rpm_t, dtype=np.float64)
+    sim = np.zeros(len(t), dtype=np.float64)
+    tau = float(r_th) * float(c_th)
+    chat_f = float(chatter) if math.isfinite(float(chatter)) else 0.026
+    for i in range(1, len(t)):
+        dt = float(t[i] - t[i - 1])
+        if not math.isfinite(dt) or dt <= 0.0:
+            sim[i] = sim[i - 1]
+            continue
+        vi, ii, ri = float(V_t[i]), float(I_t[i]), float(rpm_t[i])
+        if not (math.isfinite(vi) and math.isfinite(ii) and math.isfinite(ri)):
+            sim[i] = sim[i - 1]
+            continue
+        D_e = max(0.18, min(0.95, (max(0.0, ri) / 900.0 + 0.7) / max(vi, 10.0)))
+        L = channel_loss(vi, max(0.0, ii) / 4.0, D_e, f_pwm_hz, chatter=chat_f)
+        alpha = 1.0 - math.exp(-dt / tau)
+        sim[i] = sim[i - 1] + alpha * (4.0 * L["P_act"] * float(r_th) - sim[i - 1])
+    return sim
+
+
+def simulate_flight_thermal(path, f_pwm_hz=24000, r_th=R_TH_70A_STAGNANT, c_th=C_TH_70A_CORE):
+    """Validate electro-thermal ODE against a real PX4 ULog; returns metrics dict or None if ESC absent."""
     from pyulog import ULog
+    with open(path, "rb") as fh:
+        u = ULog(fh)
+    try:
+        esc = u.get_dataset("esc_status").data
+        bat = u.get_dataset("battery_status").data
+        am = u.get_dataset("actuator_motors").data
+    except (KeyError, IndexError):
+        return None
+    if not len(esc.get("timestamp", [])) or "esc[0].esc_rpm" not in esc:
+        return None
+    te = esc["timestamp"] * 1e-6
+    spin = np.where(esc["esc[0].esc_rpm"] > 3500)[0]
+    if len(spin) < 2:
+        return None
+    t0, t1 = float(te[spin[0]]), float(te[spin[-1]])
+    mk = (te >= t0) & (te <= t1)
+    t = te[mk]
+    if len(t) < 2:
+        return None
+    m_pre = (te >= t0 - 8.0) & (te < t0 - 1.0)
+    T0s = []
+    for k in range(4):
+        tk = f"esc[{k}].esc_temperature"
+        if tk not in esc:
+            return None
+        pre_vals = esc[tk][m_pre] if m_pre.any() else esc[tk][te <= t0]
+        pre_fin = pre_vals[np.isfinite(pre_vals)]
+        if len(pre_fin):
+            T0s.append(float(np.median(pre_fin)))
+        else:
+            mk_fin = esc[tk][mk][np.isfinite(esc[tk][mk])]
+            if not len(mk_fin):
+                return None
+            T0s.append(float(mk_fin[0]))
+    dT_real = np.mean([esc[f"esc[{k}].esc_temperature"][mk] - T0s[k] for k in range(4)], axis=0)
+
+    tb = bat["timestamp"] * 1e-6
+    if not len(tb):
+        return None
+    V_t = np.interp(t, tb, bat["voltage_v"])
+    I_t = np.clip(np.interp(t, tb, bat["current_a"]), 0.0, 80.0)
+    rpm_t = np.mean([esc[f"esc[{k}].esc_rpm"][mk] for k in range(4)], axis=0)
+    tm = am["timestamp"] * 1e-6
+    mm = (tm >= t0 + 5) & (tm <= t1 - 5)
+    if mm.sum() < 2:
+        mm = (tm >= t0) & (tm <= t1)
+    if mm.sum() >= 2 and all(f"control[{k}]" in am for k in range(4)):
+        stds = []
+        for k in range(4):
+            d_k = np.diff(am[f"control[{k}]"][mm])
+            d_k = d_k[np.isfinite(d_k)]
+            if len(d_k):
+                stds.append(float(np.std(d_k)))
+        chat = float(np.mean(stds)) if stds else 0.026
+    else:
+        chat = 0.026
+
+    sim = integrate_thermal_ode(t, V_t, I_t, rpm_t, f_pwm_hz=f_pwm_hz, r_th=r_th, c_th=c_th, chatter=chat)
+    fin = np.isfinite(dT_real) & np.isfinite(sim)
+    if not fin.any():
+        return None
+    err = dT_real[fin] - sim[fin]
+    rmse = math.sqrt(float(np.mean(err ** 2)))
+    sst = float(np.sum((dT_real[fin] - np.mean(dT_real[fin])) ** 2))
+    r2 = 1.0 - float(np.sum(err ** 2)) / max(sst, 1e-9)
+    return {
+        "dur_s": t1 - t0,
+        "real_end_c": float(dT_real[fin][-1]),
+        "model_end_c": float(sim[fin][-1]),
+        "rmse_c": rmse,
+        "r2": r2,
+        "chatter": chat,
+    }
+
+
+def validate_flights(f_pwm_hz=24000, r_th=R_TH_70A_STAGNANT, c_th=C_TH_70A_CORE):
     flights = [
         ("log17 (FFT=1, DNF=3)", os.path.join(REPO, "data_bench/fclog/fc_20261216/log17_20000101_070604.ulg")),
         ("log19 (FFT=0, DNF=1)", os.path.join(REPO, "data_bench/fclog/fc_20261216_2/log19_20000101_070430.ulg")),
@@ -140,38 +267,11 @@ def validate_flights(f_pwm_hz=24000, r_th=R_TH_70A_STAGNANT, c_th=C_TH_70A_CORE)
         if not os.path.isfile(path):
             print(f"  {nm}: missing {path}")
             continue
-        u = ULog(path)
-        esc = u.get_dataset("esc_status").data
-        te = esc["timestamp"] * 1e-6
-        spin = np.where(esc["esc[0].esc_rpm"] > 3500)[0]
-        t0, t1 = float(te[spin[0]]), float(te[spin[-1]])
-        mk = (te >= t0) & (te <= t1)
-        t = te[mk]
-        m_pre = (te >= t0 - 8.0) & (te < t0 - 1.0)
-        T0s = [float(np.median(esc[f"esc[{k}].esc_temperature"][m_pre])) for k in range(4)]
-        dT_real = np.mean([esc[f"esc[{k}].esc_temperature"][mk] - T0s[k] for k in range(4)], axis=0)
-
-        bat = u.get_dataset("battery_status").data
-        tb = bat["timestamp"] * 1e-6
-        V_t = np.interp(t, tb, bat["voltage_v"])
-        I_t = np.clip(np.interp(t, tb, bat["current_a"]), 0.0, 80.0)
-        rpm_t = np.mean([esc[f"esc[{k}].esc_rpm"][mk] for k in range(4)], axis=0)
-        am = u.get_dataset("actuator_motors").data
-        tm = am["timestamp"] * 1e-6
-        mm = (tm >= t0 + 5) & (tm <= t1 - 5)
-        chat = float(np.mean([np.std(np.diff(am[f"control[{k}]"][mm])) for k in range(4)]))
-
-        sim = np.zeros_like(t)
-        for i in range(1, len(t)):
-            dt = t[i] - t[i - 1]
-            D_e = max(0.18, min(0.95, (rpm_t[i] / 900.0 + 0.7) / max(V_t[i], 10.0)))
-            L = channel_loss(V_t[i], I_t[i] / 4.0, D_e, f_pwm_hz, chatter=chat)
-            sim[i] = sim[i - 1] + (dt / c_th) * (4.0 * L["P_act"] - sim[i - 1] / r_th)
-
-        rmse = math.sqrt(float(np.mean((dT_real - sim) ** 2)))
-        sst = float(np.sum((dT_real - np.mean(dT_real)) ** 2))
-        r2 = 1.0 - float(np.sum((dT_real - sim) ** 2)) / max(sst, 1e-9)
-        print(f"  {nm}: dur={t1-t0:5.1f}s | REAL end=+{dT_real[-1]:4.1f}C vs MODEL=+{sim[-1]:4.1f}C | RMSE={rmse:.2f}C | R^2={r2:.4f}")
+        res = simulate_flight_thermal(path, f_pwm_hz=f_pwm_hz, r_th=r_th, c_th=c_th)
+        if res is None:
+            print(f"  {nm}: insufficient ESC/battery data")
+            continue
+        print(f"  {nm}: dur={res['dur_s']:5.1f}s | REAL end=+{res['real_end_c']:4.1f}C vs MODEL=+{res['model_end_c']:4.1f}C | RMSE={res['rmse_c']:.2f}C | R^2={res['r2']:.4f}")
 
     print("\n=== Counterfactual Thermal Fix Trade Space from TRUE 24 kHz Baseline (4S 15.3 V, 20.3 A hover, I_ph=10.4 A) ===")
     print(f"{'Configuration':42s} | {'P_act4':>6s} | {'dT_flt':>7s} | {'T_pcb':>6s} | {'M1_EDT':>6s} | {'dI_pp':>5s} | {'MotRip':>6s}")
@@ -255,7 +355,9 @@ def run_esc_4way_action(device, action, pwm_khz=None, variable_pwm=None, advance
                 again = esc.write_settings(new_blk)
                 print(f"ESC {ch+1} AFTER : {decode_am32_settings(again)}")
         if backup_path:
-            os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+            bdir = os.path.dirname(backup_path)
+            if bdir:
+                os.makedirs(bdir, exist_ok=True)
             with open(backup_path, "w") as fh:
                 json.dump(backup, fh, indent=2)
             print(f"Saved ESC EEPROM backup -> {backup_path}")

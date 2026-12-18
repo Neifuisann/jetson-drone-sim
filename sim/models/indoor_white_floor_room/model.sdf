@@ -1,0 +1,246 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Mode 1 & Mode 5 indoor room: 20 x 14 m (x in [-10, 10], y in [-7, 7], z in [0, 3]).
+     Textured concrete floor at takeoff (0, 0), glossy featureless white floor patch at
+     ENU x in [1.8, 8.8], y in [-3.2, 3.2] (visual-only thin slab so rangefinder height does not step).
+     Unobstructed central flight lane: x in [-7.0, 8.5], y in [-2.2, 2.2]. -->
+<sdf version="1.9">
+  <model name="indoor_white_floor_room">
+    <static>true</static>
+    <link name="floor">
+      <collision name="collision">
+        <geometry><plane><normal>0 0 1</normal><size>20 14</size></plane></geometry>
+        <surface><friction><ode><mu>0.8</mu><mu2>0.8</mu2></ode></friction></surface>
+      </collision>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <geometry><plane><normal>0 0 1</normal><size>20 14</size></plane></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/floor.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <!-- Glossy featureless white floor patch: ENU x in [1.8, 8.8], y in [-3.2, 3.2] -->
+    <link name="white_floor_patch">
+      <pose>5.3 0 0.002 0 0 0</pose>
+      <visual name="visual">
+        <cast_shadows>false</cast_shadows>
+        <geometry><box><size>7.0 6.4 0.002</size></box></geometry>
+        <material>
+          <ambient>0.96 0.96 0.96 1</ambient>
+          <diffuse>0.98 0.98 0.98 1</diffuse>
+          <specular>0.85 0.85 0.85 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/shiny_white.png</albedo_map><roughness>0.06</roughness><metalness>0.05</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="wall_north">
+      <pose>0 7.1 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>20.4 0.2 3</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>20.4 0.2 3</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="wall_south">
+      <pose>0 -7.1 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>20.4 0.2 3</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>20.4 0.2 3</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="wall_east">
+      <pose>10.1 0 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.2 14.4 3</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.2 14.4 3</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="wall_west">
+      <pose>-10.1 0 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.2 14.4 3</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.2 14.4 3</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="pillar_1">
+      <pose>4.0 4.0 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry></collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="pillar_2">
+      <pose>4.0 -4.2 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry></collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="pillar_3">
+      <pose>-5.0 3.8 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry></collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.30</radius><length>3</length></cylinder></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="crate_tall">
+      <pose>7.5 -5.0 1.0 0 0 0.4</pose>
+      <collision name="collision"><geometry><box><size>1.2 1.0 2.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>1.2 1.0 2.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="partition">
+      <pose>-3.2 -4.4 1.25 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>2.2 0.6 2.5</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>2.2 0.6 2.5</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="north_baffle">
+      <pose>0.8 5.2 1.25 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>1.6 1.2 2.5</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>1.6 1.2 2.5</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="west_baffle">
+      <pose>-8.4 3.4 1.5 0 0 0.2</pose>
+      <collision name="collision"><geometry><box><size>0.5 2.4 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.5 2.4 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <!-- Broad X-facing wing partitions within 4.5-7.5 m of spawn (0, 0) so 8.0 m 2D lidar gets strong
+         longitudinal constraint (lxy0 >= 90, lxy0/thr >= 3.5 >> lidar_relock_min_cond=1.5) while
+         keeping central lane (x in [-7.0, 8.5], y in [-2.2, 2.2]) and white_floor_patch unobstructed. -->
+    <link name="west_wing_north">
+      <pose>-3.6 4.6 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 3.8 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 3.8 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="west_wing_south">
+      <pose>-5.2 -4.5 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 4.2 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 4.2 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="south_cabinet_x">
+      <pose>-1.4 -4.9 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 3.4 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 3.4 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="north_cabinet_x">
+      <pose>2.2 5.2 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 3.2 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 3.2 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="east_wing_north">
+      <pose>5.4 5.1 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 3.4 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 3.4 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+    <link name="east_wing_south">
+      <pose>5.4 -5.1 1.5 0 0 0</pose>
+      <collision name="collision"><geometry><box><size>0.4 3.4 3.0</size></box></geometry></collision>
+      <visual name="visual">
+        <geometry><box><size>0.4 3.4 3.0</size></box></geometry>
+        <material>
+          <diffuse>1 1 1 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+          <pbr><metal><albedo_map>model://indoor_room/materials/textures/wall.png</albedo_map><roughness>0.9</roughness><metalness>0.0</metalness></metal></pbr>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

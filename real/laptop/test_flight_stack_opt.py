@@ -1131,24 +1131,34 @@ class TestNanoCpuOpt(unittest.TestCase):
             self.assertAlmostEqual(sat, float((sub >= 250).mean()), places=12)
             self.assertAlmostEqual(mean, float(im[::4, ::4].mean()), places=9)
 
-        # 2) Bit-for-bit ToneMapper.process match (clean, glare, fractional thr, clahe=0, dst=None vs dst=view)
+        # 2) Bit-for-bit ToneMapper.process match (clean, ring-median + 29x29 Gaussian feathered glare,
+        #    fractional thr, clahe=0, dst=None vs dst=view)
+        k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+
         def ref_process(tm_obj, img_u8, lut):
             out = cv2.LUT(img_u8, lut)
             if tm_obj._clahe is not None:
                 out = tm_obj._clahe.apply(out)
-            if tm_obj.glare_thr > 0.0 and int(img_u8.max()) >= tm_obj.glare_thr:
-                glare = img_u8 >= tm_obj.glare_thr
-                n_glare = int(np.count_nonzero(glare))
+            if 0.0 < tm_obj.glare_thr <= 255.0 and int(img_u8.max()) >= tm_obj.glare_thr:
+                glare_m = img_u8 >= tm_obj.glare_thr
+                n_glare = int(np.count_nonzero(glare_m))
                 if 0 < n_glare < int(0.25 * img_u8.size):
                     h, w = img_u8.shape[:2]
-                    ys = np.flatnonzero(glare.any(axis=1))
-                    xs = np.flatnonzero(glare.any(axis=0))
-                    ry0, ry1 = max(0, int(ys[0]) - 12), min(h, int(ys[-1]) + 13)
-                    rx0, rx1 = max(0, int(xs[0]) - 12), min(w, int(xs[-1]) + 13)
-                    mask = cv2.dilate(glare[ry0:ry1, rx0:rx1].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                    ys = np.flatnonzero(glare_m.any(axis=1))
+                    xs = np.flatnonzero(glare_m.any(axis=0))
+                    ry0, ry1 = max(0, int(ys[0]) - 40), min(h, int(ys[-1]) + 41)
+                    rx0, rx1 = max(0, int(xs[0]) - 40), min(w, int(xs[-1]) + 41)
+                    inner = cv2.dilate(glare_m[ry0:ry1, rx0:rx1].astype(np.uint8) * 255, k_inner)
+                    outer = cv2.dilate(inner, k_ring)
+                    ring = (outer > 0) & (inner == 0)
                     o_roi = out[ry0:ry1, rx0:rx1]
-                    soft = cv2.boxFilter(np.minimum(o_roi, np.uint8(200)), -1, (15, 15))
-                    np.copyto(o_roi, soft, where=mask)
+                    fill_val = int(np.median(o_roi[ring])) if ring.any() else 128
+                    alpha = cv2.GaussianBlur(inner.astype(np.float32) * (1.0 / 255.0), (29, 29), 7.0)
+                    o_roi[:] = np.clip(
+                        o_roi.astype(np.float32) * (1.0 - alpha) + float(fill_val) * alpha,
+                        0.0, 255.0,
+                    ).astype(np.uint8)
             return out
 
         clean = np.clip(rng.normal(85, 25, size=(480, 640)), 18, 220).astype(np.uint8)

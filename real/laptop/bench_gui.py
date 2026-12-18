@@ -204,6 +204,14 @@ class Link:
                 timeout=timeout,
             )
             if status != 200:
+                try:
+                    parsed = json.loads(data.decode("utf-8", "replace"))
+                    if isinstance(parsed, dict):
+                        parsed.setdefault("ok", False)
+                        parsed.setdefault("msg", "HTTP %d" % status)
+                        return parsed
+                except ValueError:
+                    pass
                 return {"ok": False, "msg": "HTTP %d" % status}
             return json.loads(data.decode())
         except Exception as e:  # noqa: BLE001

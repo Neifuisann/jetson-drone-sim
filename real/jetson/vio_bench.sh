@@ -128,24 +128,32 @@ CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--calib) CALIB=$2; CALIB_SET=1; shift 2 ;;
-	--imu-rot) ROT=$2; ROT_SET=1; shift 2 ;;
+	--calib) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; CALIB=$2; CALIB_SET=1; shift 2 ;;
+	--imu-rot) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; ROT=$2; ROT_SET=1; shift 2 ;;
 	--to-fc) TOFC=1; shift ;;
-	--timeshift) TIMESHIFT=$2; shift 2 ;;
-	--record) REC=$2; shift 2 ;;
-	--rs) RS_ARGS=$2; shift 2 ;;
-	--view) VIEW_ARGS=$2; shift 2 ;;
+	--timeshift) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; TIMESHIFT=$2; shift 2 ;;
+	--record) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; REC=$2; shift 2 ;;
+	--rs) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; RS_ARGS=$2; shift 2 ;;
+	--view) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; VIEW_ARGS=$2; shift 2 ;;
 	--lidar) LIDAR=1; shift ;;
 	--px4) PX4=1; shift ;;
-	--px4-dev) PX4_DEV=$2; shift 2 ;;
+	--px4-dev) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; PX4_DEV=$2; shift 2 ;;
 	--obstacles) OBSTACLES=1; shift ;;
 	--no-obstacles) OBSTACLES=0; shift ;;
-	--lidar-map) LIDAR_MAP=$2; shift 2 ;;
-	--lidar-mount) LIDAR_MOUNT=$2; LIDAR_MOUNT_SET=1; shift 2 ;;
+	--lidar-map) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; LIDAR_MAP=$2; shift 2 ;;
+	--lidar-mount) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; LIDAR_MOUNT=$2; LIDAR_MOUNT_SET=1; shift 2 ;;
 	--supervisor) SUPERVISOR=1; shift ;;
-	*) echo "unknown option $1"; exit 1 ;;
+	*) echo "unknown option $1" >&2; exit 1 ;;
 	esac
 done
+case "$REC" in
+''|*[!0-9]*) echo "--record expects non-negative integer seconds (got: $REC)" >&2; exit 1 ;;
+esac
+if [ -n "$LIDAR_MAP" ]; then
+	case "$LIDAR_MAP" in
+	/*|*..*) echo "invalid --lidar-map: $LIDAR_MAP" >&2; exit 1 ;;
+	esac
+fi
 if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
 	# T810 layout (docs/drone-layout.md): S2 Pro axis 10 mm behind plate centre, scan plane +74.5 mm vs FC IMU ~+4.5 mm
 	LIDAR_MOUNT="-0.01 0 0.07"
@@ -192,16 +200,27 @@ factory) ;;
 esac
 # mid-exposure stamps (rs_ir_pub.py): one offset for every exposure (docs/calibration.md)
 [ -n "$TIMESHIFT" ] || TIMESHIFT=0.0148
+case "$TIMESHIFT" in
+''|*[!0-9.eE+-]*) echo "invalid --timeshift: $TIMESHIFT" >&2; exit 1 ;;
+esac
 
 # The boot depth supervisor (~/ps4cam-drone-depth) owns the camera: stop it until next reboot.
 # FRESH_CAM: in the first 2 min after boot with no supervisor and no VIO run before, the D430 has only
 # been enumerated, so the publisher skips its start-up hardware reset (~3 s; it still resets if no frames
 # arrive). The cron line skips the supervisor while vio-autostart is on (docs/jetson.md "Boot").
 FRESH_CAM=0
-if [ "$(cut -d. -f1 /proc/uptime)" -lt 120 ] && ! pgrep -f "[r]ealsense_depth.py|[r]ealsense_start.py" >/dev/null \
+UP_S=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 999)
+case "$UP_S" in ''|*[!0-9]*) UP_S=999 ;; esac
+if [ "$UP_S" -lt 120 ] && ! pgrep -f "[r]ealsense_depth.py|[r]ealsense_start.py" >/dev/null \
 	&& [ ! -e /dev/shm/drone_vio/.camera_ready ]; then FRESH_CAM=1; fi
-if [ -f ~/.cache/ps4cam/startup.lock ]; then kill "$(cat ~/.cache/ps4cam/startup.lock)" 2>/dev/null || true; fi
-pkill -f "ps4cam-drone-depth/realsense_depth" 2>/dev/null || true
+if [ -f ~/.cache/ps4cam/startup.lock ]; then
+	SUP_PID=$(tr -d "[:space:]" < ~/.cache/ps4cam/startup.lock 2>/dev/null || true)
+	case "$SUP_PID" in
+	''|*[!0-9]*|0) ;;
+	*) kill "$SUP_PID" 2>/dev/null || true ;;
+	esac
+fi
+pkill -f "[p]s4cam-drone-depth/realsense_depth" 2>/dev/null || true
 
 RS_LIB=$HOME/rs-build/librealsense/build/Release        # host librealsense 2.55.1 (pyrealsense2 rpath)
 RS_PY=$HOME/.local/lib/python3.6/site-packages/pyrealsense2
@@ -226,9 +245,10 @@ TTY=; [ -t 0 ] && TTY=-it   # interactive when run from a terminal, plain when l
 IMG_ID=$(docker image inspect -f "{{.Id}}" drone-ros:vio 2>/dev/null | sed "s/^sha256://" | cut -c1-12)
 ENVF=data/.ros_env_$IMG_ID
 if [ -n "$IMG_ID" ] && [ ! -s "$ENVF" ]; then
+	ENVF_TMP="$ENVF.$$.tmp"
 	docker run --rm -e PYTHONPATH=/opt/rs drone-ros:vio env 2>/dev/null | grep "^[A-Z_][A-Z0-9_]*=" \
-		| grep -v -E "^(HOSTNAME|PWD|HOME|SHLVL|SHELL|_|ROS_LOCALHOST_ONLY|ROS_DOMAIN_ID)=" > "$ENVF.tmp" || true
-	if grep -q "^AMENT_PREFIX_PATH=.*ov_msckf" "$ENVF.tmp"; then mv "$ENVF.tmp" "$ENVF"; else rm -f "$ENVF.tmp"; fi
+		| grep -v -E "^(HOSTNAME|PWD|HOME|SHLVL|SHELL|_|ROS_LOCALHOST_ONLY|ROS_DOMAIN_ID)=" > "$ENVF_TMP" || true
+	if grep -q "^AMENT_PREFIX_PATH=.*ov_msckf" "$ENVF_TMP"; then mv "$ENVF_TMP" "$ENVF"; else rm -f "$ENVF_TMP"; fi
 fi
 if [ -s "$ENVF" ]; then ENTRY=(--env-file "$ENVF" --entrypoint /bin/bash); else ENTRY=(-e PYTHONPATH=/opt/rs); fi
 exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
@@ -258,10 +278,17 @@ if [ "$PX4" = 1 ]; then
 		# lidar and Python nodes all starting, a normal-priority agent took 46 s to get them (boot 2026-12-08).
 		$RT MicroXRCEAgent serial --dev "$PX4_DEV" -b 921600 >> /data/xrce_agent.log 2>&1 &
 		apid=$!
-		for i in $(seq 15); do sleep 1; grep -q "session established" /data/xrce_agent.log && break; done
-		if grep -q "session established" /data/xrce_agent.log || [ "$try" = 6 ]; then wait $apid; exit 0; fi
-		echo "xrce agent: no session after 15 s, restarting (try $try)" | tee -a /data/xrce_agent.log
-		kill $apid 2>/dev/null; wait $apid 2>/dev/null
+		for i in $(seq 15); do
+			sleep 1
+			grep -q "session established" /data/xrce_agent.log && break
+			kill -0 "$apid" 2>/dev/null || break
+		done
+		if grep -q "session established" /data/xrce_agent.log || [ "$try" = 6 ]; then wait "$apid"; exit 0; fi
+		echo "xrce agent: no session after 15 s (or exited), restarting (try $try)" | tee -a /data/xrce_agent.log
+		kill -TERM "$apid" 2>/dev/null || true
+		for _w in 1 2 3 4; do kill -0 "$apid" 2>/dev/null || break; sleep 0.5; done
+		kill -KILL "$apid" 2>/dev/null || true
+		wait "$apid" 2>/dev/null || true
 	done; true) &
 	if [ -x /usr/local/bin/px4_imu_to_ros ]; then
 		/usr/local/bin/px4_imu_to_ros --source filtered &
@@ -277,32 +304,39 @@ fi
 # camera open, ~8 s) is skipped and the publisher does the start-up hardware reset itself.
 # Factory: that pass resets the camera, checks it and writes the factory intrinsics, as before.
 if [ "$CALIB" = kalibr ]; then
-	sed "s/^  timeshift_cam_imu: .*/  timeshift_cam_imu: $TIMESHIFT/" "/config/$KALIBR_FILE" > /config/kalibr_imucam_chain.yaml
+	sed "s|^  timeshift_cam_imu: .*|  timeshift_cam_imu: $TIMESHIFT|" "/config/$KALIBR_FILE" > /config/kalibr_imucam_chain.yaml.tmp
+	mv /config/kalibr_imucam_chain.yaml.tmp /config/kalibr_imucam_chain.yaml
 	echo "calibration: Kalibr ($KALIBR_FILE), timeshift $TIMESHIFT s"
-	RS_RESET=; [ "$FRESH_CAM" = 1 ] && RS_RESET=--no-reset
+	RS_RESET=(); [ "$FRESH_CAM" = 1 ] && RS_RESET=(--no-reset)
 else
 	python3 /scripts/rs_ir_pub.py --imu-rot "$ROT" --timeshift "$TIMESHIFT" --write-calib /config/kalibr_imucam_chain.yaml
 	echo "calibration: factory, --imu-rot $ROT, timeshift $TIMESHIFT s"
-	RS_RESET=--no-reset
+	RS_RESET=(--no-reset)
 fi
+RS_ARR=()
+[ -n "$RS_ARGS" ] && read -ra RS_ARR <<< "$RS_ARGS"
+VIEW_ARR=()
+[ -n "$VIEW_ARGS" ] && read -ra VIEW_ARR <<< "$VIEW_ARGS"
+MOUNT_ARR=()
+[ -n "$LIDAR_MOUNT" ] && read -ra MOUNT_ARR <<< "$LIDAR_MOUNT"
 CAM_READY=/dev/shm/drone_vio/.camera_ready
-mkdir -p /dev/shm/drone_vio; rm -f $CAM_READY
-python3 /scripts/rs_ir_pub.py $RS_RESET --ready-file $CAM_READY $RS_ARGS &
+mkdir -p /dev/shm/drone_vio; rm -f "$CAM_READY"
+python3 /scripts/rs_ir_pub.py ${RS_RESET[@]+"${RS_RESET[@]}"} --ready-file "$CAM_READY" ${RS_ARR[@]+"${RS_ARR[@]}"} &
 RS_PID=$!
-python3 /scripts/vio_view.py $VIEW_ARGS &
-SCAN_TOPIC=
-FC_TOPICS=
-if [ "$PX4" = 1 ]; then FC_TOPICS="/fmu/out/vehicle_attitude /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_odometry"; fi
+python3 /scripts/vio_view.py ${VIEW_ARR[@]+"${VIEW_ARR[@]}"} &
+SCAN_TOPIC=()
+FC_TOPICS=()
+if [ "$PX4" = 1 ]; then FC_TOPICS=(/fmu/out/vehicle_attitude /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_odometry); fi
 if [ "$LIDAR" = 1 ]; then
 	python3 /scripts/ydlidar_s2.py &
-	SCAN_TOPIC=/scan
+	SCAN_TOPIC=(/scan)
 fi
 # rs_ir_pub.py publishes exposure-compensated log tone-mapped IR by default (2026-12-04), so ir_tap
 # passes it straight to the hardware encoder (--raw, saving ~8 % of a Nano core); keep CLAHE only
 # when --no-tone-map is passed in RS_ARGS.
-IR_TAP_ARGS=--raw
-case " $RS_ARGS " in *" --no-tone-map "*) IR_TAP_ARGS= ;; esac
-python3 /scripts/ir_tap.py $IR_TAP_ARGS &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
+IR_TAP_ARGS=(--raw)
+case " $RS_ARGS " in *[[:space:]]--no-tone-map[[:space:]]*) IR_TAP_ARGS=() ;; esac
+python3 /scripts/ir_tap.py ${IR_TAP_ARGS[@]+"${IR_TAP_ARGS[@]}"} &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
 if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 	# Live state JSONs live in /dev/shm (tmpfs RAM, shared with host via --ipc host -v /dev:/dev):
 	# writing /data/.obstacles.json synchronously on the SD card stalled obstacle_px4.py up to 2.05 s
@@ -310,39 +344,52 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 	mkdir -p /dev/shm/drone_vio
 	rm -f /dev/shm/drone_vio/.vio_px4.json /dev/shm/drone_vio/.obstacles.json /data/.vio_px4.json /data/.obstacles.json
 	if [ "$SUPERVISOR" = 1 ]; then
-		SUP_MAP=
+		SUP_MAP=()
 		if [ -n "$LIDAR_MAP" ]; then
-			SUP_MAP="--lidar-map /data/$LIDAR_MAP --lidar-mount $LIDAR_MOUNT"
+			SUP_MAP=(--lidar-map "/data/$LIDAR_MAP" --lidar-mount "${MOUNT_ARR[@]}")
 		elif [ "$LIDAR" = 1 ]; then
 			# no map picked: pos_supervisor builds one from the first 20 s of steady hover (--self-map)
-			SUP_MAP="--lidar-mount $LIDAR_MOUNT"
+			SUP_MAP=(--lidar-mount "${MOUNT_ARR[@]}")
 		else
-			SUP_MAP="--no-lidar"
+			SUP_MAP=(--no-lidar)
 		fi
-		python3 /scripts/pos_supervisor.py $SUP_MAP --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
-			python3 /scripts/lidar_loc.py --map "/data/$LIDAR_MAP" --mount $LIDAR_MOUNT --log /data/lidar_loc_$(date +%Y%m%d_%H%M%S).csv &
+			python3 /scripts/lidar_loc.py --map "/data/$LIDAR_MAP" --mount "${MOUNT_ARR[@]}" --log "/data/lidar_loc_$(date +%Y%m%d_%H%M%S).csv" &
 			POSE_TOPIC=/lidar_loc/poseimu
 		fi
 		python3 /scripts/vio_px4.py --pose-topic "$POSE_TOPIC" --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	fi
 	if [ "$OBSTACLES" = 1 ]; then
-		OBST=; [ "$LIDAR" = 1 ] || OBST=--no-lidar
-		case " $RS_ARGS " in *" --no-depth "*) OBST="$OBST --no-depth" ;; esac
-		case "$OBST" in *--no-lidar*--no-depth*) ;; *) python3 /scripts/obstacle_px4.py $OBST --state-file /dev/shm/drone_vio/.obstacles.json & ;; esac
+		OBST=()
+		[ "$LIDAR" = 1 ] || OBST+=(--no-lidar)
+		case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) OBST+=(--no-depth) ;; esac
+		if [ "${#OBST[@]}" -lt 2 ]; then
+			python3 /scripts/obstacle_px4.py ${OBST[@]+"${OBST[@]}"} --state-file /dev/shm/drone_vio/.obstacles.json &
+		fi
 	fi
 fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
 	python3 /scripts/vio_mavlink.py --log /data/vio_fc &
-	case " $RS_ARGS " in *" --no-depth "*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
+	case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) python3 /scripts/depth_obstacle.py & ;; esac
 fi
-trap "kill 0" EXIT
+# --- cleanup trap: forward SIGTERM to child nodes cleanly without self-killing exit 0 ---
+SHUTDOWN=0
+cleanup() {
+	local rc=$?
+	trap "" EXIT INT TERM
+	kill -TERM 0 2>/dev/null || true
+	exit "$rc"
+}
+trap cleanup EXIT
+trap "SHUTDOWN=1; exit 130" INT
+trap "SHUTDOWN=1; exit 143" TERM
 # OpenVINS starts once the camera delivers frames, + 2 s for librealsense global time to settle. Started
 # before that (2026-12-08, 0 s wait after the publisher) it sat in "unable to select window of IMU readings"
 # and crashed ~13 s in; the restart then initialised in 1.5 s. Up to 30 s, then it starts anyway.
-for i in $(seq 60); do [ -f $CAM_READY ] && break; kill -0 $RS_PID 2>/dev/null || break; sleep 0.5; done
+for i in $(seq 60); do [ -f "$CAM_READY" ] && break; kill -0 "$RS_PID" 2>/dev/null || break; sleep 0.5; done
 sleep 2
 if [ "$REC" -gt 0 ]; then
 	out=/data/rec_$(date +%Y%m%d_%H%M%S)
@@ -350,7 +397,8 @@ if [ "$REC" -gt 0 ]; then
 	# < /dev/null: timeout puts the recorder in a background process group; from a terminal
 	# (ssh -t) it touched the tty, got SIGTTIN and sat stopped, writing nothing (2026-11-20).
 	timeout -s INT "$REC" ros2 bag record -o "$out" /fmu_imu \
-		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw /camera/infra1/exposure $SCAN_TOPIC $FC_TOPICS < /dev/null > /dev/null 2>&1 || true
+		/camera/infra1/image_rect_raw /camera/infra2/image_rect_raw /camera/infra1/exposure \
+		${SCAN_TOPIC[@]+"${SCAN_TOPIC[@]}"} ${FC_TOPICS[@]+"${FC_TOPICS[@]}"} < /dev/null > /dev/null 2>&1 || true
 	cp /config/*.yaml "$out/"
 	echo "RECORDING DONE: $out"
 	exit 0
@@ -361,38 +409,55 @@ fi
 # and starved the Nano CPU in log85 (2026-12-04). Keep CLAHE in OpenVINS only when --no-tone-map is passed.
 # With --px4, also point OpenVINS at imu_kakute_20261204.yaml (245 Hz, BMI088 acc_rw 0.00025, gravity 9.81).
 OVCFG=/config/estimator_config_run.yaml
-cp /config/estimator_config.yaml "$OVCFG"
+cp /config/estimator_config.yaml "$OVCFG.tmp"
 case " $RS_ARGS " in
-*" --no-tone-map "*) ;;
-*) sed -i "s/^histogram_method: \"CLAHE\"/histogram_method: \"NONE\"/" "$OVCFG" ;;
+*[[:space:]]--no-tone-map[[:space:]]*) ;;
+*) sed -i -E "s/^([[:space:]]*histogram_method:[[:space:]]*)[^#[:space:]]+/\1\"NONE\"/" "$OVCFG.tmp" ;;
 esac
-INIT_ARGS=
+INIT_ARGS=()
 if [ "$PX4" = 1 ]; then
-	INIT_ARGS="-p topic_init_state:=/ov_msckf/init_state"
+	INIT_ARGS=(-p topic_init_state:=/ov_msckf/init_state)
 	if [ -f /config/imu_kakute_20261204.yaml ]; then
-		sed -i "s/^relative_config_imu: .*/relative_config_imu: \"imu_kakute_20261204.yaml\"/" "$OVCFG"
+		sed -i "s/^relative_config_imu: .*/relative_config_imu: \"imu_kakute_20261204.yaml\"/" "$OVCFG.tmp"
 	fi
-	sed -i "s/^gravity_mag: .*/gravity_mag: 9.81/" "$OVCFG"
+	sed -i "s/^gravity_mag: .*/gravity_mag: 9.81/" "$OVCFG.tmp"
 fi
 if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
-	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG"
+	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG.tmp"
 fi
+mv "$OVCFG.tmp" "$OVCFG"
 # in a loop: vio_view.py kills the node when it diverges (see its --reset-speed), and a fresh one
 # re-initialises once the bench is held still.
 # publish_*_tf:=false: stops 245 Hz x 3 unused /tf broadcasts in ROS2Visualizer::visualize_odometry.
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
-while true; do
+OV_RAPID=0
+while [ "$SHUTDOWN" = 0 ]; do
+	OV_T0=$SECONDS
 	# the binary itself, not "ros2 run": the Python launcher costs ~1.5 s per start on the Nano and its
 	# exit handler crashes on Python 3.6 (signal.valid_signals) every time OpenVINS is restarted
 	OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 /ov_ws/install/ov_msckf/lib/ov_msckf/run_subscribe_msckf --ros-args -r __ns:=/ov_msckf \
 		-p config_path:="$OVCFG" -p verbosity:=INFO \
 		-p use_stereo:=true -p max_cameras:=2 \
 		-p publish_global_to_imu_tf:=false -p publish_calibration_tf:=false \
-		-p max_camera_queue:=2 $INIT_ARGS || true
+		-p max_camera_queue:=2 ${INIT_ARGS[@]+"${INIT_ARGS[@]}"} &
+	OV_PID=$!
+	wait "$OV_PID" || true
+	[ "$SHUTDOWN" = 0 ] || break
 	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again
-	kill -0 $RS_PID 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
-	echo "OPENVINS EXITED - restarting (hold the bench still)"
-	sleep 1
+	kill -0 "$RS_PID" 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
+	if [ $((SECONDS - OV_T0)) -lt 3 ]; then
+		OV_RAPID=$((OV_RAPID + 1))
+	else
+		OV_RAPID=0
+	fi
+	OV_SLEEP=1
+	if [ "$OV_RAPID" -ge 5 ]; then
+		OV_SLEEP=5
+	elif [ "$OV_RAPID" -ge 3 ]; then
+		OV_SLEEP=2
+	fi
+	echo "OPENVINS EXITED - restarting in ${OV_SLEEP} s (hold the bench still)"
+	sleep "$OV_SLEEP"
 done
 '

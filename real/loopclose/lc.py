@@ -42,16 +42,20 @@ workers: map and query run --workers processes (default 3) of --threads torch th
   1.20 / 0.92 m. k 1 loses 30 % of fixes. matches.txt marks each query P (prior) or G (global).
 --rank geo / --matcher nn (query, with --prior): the Jetson-sized twin (docs/reloc-twin.md). geo ranks the
   near keyframes by distance + heading (no DINOv2 while the prior holds), nn = mutual nearest neighbour of the
-  SuperPoint descriptors at cosine >= --nn-cos 0.75 (no LightGlue). 2026-12-01: geo + nn, k 3: 75 / 64
+  SuperPoint descriptors at cosine >= --nn-cos 0.75 via SIMD cv2.BFMatcher(NORM_L2, crossCheck=True) (no LightGlue;
+  6x faster than reference BLAS matmul with exact unit-descriptor parity). 2026-12-01: geo + nn, k 3: 75 / 64
   walking fixes vs 76 / 68 for the full version, fix pairs p99 0.84 / 0.67 m.
 close: closes the map's own loop. Takes the fixes of a self-query run (--exclude 30), builds a 4-DoF
   pose graph over the map keyframes (x, y, z, yaw; roll/pitch from OpenVINS), odometry edges from
   OpenVINS (sigma 2 % of the step + 5 mm, yaw 0.1 deg + 1 %), and one m -> j loop edge per fix
-  (j = the query's node, m = the keyframe with most PnP inliers; sigma 5 cm / 1 deg). Solved plainly, then
-  loop edges with residual > --gate (5) sigma are dropped and it is solved again;
-  writes <out>/est.txt (OpenVINS's est.txt columns, dense, corrected) and a closed copy of the map.
+  (j = the query's node, m = the keyframe with most PnP inliers; sigma 5 cm / 1 deg). Solved by default
+  with --solver pcm_gnc_tls: canonicalized (m < j) Pairwise Consistency Maximization (PCM) + Graduated
+  Non-Convexity Truncated Least Squares (GNC-TLS) via analytic sparse 4-DoF LM (spsolve, truncation at
+  --gate 5 sigma; 100 % false-loop rejection up to 50 % corridor aliases). Legacy 2-pass least_squares
+  remains available via --solver legacy. Writes <out>/est.txt (OpenVINS's est.txt columns, dense,
+  corrected) and a closed copy of the map.
 """
-import argparse, glob, json, os, sqlite3, struct, sys, time
+import argparse, glob, json, math, os, shutil, sqlite3, struct, sys, time
 
 import cv2
 import numpy as np
@@ -67,7 +71,9 @@ LEFT, RIGHT = "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw"
 
 # ---------------------------------------------------------------- calibration, poses, images
 def kalibr(path=KALIBR):
-    k = yaml.safe_load(open(path).read().replace("%YAML:1.0", ""))
+    with open(path) as fp:
+        raw = fp.read()
+    k = yaml.safe_load(raw.replace("%YAML:1.0", ""))
     out = {}
     for i in (0, 1):
         c = k["cam%d" % i]
@@ -82,17 +88,54 @@ def kalibr(path=KALIBR):
 
 def load_est(path):
     """OpenVINS est.txt -> t, Rotation R_w_i (JPL q_GtoI xyzw == Hamilton R_ItoG), p_w_i."""
-    e = np.loadtxt(path, comments="#", usecols=range(8), ndmin=2)
+    with np.errstate(all="ignore"):
+        e = np.loadtxt(path, comments="#", usecols=range(8), ndmin=2)
+    if e.size == 0 or e.shape[1] < 8:
+        raise ValueError("empty est file: %s" % path)
+    fin = np.all(np.isfinite(e), axis=1)
+    qn = np.linalg.norm(e[:, 1:5], axis=1)
+    ok = fin & np.isfinite(qn) & (qn > 1e-9)
+    e = e[ok]
+    if len(e) == 0:
+        raise ValueError("no valid finite poses in est file: %s" % path)
+    order = np.argsort(e[:, 0], kind="mergesort")
+    e = e[order]
+    # Keep strictly increasing timestamps (deduplicate equal stamps keeping latest)
+    keep = np.r_[np.diff(e[:, 0]) > 0.0, True]
+    e = e[keep]
     return e[:, 0], R.from_quat(e[:, 1:5]), e[:, 5:8]
 
 
 def pose_at(est, t):
     """4x4 T_w_i at time t (clamped to the estimate's span)."""
     te, Re, pe = est
-    t = np.clip(t, te[0], te[-1])
+    n = len(te)
+    if n == 0 or not np.isfinite(t):
+        raise ValueError("pose_at requires non-empty est and finite timestamp")
     T = np.eye(4)
-    T[:3, :3] = Slerp(te, Re)([t]).as_matrix()[0]
-    T[:3, 3] = [np.interp(t, te, pe[:, j]) for j in range(3)]
+    if n == 1:
+        T[:3, :3] = Re[0].as_matrix()
+        T[:3, 3] = pe[0]
+        return T
+    t_cl = float(np.clip(float(t), float(te[0]), float(te[-1])))
+    if t_cl <= float(te[0]):
+        T[:3, :3] = Re[0].as_matrix()
+        T[:3, 3] = pe[0]
+        return T
+    if t_cl >= float(te[-1]):
+        T[:3, :3] = Re[-1].as_matrix()
+        T[:3, 3] = pe[-1]
+        return T
+    i = int(np.searchsorted(te, t_cl, side="right")) - 1
+    i = max(0, min(i, n - 2))
+    t0, t1 = float(te[i]), float(te[i + 1])
+    if t1 <= t0:
+        T[:3, :3] = Re[i].as_matrix()
+        T[:3, 3] = pe[i]
+        return T
+    alpha = (t_cl - t0) / (t1 - t0)
+    T[:3, :3] = Slerp(np.array([t0, t1]), Re[i:i + 2])([t_cl]).as_matrix()[0]
+    T[:3, 3] = (1.0 - alpha) * pe[i] + alpha * pe[i + 1]
     return T
 
 
@@ -242,12 +285,64 @@ class Nets:
 
 
 def nn_match(d0, d1, min_cos):
-    """Mutual nearest neighbours of unit SuperPoint descriptors with cosine >= min_cos: (n, 2) indices."""
-    S = d0 @ d1.T
-    i1 = S.argmax(1)
-    i0 = S.argmax(0)
-    ok = (i0[i1] == np.arange(len(d0))) & (S[np.arange(len(d0)), i1] >= min_cos)
-    return np.stack([np.where(ok)[0], i1[ok]], 1)
+    """Mutual nearest neighbours of unit SuperPoint descriptors with cosine >= min_cos: (n, 2) indices.
+
+    Uses OpenCV SIMD cv2.BFMatcher(NORM_L2, crossCheck=True) for finite unit-length descriptors
+    (||u - v||_2 = sqrt(2 - 2 * (u . v)), ~6x faster than ref-BLAS matmul with exact parity),
+    with finite-row filtering and cosine-matmul fallback for arbitrary non-unit descriptors.
+    """
+    d0 = np.asarray(d0)
+    d1 = np.asarray(d1)
+    if (d0.ndim != 2 or d1.ndim != 2 or len(d0) == 0 or len(d1) == 0
+            or d0.shape[1] != d1.shape[1] or not math.isfinite(float(min_cos))):
+        return np.zeros((0, 2), dtype=np.int64)
+    min_c = float(min_cos)
+    a0 = np.ascontiguousarray(d0, dtype=np.float32)
+    a1 = np.ascontiguousarray(d1, dtype=np.float32)
+    # Fast finite check: only slice/remap indices if non-finite entries actually exist
+    idx0_map = None
+    idx1_map = None
+    if not np.all(np.isfinite(a0)):
+        v0 = np.all(np.isfinite(a0), axis=1)
+        if not np.any(v0):
+            return np.zeros((0, 2), dtype=np.int64)
+        idx0_map = np.flatnonzero(v0)
+        a0 = np.ascontiguousarray(a0[v0])
+    if not np.all(np.isfinite(a1)):
+        v1 = np.all(np.isfinite(a1), axis=1)
+        if not np.any(v1):
+            return np.zeros((0, 2), dtype=np.int64)
+        idx1_map = np.flatnonzero(v1)
+        a1 = np.ascontiguousarray(a1[v1])
+
+    # Check unit-norm invariant (||u||^2 == 1) before using Euclidean distance equivalence
+    n0 = np.einsum("ij,ij->i", a0, a0)
+    n1 = np.einsum("ij,ij->i", a1, a1)
+    unit_ok = (float(np.max(np.abs(n0 - 1.0))) <= 1e-2 and float(np.max(np.abs(n1 - 1.0))) <= 1e-2)
+    if unit_ok:
+        if min_c > 1.0 + 1e-6:
+            return np.zeros((0, 2), dtype=np.int64)
+        bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=True)
+        max_d = math.sqrt(max(0.0, 2.0 - 2.0 * min_c))
+        ms = bf.match(a0, a1)
+        pairs = [(m.queryIdx, m.trainIdx) for m in ms if m.distance <= max_d]
+        if not pairs:
+            return np.zeros((0, 2), dtype=np.int64)
+        pairs.sort(key=lambda p: p[0])
+        out = np.asarray(pairs, dtype=np.int64)
+    else:
+        S = a0 @ a1.T
+        S = np.where(np.isfinite(S), S, -np.inf)
+        i1 = S.argmax(1)
+        i0 = S.argmax(0)
+        idx0 = np.arange(len(a0))
+        ok = (i0[i1] == idx0) & (S[idx0, i1] >= min_c)
+        out = np.stack([np.where(ok)[0], i1[ok]], 1).astype(np.int64)
+    if idx0_map is not None:
+        out[:, 0] = idx0_map[out[:, 0]]
+    if idx1_map is not None:
+        out[:, 1] = idx1_map[out[:, 1]]
+    return out
 
 
 def to_np(f):
@@ -260,19 +355,24 @@ def to_t(torch, f):
 
 # ---------------------------------------------------------------- map
 def triangulate(cal, k0, k1):
+    k0 = np.asarray(k0, dtype=np.float64)
+    k1 = np.asarray(k1, dtype=np.float64)
+    if k0.size == 0 or k1.size == 0 or len(k0) != len(k1):
+        return np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=bool)
     n0 = cv2.undistortPoints(k0.reshape(-1, 1, 2), cal["K0"], cal["D0"]).reshape(-1, 2)
     n1 = cv2.undistortPoints(k1.reshape(-1, 1, 2), cal["K1"], cal["D1"]).reshape(-1, 2)
     P0 = np.hstack([np.eye(3), np.zeros((3, 1))])
     P1 = cal["T_c1_c0"][:3]
-    X = cv2.triangulatePoints(P0, P1, n0.T, n1.T)
-    X = (X[:3] / X[3]).T
-    X1 = (cal["T_c1_c0"][:3, :3] @ X.T).T + cal["T_c1_c0"][:3, 3]
-    ok = (X[:, 2] > 0.2) & (X[:, 2] < 20) & (X1[:, 2] > 0.2)
-    f = cal["K0"][0, 0]
+    Xh = cv2.triangulatePoints(P0, P1, n0.T, n1.T)
     with np.errstate(invalid="ignore", divide="ignore"):
+        X = (Xh[:3] / Xh[3]).T
+        X1 = (cal["T_c1_c0"][:3, :3] @ X.T).T + cal["T_c1_c0"][:3, 3]
+        ok = (np.all(np.isfinite(X), axis=1) & np.all(np.isfinite(X1), axis=1)
+              & (X[:, 2] > 0.2) & (X[:, 2] < 20) & (X1[:, 2] > 0.2))
+        f = cal["K0"][0, 0]
         e0 = np.linalg.norm(X[:, :2] / X[:, 2:] - n0, axis=1) * f
         e1 = np.linalg.norm(X1[:, :2] / X1[:, 2:] - n1, axis=1) * f
-    return X, ok & (e0 < 1.5) & (e1 < 1.5)
+    return X, ok & np.isfinite(e0) & np.isfinite(e1) & (e0 < 1.5) & (e1 < 1.5)
 
 
 def _pool(a, init, initargs):
@@ -324,16 +424,22 @@ def cmd_map(a):
     pool.close(); pool.join()
     np.save(os.path.join(a.map, "gdesc.npy"), np.array(G, np.float32))
     np.savetxt(os.path.join(a.map, "kfs.txt"), np.array(meta), fmt="%d", header="ns n3d nkp")
-    json.dump(dict(rec=os.path.abspath(a.rec), est=os.path.abspath(a.est), every=a.every, td=a.td, max_kp=a.max_kp,
-                   sp_resize=a.sp_resize, kalibr=os.path.basename(a.kalibr),
-                   kalibr_path=os.path.abspath(a.kalibr), clahe=a.clahe, tone_map=a.tone_map),
-              open(os.path.join(a.map, "map.json"), "w"), indent=1)
-    print("map: %d keyframes, median %d 3D points, %.0f s" % (len(meta), np.median([m[1] for m in meta]), time.time() - t0))
+    with open(os.path.join(a.map, "map.json"), "w") as fp:
+        json.dump(dict(rec=os.path.abspath(a.rec), est=os.path.abspath(a.est), every=a.every, td=a.td, max_kp=a.max_kp,
+                       sp_resize=a.sp_resize, kalibr=os.path.basename(a.kalibr),
+                       kalibr_path=os.path.abspath(a.kalibr), clahe=a.clahe, tone_map=a.tone_map),
+                  fp, indent=1)
+    med_3d = int(np.median([m[1] for m in meta])) if meta else 0
+    print("map: %d keyframes, median %d 3D points, %.0f s" % (len(meta), med_3d, time.time() - t0))
 
 
 def load_map(d):
     kfs = sorted(glob.glob(os.path.join(d, "kf_*.npz")))
-    return [dict(np.load(f)) for f in kfs], np.load(os.path.join(d, "gdesc.npy"))
+    out = []
+    for f in kfs:
+        with np.load(f) as data:
+            out.append(dict(data))
+    return out, np.load(os.path.join(d, "gdesc.npy"))
 
 
 # ---------------------------------------------------------------- query
@@ -350,7 +456,8 @@ def _resolve_kalibr(arg_kalibr, map_dir=None):
         if not os.path.isfile(mj_path):
             print("WARNING: map.json not found in %s; falling back to %s" % (map_dir, KALIBR), file=sys.stderr)
             return KALIBR
-        mj = json.load(open(mj_path))
+        with open(mj_path) as fp:
+            mj = json.load(fp)
         kp = mj.get("kalibr_path")
         if kp and os.path.isfile(kp):
             return kp
@@ -385,8 +492,10 @@ def _query_init(a):
 
 def fwd_xy(Rwc):
     """Unit horizontal viewing direction of a camera (its z axis projected on x-y)."""
-    v = Rwc[:2, 2]
-    return np.r_[v / max(np.linalg.norm(v), 1e-9), 0.0]
+    v = np.asarray(Rwc[:2, 2], dtype=np.float64)
+    if not np.all(np.isfinite(v)):
+        return np.zeros(3)
+    return np.r_[v / max(float(np.linalg.norm(v)), 1e-9), 0.0]
 
 
 class VioPrior:
@@ -399,30 +508,56 @@ class VioPrior:
     query then uses the global top-k). The search radius grows with the age of the newest fix (VIO drift
     + walking off), and is the floor `r` plus `grow` m/s.
     """
-    def __init__(self, est, cal, td, win, nmin, r, grow, k):
+    def __init__(self, est, cal, td, win, nmin, r, grow, k, max_fixes=256):
         self.est, self.cal, self.td, self.win, self.nmin, self.r, self.grow, self.k = est, cal, td, win, nmin, r, grow, k
+        self.max_fixes = max(int(max_fixes), int(nmin) + 1)
         self.fixes = []   # (t, yaw offset, p_map, p_vio)
+        self._max_t = -np.inf
 
     def vio_cam(self, t):
         T = pose_at(self.est, t + self.td) @ self.cal["T_i_c0"]
         return T[:3, :3], T[:3, 3]
 
     def add(self, t, p_m, R_m):
-        Rv, pv = self.vio_cam(t)
-        dy = yaw_of(R_m) - yaw_of(Rv)   # camera x axis is ~horizontal, so this is the frame yaw offset
-        self.fixes.append((t, np.arctan2(np.sin(dy), np.cos(dy)), np.asarray(p_m), pv))
+        if not np.isfinite(t):
+            return False
+        pm = np.asarray(p_m, dtype=np.float64)
+        Rm = np.asarray(R_m, dtype=np.float64)
+        if pm.shape != (3,) or Rm.shape != (3, 3) or not (np.all(np.isfinite(pm)) and np.all(np.isfinite(Rm))):
+            return False
+        Rv, pv = self.vio_cam(float(t))
+        if not (np.all(np.isfinite(Rv)) and np.all(np.isfinite(pv))):
+            return False
+        dy = yaw_of(Rm) - yaw_of(Rv)   # camera x axis is ~horizontal, so this is the frame yaw offset
+        self.fixes.append((float(t), float(np.arctan2(np.sin(dy), np.cos(dy))), pm, pv))
+        if float(t) > self._max_t:
+            self._max_t = float(t)
+        # Prune fixes older than the window relative to newest timestamp (prevents unbounded growth)
+        cutoff = self._max_t - max(float(self.win), 1.0)
+        if len(self.fixes) > self.nmin:
+            self.fixes = [x for x in self.fixes if x[0] >= cutoff]
+        if len(self.fixes) > self.max_fixes:
+            self.fixes = self.fixes[-self.max_fixes:]
+        return True
 
     def predict(self, t):
+        if not np.isfinite(t):
+            return None
+        t = float(t)
         f = [x for x in self.fixes if t - self.win <= x[0] < t]
         if len(f) < self.nmin:
             return None
-        dys = np.array([x[1] for x in f])
-        ref = dys[0]
-        dy = ref + np.median(np.arctan2(np.sin(dys - ref), np.cos(dys - ref)))
+        dys = np.array([x[1] for x in f], dtype=np.float64)
+        cs, sn = float(np.sum(np.cos(dys))), float(np.sum(np.sin(dys)))
+        ref = float(np.arctan2(sn, cs)) if np.hypot(cs, sn) > 1e-9 else float(dys[0])
+        dy_raw = ref + float(np.median(np.arctan2(np.sin(dys - ref), np.cos(dys - ref))))
+        dy = float(np.arctan2(np.sin(dy_raw), np.cos(dy_raw)))
         Rz = rz(dy)
         tr = np.median([x[2] - Rz @ x[3] for x in f], axis=0)
         Rv, pv = self.vio_cam(t)
-        return dict(p=Rz @ pv + tr, fwd=fwd_xy(Rz @ Rv), r=self.r + self.grow * (t - f[-1][0]), k=self.k)
+        newest_t = max(x[0] for x in f)
+        age = max(0.0, t - newest_t)
+        return dict(p=Rz @ pv + tr, fwd=fwd_xy(Rz @ Rv), r=self.r + self.grow * age, k=self.k)
 
 
 def _query_one(job):
@@ -479,14 +614,16 @@ def _query_one(job):
                                                   flags=cv2.SOLVEPNP_EPNP)
         if okp and inl is not None and len(inl) >= 6:
             inl = inl[:, 0]
-            rvec, tvec = cv2.solvePnPRefineLM(X[inl], x[inl].astype(np.float64), cal["K0"], cal["D0"], rvec, tvec)
+            rvec, tvec = cv2.solvePnPRefineLM(X[inl].astype(np.float64), x[inl].astype(np.float64),
+                                              cal["K0"], cal["D0"], rvec, tvec)
             ninl = len(inl)
-            if ninl >= a.min_inliers:
+            if ninl >= a.min_inliers and np.all(np.isfinite(rvec)) and np.all(np.isfinite(tvec)):
                 Rcw = cv2.Rodrigues(rvec)[0]
                 pw = -Rcw.T @ tvec[:, 0]
-                q = R.from_matrix(Rcw.T).as_quat()
-                state, row, Rwc = 2, (pw, q), Rcw.T
-                best = int(np.bincount(src[inl]).argmax())
+                if np.all(np.isfinite(Rcw)) and np.all(np.isfinite(pw)):
+                    q = R.from_matrix(Rcw.T).as_quat()
+                    state, row, Rwc = 2, (pw, q), Rcw.T
+                    best = int(np.bincount(src[inl]).argmax())
     T["pnp"] = time.time() - t4
     W.setdefault("times", []).append((mode, T["sp"], T["gd"], T.get("m", 0), T["pnp"]))
     if row is None:
@@ -497,7 +634,8 @@ def _query_one(job):
 
 
 def cmd_query(a):
-    mj = json.load(open(os.path.join(a.map, "map.json")))
+    with open(os.path.join(a.map, "map.json")) as fp:
+        mj = json.load(fp)
     a.sp_resize = mj.get("sp_resize", 1024)   # must match the map
     if a.clahe is None:
         a.clahe = mj.get("clahe", 10.0)
@@ -511,32 +649,39 @@ def cmd_query(a):
     a.kalibr = _resolve_kalibr(a.kalibr, a.map)
     os.makedirs(a.out, exist_ok=True)
     n_frames, frame_gen = iter_frames(a.rec, a.every, a.offset, False, tone_map=a.tone_map)
-    fo, mo = open(os.path.join(a.out, "frames.txt"), "w"), open(os.path.join(a.out, "matches.txt"), "w")
-    mo.write("# t  candidates(kf:matches/with3D)  best_kf  inliers  state  seconds\n")
     n_ok, t0 = 0, time.time()
-    if a.prior:
-        # causal: each prediction uses the fixes before it, so one process, frames in order (as live)
-        _query_init(a)
-        pr = VioPrior(load_est(a.prior), W["cal"], a.td, a.prior_win, a.prior_nmin, a.prior_r, a.prior_grow, a.prior_k)
-        for ns, L, _ in frame_gen:
-            t = ns * 1e-9
-            state, fl, ml, fix = _query_one((ns, L, pr.predict(t)))
-            if fix is not None:
-                pr.add(t, fix[0], fix[1])
-            n_ok += state == 2
-            fo.write(fl); mo.write(ml)
-            fo.flush(); mo.flush()
-        tm = np.array([r[1:] for r in W["times"] if r[0] == "P"])
-        if len(tm):
-            print("prior queries %d: SuperPoint %.3f, global desc %.3f, matching %.3f, PnP %.3f s (median)" % ((len(tm),) + tuple(np.median(tm, 0))))
-    else:
-        pool = _pool(a, _query_init, (a,))
-        for state, fl, ml, _ in pool.imap(_query_one, ((ns, L) for ns, L, _ in frame_gen)):
-            n_ok += state == 2
-            fo.write(fl); mo.write(ml)
-            fo.flush(); mo.flush()
-        pool.close(); pool.join()
-    print("query %s: %d/%d fixed, %.2f s per frame per worker, %.2f s per frame wall" % (a.out, n_ok, n_frames, np.mean([float(l.split()[-1]) for l in open(os.path.join(a.out, "matches.txt")) if l.strip() and not l.lstrip().startswith("#")]), (time.time() - t0) / max(n_frames, 1)))
+    matches_path = os.path.join(a.out, "matches.txt")
+    with open(os.path.join(a.out, "frames.txt"), "w") as fo, open(matches_path, "w") as mo:
+        mo.write("# t  candidates(kf:matches/with3D)  best_kf  inliers  state  seconds\n")
+        if a.prior:
+            # causal: each prediction uses the fixes before it, so one process, frames in order (as live)
+            _query_init(a)
+            pr = VioPrior(load_est(a.prior), W["cal"], a.td, a.prior_win, a.prior_nmin, a.prior_r, a.prior_grow, a.prior_k)
+            for ns, L, _ in frame_gen:
+                t = ns * 1e-9
+                state, fl, ml, fix = _query_one((ns, L, pr.predict(t)))
+                if fix is not None:
+                    pr.add(t, fix[0], fix[1])
+                n_ok += state == 2
+                fo.write(fl); mo.write(ml)
+                fo.flush(); mo.flush()
+            tm = np.array([r[1:] for r in W.get("times", []) if r[0] == "P"])
+            if len(tm):
+                print("prior queries %d: SuperPoint %.3f, global desc %.3f, matching %.3f, PnP %.3f s (median)" % ((len(tm),) + tuple(np.median(tm, 0))))
+        else:
+            pool = _pool(a, _query_init, (a,))
+            try:
+                for state, fl, ml, _ in pool.imap(_query_one, ((ns, L) for ns, L, _ in frame_gen)):
+                    n_ok += state == 2
+                    fo.write(fl); mo.write(ml)
+                    fo.flush(); mo.flush()
+            finally:
+                pool.close(); pool.join()
+    with open(matches_path) as fp:
+        per_w = [float(l.split()[-1]) for l in fp if l.strip() and not l.lstrip().startswith("#")]
+    avg_w = float(np.mean(per_w)) if per_w else 0.0
+    print("query %s: %d/%d fixed, %.2f s per frame per worker, %.2f s per frame wall" % (
+        a.out, n_ok, n_frames, avg_w, (time.time() - t0) / max(n_frames, 1)))
 
 
 # ---------------------------------------------------------------- close the map's own loop (4-DoF pose graph)
@@ -549,8 +694,313 @@ def rz(y):
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
 
 
+def _wrap_angle(a):
+    return np.arctan2(np.sin(a), np.cos(a))
+
+
+def pcm_prefilter_loops(x0, loops, thr_m=1.20, thr_yaw_deg=15.0):
+    """Pairwise Consistency Maximization (Mangelson et al. ICRA 2018) pre-filter for 4-DoF loops.
+
+    Canonicalizes every loop edge to (m < j) so adjacent bidirectional loops at the same
+    intersection compare short odometry arcs (m1->m2, j1->j2), then tests whether the cycle
+      T_odo(m1->m2) * T_m2_j2 * inv(T_odo(j1->j2)) * inv(T_m1_j1)
+    is consistent within an odometry-drift-scaled bound. Completely invariant to global VIO drift
+    between m and j. Returns boolean mask via greedy max-clique approximation.
+    """
+    L = len(loops)
+    x0 = np.asarray(x0, dtype=np.float64)
+    n = len(x0)
+    if L == 0:
+        return np.zeros(0, dtype=bool)
+    if n <= 1:
+        return np.zeros(L, dtype=bool)
+
+    def _compose(a, b):
+        ca, sa = math.cos(a[3]), math.sin(a[3])
+        return np.array([
+            a[0] + ca * b[0] - sa * b[1],
+            a[1] + sa * b[0] + ca * b[1],
+            a[2] + b[2],
+            float(_wrap_angle(a[3] + b[3])),
+        ])
+
+    def _inv(a):
+        ca, sa = math.cos(a[3]), math.sin(a[3])
+        return np.array([
+            -(ca * a[0] + sa * a[1]),
+            sa * a[0] - ca * a[1],
+            -a[2],
+            -a[3],
+        ])
+
+    def _rel_x(pa, pb):
+        d = pb[:3] - pa[:3]
+        ca, sa = math.cos(pa[3]), math.sin(pa[3])
+        return np.array([ca * d[0] + sa * d[1], -sa * d[0] + ca * d[1], d[2], float(_wrap_angle(pb[3] - pa[3]))])
+
+    valid = np.ones(L, dtype=bool)
+    ms, js, l_vec = [], [], []
+    for idx_l, l in enumerate(loops):
+        m_i, j_i = int(l[0]), int(l[1])
+        dp_i = np.asarray(l[2], dtype=np.float64).ravel()
+        dy_i = float(l[3])
+        if (m_i < 0 or m_i >= n or j_i < 0 or j_i >= n or dp_i.size != 3
+                or not (np.all(np.isfinite(dp_i)) and math.isfinite(dy_i))):
+            valid[idx_l] = False
+            ms.append(0); js.append(0); l_vec.append(np.zeros(4, dtype=np.float64))
+            continue
+        v = np.array([dp_i[0], dp_i[1], dp_i[2], dy_i], dtype=np.float64)
+        if m_i > j_i:
+            m_i, j_i, v = j_i, m_i, _inv(v)
+        ms.append(m_i)
+        js.append(j_i)
+        l_vec.append(v)
+
+    valid_idx = np.flatnonzero(valid)
+    if valid_idx.size <= 2:
+        return valid
+
+    step_len = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(x0[:, :3], axis=0), axis=1))]
+    adj = np.zeros((L, L), dtype=bool)
+    ty_rad = math.radians(thr_yaw_deg)
+
+    for ii in range(valid_idx.size):
+        a = int(valid_idx[ii])
+        m1, j1 = ms[a], js[a]
+        for jj in range(ii + 1, valid_idx.size):
+            b = int(valid_idx[jj])
+            m2, j2 = ms[b], js[b]
+            dm = _rel_x(x0[m1], x0[m2])
+            dj = _rel_x(x0[j1], x0[j2])
+            cyc = _compose(_compose(_compose(dm, l_vec[b]), _inv(dj)), _inv(l_vec[a]))
+            path_cyc = abs(step_len[m2] - step_len[m1]) + abs(step_len[j2] - step_len[j1])
+            lim_p = thr_m + 0.05 * path_cyc
+            lim_y = ty_rad + math.radians(0.25) * path_cyc
+            if math.hypot(cyc[0], cyc[1]) <= lim_p and abs(cyc[2]) <= lim_p and abs(cyc[3]) <= lim_y:
+                adj[a, b] = adj[b, a] = True
+
+    deg = adj.sum(axis=1)
+    if int(deg.max()) == 0:
+        return valid
+    seed_i = int(np.argmax(deg))
+    clique = [seed_i]
+    cands = [i for i in np.argsort(-deg).tolist() if i != seed_i and adj[seed_i, i]]
+    for c in cands:
+        if all(adj[c, u] for u in clique):
+            clique.append(c)
+    keep = np.zeros(L, dtype=bool)
+    keep[clique] = True
+    return keep
+
+
+def sparse_lm_step(n, X, x0_anchor, ea, eb, edp, edy, est_, esy, weights, lam=1e-3):
+    """Single exact analytic sparse Gauss-Newton / Levenberg-Marquardt step on a 4-DoF pose graph."""
+    from scipy.sparse import csc_matrix
+    from scipy.sparse.linalg import spsolve
+
+    if len(ea) > 0:
+        d = X[eb, :3] - X[ea, :3]
+        c = np.cos(X[ea, 3])
+        s = np.sin(X[ea, 3])
+        rx = (c * d[:, 0] + s * d[:, 1] - edp[:, 0]) / est_
+        ry = (-s * d[:, 0] + c * d[:, 1] - edp[:, 1]) / est_
+        rz_ = (d[:, 2] - edp[:, 2]) / est_
+        ryaw = _wrap_angle(X[eb, 3] - X[ea, 3] - edy) / esy
+        r_mat = np.c_[rx, ry, rz_, ryaw]
+        r2_edge = np.sum(r_mat * r_mat, axis=1)
+    else:
+        r_mat = np.zeros((0, 4), dtype=np.float64)
+        r2_edge = np.zeros(0, dtype=np.float64)
+
+    sw = np.sqrt(np.maximum(weights, 0.0))
+    active = sw > 1e-6
+    ma = int(np.sum(active))
+
+    rows_l = [np.arange(4, dtype=np.int32)]
+    cols_l = [np.arange(4, dtype=np.int32)]
+    vals_l = [np.full(4, 1e3, dtype=np.float64)]
+
+    if ma > 0:
+        ia = ea[active]
+        ib = eb[active]
+        sw_a = sw[active]
+        inv_t = sw_a / est_[active]
+        inv_y = sw_a / esy[active]
+        ca, sa = c[active], s[active]
+        da = d[active]
+
+        r0 = 4 + 4 * np.arange(ma, dtype=np.int32)
+        xa, xb = 4 * ia, 4 * ib
+        rows_l += [r0, r0, r0, r0, r0]
+        cols_l += [xa, xa + 1, xa + 3, xb, xb + 1]
+        vals_l += [-ca * inv_t, -sa * inv_t, (-sa * da[:, 0] + ca * da[:, 1]) * inv_t, ca * inv_t, sa * inv_t]
+        r1 = r0 + 1
+        rows_l += [r1, r1, r1, r1, r1]
+        cols_l += [xa, xa + 1, xa + 3, xb, xb + 1]
+        vals_l += [sa * inv_t, -ca * inv_t, (-ca * da[:, 0] - sa * da[:, 1]) * inv_t, -sa * inv_t, ca * inv_t]
+        r2 = r0 + 2
+        rows_l += [r2, r2]
+        cols_l += [xa + 2, xb + 2]
+        vals_l += [-inv_t, inv_t]
+        r3 = r0 + 3
+        rows_l += [r3, r3]
+        cols_l += [xa + 3, xb + 3]
+        vals_l += [-inv_y, inv_y]
+        res_w = np.r_[(X[0] - x0_anchor) * 1e3, (r_mat[active] * sw_a[:, None]).ravel()]
+    else:
+        res_w = (X[0] - x0_anchor) * 1e3
+
+    J = csc_matrix((np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+                   shape=(4 + 4 * ma, 4 * n))
+    JTJ = (J.T @ J).tocsc()
+    rhs = -(J.T @ res_w)
+    diag_d = np.maximum(JTJ.diagonal(), 1.0)
+    idx_d = np.arange(4 * n, dtype=np.int32)
+
+    dx = None
+    for lam_try in (lam, max(lam * 10.0, 1e-2), max(lam * 100.0, 1.0), 10.0):
+        H = JTJ + csc_matrix((lam_try * diag_d, (idx_d, idx_d)), shape=(4 * n, 4 * n))
+        try:
+            cand = spsolve(H, rhs)
+            cand = np.asarray(cand, dtype=np.float64).ravel()
+            if cand.size == 4 * n and np.all(np.isfinite(cand)):
+                dx = cand
+                break
+        except Exception:
+            continue
+    if dx is None:
+        return X.copy(), r2_edge, 0.0
+
+    X_new = X + dx.reshape(n, 4)
+    X_new[:, 3] = _wrap_angle(X_new[:, 3])
+    return X_new, r2_edge, float(np.linalg.norm(dx))
+
+
+def solve_pose_graph_4dof(x0, odo_dp, odo_dy, odo_st, odo_sy, loops, gate=5.0,
+                          method="pcm_gnc_tls", pcm_thr_m=1.20, pcm_thr_yaw_deg=15.0):
+    """Solve 4-DoF pose graph (x, y, z, yaw) with odometry chain + loop edges.
+
+    Parameters
+    ----------
+    x0 : (n, 4) float64 initial node poses [x, y, z, yaw]
+    odo_dp : (n-1, 3) odometry relative translation in node i's yaw frame
+    odo_dy : (n-1,) odometry relative yaw
+    odo_st, odo_sy : (n-1,) odometry translation / yaw sigmas
+    loops : list of (m, j, dp3, dy, st, sy)
+    gate : float sigma truncation gate (default 5.0 -> c^2 = 25.0)
+    method : 'pcm_gnc_tls' (default, Canonicalized PCM + GNC-TLS sparse LM) or 'legacy' (2-pass least_squares)
+
+    Returns (X_opt (n, 4), keep_loops (len(loops),) bool).
+    """
+    if method not in ("pcm_gnc_tls", "legacy"):
+        raise ValueError("solve_pose_graph_4dof method must be 'pcm_gnc_tls' or 'legacy' (got %r)" % (method,))
+    X_init = np.asarray(x0, dtype=np.float64).reshape(-1, 4).copy()
+    n = len(X_init)
+    n_odo = max(n - 1, 0)
+    n_loop = len(loops)
+    if n <= 1 or n_loop == 0:
+        return X_init, np.zeros(n_loop, dtype=bool)
+
+    odo_dp = np.asarray(odo_dp, dtype=np.float64).reshape(n_odo, 3)
+    odo_dy = np.asarray(odo_dy, dtype=np.float64).reshape(n_odo)
+    odo_st = np.maximum(np.asarray(odo_st, dtype=np.float64).reshape(n_odo), 1e-6)
+    odo_sy = np.maximum(np.asarray(odo_sy, dtype=np.float64).reshape(n_odo), 1e-6)
+
+    ea = np.r_[np.arange(n_odo, dtype=np.int32), [int(l[0]) for l in loops]].astype(np.int32)
+    eb = np.r_[np.arange(1, n, dtype=np.int32), [int(l[1]) for l in loops]].astype(np.int32)
+    edp = np.vstack([odo_dp, np.array([l[2] for l in loops], dtype=np.float64).reshape(-1, 3)])
+    edy = np.r_[odo_dy, [float(l[3]) for l in loops]].astype(np.float64)
+    est_ = np.maximum(np.r_[odo_st, [float(l[4]) for l in loops]].astype(np.float64), 1e-6)
+    esy = np.maximum(np.r_[odo_sy, [float(l[5]) for l in loops]].astype(np.float64), 1e-6)
+
+    if method == "legacy":
+        from scipy.sparse import lil_matrix
+        x0_flat = X_init.ravel()
+
+        def _run_ls(ea_, eb_, edp_, edy_, est__, esy_, x_start):
+            def resid(x):
+                Xm = x.reshape(n, 4)
+                d = Xm[eb_, :3] - Xm[ea_, :3]
+                c, s_ = np.cos(Xm[ea_, 3]), np.sin(Xm[ea_, 3])
+                pr = np.c_[c * d[:, 0] + s_ * d[:, 1], -s_ * d[:, 0] + c * d[:, 1], d[:, 2]]
+                ey = _wrap_angle(Xm[eb_, 3] - Xm[ea_, 3] - edy_)
+                r = np.c_[(pr - edp_) / est__[:, None], ey / esy_]
+                return np.r_[(Xm[0] - x0_flat[:4]) * 1e3, r.ravel()]
+
+            S = lil_matrix((4 + 4 * len(ea_), 4 * n), dtype=int)
+            S[0:4, 0:4] = 1
+            for k, (ia, ib) in enumerate(zip(ea_, eb_)):
+                S[4 + 4 * k:8 + 4 * k, 4 * ia:4 * ia + 4] = 1
+                S[4 + 4 * k:8 + 4 * k, 4 * ib:4 * ib + 4] = 1
+            sol = least_squares(resid, x_start, jac_sparsity=S, max_nfev=100, x_scale="jac")
+            return sol.x, resid(sol.x)
+
+        x1, r1 = _run_ls(ea, eb, edp, edy, est_, esy, x0_flat)
+        rl = np.linalg.norm(r1[4 + 4 * n_odo:].reshape(-1, 4), axis=1)
+        keep = rl < float(gate)
+        if not keep.all():
+            x2, _ = _run_ls(
+                np.r_[ea[:n_odo], ea[n_odo:][keep]], np.r_[eb[:n_odo], eb[n_odo:][keep]],
+                np.vstack([edp[:n_odo], edp[n_odo:][keep]]), np.r_[edy[:n_odo], edy[n_odo:][keep]],
+                np.r_[est_[:n_odo], est_[n_odo:][keep]], np.r_[esy[:n_odo], esy[n_odo:][keep]], x1
+            )
+            X_out = x2.reshape(n, 4)
+        else:
+            X_out = x1.reshape(n, 4)
+        X_out[:, 3] = _wrap_angle(X_out[:, 3])
+        return X_out, keep
+
+    # Canonicalized PCM + GNC-TLS (Mangelson ICRA 2018 + Yang RA-L 2020)
+    X = X_init.copy()
+    x0_anchor = X_init[0].copy()
+    pcm_mask = pcm_prefilter_loops(X_init, loops, thr_m=pcm_thr_m, thr_yaw_deg=pcm_thr_yaw_deg)
+    if not np.any(pcm_mask):
+        return X, np.zeros(n_loop, dtype=bool)
+
+    w = np.ones(len(ea), dtype=np.float64)
+    w[n_odo:] = pcm_mask.astype(np.float64)
+    c2 = max(float(gate) ** 2, 1.0)
+
+    # Initial solve on the PCM-consistent clique for clean metre-scale closure
+    r2 = np.zeros(len(ea), dtype=np.float64)
+    for _ in range(6):
+        X, r2, step = sparse_lm_step(n, X, x0_anchor, ea, eb, edp, edy, est_, esy, w, lam=1e-3)
+        if step < 1e-4:
+            break
+
+    # Compute r_max only over active PCM-accepted loops (never include PCM-rejected gross aliases)
+    r_act = r2[n_odo:][pcm_mask]
+    r_max = max(float(np.max(r_act)), c2 + 1.0)
+    mu = min(0.5, c2 / max(2.0 * r_max - c2, 1e-6))
+    for _ in range(30):
+        rl2 = r2[n_odo:]
+        lo_t = c2 * (mu / (mu + 1.0))
+        hi_t = c2 * ((mu + 1.0) / max(mu, 1e-9))
+        wt = np.where(
+            rl2 <= lo_t, 1.0,
+            np.where(rl2 >= hi_t, 0.0, np.sqrt(c2 * mu * (mu + 1.0) / np.maximum(rl2, 1e-12)) - mu)
+        )
+        w[n_odo:] = np.clip(wt, 0.0, 1.0) * pcm_mask
+        for _ in range(2):
+            X, r2, step = sparse_lm_step(n, X, x0_anchor, ea, eb, edp, edy, est_, esy, w, lam=1e-3)
+            if step < 1e-4:
+                break
+        if mu > 50.0:
+            break
+        mu *= 2.0
+
+    keep = (w[n_odo:] > 0.5) & pcm_mask
+    w[n_odo:] = keep.astype(np.float64)
+    for _ in range(6):
+        X, r2, step = sparse_lm_step(n, X, x0_anchor, ea, eb, edp, edy, est_, esy, w, lam=1e-4)
+        if step < 1e-5:
+            break
+    return X, keep
+
+
 def cmd_close(a):
-    mj = json.load(open(os.path.join(a.map, "map.json")))
+    with open(os.path.join(a.map, "map.json")) as fp:
+        mj = json.load(fp)
     if a.td is None:
         a.td = mj.get("td", 0.0148)
     cal = kalibr(_resolve_kalibr(a.kalibr, a.map))
@@ -566,77 +1016,77 @@ def cmd_close(a):
     Rrp = [rz(-yaw0[i]) @ Ti[i][:3, :3] for i in range(n)]   # roll/pitch part, kept fixed
     # loop edges from the self-query fixes: node j's IMU pose as PnP put it against the 3D points of
     # (mostly) keyframe m, i.e. a measurement of j relative to m: rel(T_m, T_fix)
-    fr = [l.split() for l in open(os.path.join(a.run, "frames.txt")) if l.strip() and not l.lstrip().startswith("#")]
-    mt = [l.split() for l in open(os.path.join(a.run, "matches.txt")) if l.strip() and not l.lstrip().startswith("#")]
+    with open(os.path.join(a.run, "frames.txt")) as fp:
+        fr = [l.split() for l in fp if l.strip() and not l.lstrip().startswith("#")]
+    with open(os.path.join(a.run, "matches.txt")) as fp:
+        mt = [l.split() for l in fp if l.strip() and not l.lstrip().startswith("#")]
     dt_kf = float(np.median(np.diff(kt))) if n > 1 else 0.4
     max_dt = max(0.2, 0.55 * dt_kf)
     loops = []
     for r, mrow in zip(fr, mt):
-        t, st = float(r[0]), int(r[1])
-        if st != 2:
+        if len(r) < 9 or len(mrow) < 4:
             continue
-        j, m = int(np.argmin(np.abs(kt - t))), int(mrow[-4])
-        if abs(kt[j] - t) > max_dt or m < 0:
+        try:
+            t, st = float(r[0]), int(r[1])
+            m = int(mrow[-4])
+            q_vals = [float(v) for v in r[5:9]]
+            p_vals = [float(v) for v in r[2:5]]
+        except ValueError:
             continue
-        T = np.eye(4); T[:3, :3] = R.from_quat([float(v) for v in r[5:9]]).as_matrix(); T[:3, 3] = [float(v) for v in r[2:5]]
+        if st != 2 or not (np.isfinite(t) and all(np.isfinite(q_vals)) and all(np.isfinite(p_vals))):
+            continue
+        if np.linalg.norm(q_vals) < 1e-9:
+            continue
+        j = int(np.argmin(np.abs(kt - t)))
+        if abs(kt[j] - t) > max_dt or m < 0 or m >= n:
+            continue
+        T = np.eye(4); T[:3, :3] = R.from_quat(q_vals).as_matrix(); T[:3, 3] = p_vals
         # the query frame is not a map frame (self runs are offset): carry the fix to node j with
         # OpenVINS's own motion between the two image times
         Tq = pose_at(est, t + a.td)
         carry_dist = float(np.linalg.norm(Ti[j, :3, 3] - Tq[:3, 3]))
         loops.append((m, j, T @ np.linalg.inv(cal["T_i_c0"]) @ np.linalg.inv(Tq) @ Ti[j], carry_dist))
-    print("close: %d nodes, %d loop fixes (max_dt=%.2fs)" % (n, len(loops), max_dt))
+    solver = getattr(a, "solver", "pcm_gnc_tls")
+    print("close: %d nodes, %d loop fixes (max_dt=%.2fs, solver=%s)" % (n, len(loops), max_dt, solver))
 
     def rel(Ta, Tb):   # 4-DoF relative of b in a's yaw frame: dp (3), dyaw
         dp = rz(-yaw_of(Ta[:3, :3])) @ (Tb[:3, 3] - Ta[:3, 3])
-        return dp, np.arctan2(np.sin(yaw_of(Tb[:3, :3]) - yaw_of(Ta[:3, :3])), np.cos(yaw_of(Tb[:3, :3]) - yaw_of(Ta[:3, :3])))
+        return dp, float(_wrap_angle(yaw_of(Tb[:3, :3]) - yaw_of(Ta[:3, :3])))
 
     odo = [rel(Ti[i], Ti[i + 1]) for i in range(n - 1)]
-    lrel = [(m, j) + rel(Ti[m], T) for m, j, T, _ in loops]
-    x0 = np.c_[Ti[:, :3, 3], yaw0].ravel()
+    odo_dp = np.array([o[0] for o in odo], dtype=np.float64).reshape(-1, 3)
+    odo_dy = np.array([o[1] for o in odo], dtype=np.float64)
+    odo_st = 0.02 * np.linalg.norm(odo_dp, axis=1) + 0.005
+    odo_sy = np.radians(0.1) + 0.01 * np.abs(odo_dy)
+    loop_edges = []
+    for m, j, T_fix, carry_dist in loops:
+        dp_l, dy_l = rel(Ti[m], T_fix)
+        loop_edges.append((m, j, dp_l, dy_l, 0.05 + 0.02 * carry_dist, np.radians(1.0)))
 
-    # edges as arrays (a -> b, measured dp, dyaw, sigma_t, sigma_yaw), vectorised residual, sparse Jacobian
-    ea = np.r_[np.arange(n - 1), [l[0] for l in lrel]].astype(int)
-    eb = np.r_[np.arange(1, n), [l[1] for l in lrel]].astype(int)
-    edp = np.array([o[0] for o in odo] + [l[2] for l in lrel]).reshape(-1, 3)
-    edy = np.array([o[1] for o in odo] + [l[3] for l in lrel])
-    loop_sig = np.array([0.05 + 0.02 * l[3] for l in loops]) if loops else np.zeros(0)
-    est_ = np.r_[0.02 * np.linalg.norm(edp[:n - 1], axis=1) + 0.005, loop_sig]
-    esy = np.r_[np.radians(0.1) + 0.01 * np.abs(edy[:n - 1]), np.full(len(lrel), np.radians(1.0))]
+    x0 = np.c_[Ti[:, :3, 3], yaw0]
+    X, keep = solve_pose_graph_4dof(x0, odo_dp, odo_dy, odo_st, odo_sy, loop_edges, gate=a.gate, method=solver)
+    if len(loop_edges):
+        print("close: %s kept %d of %d loops (gate=%.1f sigma)" % (solver, int(keep.sum()), len(loop_edges), a.gate))
+    else:
+        print("close: no loops")
 
-    def resid(x):
-        X = x.reshape(n, 4)
-        d = X[eb, :3] - X[ea, :3]
-        c, s_ = np.cos(X[ea, 3]), np.sin(X[ea, 3])
+    def _graph_cost(Xm):
+        if n <= 1:
+            return 0.0
+        kept_l = [le for le, k in zip(loop_edges, keep) if k]
+        ea_ = np.r_[np.arange(n - 1, dtype=int), [l[0] for l in kept_l]].astype(int)
+        eb_ = np.r_[np.arange(1, n, dtype=int), [l[1] for l in kept_l]].astype(int)
+        edp_ = np.vstack([odo_dp, np.array([l[2] for l in kept_l], dtype=np.float64).reshape(-1, 3)]) if kept_l else odo_dp
+        edy_ = np.r_[odo_dy, [l[3] for l in kept_l]]
+        est__ = np.r_[odo_st, [l[4] for l in kept_l]]
+        esy_ = np.r_[odo_sy, [l[5] for l in kept_l]]
+        d = Xm[eb_, :3] - Xm[ea_, :3]
+        c, s_ = np.cos(Xm[ea_, 3]), np.sin(Xm[ea_, 3])
         pr = np.c_[c * d[:, 0] + s_ * d[:, 1], -s_ * d[:, 0] + c * d[:, 1], d[:, 2]]
-        dy = X[eb, 3] - X[ea, 3] - edy
-        ey = np.arctan2(np.sin(dy), np.cos(dy))
-        r = np.c_[(pr - edp) / est_[:, None], ey / esy]
-        return np.r_[(X[0] - x0[:4]) * 1e3, r.ravel()]
+        ey = _wrap_angle(Xm[eb_, 3] - Xm[ea_, 3] - edy_)
+        r = np.c_[(pr - edp_) / est__[:, None], ey / esy_]
+        return float(np.sum(((Xm[0] - x0[0]) * 1e3) ** 2) + np.sum(r * r))
 
-    from scipy.sparse import lil_matrix
-
-    def sparsity():
-        S = lil_matrix((4 + 4 * len(ea), 4 * n), dtype=int)
-        S[0:4, 0:4] = 1
-        for k, (ia, ib) in enumerate(zip(ea, eb)):
-            S[4 + 4 * k:8 + 4 * k, 4 * ia:4 * ia + 4] = 1
-            S[4 + 4 * k:8 + 4 * k, 4 * ib:4 * ib + 4] = 1
-        return S
-    S = sparsity()
-    # two passes: plain least squares (a robust kernel at a few sigma would throw away the true closure
-    # when the drift is metres), then drop loop edges whose residual is > a.gate sigma and solve again
-    sol = least_squares(resid, x0, jac_sparsity=S, max_nfev=100, x_scale="jac")
-    rl = np.linalg.norm(resid(sol.x)[4 + 4 * (n - 1):].reshape(-1, 4), axis=1)
-    keep = rl < a.gate
-    print("close: pass 1 loop residual median %.1f p90 %.1f max %.1f sigma; %d of %d loops kept (< %.0f sigma)"
-          % (np.median(rl), np.percentile(rl, 90), rl.max(), keep.sum(), len(rl), a.gate) if len(rl) else "close: no loops")
-    if len(rl) and not keep.all():
-        ea, eb = np.r_[ea[:n - 1], ea[n - 1:][keep]], np.r_[eb[:n - 1], eb[n - 1:][keep]]
-        edp, edy = np.r_[edp[:n - 1], edp[n - 1:][keep]], np.r_[edy[:n - 1], edy[n - 1:][keep]]
-        est_, esy = np.r_[est_[:n - 1], est_[n - 1:][keep]], np.r_[esy[:n - 1], esy[n - 1:][keep]]
-        S = sparsity()
-        sol = least_squares(resid, sol.x, jac_sparsity=S, max_nfev=100, x_scale="jac")
-    X = sol.x.reshape(n, 4)
     Tn = np.array([np.r_[np.c_[rz(X[i, 3]) @ Rrp[i], X[i, :3]], [[0, 0, 0, 1]]] for i in range(n)])
     # correction per node, smoothly interpolated across [ct[j], ct[j+1]] (exact at keyframes)
     C = np.array([Tn[i] @ np.linalg.inv(Ti[i]) for i in range(n)])
@@ -663,15 +1113,18 @@ def cmd_close(a):
         k = dict(k); k["T_w_c"] = Tn[i] @ cal["T_i_c0"]
         np.savez(os.path.join(md, "kf_%05d.npz" % i), **k)
     for f in ("gdesc.npy", "kfs.txt", "map.json"):
-        os.system("cp %s %s/" % (os.path.join(a.map, f), md))
+        src = os.path.join(a.map, f)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(md, f))
     shift = np.linalg.norm(Tn[:, :3, 3] - Ti[:, :3, 3], axis=1)
     print("close: cost %.1f -> %.1f, node shift max %.2f m, last node %.2f m; map -> %s"
-          % (np.sum(resid(x0) ** 2), np.sum(resid(sol.x) ** 2), shift.max(), shift[-1], md))
+          % (_graph_cost(x0), _graph_cost(X), shift.max(), shift[-1], md))
 
 
 def main():
     p = argparse.ArgumentParser()
-    s = p.add_subparsers(dest="cmd", required=True)
+    s = p.add_subparsers(dest="cmd")
+    s.required = True
     m = s.add_parser("map"); m.add_argument("rec"); m.add_argument("est"); m.add_argument("map")
     m.add_argument("--every", type=int, default=5); m.add_argument("--td", type=float, default=0.0148)
     m.add_argument("--kalibr", default=KALIBR, help="Kalibr imucam yaml (use imucam_kalibr_drone_20261202.yaml on Kakute drone)")
@@ -700,6 +1153,8 @@ def main():
     q.add_argument("--sp-backend", default="lg", help="lg | torch | torch16 (fp16 emulated) | cv2:<onnx>: query SuperPoint via sp_onnx.py")
     c = s.add_parser("close"); c.add_argument("map"); c.add_argument("run"); c.add_argument("est"); c.add_argument("out")
     c.add_argument("--td", type=float, default=None); c.add_argument("--gate", type=float, default=5.0)
+    c.add_argument("--solver", choices=("pcm_gnc_tls", "legacy"), default="pcm_gnc_tls",
+                   help="pose-graph solver: pcm_gnc_tls (Canonicalized PCM + GNC-TLS sparse LM) or legacy 2-pass least_squares")
     c.add_argument("--kalibr", default=None, help="override map.json Kalibr yaml")
     for sp in (m, q):
         sp.add_argument("--workers", type=int, default=3); sp.add_argument("--threads", type=int, default=2)
