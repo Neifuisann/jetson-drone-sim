@@ -66,8 +66,8 @@ Why the defaults:
   timestamp_sample   pose stamp moved onto PX4's clock. Real drone (UXRCE_DDS_SYNCT 1): the DDS client
                      already converts between the Jetson's clock and PX4's, offset 0. SITL (SYNCT 0, --sim):
                      PX4 runs on its own time; the offset to ROS /clock is measured from the newest
-                     vehicle_attitude stamps (max of PX4 stamp - receive time over the first 100 messages =
-                     the least-delayed one).
+                     vehicle_attitude stamps (median of PX4 stamp - ROS time over the first 100 messages).
+                     A stale /clock tick can make the maximum hundreds of ms too large.
   PX4 side (real/params/kakuteh7_px4_vio.params): EKF2_EV_CTRL 5 (horizontal position + velocity; height
                      stays on the rangefinder, yaw on the compass), EKF2_EV_QMIN 50, EKF2_EV_DELAY = the
                      "lag" this prints + the DDS link.
@@ -82,6 +82,7 @@ import collections
 import json
 import math
 import os
+import statistics
 import sys
 import time
 
@@ -89,6 +90,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vio_mavlink import Bridge, matvec  # noqa: E402
 
 NAN = float("nan")
+
+
+def sim_offset_us(samples, stamp_us, ros_s):
+    """Calibrate on 100 attitude messages, tolerating delayed ROS clock ticks."""
+    if ros_s > 0 and len(samples) < 100:
+        samples.append(stamp_us - ros_s * 1e6)
+    return statistics.median(samples) if len(samples) >= 20 else None
 
 
 def cloud_count(b):
@@ -425,7 +433,7 @@ def main():
                    vel_deriv3=a.vel_deriv3, defer_align=not a.no_defer_align,
                    feat_min=a.feat_min, feat_good=a.feat_good, log=log,
                    sigma_rate=a.sigma_rate, realign_after=a.realign_after, speed_max=a.speed_max)
-    st = {"off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18, "t_print": 0.0, "pub": 0,
+    st = {"off_us": 0 if not a.sim else None, "offsets": [], "t_print": 0.0, "pub": 0,
           "lag": [], "truth_t": None, "att": None, "last_pose": None, "last_init": None,
           "last_att_w": None, "last_rc_w": None,
           "s_hist": collections.deque(maxlen=400), "s_t0": time.monotonic()}
@@ -440,7 +448,7 @@ def main():
     def on_att(raw):
         # vehicle_attitude runs ~99 Hz (unthrottled on PX4); raw CDR + 25 Hz decimation cuts CPU drastically
         w_now = time.monotonic()
-        if (not (a.sim and st["off_n"] < 100)
+        if (not (a.sim and len(st["offsets"]) < 100)
                 and st["last_att_w"] is not None and 0.0 <= (w_now - st["last_att_w"]) < 0.04):
             return
         st["last_att_w"] = w_now
@@ -452,11 +460,8 @@ def main():
             return
         qw, qx, qy, qz = qw / qn, qx / qn, qy / qn, qz / qn
         n = now_s()
-        if a.sim and st["off_n"] < 100 and math.isfinite(n) and n > 0:
-            st["off_max"] = max(st["off_max"], ts - n * 1e6)
-            st["off_n"] += 1
-            if st["off_n"] >= 20:
-                st["off_us"] = st["off_max"]
+        if a.sim and len(st["offsets"]) < 100 and math.isfinite(n) and n > 0:
+            st["off_us"] = sim_offset_us(st["offsets"], ts, n)
         yaw = yaw_from_q(qw, qx, qy, qz)
         if math.isfinite(yaw):
             br.on_fc("ATTITUDE", 1, 1, {"yaw": yaw}, n)

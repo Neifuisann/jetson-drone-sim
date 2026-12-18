@@ -223,6 +223,17 @@ class GridMap:
         self.ny, self.nx = occ.shape
 
     @staticmethod
+    def ndimage_backend():
+        """Load the map backend. Call at startup to move lazy imports out of the first build."""
+        if _get_cv2() is not None:
+            return _Cv2Ndimage()
+        try:
+            from scipy import ndimage
+            return ndimage
+        except ImportError:  # the Jetson container has no scipy: OpenCV (4.5 there), else numpy (--self-map)
+            return _NumpyNdimage()
+
+    @staticmethod
     def build(points, res=0.05, min_hits=2, pad=2.0, normal_r=0.2):
         res = float(res)
         if not math.isfinite(res) or res <= 0.0:

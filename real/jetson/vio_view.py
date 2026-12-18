@@ -12,7 +12,7 @@ laptop:  ssh -N -L 8091:localhost:8091 jetson-wifi   then open http://localhost:
 
 Divergence watchdog: OpenVINS never recovers once it has lost track (it then integrates the IMU
 alone and runs away at tens of m/s). If the pose moves faster than --reset-speed for half a second,
-or ends up more than --reset-dist from the start, this kills the OpenVINS node; vio_bench.sh
+or ends up more than --reset-dist from the start, this asks the launcher to reset OpenVINS; vio_bench.sh
 starts it again, and it re-initialises as soon as the bench is held still.
 """
 import argparse
@@ -35,6 +35,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 
+from vio_watchdog import request_reset
 from depth_obstacle import parse_image  # CDR fast path: no Python Image object for 1.8 MB frames
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -143,7 +144,7 @@ class State:
         self.fast = 0            # consecutive poses above the reset speed
         self.resets = 0
         self.reset_reason = ""
-        self.t_reset = None
+        self.t_reset = 0.0
         self._reset_inflight = False
 
 
@@ -164,7 +165,18 @@ def _pid_alive(pid):
 
 
 def reset_openvins(st, reason):
-    """Kill the OpenVINS node (vio_bench.sh's loop restarts it). Caller holds st.lock."""
+    """Ask the current OpenVINS owner for a reset (FIFO when managed by vio_watchdog, else exact-PID fallback).
+    Caller holds st.lock."""
+    if "VIO_RESET_FIFO" in os.environ:
+        if not request_reset(os.environ.get("VIO_RESET_FIFO")):
+            return
+        st.resets += 1
+        st.reset_reason = reason
+        st.t_reset = time.monotonic()
+        st.pos = st.vel = st.t_pose = None
+        st.fast = 0
+        print("VIO RESET %d: %s" % (st.resets, reason), flush=True)
+        return
     st.resets += 1
     st.reset_reason = reason
     st.t_reset = time.monotonic()
@@ -219,7 +231,6 @@ def reset_openvins(st, reason):
 
     threading.Thread(target=kill, daemon=True).start()
 
-
 def make_node(st, fps, reset_speed, reset_dist):
     node = rclpy.create_node("vio_view")
     fps = max(float(fps), 0.1)
@@ -259,7 +270,7 @@ def make_node(st, fps, reset_speed, reset_dist):
         q_norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) if vals_ok else 0.0
         yaw = float(np.arctan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))) if vals_ok else float("nan")
         with st.lock:
-            if st.t_reset is not None and 0.0 <= (now_m - st.t_reset) < 4.0:
+            if st.resets > 0 and 0.0 <= (now_m - st.t_reset) < 4.0:
                 return  # poses from the node being killed
             if not (vals_ok and q_norm > 1e-6 and math.isfinite(yaw)):
                 reset_openvins(st, "non-finite pose")
@@ -401,7 +412,7 @@ def make_handler(st, fps):
                     if not math.isfinite(spd):
                         spd = 0.0
                     odom_age = ((now - st.t_odom)
-                                if (st.t_odom is not None and (st.t_reset is None or st.t_odom > st.t_reset))
+                                if (st.t_odom is not None and (st.resets == 0 or st.t_odom > st.t_reset))
                                 else 1e10)
                     s = {
                         "t": path[-1][0] if path else 0,

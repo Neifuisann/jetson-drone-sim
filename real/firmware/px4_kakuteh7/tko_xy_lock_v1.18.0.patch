@@ -1,0 +1,85 @@
+From 4fd4e248f3c631f1961f9450d8b5f92bab91a6d6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 08:04:44 +0000
+Subject: [PATCH] FlightTaskAuto: MPC_TKO_XY_LOCK, hold the lift-off XY with
+ the PID during the takeoff climb
+
+Below 1 m above lift-off, v1.18 re-seeds the auto trajectory's horizontal velocity
+from the estimate every cycle and steers it back to the lift-off point at
+MPC_JERK_AUTO. That time-optimal, jerk-limited loop around the vehicle's actuation
+lag turns estimate noise into a horizontal acceleration limit cycle (about
+1.5 m/s^2, 8-11 deg tilt at jerk 8 in SIH; 7-9 deg on a real KakuteH7 quad).
+With MPC_TKO_XY_LOCK the trajectory stays at the lift-off point with zero velocity
+and acceleration, so the position/velocity PID alone corrects drift. Default 0
+keeps stock behaviour.
+---
+ .../tasks/Auto/FlightTaskAuto.cpp                  | 14 +++++++++++++-
+ .../tasks/Auto/FlightTaskAuto.hpp                  |  3 ++-
+ .../multicopter_takeoff_land_params.yaml           | 12 ++++++++++++
+ 3 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.cpp b/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.cpp
+index 4db0901..7ac4dbd 100644
+--- a/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.cpp
++++ b/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.cpp
+@@ -201,7 +201,19 @@ bool FlightTaskAuto::update()
+ 
+ 		if (!PX4_ISFINITE(_takeoff_liftoff_z)
+ 		    || (_takeoff_liftoff_z - _position(2)) < kTakeoffClimbPriorityHeight) {
+-			_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
++			if (_param_mpc_tko_xy_lock.get() && _takeoff_locked_xy.isAllFinite()) {
++				// Hold the horizontal trajectory still at the lift-off point and leave the XY correction to
++				// the position/velocity PID: it pulls back in proportion to the error instead of the
++				// stock jerk-limited, time-optimal re-seed (else branch), which turns estimate noise into a bang-bang
++				// tilt limit cycle (~1.5 m/s^2 horizontal at MPC_JERK_AUTO 8). Nothing to unwind when
++				// Takeoff hands over to Hold, as the trajectory never left the target.
++				_position_smoothing.forceSetPosition({_takeoff_locked_xy(0), _takeoff_locked_xy(1), NAN});
++				_position_smoothing.forceSetVelocity({0.f, 0.f, NAN});
++				_position_smoothing.forceSetAcceleration({0.f, 0.f, NAN});
++
++			} else {
++				_position_smoothing.forceSetVelocity({_velocity(0), _velocity(1), NAN});
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.hpp b/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.hpp
+index ccd6405..395b482 100644
+--- a/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.hpp
++++ b/src/modules/flight_mode_manager/tasks/Auto/FlightTaskAuto.hpp
+@@ -169,7 +169,8 @@ protected:
+ 					(ParamFloat<px4::params::MPC_Z_V_AUTO_UP>) _param_mpc_z_v_auto_up,
+ 					(ParamFloat<px4::params::MPC_Z_V_AUTO_DN>) _param_mpc_z_v_auto_dn,
+ 					(ParamFloat<px4::params::MPC_TKO_SPEED>) _param_mpc_tko_speed,
+-					(ParamFloat<px4::params::MPC_TKO_RAMP_T>) _param_mpc_tko_ramp_t
++					(ParamFloat<px4::params::MPC_TKO_RAMP_T>) _param_mpc_tko_ramp_t,
++					(ParamBool<px4::params::MPC_TKO_XY_LOCK>) _param_mpc_tko_xy_lock
+ 				       );
+ 
+ private:
+diff --git a/src/modules/mc_pos_control/multicopter_takeoff_land_params.yaml b/src/modules/mc_pos_control/multicopter_takeoff_land_params.yaml
+index 94ba7a8..2b58338 100644
+--- a/src/modules/mc_pos_control/multicopter_takeoff_land_params.yaml
++++ b/src/modules/mc_pos_control/multicopter_takeoff_land_params.yaml
+@@ -23,6 +23,18 @@ parameters:
+       min: 1
+       max: 5
+       decimal: 2
++    MPC_TKO_XY_LOCK:
++      description:
++        short: Hold the lift-off point with the PID during the takeoff climb
++        long: |-
++          While a Takeoff is in its climb-priority phase (below 1 m above the
++          lift-off point), keep the horizontal trajectory at the lift-off point
++          with zero velocity and acceleration, so only the position/velocity PID
++          corrects horizontal drift. 0 = stock: the trajectory's horizontal
++          velocity is re-seeded from the estimate every cycle and steered back
++          at MPC_JERK_AUTO, which can turn estimate noise into a tilt oscillation.
++      type: boolean
++      default: 0
+     MPC_LAND_ALT1:
+       description:
+         short: Altitude for 1. step of slow landing (descend)
+-- 
+2.43.0
+

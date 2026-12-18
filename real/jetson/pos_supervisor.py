@@ -71,6 +71,9 @@ Why each default is what it is:
                      touchdown and while parked disarmed the message also carries zero horizontal velocity (0.03 m/s). log146 (2026-12-12 evening):
                      the hold ended at disarm, the EKF had slid 1.35 m at up to 0.78 m/s (belly 0.01 m/s) and VIO
                      re-anchored onto it, so the self-built lidar map never matched in flights 2-3.
+  --log DIR         With a self-built map also write pos_timing_*.csv: monotonic tick and local publish
+                     intervals, including overlap with the first SelfMap.build (not save, indexing or rebuilds).
+  --fusion-shadow   With --log, compare a continuous XY estimate using FC sample time. CSV only.
   --lidar-stale-s 1.2 s  A lidar fix stays usable this long, carried forward with the EKF's motion, plus
                      --lidar-drop-grace-s 0.35 s grace (at pos_std 0.35 m) when active_source is already lidar
                      and not lost: eliminates sub-1 Hz lidar <-> VIO bounce re-anchors (log13 had 118 re-anchors
@@ -1927,6 +1930,71 @@ class _PrefixTiltTracker(object):
             dvx -= wx * span
             dvy -= wy * span
         return (dvx, dvy, vx1 - vx0, vy1 - vy0, 0.5 * (vx0 + vx1), 0.5 * (vy0 + vy1), span)
+
+
+class SupervisorTiming(object):
+    """Best-effort trace of the first self-map build and the EV timer; never used by the estimator.
+
+    One row per completed tick, plus map worker landmarks. Sort by mono_s (the threads can interleave).
+    ros_s is the supervisor time used for that tick, or the triggering scan stamp on map_request.
+    tick_dt_ms is start-to-start. pub_dt_ms is between local publish() returns (including velocity_only
+    and empty_ev), NOT FC receipt. pub_build_overlap_ms is the intersection of that interval with the first
+    build, not a claim that the build caused a delay. Empty cells mean unavailable, not zero.
+    """
+
+    HEADER = "event,mono_s,ros_s,tick_mono_s,tick_dt_ms,pub_dt_ms,pub_build_overlap_ms\n"
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.writer = None
+        self.tick = self.prev_tick = self.prev_pub = None
+        self.build = (None, None)
+
+    def open(self, path):
+        try:
+            self.writer = AsyncLogWriter(path, self.HEADER)
+        except Exception:  # diagnostics must not prevent EV startup
+            pass
+
+    def mark(self, event, ros=None):
+        if self.writer is None:
+            return
+        try:
+            now = self.clock()
+            if event == "tick":
+                self.prev_tick, self.tick = self.tick, now
+                return  # enqueue once, after publishing or deciding to skip
+            tick = tick_dt = pub_dt = overlap = ""
+            if event.startswith("map_"):
+                # Only the first-build worker replaces this immutable pair. No supervisor lock or
+                # waiting for that worker in the timer, even if both build edges fall between ticks.
+                if event == "map_start":
+                    self.build = (now, None)
+                elif event in ("map_built", "map_failed"):
+                    self.build = (self.build[0], now)
+            else:
+                tick = "%.6f" % self.tick
+                if self.prev_tick is not None:
+                    tick_dt = "%.3f" % ((self.tick - self.prev_tick) * 1000)
+                if event in ("published", "velocity_only", "empty_ev"):
+                    if self.prev_pub is not None:
+                        pub_dt = "%.3f" % ((now - self.prev_pub) * 1000)
+                        start, end = self.build
+                        stop = now if end is None else min(now, end)
+                        dt = 0.0 if start is None else max(0.0, stop - max(start, self.prev_pub))
+                        overlap = "%.3f" % (dt * 1000)
+                    self.prev_pub = now
+            self.writer.write("%s,%.6f,%s,%s,%s,%s,%s\n" % (
+                event, now, "" if ros is None else "%.9f" % ros, tick, tick_dt, pub_dt, overlap))
+        except Exception:  # never propagate a clock, formatting or trace writer failure to the publisher
+            pass
+
+    def close(self):
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
 
 
 class PositionSupervisor(object):
@@ -4709,6 +4777,8 @@ def main():
                     help="publish FC state on demand for OpenVINS mid-air restart (e.g. /ov_msckf/init_state)")
     ap.add_argument("--state-file", default="", help="JSON state file (compatible with vio_px4 / flight_console)")
     ap.add_argument("--log", default="", help="directory for CSV log")
+    ap.add_argument("--warm-map-backend", action="store_true",
+                    help="load the self-map numerical backend before starting ROS callbacks")
     ap.add_argument("--scan-snap-s", type=float, default=-1.0,
                     help="s, opt-in scan snapshot JSONL period (>0 enables pos_scans_*.jsonl; -1 disables)")
     ap.add_argument("--legacy-att-sub", action="store_true",
@@ -4725,7 +4795,10 @@ def main():
     ap.add_argument("--belly-gate", type=float, default=0.4, help="m/s, max |belly - EKF| velocity sent")
     ap.add_argument("--belly-ground-gate", type=float, default=1.0,
                     help="m/s, the same gate while landing below 0.35 m (log145: there the EKF drifts, not the camera)")
+    ap.add_argument("--fusion-shadow", action="store_true", help="log experimental XY fusion without sending it to PX4")
     a = ap.parse_args()
+    if a.fusion_shadow and not a.log:
+        ap.error("--fusion-shadow needs --log DIR")
 
     # Resolve Auto-Map vs manual vs none mode before forking _SelfMapWorker
     cli_lmap = a.lidar_map  # None when omitted (e.g. vio_bench.sh default), else explicit string
@@ -4752,6 +4825,9 @@ def main():
     else:
         auto_mode = "manual"
         manual_map_path = raw_lmap
+    collecting_map = not manual_map_path and not a.no_lidar and a.self_map > 0
+    if a.warm_map_backend and not collecting_map:
+        ap.error("--warm-map-backend requires self-mapping without a saved lidar map")
 
     map_dir = str(a.map_dir or "").strip()
     if not map_dir:
@@ -4822,7 +4898,12 @@ def main():
     r_max_scan = 11.5
     if not a.no_lidar and (manual_map_path or auto_mode == "auto" or a.self_map > 0):
         from scan_loc import GridMap, icp, level_scan, map_rmax, search
-    if not manual_map_path and not a.no_lidar and a.self_map > 0:
+    if collecting_map:
+        if a.warm_map_backend:
+            start = time.monotonic()
+            GridMap.ndimage_backend()
+            print("pos_supervisor: self-map backend loaded in %.0f ms" % (1000 * (time.monotonic() - start)),
+                  flush=True)
         self_map = SelfMap(seconds=a.self_map, max_seconds=max(a.self_map_max, a.self_map), grow_s=a.self_map_grow)
         if auto_mode == "auto":
             print("pos_supervisor: auto-map active (%s; fallback self-map %.0f s)" % (auto_map.info, a.self_map), flush=True)
@@ -4842,14 +4923,22 @@ def main():
             map_init[0], map_init[1], math.degrees(map_init[2])), flush=True)
 
     lidar_enabled = (not a.no_lidar) and (gmap is not None or self_map is not None or auto_mode == "auto")
+    shadow = shadow_log = None
     log_f = None
     lidar_log = None
     scan_log = None
+    timing = SupervisorTiming()
     if a.log:
         os.makedirs(a.log, exist_ok=True)
         ts_tag = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         lpath = os.path.join(a.log, "pos_supervisor_%s.csv" % ts_tag)
         log_f = AsyncLogWriter(lpath, PositionSupervisor.LOG_HEADER)
+        if self_map is not None:
+            timing.open(os.path.join(a.log, "pos_timing_%s.csv" % ts_tag))
+        if a.fusion_shadow:
+            from xy_fusion import ShadowXY
+            shadow = ShadowXY(a.stale_s, a.lidar_stale_s, a.holdover_s)
+            shadow_log = AsyncLogWriter(os.path.join(a.log, "xy_shadow_%s.csv" % ts_tag), shadow.HEADER)
         print("pos_supervisor: logging %s (async)" % lpath, flush=True)
         if lidar_enabled:
             lidar_lpath = os.path.join(a.log, "pos_lidar_%s.csv" % ts_tag)
@@ -5110,6 +5199,11 @@ def main():
         with lock:
             if belly is not None:
                 belly.on_lpos(n, vx, vy, vz, dist_bottom, dist_bottom_valid)
+            if shadow is not None:
+                if xy_valid and st["ts_ok"] and st["off_us"] is not None:
+                    shadow.position(n, (tss - st["off_us"]) * 1e-6, x, y, (xy_rst, hdg_rst))
+                else:
+                    shadow.reset()
             sup.on_ekf_lpos(
                 n, x, y, z, vx, vy, vz,
                 hagl=dist_bottom, hagl_valid=dist_bottom_valid, xy_valid=xy_valid,
@@ -5172,6 +5266,11 @@ def main():
         msg.reset_counter = 0
         msg.quality = int(out["quality"])
         pub.publish(msg)
+        if out.get("belly_only"):
+            # A temporary velocity block can suppress even the velocity-only fallback.
+            timing.mark("velocity_only" if bv is not None else "empty_ev", n)
+        else:
+            timing.mark("published", n)
         lag = max(0.0, n - out["stamp"])
         va = out.get("vio_age")
         w_m = time.monotonic()
@@ -5189,6 +5288,8 @@ def main():
         p, o = m.pose.pose.position, m.pose.pose.orientation
         with lock:
             sup.on_vio_pose(stamp, (p.x, p.y, p.z), (o.x, o.y, o.z, o.w), list(m.pose.covariance), n)
+            if shadow is not None:
+                shadow.on_vio(n, stamp, sup)
 
     def on_scan(m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
@@ -5231,15 +5332,24 @@ def main():
         else:
             save_path = (os.path.join(a.log, "selfmap_%s.npz" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
                          if a.log else None)
-        g = self_map.build(worker=self_map_worker, save_path=save_path)
+        timing.mark("map_start")
+        g = None
+        try:
+            g = self_map.build(worker=self_map_worker, save_path=save_path)
+        finally:
+            timing.mark("map_built" if g is not None else "map_failed")
         if g is not None:
+            if save_path is not None:
+                timing.mark("map_saved" if "saved " in self_map.info else "map_save_failed")
             if getattr(g, "_thick_tables", None) is None:
                 _thick_wall_tables_of(g)
+            timing.mark("map_indexed")
             with lock:
                 if auto_map.mode == "auto":
                     auto_map.on_self_map_built(save_path, g)
                     mapst["self_map_active"] = False
                 mapst["gmap"] = g
+            timing.mark("map_installed")
         print("pos_supervisor: self map %s: %s" % (self_map.state, self_map.info), flush=True)
 
     def rebuild_self_map(t):
@@ -5300,6 +5410,7 @@ def main():
                         self_map.state = "building"
                         if auto_map.mode == "auto":
                             auto_map.status = "building"
+                        timing.mark("map_request", t_scan)
                         threading.Thread(target=build_self_map, daemon=True).start()
                 continue
             with lock:
@@ -5441,6 +5552,8 @@ def main():
                 else:
                     status = sup.on_lidar_fix(t_scan, None, 0, 0.0, 0, now=now_s())
                 m2e = sup.map_to_ekf
+                if shadow is not None and status in ("init", "ok", "relock"):
+                    shadow.lidar(now_s(), sup.lidar_fix)
                 st["icp_ms"].append(dt_ms)
             if status == "relock_wait" and fix is not None:
                 relock_hint = (np.array(fix["pose"], dtype=float), np.array(prior_ekf, dtype=float), w_now)
@@ -5530,6 +5643,7 @@ def main():
         return eval_land_state(st, fcs, sup_)
 
     def tick():
+        timing.mark("tick")
         if (not st["legacy_sub"] and st["odom_rx"] == 0
                 and st["lpos_first_w"] is not None and (time.monotonic() - st["lpos_first_w"]) > 1.5):
             st["legacy_sub"] = True
@@ -5542,9 +5656,11 @@ def main():
         if poll is not None:
             poll.drain()   # EKF, belly and VIO state as fresh as possible for this publish
         if not st["ts_ok"] or st["off_us"] is None:
+            timing.mark("wait_sync")
             return
         n = now_s()
         if n <= 0.0:
+            timing.mark("wait_clock", n)
             return
         with lock:
             hold, low_h, zero_v = land_state(sup)
@@ -5558,6 +5674,10 @@ def main():
             bv_raw = belly.velocity(n) if belly is not None else None
             bv = sup.filter_belly_vel(n, bv_raw) if belly is not None else None
             out = sup.step(n, vel_aiding_ok=(bv is not None))
+            if shadow is not None:
+                if hold:
+                    shadow.reset()
+                shadow_log.write(shadow.row(n))
             vel_src = "belly" if bv is not None else "none"
             if zero_v and out is not None:
                 # on the floor: the drone is not moving (horizontal only; vertical left to the rangefinder)
@@ -5592,6 +5712,8 @@ def main():
                 bv = None
                 st["vel_src"] = "none"
             emit_out(out, n, bv)
+        else:
+            timing.mark("no_output", n)
 
     def sub_first(msg_type, names, cb, q, raw=False, keep_all=True):
         """Subscribe to candidate topic names (e.g. unversioned + _v1) and prune unused ones on first msg."""
@@ -5924,10 +6046,13 @@ def main():
             belly.close()
         if log_f is not None:
             log_f.close()
+        if shadow_log is not None:
+            shadow_log.close()
         if lidar_log is not None:
             lidar_log.close()
         if scan_log is not None:
             scan_log.close()
+        timing.close()
     return 0
 
 

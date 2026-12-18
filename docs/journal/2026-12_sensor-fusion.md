@@ -1143,6 +1143,506 @@ Bench, flight mode (`--px4 --lidar --supervisor`, dots on, no map), Jetson load 
 - Not checked yet: whether OpenVINS' own 15 drops/s were costing it anything (reliable IR = retransmits).
   VIO quality after the restart was 42 ("feat 6"), the same dim bench scene as before (grey 46 at 14 ms / gain 248).
 
+## 2026-12-13 - D430 rate, FC sample time and continuous XY during losses
+
+Laptop only. The Jetson link was unavailable. No FC parameters, clocks or flight defaults changed.
+The latest full-stack CPU sample is the disarmed 60 s run on 2026-12-12 in [jetson.md](../jetson.md).
+It measured 82 % of one CPU core for rs_ir_pub, 35 % for OpenVINS and about 290 % total out of 400 %.
+This doesn't measure GPU load or moving-scene headroom.
+
+### Timing in log145 and log146-148
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 real/laptop/vio_timing.py data_bench/flight_20261212_{1831,2000}
+```
+
+Both bags start airborne. Read the recorded messages and accepted scan CSVs only. These bags
+cannot test a fresh OpenVINS start, a taped loop or 30 Hz IR. Age is bag time minus header time
+or PX4 timestamp_sample. Rates use the first and last recorded message on each topic.
+
+| Stream | rec_20261212_113120 rate, median / p95 age | rec_20261212_130020 rate, median / p95 age |
+|---|---|---|
+| Exposure message for published clean IR | 11.86 Hz, 126 / 219 ms | 12.43 Hz, 109 / 207 ms |
+| OpenVINS pose | 11.49 Hz, 195 / 342 ms | 12.02 Hz, 167 / 342 ms |
+| S2 Pro | 6.06 Hz, 166 / 180 ms | 6.06 Hz, 166 / 179 ms |
+| FC local position | 49.95 Hz, 1.27 / 9.34 ms | 49.73 Hz, 1.13 / 10.15 ms |
+| FC odometry | 98.84 Hz, -4.93 / 3.82 ms | 98.41 Hz, -5.09 / 4.01 ms |
+| FC attitude | 49.95 Hz, 1.17 / 9.27 ms | 49.73 Hz, 1.01 / 10.08 ms |
+
+PX4 [uXRCE-DDS synchronises clocks](https://docs.px4.io/main/en/ros2/user_guide).
+Negative ages show residual timing uncertainty. Bag delivery includes recorder scheduling.
+The 166 ms includes the turn before publishing. Subtracting 166 ms again would double count it.
+The S2 Pro has no FC clock. ydlidar_s2 stamps the first packet on the Jetson after publishing
+the previous scan. The clockwise measurements are then binned counterclockwise, time_increment 0 s.
+
+Compared accepted rank-3 map yaw transformed to NED with interpolated FC attitude at the scan
+header and at header + half the measured scan_time. For turns above 8 deg/s, median absolute
+disagreement grew from 2.86 to 4.52 deg (15 scans, log145) and 1.07 to 1.98 deg (122 scans,
+log146-148). Gate selection, heading bias, variable serial latency and map error confound this.
+Keep the header. To calibrate deskew, log raw packet angles and reception times before binning,
+then check both turn directions against gyro and a fixed scene on a separate recording.
+
+### Camera decision
+
+The full log142 session (including ground time) in
+`data_bench/flight_20261212_jetson/vio_live.log` ended at 541 IR worker queue overruns
+versus 3 camera frame-counter drops and 0 stalls. In 231 complete 5 s reports with numeric
+depth fill and lag, the median fill was 74 % on clean frames and 86 % on dotted frames
+(12 percentage points median paired gain, 0 label flips). This compares interleaved frames,
+not two separate camera runs. The overruns count queued images replaced before processing.
+They point to publisher throughput and scheduling as the first place to look.
+
+At 20 deg/s and 186 px focal length after downsampling, centre motion is about 4.3 px per frame
+at 15 Hz and 2.2 px at 30 Hz. Blur stays about 0.91 px at 14 ms exposure. The 30 Hz budget
+is 33.3 ms per frame. Earlier Nano measurements were 32 ms per frame moving and 36 ms p90
+(real/openvins_bench/estimator_config.yaml). The flight bags already show missing clean frames
+and lag before VIO. First profile the publisher during motion. Increasing the frame rate alone
+cannot recover features that leave the view, or create texture. Keep alternating for flight.
+The 2026-12-03 desk probe gave about 60 % depth fill passive versus 76-81 % active. That is
+scene specific. The horizontal lidar can miss objects below its scan plane.
+
+For a disarmed A/B run, use the same lighting and yaw motion, belly tracking, viewer, lidar, depth
+consumer and logging. Repeat each mode at least twice. Compare actual clean IR and pose Hz, p95
+age, queue overruns, feature losses, reacquisition time, depth holes on blank surfaces, and
+obstacle delivery rate. Do not infer a 30 Hz result from the camera configuration. A useful
+change must sustain the requested rate and improve tracking beyond repeat spread without
+worsening latency or depth coverage. A 60 Hz alternating input would need about 73.7 MB/s
+of raw IR pair plus depth, twice the current traffic. Profile support and load remain untested.
+
+### Shadow filter and recorded simulation
+
+```bash
+python3 -m unittest real.laptop.test_xy_fusion
+source /opt/ros/jazzy/setup.bash
+cd data_bench/sim_lidar
+python3 ../../real/loopclose/scan_loc.py loc room2.npz map1_slam.npz --emulate-real --drift-scale 0.03 --drift-yaw 2 --drift-rw 0.06 --csv /tmp/room.csv
+python3 ../../real/laptop/xy_replay.py /tmp/room.csv
+```
+
+Two deterministic repeats gave identical scores. room2 starts still for 2 s and covers 77 m.
+The metric is time-matched XY error against simulator truth, not end-to-start displacement.
+The original FC track stays fixed. Both paths see the same 5 Hz drifted VIO and rank-3 matches
+in arrival order with 180 ms and 300 ms delays. The CSV has no heading or match confidence,
+so yaw is fixed at 0 deg and matches use 90 % inliers and 60 points. Outages remove inputs
+after matching from 40 to 60 s. Restarted VIO gets a 5 m origin shift. Existing supervisor
+gates still decide which fixes and increments enter the shadow. This isolates XY continuity.
+It does not test a fresh map search, heading recovery, true loop closure or how PX4 responds.
+
+| Missing input | Selected target with common limits, median / p95 | Continuous XY with common limits, median / p95 | Ticks missing of 1,214, supervisor / shadow |
+|---|---|---|---|
+| None | 0.193 / 0.381 m | 0.191 / 0.378 m | 0 / 0 |
+| VIO | 0.193 / 0.381 m | 0.191 / 0.381 m | 0 / 0 |
+| Lidar | 0.244 / 0.438 m | 0.208 / 0.373 m | 0 / 0 |
+| Both | 0.217 / 0.395 m | 0.216 / 0.385 m | 174 / 182 |
+
+Common limits are 0.25 m lead and 0.08-0.36 m/s slew applied identically offline. Compare
+only ticks present on both sides. The actual supervisor including its transition logic gave
+0.197 / 0.377 m with both inputs and 0.246 / 0.451 m through lidar loss. Without output
+limits the two raw targets gave 0.058 / 0.139 m and 0.060 / 0.135 m with both inputs.
+The lead limit matters because this is open loop. Keep it unchanged. Both-input loss leaves
+18.2 s without a shadow estimate versus 17.4 s for the supervisor. The shadow expires 2.5 s
+from the last measurement, while the supervisor starts holdover after freshness runs out.
+The real test still needed is a repeated, marked return with a separately surveyed reference
+and deliberately interrupted sensor streams in replay. Score false locks as well as recovery time.
+
+## 2026-12-13: T810 speed, low table clearance and 30 Hz stereo
+
+Logs 145–148 from 2026-12-12 record CP_DIST 0.70 m, CP_DELAY 0.25 s and
+1.00 m/s manual, cruise and XY caps. The horizontal scanner in the model runs
+at 6 Hz. Both the model and obstacle_px4.py limit its usable range to 8 m.
+A nominal 12 m sensor range cannot cover a table below the scan plane.
+[PX4 collision prevention](https://docs.px4.io/main/en/computer_vision/collision_prevention)
+uses CP_DIST as the minimum distance. Braking starts earlier.
+
+The [UZH-FPV paper](https://rpg.ifi.uzh.ch/docs/ICRA19_Delmerico.pdf) describes
+640×480 stereo and a separate pilot video. Keep 640×480 on the D430 for the
+first comparison. The simulator uses 424×240 and a synthetic depth corruption
+model. It cannot establish passive depth completeness or Jetson throughput.
+
+For local PX4 v1.17 SITL, use scripts/log67_sim_test.sh --mode opt_v2 with
+--scenario table_low or pillar_slalom. Select a --profile from the table below.
+The profiles copy selected motion and clearance settings only. The simulator
+uses EKF2_EV_CTRL 9 versus 13 in the real logs. Run one instance at a time.
+The script now uses a fresh PX4 working directory under logs and checks
+that the process selected it before setting parameters. It refuses to run
+alongside an existing PX4 process. Failed runs retain their working files.
+
+| Profile | Cap (m/s) | CP_DIST (m) |
+|---|---:|---:|
+| log148 | 1.0 | 0.7 |
+| clearance | 1.0 | 1.2 |
+| faster | 1.5 | 1.2 |
+| margin | 1.5 | 1.5 |
+
+--ir-hz 30 changes the private Gazebo stereo pair and sets OpenVINS tracking
+limit to 32 Hz. During table_low with faster, ROS header stamps yielded
+29.45 Hz on each IR image, 14.71 Hz depth, 6.00 Hz scans and 29.97 Hz pose
+over 313 poses. The 3-point derivative amplifies independent position jitter
+as sample intervals shrink. --pace-ev skips noisy poses less than 55 ms after
+the last forwarded sample, preserving the full tracking and feature rates.
+
+Score the saved logs/log67_sim_*.ulg with scripts/log67_sim_score.py.
+tableXY is the minimum horizontal centre-to-table footprint distance in metres,
+including approaches above the top. It excludes rotor radius. airQ50 counts
+the percentage of logged airborne external vision samples with quality >= 50.
+It cannot establish fusion or continuity on its own.
+
+**Independent PR checks.** The detached 43510e7 worktree (PR 4 on ce524e5,
+PR 3) passed 49/49 laptop unit tests. An archive of the same Python sources
+with this simulator clock change passed 50/50. The 39 handoff cases reproduced
+the five recorded starts' worst first steps of 14.25, 0 and 4.39 cm for current,
+carry and bounded. The continuation is synthetic. OpenCV 4.6.0 reproduced both
+saved maps in all 16 builds (2 repeats per mode per map). During concurrent
+SITL the worst local heartbeat gaps in ms were cold 255.865, imports 6.832,
+tiny 6.125 and spawn 10.772. These measurements describe this laptop under
+load. A process heartbeat does not establish delivery to the flight controller.
+
+**Simulation caveats.** The first paced table run logged 0 ms median EV age
+despite injected latency. Its maximum-based bridge offset was +252 ms versus
+−4 ms on the IMU bridge. Exclude that run. The SITL bridge now uses a median
+over the first 100 attitude observations, starting after 20. Hardware uses its
+existing DDS synchronisation. The baseline flight landed normally, then the
+shell wrapper failed during log collection when edited mid-run. Its ULog was
+recovered from the instance and scored separately.
+
+[RealSense projector guidance](https://dev.realsenseai.com/docs/projectors/)
+explains why sparse features on the edges of a wall can support tracking while
+the surface lacks enough texture for dense passive depth. Check passive depth
+on blank walls and the low table before changing the emitter default. All 7
+local rec_* bags with infra1 images averaged 14.98–15.02 Hz. None provides a
+30 Hz Nano comparison.
+
+**Seed 1, opt_v2.** One run per row, local PX4 v1.17 and Gazebo. The rates
+below are configured camera rates. The EV bridge sees fewer samples than
+the tracker when paced. Position RMSE uses heading-aligned EKF XY against
+SITL ground truth. All speeds are horizontal ground truth peaks over the
+whole airborne run. The peak may occur while backing away.
+
+| Scenario | Profile | IR Hz | Paced | Peak m/s | Table XY m | Air Q≥50 % | XY RMSE m | EV age median ms |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| table_low | log148 | 15 | no | 0.49 | 1.07 | 100.0 | 0.02 | 117.6 |
+| table_low | faster | 30 | no | 0.69 | 1.59 | 0.0 | 0.03 | 118.3 |
+| table_low (tag table_clockfix) | faster | 30 | yes | 0.69 | 1.58 | 52.6 | 0.03 | 116.3 |
+| pillar_slalom | faster | 30 | no | 1.30 | — | 8.6 | 0.08 | 117.7 |
+| pillar_slalom | faster | 30 | yes | 1.31 | — | 43.4 | 0.14 | 118.0 |
+| pillar_slalom | faster | 15 | no | 1.32 | — | 92.6 | 0.07 | 116.6 |
+
+At the same faster settings, 15 Hz had the best observed quality and XY
+error on the pillar route. The 30 Hz cases each had one airborne horizontal
+velocity reset versus zero at 15 Hz. Keep the live defaults. Neither route
+established a 1.5 m/s approach or a safe maximum. Repeat with measured Nano
+delay and noise, representative passive-depth holes, and measured deceleration
+before selecting a speed. Separate cap and distance effects using the
+clearance profile. Do not weaken quality gates to improve the reported count.
+
+### PR 4 supervisor and longer approaches, 2026-12-13
+
+The console defaults to pos_supervisor.py. The earlier comparison used the
+legacy vio_px4.py bridge. To run the flight supervisor in simulation, set
+SUPERVISOR_ROOT to the checkout containing the desired supervisor and
+real/loopclose (tested with 43510e7). Add --supervisor to log67_sim_test.sh.
+This uses EKF2_EV_CTRL 13 and adds a 25 s hover before the scenario for the
+20 s self-map. --saved-map FILE instead loads a previous simulation map
+from the same spawn and omits that extra hover. Use unique --tag names.
+The simulator does not run the Jetson watchdog or the separate belly camera.
+
+--bench-tracker uses the Jetson feature settings at the simulated 424×240
+resolution (200 points, FAST 10, grid 5×4, spacing 10 px, CLAHE, tracker
+limit 16 Hz at 15 Hz input). The physical D430 images are 640×480 before
+downsampling to 320×240. Simulated camera calibration and filter noise
+remain unchanged. With the older bridge at 30 Hz and paced EV, these
+settings gave 54.3% airborne Q≥50 and 0.61 m peak XY error on pillar_slalom.
+On table_low the reported Q≥50 fraction was 0% and VIO diverged.
+
+The following supervisor tests use opt_v2, faster, seed 1, full-rate pose
+input and synthetic depth speckles. All first maps used 121 scans over 20 s.
+Use python3 scripts/log67_supervisor_score.py logs/log67_sim_TAG.ulg to
+read the associated flight log, supervisor CSV and controller messages.
+Startup is from the first hover through the last hover before movement.
+Route covers the first movement command until landing is requested.
+Gaps include start and end silence. Finite XY includes holdover. VIO q≥50
+is a fraction of supervisor ticks, so it can include repeated quality values.
+A successful simulated landing alone is insufficient evidence of localization.
+
+| Tag | Startup max XY gap s | Route max XY gap s | Route VIO q≥50 % | Peak m/s |
+|---|---:|---:|---:|---:|
+| pr4_faster_pillar_slalom_15 | 14.300 | 0.800 | 42.6 | 1.32 |
+| pr4_faster_pillar_slalom_30 | 16.900 | 19.996 | 0.0 | 1.33 |
+| native4_faster_pillar_slalom_30 | 17.704 | 4.100 | 55.8 | 1.29 |
+| native4_faster_table_approach_30 | 18.904 | 11.096 | 0.0 | 1.51 |
+| saved4_faster_table_approach_15 | 0.104 | 0.100 | 88.9 | 1.50 |
+| saved4_faster_table_approach_30 | 0.104 | 0.104 | 72.2 | 1.51 |
+| repeat4_faster_table_approach_30 | 0.100 | 0.100 | 71.7 | 1.52 |
+| repeat4_faster_pillar_slalom_30 | 0.104 | 5.500 | 52.1 | 1.30 |
+
+pr4 uses --bench-tracker. native4, saved4 and repeat4 use the simulator
+tracker. saved4 and repeat4 reuse the corresponding native4 map from the
+same spawn. Startup hover is 5 s with a saved map and 30 s otherwise.
+The long table approach starts 7.75 m from the near edge at a commanded
+height of 0.88 m. Closest horizontal centre distances were 1.23 m for
+native4, 1.23 m for both saved4 runs, and 1.21 m for repeat4. The saved
+30 Hz runs had 5 and 10 holdover ticks in 180 route samples. At 15 Hz
+all 180 ticks used lidar or VIO. The pillar repeat had 54 ticks without
+a source and 35 in holdover. Do not infer uninterrupted localization from
+the 100% quality of the messages that reached the FC.
+
+In the pr4 30 Hz pillar run the PR timing reader measured a 17.877 s
+local publish gap overlapping the 174 ms first build. It started well
+before the build. The supervisor logged no source for 168 of 300 startup
+ticks. These are different clocks (wall and simulation time). The slow
+map build alone cannot explain the gap.
+
+Use scripts/log67_supervisor_score.py --airborne on the physical ULogs.
+From takeoff through landing the maximum finite-XY message gaps for
+logs 145–148 were 25.993, 1.816, 3.104 and 2.416 s, respectively. Maximum
+obstacle message intervals were 230, 267, 224 and 231 ms. For log 145
+between 329.458 and 355.450 s boot time, 159 EV messages had finite XY
+velocity and quality 100 but no XY position. All 33 estimator status
+samples showed optical flow active and EV position fusion inactive.
+Local XY stayed valid. All 238 obstacle messages advertised 800 cm max.
+These observations do not establish a 26 s loss of navigation.
+
+Operational notes. Several OpenVINS processes reported a publisher cleanup
+error and segfault after the flight ended during ROS shutdown. The first
+margin launch used the default camera model because PX4 selected its build
+directory. Exclude margin4 from comparisons. The launcher now passes -w
+and checks the working directory. The archived 2026-12-03 out_opt2 ULog
+is still readable. The temporary backup of the previous instance 0 state
+was unavailable after the workspace restarted.
+
+### Clearance sensitivity with the saved maps, 2026-12-13
+
+The margin profile keeps the 1.50 m/s cap and raises CP_DIST to 1.50 m.
+The early profile changes only the assumed delay from 0.25 to 0.45 s.
+These are experimental inputs, not measured delays. Both use 30 Hz IR,
+the standard simulator tracker, the PR 4 supervisor and the native4 map
+for each spawn. The scorer reports the nearest height-filtered obstacle
+and the horizontal table distance independently. All distances reference
+the simulated vehicle centre. The pillar route also passes a rotated crate.
+
+| Tag | Peak m/s | Nearest object | Closest m | Max route XY gap s | Holdover ticks | No-source ticks |
+|---|---:|---|---:|---:|---:|---:|
+| margin5_margin_table_approach_30 | 1.51 | table | 1.51 | 3.000 | 30 | 29 |
+| margin5_margin_pillar_slalom_30 | 1.27 | crate | 1.31 | 1.500 | 59 | 14 |
+| margin5_early_pillar_slalom_30 | 1.24 | pillar 1 | 1.34 | 4.400 | 45 | 43 |
+
+The margin pillar run reached 1.307 m from the crate at boot time 63.916 s
+and 1.36 m from pillar 1. Neither delay setting held 1.50 m across that
+route. A 3 cm difference from single runs with different nearest objects
+does not establish an improvement. Reject both for deployment. These tests
+do not measure passive depth holes, loaded-airframe braking on the real FC,
+or CPU pressure on the Nano. Capture the disarmed --clean30 comparison
+before deciding on an emitter or tracking rate change.
+
+### Fixed-target depth monitor, 2026-12-13
+
+On laptop ROS 2 Jazzy, an isolated 5 s synthetic run through the obstacle
+state writer and vio_depth_check.py produced 150 exposure messages, 150
+poses, 30 scans and 50 distinct previews. The fixture rewrote the preview
+state at 30 Hz and advanced the image timestamp at 10 Hz. For a repeating
+pattern of 2 m, empty, 2 m and 1 m, the measured 2 m match fraction was
+50% and zero-depth fraction 25%. With no publishers the monitor returned
+exit 2 and no depth percentiles. The synthetic run validates the measurement
+path only. The disarmed Nano comparison remains open.
+
+## 2026-12-14 Nano bench and first-map warmup
+
+The D430 negotiated USB 3 at 5,000 Mbit/s. The Kakute H7 reported PX4
+v1.18.0 at `0cda9a859`, disarmed, with serial uXRCE-DDS connected and time
+sync converged. PX4's USB-only boot left SD logging off with `SDLOG_MODE=1`
+and `SDLOG_BOOT_BAT=1`. The temporary `logger on` and `logger off` commands
+captured a disarmed ULog with its normal topic list and zero dropouts.
+
+The deployed alternating-camera stack yielded 10.00 Hz finite XY and
+9.13 Hz obstacle messages in the 22.79 s window from 1279.589 to 1302.378 s
+on the PX4 boot clock. The maximum recorded gaps were 121 ms for finite XY
+and 214 ms for obstacles. The separate 30.1 s CPU sample averaged 311.4%
+busy over 4 cores, with 71.8% in `rs_ir_pub.py` and 33.5% in OpenVINS.
+Local artifacts are in `logs/bench_2026-12-14/`, including
+`log149_20000101_072144.ulg`, `deployed_baseline_fc.txt` and
+`deployed_baseline_cpu.txt`. Replay the selected ULog window with
+`python3 scripts/log67_supervisor_score.py --boot-window 1279.589 1302.378 logs/bench_2026-12-14/log149_20000101_072144.ulg`.
+The scorer counts messages with finite horizontal velocity during the longest
+finite-XY gap. The selected interval stays inside the logged FC interval.
+
+Ran `real/laptop/bench_map_heartbeat.py --backend opencv --repeat 4` on the
+Nano, using OpenCV 4.5.0 and the two archived 2026-12-12 first-map grids from
+flights 145 and 146. The offline benchmark ran at nice level 5 in a separate
+container while the deployed camera stack remained live. The 5 ms heartbeat
+measures the benchmark process's scheduling under that load. All 32 builds
+matched the saved map fields and produced one hash per fixture across modes.
+
+| Mode | Median of peak gaps (ms) | Worst gap (ms) | Median warmup (ms) | Median map ready (ms) |
+|---|---:|---:|---:|---:|
+| Cold | 659.6 | 742.4 | 0.0 | 1293.6 |
+| Import warmup | 15.1 | 19.0 | 599.5 | 649.8 |
+| Tiny-grid warmup | 13.6 | 36.1 | 591.4 | 627.7 |
+| Spawn per build | 28.9 | 34.4 | 0.0 | 2863.3 |
+
+Ran a further 16 trials with actual scan ranges placed using the saved map
+poses and a flat roll and pitch assumption. The flight 145 fixture matched
+all 86 stamps and used 5,556 points. The flight 146 bag started after map
+collection began and matched 60 of 123 stamps, yielding 1,650 points.
+The cold peak reached 679.4 ms. Import-only warming reduced the worst peak
+to 16.6 ms, with identical output hashes across modes for each fixture.
+The two CSVs are `nano_map_heartbeat.csv` and `nano_rawscan_heartbeat.csv`.
+
+`vio_bench.sh --px4 --supervisor --lidar --warm-map-backend` moves the
+production backend import ahead of the supervisor's ROS callbacks when it
+will build a map. This test option uses the same fallback order as map
+construction. Compare the
+first build's `pos_timing_*.csv` and PX4 receipt against a cold run in the
+same scene. The offline trials isolate an import cost on the Nano. The first
+live map build under flight load still needs a matching FC log and
+supervisor trace to establish the contribution to the recorded flight gap.
+
+One PX4 v1.17 SITL run per mode used the same pillar route, 15 Hz input and
+bench tracker settings. Both had a 100 ms maximum logged route XY gap.
+The measured first-build spans were 111.8 ms cold and 45.4 ms warm, with
+71 ms spent importing before the warm run began publishing. Local publishes
+continued at about 100 ms during both builds. The vehicle centre passed
+1.16 m from the crate in both runs, below the 1.20 m clearance target. These
+runs verify the opt-in startup path in SITL. Physical-aircraft timing and
+clearance require flight measurements. The run tags are `bench20261214_cold15`
+and `bench20261214_warm15` in `logs/log67_sim_*.ulg`.
+
+### Stationary D430 box comparison
+
+The user placed a box about 0.50 m in front of the camera and removed the
+propellers. The 640×480 camera viewed the same box from the table through
+four 60 s samples in alternating, passive, passive, alternating order.
+Two later 60 s samples used passive IR with post-LUT CLAHE disabled. For
+all samples the depth monitor checked a 22×13 rectangle of the 80×60
+preview against the 0.40–0.60 m range. All six logged zero preview read
+errors and zero frames with no target matches. Samples and CPU totals are
+in `A1_*`, `A2_*`, `B1_*`, `B2_*`, `C1_*` and `C2_*` under
+`logs/bench_2026-12-14/`.
+
+| Mode | Delivered IR (Hz) | IR age p95 (ms) | Preview age p95 (ms) | Median matching pixels (%) | CPU busy (% of 400) |
+|---|---:|---:|---:|---:|---:|
+| Alternating IR with active depth | 14.93–14.97 | 84–90 | 154–171 | 42.3–43.7 | 298.6–305.0 |
+| Passive 30 Hz with CLAHE | 23.65–24.05 | 116–121 | 253–257 | 53.1–53.5 | 369.8–371.0 |
+| Passive 30 Hz with LUT and glare clamp | 28.83–29.00 | 91–94 | 213–222 | 31.1–40.2 | 330.9–336.8 |
+
+The fixed-exposure check used 12,000 µs and gain 85 for one 40 s sample per
+passive mode. Removing CLAHE reduced the median of the 5 s tone-stage
+medians from 28.8 to 16.2 ms and increased delivered IR from 22.85 to 27.10 Hz.
+Matching-pixel medians were 24.5% and 22.4%, respectively, in this follow-up.
+Auto exposure used different gains across the earlier runs, so the auto
+comparison combines processing load and exposure differences. The manual
+check establishes a throughput cost for CLAHE on this Nano. Coverage remains
+specific to this box, placement and exposure history. Use
+`vio_bench.sh --clean30-lut-only --profile-ir` for the experimental faster
+IR path and retain alternating IR and active depth for flight.
+
+The eight restarts produced an 8.2–11.6 s interval from the FC window start
+to the first logged obstacle packet. Between first and last obstacle packets
+the FC recorded 8.85–9.36 Hz, with 184–230 ms maximum internal gaps. All
+eight windows logged velocity-only EV. No finite XY was available in the
+stationary restart runs, where OpenVINS emitted zero poses. Log IDs
+150 to 152 record these disarmed runs with zero logger dropouts. Use a
+separate motion capture for pose quality, pose age and position receipt.
+
+In the staged container a watchdog reset removed the original OpenVINS
+process after 1.015 s and started one replacement by 2.250 s. The new
+process stayed up for the rest of the 9.016 s observation. The camera
+process kept the same PID. `watchdog_native.json` contains the process
+timeline. This verifies process recovery on the Nano while disarmed.
+
+### Disarmed tracking with hand turns
+
+The user rotated the aircraft by hand on the table and returned it to the
+starting mark on spoken cues. Passes M1 and M4 used alternating IR and active
+depth. M2 and M3 used passive IR with post-LUT CLAHE disabled. Each 32 s
+measurement included a still start and right and left turns. These passes
+measure tracking and timing during motion.
+
+| Pass | Delivered IR (Hz) | Pose rate including still start (Hz) | Pose age p95 (ms) | Preview age p95 (ms) | CPU busy (% of 400) |
+|---|---:|---:|---:|---:|---:|
+| M1 | 14.56 | 11.28 | 233 | 177 | 345.1 |
+| M2 | 25.19 | 19.16 | 215 | 268 | 377.4 |
+| M3 | 25.56 | 20.06 | 203 | 247 | 379.3 |
+| M4 | 14.84 | 12.37 | 202 | 171 | 342.3 |
+
+The passive LUT mode delivered more poses while increasing preview age and
+leaving about 21–23 percentage points of CPU headroom on the four-core Nano.
+Pose age values overlap across the two modes. The 5.2–6.9 s pose silences
+include the still start and timing of the first turn. The `M1_*` through
+`M4_*` files record the monitor results and CPU profiles.
+
+PX4 log `log153_20000101_074650.ulg` recorded four disarmed passes, zero
+logger dropouts and zero on all four motor controls. The first finite XY
+arrived 1.49–2.74 s after the first hand turn exceeded 5° from its initial
+heading on the FC clock. Thereafter the longest internal gaps between
+finite XY messages were 151–182 ms. Obstacle message gaps within the
+steady stream were 197–217 ms. The manual yaw sweeps spanned 55–90° peak
+to peak across the four passes. See `motion_receipt.txt` for each window.
+
+Each pass also produced a self-map from 123 scans collected over 20 s.
+Backend warmup took 539–855 ms at process startup. The first map builds
+took 388–515 ms and ran with zero skipped callbacks during the build phase.
+The largest intervals between local EV publishes during the builds were
+106–117 ms. The timing traces include velocity-only output in these
+intervals. This checks the warmed path with real Nano input traffic and
+disarmed hand motion. The timing and maps are in `staged_jetson/vio_px4/`.
+Matching the local and FC finite-XY sequences aligned 97.7–99.1% of samples
+within 30 ms across the four runs. In that alignment the largest intervals
+between FC EV messages that crossed a first-map build were 105–107 ms.
+`motion_map_receipt.txt` records the clock alignment and gaps. Flight
+timing still requires a trace under airborne load.
+
+The stationary cold/warm pair `E1` and `E2` used alternating IR and active
+depth in the same scene, with a fresh supervisor per run. The cold build
+took 1.432 s and had a 1.200 s local EV publish interval overlapping it.
+The warmed build took 254 ms and its longest overlapping interval was
+120 ms. Maximum callback-start intervals during the two builds were
+1.043 s and 102 ms. The warm run spent 578 ms loading the backend at
+startup. CPU busy was 323% cold and 319% warm across the 35 s samples.
+`map_pair_timing.json` records the disarmed A/B. The similar CPU load and
+the repeatable archive results support preloading the backend as the next
+flight timing candidate.
+
+The FC ULog for `sess222/log105.ulg` recorded zero dropouts and stayed
+disarmed. The local and FC finite-XY sequences, which followed the build,
+matched 99.4% cold and 99.6% warm within 30 ms. In that alignment, the
+longest FC EV intervals crossing the build were 1,199.6 ms cold and
+106.5 ms warm. Both gaps were bounded by velocity-only packets. The
+controller evidence is in `map_pair_receipt.txt` and `map_pair_fc/`.
+
+### PX4 v1.18 clearance replay
+
+Built an isolated PX4 v1.18 SITL executable and Gazebo plugins from the local
+Kakute port tree at `0cda9a8` with its working-tree changes. A separate ROS
+workspace generated `px4_msgs` from that source. The first attempt with
+the cached test executable stopped at preflight with a missing optical-flow
+plugin and mismatched message sizes. The rebuilt version used the stock
+v1.18 Gazebo bridge, the project's T810 model and the compatible subset of
+the existing simulated tuning. The driver sent a regular GCS heartbeat
+to satisfy the normal v1.18 preflight check.
+
+The pillar runs use the 15 Hz bench tracker and supervisor, seed 1, and
+simulated depth noise. The longer injected pose lag of 220 ms approximates
+the 202–233 ms p95 ages from the hand turns as a stress input. It is a
+fixed test setting alongside the simulator's jitter, with its own clocks
+and load. `CP_DELAY` was 0.25 s. Clearances are from the vehicle centre.
+
+| Run tag | Speed cap (m/s) | Injected lag (ms) | Peak (m/s) | Closest object and distance | Max route XY gap (s) |
+|---|---:|---:|---:|---|---:|
+| `bench20261214_v118_pillar_lag110` | 1.50 | 110 | 1.42 | crate 1.01 m | 0.100 |
+| `bench20261214_v118_pillar_lag220` | 1.50 | 220 | 1.43 | crate 1.15 m | 7.100 |
+| `bench20261214_v118_pillar_clearance220` | 1.00 | 220 | 1.10 | pillar 1.15 m | 0.100 |
+
+All three finished the route, landed and passed below the configured 1.20 m
+clearance. The faster run with 220 ms injected lag had a 14.5 s finite-XY
+gap before the route. Callback starts around the map build remained about
+100 ms apart, with an already missing position source. Reducing the cap to
+1.00 m/s at the same injected lag produced a 100 ms route gap in that run.
+The 110 ms case also held a 100 ms gap and passed closer to the crate.
+One run per setting and different trajectory responses support a stress
+comparison. A real flight log with surveyed clearance is needed to measure
+braking on the physical aircraft.
+
 ## 2026-12-16: Dec 14–15 EV freeze (`SelfMap` GIL stall), lidar re-anchor churn, `belly_vel` weak-tracking, and `ObstacleFilter` clock-jump fixes
 
 Forensic audit of `log0` (`20261214_171519`), `sess229` (`20261214_203256`), and `log13` (`20261215_183633`), plus real

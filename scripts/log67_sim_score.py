@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Score real or SITL ULogs using identical log67 moving/turn/obstacle metrics.
 
+airQ50% counts logged EV messages with quality >= 50, including holdover or
+velocity-only messages. Check gaps with log67_supervisor_score.py as well.
+tableXY_m is centre-to-footprint horizontal distance, independent of altitude.
+
 Usage:
   python3 scripts/log67_sim_score.py data_bench/fclog/log67_flight.ulg [logs/log67_sim_*.ulg ...]
 """
@@ -79,6 +83,11 @@ def score_log(path):
     if t_air.size < 10:
         return {"name": os.path.basename(path), "err": "no airborne data"}
     t0, t1 = float(t_air[0]), float(t_air[-1])
+    # SITL starts logging before the test harness sets the profile.
+    takeoff_params = dict(u.initial_parameters)
+    for stamp, key, value in u.changed_parameters:
+        if stamp * 1e-6 <= t0:
+            takeoff_params[key] = value
     if att is not None and len(att.data["timestamp"]) > 0:
         t_att = att.data["timestamp"] * 1e-6
         ax, ay = att.data["q[1]"], att.data["q[2]"]
@@ -189,6 +198,7 @@ def score_log(path):
     trn_xy_rst = int(np.sum((xy_d > 0) & trn_mid))
     trn_vxy_rst = int(np.sum((vxy_d > 0) & trn_mid))
 
+    air_q50 = sample_age_ms = float("nan")
     trn_q50 = float("nan")
     trn_reent = 0
     vo_sess = 0
@@ -196,6 +206,15 @@ def score_log(path):
         t_vo = vo.data["timestamp"] * 1e-6
         q_vo = vo.data["quality"].astype(int)
         vo_sess = int(np.max(vo.data["reset_counter"].astype(int)))
+        m_air = in_air(t_vo)
+        airborne_quality = q_vo[m_air]
+        if airborne_quality.size:
+            if "timestamp_sample" in vo.data:
+                # A clock error can clamp every timestamp_sample to receipt
+                # time. This is suspicious with the seeded 110 ms delay.
+                sample = vo.data["timestamp_sample"][m_air].astype(float)
+                sample_age_ms = float(np.median((vo.data["timestamp"][m_air] - sample) / 1000))
+            air_q50 = 100.0 * float(np.mean(airborne_quality >= 50))
         m_vo_trn = mask_trn(t_vo)
         if np.any(m_vo_trn):
             qv = q_vo[m_vo_trn]
@@ -217,7 +236,9 @@ def score_log(path):
                 min_fused_cm = float(np.min(known))
 
     # 5. SITL ground truth: min 3D clearance to ALL indoor_room obstacles & heading-aligned EKF xy RMSE/max
+    closest = "-"
     min_obs_m = float("nan")
+    peak_speed = table_xy = float("nan")
     ekf_xy_rmse = ekf_xy_max = float("nan")
     if gt is not None and len(gt.data["timestamp"]) > 10:
         t_gt = gt.data["timestamp"] * 1e-6
@@ -227,6 +248,13 @@ def score_log(path):
         m_gt = in_air(t_gt)
         if np.any(m_gt):
             wx, wy, wz = gt_y[m_gt], gt_x[m_gt], -gt_z[m_gt] + 0.24
+            peak_speed = float(np.max(np.hypot(gt.data["vx"][m_gt], gt.data["vy"][m_gt])))
+            # Horizontal distance from vehicle centre to the low table footprint.
+            # Keep this independent of altitude: a small height error near the top
+            # can otherwise cause the closest sample to disappear from the score.
+            table_xy = float(np.min(np.hypot(np.maximum(abs(wx - 1.5) - 0.75, 0),
+                                            np.maximum(abs(wy - 5.0) - 0.75, 0))))
+
             def box_d(cx, cy, hx, hy, yaw, h):
                 dx, dy = wx - cx, wy - cy
                 c, s = math.cos(yaw), math.sin(yaw)
@@ -245,8 +273,11 @@ def score_log(path):
                 box_d(1.5, 5.0, 0.75, 0.75, 0.0, 0.8),
                 box_d(-3.0, -4.0, 1.0, 0.3, 0.0, 2.0),
             ]
-            d_all = np.min(np.vstack(cands), axis=0)
-            min_obs_m = float(np.min(d_all))
+            names = ("east", "west", "north", "south", "pillar1", "pillar2", "pillar3", "crate", "table", "partition")
+            minima = np.min(np.vstack(cands), axis=1)
+            if min(minima) < 99.0:
+                closest = names[int(np.argmin(minima))]
+                min_obs_m = float(np.min(minima))
         # Align EKF heading to ground truth (EKF2_MAG_TYPE 5 initializes +X along spawn yaw)
         igt, ok_gt = lookup_nearest(t_gt, gt_x, t_lpos, 0.05)
         m_cmp = air_lpos & ok_gt
@@ -291,6 +322,14 @@ def score_log(path):
         "speckle_pct": speckle_pct,
         "min_fused_cm": min_fused_cm,
         "min_obs_m": min_obs_m,
+        "air_q50": air_q50,
+        "sample_age_ms": sample_age_ms,
+        "peak_speed": peak_speed,
+        "table_xy": table_xy,
+        "cp_dist": takeoff_params.get("CP_DIST"),
+        "cp_delay": takeoff_params.get("CP_DELAY"),
+        "closest": closest,
+        "manual_cap": takeoff_params.get("MPC_VEL_MANUAL"),
         "ekf_xy_rmse": ekf_xy_rmse,
         "ekf_xy_max": ekf_xy_max,
     }
@@ -306,9 +345,9 @@ def main():
         return 1
     rows = [score_log(p) for p in sys.argv[1:]]
     hdr = (
-        f"{'log':24s} {'dur':>4s} | {'cp%':>5s} {'defM':>5s} {'d>15%':>5s} {'r>90%':>5s} {'j>20%':>5s} "
+        f"{'log':46s} {'dur':>4s} | {'cp%':>5s} {'defM':>5s} {'d>15%':>5s} {'r>90%':>5s} {'j>20%':>5s} "
         f"{'mdt50':>5s} {'mdt90':>5s} | {'q50%':>5s} {'re':>3s} {'ses':>3s} {'xyR':>3s} {'vxy':>3s} {'tvx':>3s} "
-        f"{'tpk':>5s} {'td90':>5s} {'tdMx':>5s} {'ymax':>4s} | {'spk%':>5s} {'fus':>4s} {'obs':>5s} {'rmse':>5s} {'emax':>5s}"
+        f"{'tpk':>5s} {'td90':>5s} {'tdMx':>5s} {'ymax':>4s} | {'spk%':>5s} {'fus':>4s} {'obs':>5s} {'rmse':>5s} {'emax':>5s} | cap_m/s peak_m/s CP_m tableXY_m airQ50% EVage_ms delay_s closest"
     )
     print(hdr)
     print("-" * len(hdr))
@@ -317,12 +356,14 @@ def main():
             print(f"{r['name']:24s} ERR: {r['err']}")
             continue
         print(
-            f"{r['name'][:24]:24s} {fmt(r['dur_s'],'%4.0f')} | "
+            f"{r['name']:46s} {fmt(r['dur_s'],'%4.0f')} | "
             f"{fmt(r['cp_mod'],'%5.1f')} {fmt(r['def_med'],'%5.1f')} {fmt(r['def15'],'%5.1f')} "
             f"{fmt(r['rev90'],'%5.1f')} {fmt(r['jmp20'],'%5.1f')} {fmt(r['mov_dt_p50'],'%5.1f')} {fmt(r['mov_dt_p90'],'%5.1f')} | "
             f"{fmt(r['trn_q50'],'%5.1f')} {r['trn_reent']:3d} {r['vo_sess']:3d} {r['trn_xy_rst']:3d} {r['trn_vxy_rst']:3d} {r['tot_vxy_rst']:3d} "
             f"{fmt(r['trn_tilt_pk'],'%5.1f')} {fmt(r['trn_dt_p90'],'%5.1f')} {fmt(r['trn_dt_max'],'%5.1f')} {fmt(r['trn_yaw_max'],'%4.0f')} | "
-            f"{fmt(r['speckle_pct'],'%5.1f')} {fmt(r['min_fused_cm'],'%4.0f')} {fmt(r['min_obs_m'],'%5.2f')} {fmt(r['ekf_xy_rmse'],'%5.2f')} {fmt(r['ekf_xy_max'],'%5.2f')}"
+            f"{fmt(r['speckle_pct'],'%5.1f')} {fmt(r['min_fused_cm'],'%4.0f')} {fmt(r['min_obs_m'],'%5.2f')} {fmt(r['ekf_xy_rmse'],'%5.2f')} {fmt(r['ekf_xy_max'],'%5.2f')} | "
+            f"{fmt(r['manual_cap'],'%7.2f')} {fmt(r['peak_speed'],'%8.2f')} {fmt(r['cp_dist'],'%4.2f')} {fmt(r['table_xy'],'%9.2f')} {fmt(r['air_q50'],'%7.1f')} {fmt(r['sample_age_ms'],'%8.1f')} "
+            f"{fmt(r['cp_delay'],'%7.2f')} {r['closest']}"
         )
     return 0
 

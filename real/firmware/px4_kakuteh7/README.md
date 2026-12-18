@@ -137,6 +137,13 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
   60-90 deg/s: wander during the turn `0.23-0.26 -> 0.12-0.13 m`. Use 1 indoors, 0 in wind. Image
   `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %).
   Journal 2026-12-11 "why the drone wanders when it yaws in place".
+- `tko_xy_lock_v1.18.0.patch` (2026-12-14, on top of `mpc_xy_i_hdg_v1.18.0.patch`, i.e. the flashed `ihdg` tree;
+  **built, not flashed**): new param `MPC_TKO_XY_LOCK` (bool, default 0 = stock). In the take-off climb below 1 m
+  the horizontal trajectory stays at the lift-off point (zero velocity and acceleration) instead of re-seeding from
+  the EKF velocity and pulling back at `MPC_JERK_AUTO`, which wobbled 6.9-9.0 deg in log146-148. SIH SITL at jerk 8:
+  take-off tilt 8.3-11.2 -> 1.7-2.8 deg, climb as fast; Hold/Position/Land/vision-loss failsafe unchanged
+  (docs/auto-takeoff-land.md section 9). gcc 13.2 cloud build of the same tree: 1,609,244 B `.bin`
+  (cap 1,703,936 B, 94.4 % of it). Param file `real/params/kakuteh7_px4_v118_tko_xy_lock.params`.
 
 Flashing through the Jetson (Kakute's USB-C in the Jetson; `real/jetson/sync.sh` puts pyserial in
 `~/drone_ws/pylib` and `px_uploader.py` in `~/drone_ws/firmware`; 27.8 s, 2026-12-02):

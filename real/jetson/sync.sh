@@ -70,6 +70,7 @@ SCRIPT_FILES=(
 	real/jetson/wifi_watchdog.sh
 	real/jetson/wifi_cap.sh
 	real/jetson/vio_view.py
+	real/jetson/vio_watchdog.py
 	real/jetson/vio_mavlink.py
 	real/jetson/depth_obstacle.py
 	real/jetson/belly_flow.py
@@ -78,6 +79,7 @@ SCRIPT_FILES=(
 	real/jetson/px4_cdr.py
 	real/jetson/vio_px4.py
 	real/jetson/pos_supervisor.py
+	real/jetson/xy_fusion.py
 	real/jetson/obstacle_px4.py
 	real/jetson/lidar_loc.py
 	real/jetson/imu_health.py
@@ -98,6 +100,8 @@ SCRIPT_FILES=(
 	real/jetson/install_wfb.sh
 	real/jetson/vio_autostart.py
 	real/jetson/vio_start_timing.py
+	real/jetson/vio_cpu.py
+	real/jetson/vio_depth_check.py
 	real/jetson/vio-autostart.service
 	real/jetson/harden_boot.sh
 	real/jetson/rl_policy_np.py

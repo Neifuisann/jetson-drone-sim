@@ -66,6 +66,8 @@ def slice_cloud(m, k):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--pace-ev", action="store_true",
+                    help="pass poses at roughly 15 Hz after noise injection, keep full-rate tracking and features")
     ap.add_argument("--lag-ms", type=float, default=110.0)
     ap.add_argument("--speckle-p", type=float, default=0.18, help="per-frame prob of right-cone 21-34 cm patch")
     ap.add_argument("--mid-speckle-p", type=float, default=0.06, help="per-frame prob of right-cone 40-65 cm small patch")
@@ -97,6 +99,7 @@ def main():
         "turn_until": -1e9,
         "relock_step": [0.0, 0.0],
         "step_left": 0,
+        "last_forwarded": None,
         "pose_q": collections.deque(),
         "feat_state": "LOW",
         "feat_t": -1e9,
@@ -202,6 +205,13 @@ def main():
         out.pose.pose.position.z = m.pose.pose.position.z
 
         lag_s = max(0.02, float(rng_v.normal(a.lag_ms * 1e-3, 0.012)))
+        # The 3-point bridge derivative amplifies uncorrelated position noise
+        # at high rates. Compare the same noisy poses at approximately 15 Hz.
+        # Use sensor time, keep the first pose after a clock reset or gap.
+        last = st["last_forwarded"]
+        if a.pace_ev and last is not None and 0 < t_msg - last < 0.055:
+            return
+        st["last_forwarded"] = t_msg
         st["pose_q"].append((now + lag_s, out))
 
     def step_features(now):

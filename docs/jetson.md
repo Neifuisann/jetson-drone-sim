@@ -203,6 +203,54 @@ over the Jetson's Wi-Fi AP), % of one core over 60 s with `/proc/<pid>/stat`; th
 - The console's IR picture without H.264 video (`bench_gui.py` -> `bench_ctl.py /ir.jpg`, 1 Hz) is the plain left
   IR image; OpenVINS draws its 1.8 MB track images only while a browser keeps `vio_view`'s stream open > 4 s.
 
+### Disarmed 30 Hz trial
+
+The flight default remains 15 Hz clean IR plus 15 Hz active depth. After syncing, add
+`--clean30` to a disarmed `vio_bench.sh` run for 30 Hz passive IR, at most 15 Hz passive ASIC
+depth and a 32 Hz OpenVINS tracking limit in the runtime YAML. This overrides `--rs`, caps
+exposure at 14 ms and falls back to passive 15 Hz on USB 2. Use only one camera owner.
+With the stack initialised, run `python3 ~/drone_ws/scripts/vio_cpu.py --seconds 60` on the
+Jetson host to measure CPU over the next minute. Add `--profile-ir` to both runs to log
+median and p95 wall times in ms every 5 s. Service includes tone mapping and publishing,
+excluding queue wait. Passive depth publishes in that worker, active depth on the capture
+thread. These are elapsed times for completed items, so check the overrun counter too.
+On the Nano, the 30 Hz passive trial delivered 23.6–24.0 Hz in two stationary
+60 s runs. With `--clean30-lut-only`, the same trial skipped post-LUT CLAHE
+and delivered 28.8–29.0 Hz. With both profiles fixed at 12 ms exposure and
+gain 85, delivered IR was 22.8 Hz with CLAHE and 27.1 Hz without it. The
+stationary box measurements favoured different profiles for latency and
+coverage. Keep 15 Hz alternating IR and active depth for flight until the
+passive profiles have moving tracking and broader depth evidence. See the
+[Nano bench measurements](journal/2026-12_sensor-fusion.md#2026-12-14-nano-bench-and-first-map-warmup).
+
+For a fixed-target check with the updated scripts, let the disarmed stack
+initialise with lidar and obstacles enabled. On the Nano host run the following
+while it is already running. The example expects a target at 2.0 m filling
+columns 30–49 and rows 36–47 in the 80×60 depth preview. Adjust these to
+the measured target. Keep the same scene, distance, light and rectangle in
+both modes and repeat each twice.
+
+```bash
+docker exec drone-ros-vio bash -c 'source /opt/ros/humble/setup.bash && python3 /scripts/vio_depth_check.py --stationary --seconds 60 --roi 30 36 50 48 --target-m 2.0 --tolerance-m 0.15'
+```
+
+The monitor reads the existing obstacle preview and small ROS messages.
+It opens no camera and sends no flight commands. It counts each preview
+stamp once. A 25 mm depth bin is represented by its midpoint. Zero bins and
+clipped bins are excluded from target matches. A complete image with the
+wrong distance can have 0% holes and 0% matches. Check target_pct_p05,
+frames_without_target and the preview silence together. Preview age includes
+the JSON writer and reader intervals. The IR proxy counts exposure messages
+sent after the stereo image writes. Pose age includes clock conversion and
+scheduling. Lidar age includes scan acquisition. None measures FC receipt.
+Exit 2 indicates incomplete stream evidence or invalid arguments. Exit 0
+does not certify performance. Check state_errors and the sample counts.
+With `--stationary`, IR, lidar and preview samples are required and poses are
+reported when available. Omit it for a motion run to require pose samples.
+A moving target outside the rectangle invalidates the fixed-distance coverage comparison.
+
+See the [timing and comparison plan](journal/2026-12_sensor-fusion.md#2026-12-13---d430-rate-fc-sample-time-and-continuous-xy-during-losses).
+
 ## FC link
 
 - Bench: `fc_mavlink_imu.py` (stdlib only; pymavlink needs Python >= 3.8) plays GCS over USB MAVLink,

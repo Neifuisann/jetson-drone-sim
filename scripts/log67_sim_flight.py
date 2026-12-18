@@ -15,7 +15,7 @@ height inside indoor.sdf facing wall_east (~1.8 m ahead from spawn pose 8.1, 3.5
   7. NAV_LAND and wait for disarm.
 
 Usage:
-  python3 scripts/log67_sim_flight.py [--scenario log67|table_low|pillar_slalom|vio_outage] [udpin:0.0.0.0:14540]
+  python3 scripts/log67_sim_flight.py [--scenario log67|table_low|table_approach|pillar_slalom|vio_outage] [udpin:0.0.0.0:14540]
 Exit code 0 = completed profile and landed cleanly.
 """
 import argparse
@@ -39,6 +39,7 @@ class Log67Flight:
         self.pitch = 0.0
         self.armed = False
         self.t_last_stick = 0.0
+        self.t_last_heartbeat = 0.0
         self.boot_s = None
 
     def pump(self, seconds=0.0):
@@ -49,6 +50,11 @@ class Log67Flight:
         end = self.boot_s + seconds
         while True:
             now = time.time()
+            if now - self.t_last_heartbeat >= 1.0:
+                self.m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS,
+                                          mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                                          0, 0, mavutil.mavlink.MAV_STATE_ACTIVE)
+                self.t_last_heartbeat = now
             if now - self.t_last_stick > 0.04:
                 x, y, z, r = self.sticks
                 self.m.mav.manual_control_send(self.m.target_system, x, y, z, r, 0)
@@ -135,6 +141,12 @@ def scenario_spec(name):
             ("TURN3", (0, 0, 500, 950), 4.0),
             ("TURN3_HOLD", (0, 0, 500, 0), 3.0),
         ]
+    if name == "table_approach":
+        return 0.88, [
+            ("HOVER", (0, 0, 500, 0), 5.0),
+            ("TABLE_APPROACH", (1000, 0, 500, 0), 14.0),
+            ("TABLE_HOLD", (0, 0, 500, 0), 4.0),
+        ]
     if name == "table_low":
         return 0.88, [
             ("HOVER", (0, 0, 500, 0), 5.0),
@@ -173,7 +185,8 @@ def scenario_spec(name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scenario", choices=("log67", "table_low", "pillar_slalom", "vio_outage"), default="log67")
+    ap.add_argument("--map-hover", action="store_true", help="allow 20 s self-map collection before movement")
+    ap.add_argument("--scenario", choices=("log67", "table_low", "table_approach", "pillar_slalom", "vio_outage"), default="log67")
     ap.add_argument("url", nargs="?", default="udpin:0.0.0.0:14540")
     a = ap.parse_args()
     alt, seq = scenario_spec(a.scenario)
@@ -202,6 +215,8 @@ def main():
         return 1
 
     ok = True
+    if a.map_hover:
+        seq = [("MAP_HOVER", (0, 0, 500, 0), 25.0)] + seq
     for name, sticks, dur in seq:
         if not f.segment(name, sticks, dur):
             ok = False
