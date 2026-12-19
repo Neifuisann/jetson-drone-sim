@@ -29,14 +29,16 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           computed negative scale and reversed stick acceleration. Filtering < 0.35 m (clears arms/props
           at r ~ 0.28 m), requiring 12 pts & 10th-nearest per 2-deg bin, and 2-frame persistence removes
           1-frame speckle drops while passing persistent obstacles after one extra depth frame (~0.13 s).
-  --lidar-kth 3 + --lidar-rmin 0.32 (--sim 0.15) + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
-          3rd-nearest (median) of ~5 lidar beams per 5-deg bin; rmin 0.32 m clears the 0.05-0.25 m frame/wire
-          self-hit cluster seen in rec_20261216_075340 (624 rays across 43.1% of scans -> -78% false <50 cm
-          CP_DIST braking triggers, p05 24 -> 73 cm, median wall distance unchanged). Yaw-rotated EMA damps +-2 cm lidar
-          jitter that flipped PX4 _closest_dist_dir between adjacent bins during straight approaches;
-          0.6 s asymmetric hold + fast attack prevents braking-tilt limit cycles when the fixed 2D lidar
-          pitches/rolls above an edge like crate_tall (106 -> 801 cm snap). Use --obs-hold 0 --obs-alpha 1
-          to bypass filtering.
+  --lidar-kth 3 + --lidar-rmin 0.50 (--sim 0.15) + --lidar-persist 2 + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
+          3rd-nearest (median) of ~5 lidar beams per 5-deg bin; rmin 0.50 m clears T810 arm/mast/prop self-hits
+          (log32 2026-12-19 CP#7: 1 single scan at t=289.93 s grazed the rear mast at 180-183 deg / 37-47 cm,
+          latched 0.6 s in ObstacleFilter, and made PX4 push +3.16 m/s forward into the 107 cm front wall).
+          --lidar-persist 2 also requires 2 consecutive scans (yaw-compensated, +-1 bin) to confirm any sudden
+          < 85 cm lidar hit that jumped from >= 120 cm (0 ms extra lag on approaching walls already < 120 cm).
+          Yaw-rotated EMA damps +-2 cm lidar jitter that flipped PX4 _closest_dist_dir between adjacent bins
+          during straight approaches; 0.6 s asymmetric hold + fast attack prevents braking-tilt limit cycles when
+          the fixed 2D lidar pitches/rolls above an edge like crate_tall (106 -> 801 cm snap). Use --obs-hold 0
+          --obs-alpha 1 to bypass filtering.
 --poll-hz 25  vehicle_attitude + vehicle_local_position (50 Hz each) are queued on an unspun node and the
           newest of each is taken 25 times a second (px4_cdr.PolledSubs) instead of 100 executor wake-ups/s
           at 1.82 ms CPU each on the Nano (2026-12-12). 0 = per-message callbacks; --sim always uses those.
@@ -159,6 +161,29 @@ def persist_depth(curr, prev, dyaw_deg=0.0):
     out[one] = np.where(prev[one] == CLEAR, UNKNOWN, prev[one])
     clr_after_obs = (curr == CLEAR) & obs_p
     out[clr_after_obs] = UNKNOWN
+    return out
+
+
+def persist_lidar_close(curr, prev, dyaw_deg=0.0, close_cm=85, margin_cm=35):
+    """Block 1-scan close (< close_cm) lidar self-hit spikes while keeping 0-lag response on real walls.
+    Any bin jumping from >= close_cm + margin_cm (or CLEAR/UNKNOWN) to < close_cm in one scan is held
+    at the previous value (or UNKNOWN if no previous scan) until a 2nd consecutive scan confirms it
+    within +-1 yaw-compensated bin (log32 CP#7 180-deg 47 cm single-scan rear self-hit fix)."""
+    out = curr.copy()
+    near_c = (curr >= 0) & (curr < int(close_cm))
+    if not near_c.any():
+        return out
+    if prev is None:
+        out[near_c] = UNKNOWN
+        return out
+    shift = int(round(float(dyaw_deg) / INC)) if math.isfinite(dyaw_deg) else 0
+    p = np.roll(prev, -shift) if shift != 0 else prev
+    # Minimum across yaw-compensated +-1 adjacent bin (tolerates +-5 deg yaw jitter)
+    p_valid = np.where((p >= 0) & (p < CLEAR), p, CLEAR)
+    p_nbr = np.minimum(p_valid, np.minimum(np.roll(p_valid, 1), np.roll(p_valid, -1)))
+    unconfirmed = near_c & (p_nbr >= int(close_cm) + int(margin_cm))
+    if unconfirmed.any():
+        out[unconfirmed] = np.where(p[unconfirmed] < CLEAR, p[unconfirmed], UNKNOWN)
     return out
 
 
@@ -340,7 +365,9 @@ def main():
     ap.add_argument("--lidar-yaw", type=float, default=0.0, help="deg, lidar 0 mark from the nose, CCW")
     ap.add_argument("--lidar-kth", type=int, default=3, help="kth nearest beam per 5-deg lidar bin (3 = median)")
     ap.add_argument("--lidar-rmin", type=float, default=None,
-                    help="m, min lidar obstacle range (drone 0.32 clears 0.05-0.25 m frame/wire self-hits; --sim 0.15)")
+                    help="m, min lidar obstacle range (drone 0.50 clears T810 arm/mast/prop self-hits; --sim 0.15)")
+    ap.add_argument("--lidar-persist", type=int, default=2,
+                    help="consecutive lidar scans to confirm sudden < 0.85 m hits (<=1 disables; log32 CP#7 fix)")
     ap.add_argument("--lidar-z", type=float, default=None,
                     help="m, scan plane above the rangefinder (hagl = dist_bottom). Kakute drone 0.17: scan plane "
                          "74.5 mm over the arm axis, PB04 98.5 mm under it (docs/drone-layout.md); --sim 0.07")
@@ -379,7 +406,7 @@ def main():
     if a.depth_rmin is None:
         a.depth_rmin = 0.2 if a.sim else 0.35
     if a.lidar_rmin is None:
-        a.lidar_rmin = 0.15 if a.sim else 0.32
+        a.lidar_rmin = 0.15 if a.sim else 0.50
 
     import rclpy
     from rclpy.parameter import Parameter
@@ -398,7 +425,8 @@ def main():
     dec_att, dec_lpos = (0.0, 0.0) if poll is not None else (0.04, 0.05)
     att_parser = AttitudeParser(VehicleAttitude)
     lpos_parser = LocalPositionParser(VehicleLocalPosition)
-    st = {"roll": 0.0, "pitch": 0.0, "yaw": None, "hagl": 1.0, "lidar": None, "t_lidar": -1e9, "depth": None,
+    st = {"roll": 0.0, "pitch": 0.0, "yaw": None, "hagl": 1.0, "lidar": None, "prev_lidar": None,
+          "prev_lidar_yaw": None, "t_lidar": -1e9, "depth": None,
           "prev_depth": None, "prev_depth_yaw": None, "t_depth": -1e9, "t_pub": -1e9, "n": 0,
           "off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18,
           "t_att_w": -1e9, "t_lpos_w": -1e9,
@@ -457,11 +485,22 @@ def main():
 
     def on_scan(m):
         st["h_lidar"].append(time.monotonic())
+        t = now_s()
+        if t < st["t_lidar"] or t - st["t_lidar"] > 0.6:
+            st["prev_lidar"] = None
+            st["prev_lidar_yaw"] = None
         # FRD roll/pitch -> FLU for the levelling: roll same sign, pitch opposite (nose up positive in FLU y)
-        st["lidar"] = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
-                                 st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin,
-                                 floor_margin=a.floor_margin, kth=a.lidar_kth)
-        st["t_lidar"] = now_s()
+        raw_lid = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
+                             st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin,
+                             floor_margin=a.floor_margin, kth=a.lidar_kth)
+        dyaw_deg = 0.0
+        if st["yaw"] is not None and st["prev_lidar_yaw"] is not None:
+            dy = st["yaw"] - st["prev_lidar_yaw"]
+            dyaw_deg = math.degrees(math.atan2(math.sin(dy), math.cos(dy)))
+        st["lidar"] = persist_lidar_close(raw_lid, st["prev_lidar"], dyaw_deg) if a.lidar_persist > 1 else raw_lid
+        st["prev_lidar"] = raw_lid
+        st["prev_lidar_yaw"] = st["yaw"]
+        st["t_lidar"] = t
         publish()
 
     def on_depth(raw):

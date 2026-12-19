@@ -18,8 +18,11 @@ and rangefinder and applies belly_calib.json (lens gain from the gyro, camera->b
 Why each default is what it is (all measured offline on log142, 2026-12-12, real/laptop/belly_track.py):
   640x360    the resolution belly_calib.json was fitted at; 6.5 ms/frame on the Nano (1 core at 1.48 GHz),
              320x180 is 2.3 ms but has 12 % fewer inliers on the same floor.
-  keyframe   tracked against a keyframe, renewed after 0.5 s, 15 deg or < 40 inliers: fewer random-walk steps
-             than frame-to-frame, short enough that KLT keeps 97-100 % of frames at 1.1-1.4 m height.
+  keyframe   tracked against a keyframe, renewed after 0.5 s, 8 deg or < 25 inliers (was 15 deg / < 30;
+             log30 2026-12-18 showed unrotated patch NCC drops from 90 % at 8 deg to 42-63 % at 12-15 deg
+             during 360 deg yaw turns). Local 5x5 Shi-Tomasi eigenvalues + warm-started 15x15 L3 / 9x9 L0
+             KLT + 1/4-scale specular mask keep Nano runtime ~17-22 ms/frame (was 72-86 ms -> appsink queue
+             backup and +360..+500 ms ev_vel lag). appsink max-buffers=1 prevents stale frame queuing.
   mask       legs and the antenna wire in the lower corners move with the drone and are cut out.
   nice 5     OpenVINS and the supervisor come first.
   cv-threads 1 (default since 2026-12-16): avoids OpenCV multi-thread spin-wait oversubscription on the
@@ -44,7 +47,40 @@ MIN_CORNER_EIG_CLAHE_BLUR = 2.2e-5  # 3x3-blurred eigenvalue floor under adaptiv
 MIN_PATCH_NCC = 0.45          # 7x7 zero-mean patch correlation floor (paired with Kalal FB-KLT <= 1.2 px)
 MAX_KEY_STEP = 2.0            # max plausible per-frame floor-unit step (2.0 @ 1 m, 15 fps = 30 m/s)
 _SPEC_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+_SPEC_KERNEL_Q = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 _FB_CRIT = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03)
+_EIG_SCALE = 1.0 / ((4.0 * 255.0) ** 2 * 25.0)  # exact match to cv2.cornerMinEigenVal(blockSize=5, ksize=3)
+
+
+def _local_min_eig(img_u8, pts, blur3=False):
+    """Exact 5x5 Sobel Shi-Tomasi min eigenvalue evaluated only at candidate corner coordinates.
+    Matches cv2.cornerMinEigenVal(img, 5) to float32 precision at 6.5x lower Nano CPU (2.45 vs 16.0 ms)."""
+    h, w = img_u8.shape[:2]
+    p = pts.reshape(-1, 2)
+    xi = np.clip(np.rint(p[:, 0]).astype(np.int32), 0, w - 1)
+    yi = np.clip(np.rint(p[:, 1]).astype(np.int32), 0, h - 1)
+    pad = 4 if blur3 else 3
+    inb = (xi >= pad) & (xi < w - pad) & (yi >= pad) & (yi < h - pad)
+    out = np.zeros(len(xi), dtype=np.float32)
+    if not inb.any():
+        return out
+    offs = np.arange(-pad, pad + 1, dtype=np.int32)
+    dy, dx = np.meshgrid(offs, offs, indexing="ij")
+    patches = img_u8[yi[inb, None, None] + dy[None, :, :], xi[inb, None, None] + dx[None, :, :]].astype(np.float32)
+    if blur3:
+        patches = (patches[:, :-2, :] + 2.0 * patches[:, 1:-1, :] + patches[:, 2:, :]) * 0.25
+        patches = (patches[:, :, :-2] + 2.0 * patches[:, :, 1:-1] + patches[:, :, 2:]) * 0.25
+    gx = ((patches[:, :-2, 2:] + 2.0 * patches[:, 1:-1, 2:] + patches[:, 2:, 2:]) -
+          (patches[:, :-2, :-2] + 2.0 * patches[:, 1:-1, :-2] + patches[:, 2:, :-2]))
+    gy = ((patches[:, 2:, :-2] + 2.0 * patches[:, 2:, 1:-1] + patches[:, 2:, 2:]) -
+          (patches[:, :-2, :-2] + 2.0 * patches[:, :-2, 1:-1] + patches[:, :-2, 2:]))
+    sxx = (gx * gx).sum(axis=(1, 2))
+    syy = (gy * gy).sum(axis=(1, 2))
+    sxy = (gx * gy).sum(axis=(1, 2))
+    tr = sxx + syy
+    disc = np.sqrt(np.maximum(0.0, (sxx - syy) * (sxx - syy) + 4.0 * sxy * sxy))
+    out[inb] = (0.5 * (tr - disc) * _EIG_SCALE).astype(np.float32)
+    return out
 
 
 def _patch_ncc(g0, g1, p0, p1, half=3):
@@ -181,6 +217,19 @@ def specular_mask(g, base_mask):
     _, mx, _, _ = cv2.minMaxLoc(g)
     if mx < 172.0:
         return base_mask, None, 0.0
+    if h_img >= 32 and w_img >= 32:
+        sw, sh = max(4, w_img // 4), max(4, h_img // 4)
+        small = cv2.resize(g, (sw, sh), interpolation=cv2.INTER_AREA)
+        bg_s = cv2.boxFilter(small, cv2.CV_16S, (9, 9), normalize=True)
+        diff_s = small.astype(np.int16) - bg_s
+        glare_s = ((small >= 218) | ((small >= 172) & (diff_s >= 26))).astype(np.uint8) * 255
+        if cv2.countNonZero(glare_s) > 0:
+            glare_s = cv2.dilate(glare_s, _SPEC_KERNEL_Q)
+            glare = cv2.resize(glare_s, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+            spec_frac = float(cv2.countNonZero(glare_s)) / float(sh * sw)
+            out_mask = cv2.bitwise_and(base_mask, cv2.bitwise_not(glare))
+            return out_mask, glare, spec_frac
+        return base_mask, None, 0.0
     small = cv2.resize(g, (w_img // 2, h_img // 2), interpolation=cv2.INTER_AREA)
     bg_s = cv2.boxFilter(small, cv2.CV_16S, (19, 19), normalize=True)
     diff_s = small.astype(np.int16) - bg_s
@@ -207,6 +256,8 @@ class Tracker(object):
         self.key_t = 0.0
         self.prev_cur = np.eye(3)
         self._prev_pose = (1.0, 0.0, 0.0, 0.0)  # (cos, sin, tx, ty) for closed-form SE(2) inverse
+        self._last_dyaw = 0.0
+        self._key_clahe = False
         self._f = (self.w / 2.0) / math.radians(75.0)
         self._cx = self.w / 2.0 - 0.5
         self._cy = self.h / 2.0 - 0.5
@@ -229,7 +280,7 @@ class Tracker(object):
         scale = np.where(r > 1e-12, t / np.where(r > 1e-12, r, 1.0), 0.0)
         return np.stack([dx * scale, dy * scale], 1).astype(np.float32), ok
 
-    def _preprocess(self, g):
+    def _preprocess(self, g, force_clahe=None):
         mask, glare, spec_frac = specular_mask(g, self.mask)
         self.spec_frac = spec_frac
         if glare is not None and spec_frac > 0.002:
@@ -238,35 +289,34 @@ class Tracker(object):
                 fill_v = int(np.median(g[::4, ::4][sub_m]))
             else:
                 fill_v = 128
-            g_clean = np.where(glare > 0, np.uint8(fill_v), g)
+            g_clean = g.copy()
+            g_clean[glare > 0] = np.uint8(fill_v)
         else:
             g_clean = g
         sub_m = mask[::4, ::4] > 0
         diff_std = float(np.std(g_clean[::4, ::4][sub_m])) if int(sub_m.sum()) > 32 else 0.0
-        clahe_on = (1.2 <= diff_std < 14.0)
+        clahe_on = (1.2 <= diff_std < 14.0) if force_clahe is None else bool(force_clahe)
         g_enh = self._clahe.apply(g_clean) if clahe_on else g_clean
-        return g_enh, mask, spec_frac, diff_std, clahe_on
+        return g_enh, g_clean, mask, spec_frac, diff_std, clahe_on
 
-    def _new_key(self, g_raw, g_enh, mask, diff_std, clahe_on, t):
-        self.key_img, self.key_t = g_enh.copy(), t
+    def _new_key(self, g_raw, g_clean, g_enh, mask, diff_std, clahe_on, t):
+        want_clahe = (1.2 <= diff_std < 14.0)
+        self._key_clahe = want_clahe
+        key_src = g_enh if want_clahe == clahe_on else (self._clahe.apply(g_clean) if want_clahe else g_clean)
+        self.key_img, self.key_t = key_src.copy(), t
         self.prev_cur = np.eye(3)
         self._prev_pose = (1.0, 0.0, 0.0, 0.0)
         if diff_std < 1.2:
             self.key_pts = None
             self.key_rays = self.key_ok = None
             return
-        pts = cv2.goodFeaturesToTrack(self.key_img, 250, 0.01, 8, mask=mask, blockSize=5)
+        pts = cv2.goodFeaturesToTrack(self.key_img, 160, 0.01, 10, mask=mask, blockSize=5)
         if pts is not None and len(pts) > 0:
-            # Enforce absolute Shi-Tomasi eigenvalue floor on pre-CLAHE frame so pure white sensor
-            # noise on flat/white floors never yields noise corners that hallucinate 0 m/s flow.
-            # Under CLAHE (low-contrast real floors), blur 3x3 first: drops uncorrelated white-noise
-            # eigenvalues ~4x while preserving coherent multi-pixel floor texture.
-            eig_src = cv2.GaussianBlur(g_raw, (3, 3), 0) if clahe_on else g_raw
-            eigs = cv2.cornerMinEigenVal(eig_src, 5)
-            xi = np.clip(np.rint(pts[:, 0, 0]).astype(np.int32), 0, self.w - 1)
-            yi = np.clip(np.rint(pts[:, 0, 1]).astype(np.int32), 0, self.h - 1)
-            eig_thr = MIN_CORNER_EIG_CLAHE_BLUR if clahe_on else MIN_CORNER_EIG
-            pts = pts[eigs[yi, xi] >= eig_thr]
+            # Enforce exact absolute Shi-Tomasi eigenvalue floor on pre-CLAHE candidate patches only
+            # (6.5x faster than full-frame cornerMinEigenVal on Jetson Nano; rejects blank-floor white noise).
+            eigs = _local_min_eig(g_raw, pts, blur3=want_clahe)
+            eig_thr = MIN_CORNER_EIG_CLAHE_BLUR if want_clahe else MIN_CORNER_EIG
+            pts = pts[eigs >= eig_thr]
         if pts is not None and len(pts) >= 12:
             self.key_pts = pts
             self.key_rays, self.key_ok = self._rays_f32(self.key_pts.reshape(-1, 2))
@@ -332,25 +382,28 @@ class Tracker(object):
         """returns (dx, dy, dyaw, nin) previous frame -> this frame, NaNs when lost or on the first frame."""
         if not math.isfinite(d_yaw):
             d_yaw = 0.0
-        g_enh, mask, spec_frac, diff_std, clahe_on = self._preprocess(g)
+        force_cl = None if self.key_img is None else self._key_clahe
+        g_enh, g_clean, mask, spec_frac, diff_std, clahe_on = self._preprocess(g, force_clahe=force_cl)
         if self.key_img is None:
-            self._new_key(g, g_enh, mask, diff_std, clahe_on, t)
+            self._new_key(g, g_clean, g_enh, mask, diff_std, clahe_on, t)
             if self.use_phase_fallback:
                 self._prev_g_crop, self._prev_mask_crop = self._crop_phase_raw(g, mask)
             self.last_mode = "init"
             return float("nan"), float("nan"), float("nan"), 0
         cur_pose, nin = None, 0
-        use_prior = abs(d_yaw) > 1e-4
+        c0_p, s0_p, x0_p, y0_p = self._prev_pose
+        pred_dyaw = d_yaw if abs(d_yaw) > 1e-4 else self._last_dyaw
+        use_prior = (abs(pred_dyaw) > 1e-4) or (abs(s0_p) > 1e-3) or (abs(x0_p) > 1e-3) or (abs(y0_p) > 1e-3)
         if self.key_pts is not None and len(self.key_pts) >= 12 and diff_std >= 1.2:
             if use_prior:
-                p_init = self._predict_pts_from_gyro(self.key_pts, self.key_rays, d_yaw)
+                p_init = self._predict_pts_from_gyro(self.key_pts, self.key_rays, pred_dyaw)
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(
                     self.key_img, g_enh, self.key_pts, p_init,
-                    winSize=(21, 21), maxLevel=4, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                    winSize=(15, 15), maxLevel=3, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
                 )
             else:
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.key_img, g_enh, self.key_pts, None,
-                                                      winSize=(21, 21), maxLevel=4)
+                                                      winSize=(15, 15), maxLevel=3)
             st = (st.ravel() == 1) if st is not None else np.zeros(len(self.key_pts), dtype=bool)
             if int(st.sum()) >= 12:
                 p0_st = self.key_pts[st].reshape(-1, 2)
@@ -358,10 +411,10 @@ class Tracker(object):
                 x1i = np.clip(np.rint(p1_st[:, 0]).astype(np.int32), 0, self.w - 1)
                 y1i = np.clip(np.rint(p1_st[:, 1]).astype(np.int32), 0, self.h - 1)
                 in_diff = mask[y1i, x1i] > 0
-                # Fast Kalal et al. (ICPR 2010) 1-level backward KLT consistency check (capped at 10 iters)
+                # Fast Kalal et al. (ICPR 2010) 0-level backward KLT check (1.8 ms on Nano vs 7 ms L1)
                 back, st_b, _ = cv2.calcOpticalFlowPyrLK(
                     g_enh, self.key_img, nxt[st], self.key_pts[st].copy(),
-                    winSize=(11, 11), maxLevel=1, criteria=_FB_CRIT,
+                    winSize=(9, 9), maxLevel=0, criteria=_FB_CRIT,
                     flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
                 )
                 fb_ok = (st_b.ravel() == 1) if st_b is not None else np.zeros(len(p0_st), dtype=bool)
@@ -370,7 +423,7 @@ class Tracker(object):
                     fb_ok = fb_ok & (fb_err <= 1.2)
                 else:
                     fb_ok = np.zeros(len(p0_st), dtype=bool)
-                ncc_ok = _patch_ncc(self.key_img, g_enh, p0_st, p1_st, half=3) >= MIN_PATCH_NCC
+                ncc_ok = _patch_ncc(self.key_img, g_enh, p0_st, p1_st, half=2) >= MIN_PATCH_NCC
                 b, okb = self._rays_f32(p1_st)
                 a = self.key_rays[st]
                 k = self.key_ok[st] & okb & ncc_ok & fb_ok & in_diff
@@ -417,8 +470,10 @@ class Tracker(object):
                                     math.hypot(tx - self._prev_pose[2], ty - self._prev_pose[3]) < MAX_KEY_STEP):
                                 cur_pose = (m00 / s, m10 / s, tx, ty)
         if cur_pose is None:
-            self._new_key(g, g_enh, mask, diff_std, clahe_on, t)
-            if self.use_phase_fallback:
+            yaw_blind = (abs(d_yaw) <= 1e-4 and abs(self._last_dyaw) >= math.radians(1.0))
+            self._last_dyaw = 0.0
+            self._new_key(g, g_clean, g_enh, mask, diff_std, clahe_on, t)
+            if self.use_phase_fallback and not yaw_blind:
                 gc, mc = self._crop_phase_raw(g, mask)
                 ph = self._phase_fallback(gc, mc, d_yaw, diff_std, spec_frac)
                 if ph is not None:
@@ -436,10 +491,11 @@ class Tracker(object):
         step_y = -s0 * dx_ + c0 * dy_
         step_yaw = math.atan2(c0 * s1 - s0 * c1, c0 * c1 + s0 * s1)
         self._prev_pose = cur_pose
+        self._last_dyaw = max(-0.35, min(0.35, float(step_yaw)))
         self.last_mode = "klt"
         if ((t - self.key_t > 0.5) or (t < self.key_t)
-                or (abs(math.atan2(s1, c1)) + abs(step_yaw) > math.radians(15.0)) or nin < 30):
-            self._new_key(g, g_enh, mask, diff_std, clahe_on, t)
+                or (abs(math.atan2(s1, c1)) + abs(step_yaw) > math.radians(8.0)) or nin < 25):
+            self._new_key(g, g_clean, g_enh, mask, diff_std, clahe_on, t)
         return float(step_x), float(step_y), float(step_yaw), nin
 
 
@@ -485,7 +541,7 @@ def main():
     dst = (host, int(port))
     sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     pipe = ("tcpclientsrc host=127.0.0.1 port=%d ! gdpdepay ! video/x-raw,format=GRAY8,width=%d,height=%d "
-            "! appsink drop=true max-buffers=2 sync=false" % (a.port, w, h))
+            "! appsink drop=true max-buffers=1 sync=false" % (a.port, w, h))
     while True:
         cap = cv2.VideoCapture(pipe, cv2.CAP_GSTREAMER)
         if cap.isOpened():

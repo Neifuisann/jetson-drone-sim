@@ -1248,7 +1248,7 @@ def run_coupled_trial(seed, world_lib, belly_calib, temp_root, cand_dir):
 
             bv_raw = belly.velocity(t)
             _assert_ev_vel_valid(bv_raw, "BellyVel.velocity", ctx)
-            if bv_raw is not None and belly.why in ("ok", "ok ground", "ok yaw"):
+            if bv_raw is not None and belly.why in ("ok", "ok ground", "ok yaw", "ok soft"):
                 last_live_belly_el = el
             bv = sup.filter_belly_vel(t, bv_raw)
             _assert_ev_vel_valid(bv, "filter_belly_vel", ctx)

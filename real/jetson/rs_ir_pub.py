@@ -280,10 +280,10 @@ class ToneMapper:
     """Exposure-compensated log tone curve (256-entry uint8 LUT) with gain-scaled dark read-noise
     quadratic toe, optional mild post-LUT CLAHE (default 1.2, replacing OpenVINS's CLAHE(10.0)
     which amplified gain-248 dark shot noise into 4000+ FAST corners/frame in log85), and
-    specular glare soft-clamp (>= 230 DN)."""
+    compact specular glare soft-clamp (>= 248 DN, < 5% frame area so sunlit doorways stay crisp)."""
 
     def __init__(self, black=16.5, c=8.0, headroom=16.0, noise_floor_dn=4.0, alpha=0.04, max_step=0.12,
-                 clahe_clip=1.2, glare_thr=230.0):
+                 clahe_clip=1.2, glare_thr=248.0, glare_max_frac=0.05):
         self.black = float(black)
         self.c = float(c)
         self.headroom = float(headroom)
@@ -295,10 +295,13 @@ class ToneMapper:
         self.max_step = float(max_step)
         self.clahe_clip = float(clahe_clip)
         self.glare_thr = float(glare_thr)
+        self.glare_max_frac = float(glare_max_frac)
         for name, val in (("black", self.black), ("max_step", self.max_step),
                           ("clahe_clip", self.clahe_clip), ("glare_thr", self.glare_thr)):
             if not math.isfinite(val) or val < 0.0:
                 raise ValueError("ToneMapper %s must be finite and >= 0 (got %r)" % (name, val))
+        if not math.isfinite(self.glare_max_frac) or not (0.0 <= self.glare_max_frac <= 1.0):
+            raise ValueError("ToneMapper glare_max_frac must be finite and in [0, 1] (got %r)" % (self.glare_max_frac,))
         if not math.isfinite(self.alpha) or not (0.0 <= self.alpha <= 1.0):
             raise ValueError("ToneMapper alpha must be finite and in [0, 1] (got %r)" % (self.alpha,))
         self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip, tileGridSize=(8, 8)) if (
@@ -307,6 +310,10 @@ class ToneMapper:
                          if cv2 is not None else np.ones((21, 21), np.uint8))
         self._glare_ring_k = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
                               if cv2 is not None else np.ones((15, 15), np.uint8))
+        self._glare_k_q = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                           if cv2 is not None else np.ones((7, 7), np.uint8))
+        self._glare_ring_k_q = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                                if cv2 is not None else np.ones((5, 5), np.uint8))
         self._buf_lut = None
         self._buf_glare = None
         self.log_ref = None
@@ -393,9 +400,11 @@ class ToneMapper:
                 thr = float(int(math.ceil(self.glare_thr)) - 1)
                 cv2.threshold(img_u8, thr, 255, cv2.THRESH_BINARY, dst=self._buf_glare)
                 n_glare = cv2.countNonZero(self._buf_glare)
-                if 0 < n_glare < int(0.25 * img_u8.size):
-                    # Ring-median fill + 29x29 Gaussian alpha feathering over tight glare bbox:
-                    # eliminates the hard binary copy step that spawned artificial FAST glare-rim corners.
+                if 0 < n_glare < int(self.glare_max_frac * img_u8.size):
+                    # Ring-median fill + feathered Gaussian alpha over tight glare bbox:
+                    # eliminates artificial FAST glare-rim corners while running morphology/blur at
+                    # 1/4 scale (ROI >= 16 px) + integer uint16 blend so Nano ARM64 stays well inside
+                    # the 66.7 ms 15 fps stereo budget (12-18 ms/img vs 69.8 ms/img full-res float32).
                     h, w = shape[:2]
                     x, y, bw, bh = cv2.boundingRect(self._buf_glare)
                     y0 = max(0, y - 40)
@@ -403,22 +412,41 @@ class ToneMapper:
                     x0 = max(0, x - 40)
                     x1 = min(w, x + bw + 40)
                     gm_roi = self._buf_glare[y0:y1, x0:x1]
-                    inner = cv2.dilate(gm_roi, self._glare_k)
-                    outer = cv2.dilate(inner, self._glare_ring_k)
-                    ring = (outer > 0) & (inner == 0)
                     o_roi = out[y0:y1, x0:x1]
-                    fill_val = int(np.median(o_roi[ring])) if ring.any() else 128
-                    alpha = cv2.GaussianBlur(inner.astype(np.float32) * (1.0 / 255.0), (29, 29), 7.0)
-                    o_roi[:] = np.clip(
-                        o_roi.astype(np.float32) * (1.0 - alpha) + float(fill_val) * alpha,
-                        0.0, 255.0,
-                    ).astype(np.uint8)
+                    rh, rw = gm_roi.shape[:2]
+                    if rh >= 16 and rw >= 16:
+                        sh = max(4, (rh + 3) // 4)
+                        sw = max(4, (rw + 3) // 4)
+                        g_sm = cv2.resize(gm_roi, (sw, sh), interpolation=cv2.INTER_AREA)
+                        _, g_sm = cv2.threshold(g_sm, 0, 255, cv2.THRESH_BINARY)
+                        in_sm = cv2.dilate(g_sm, self._glare_k_q)
+                        out_sm = cv2.dilate(in_sm, self._glare_ring_k_q)
+                        ring_sm = (out_sm > 0) & (in_sm == 0)
+                        o_sm = cv2.resize(o_roi, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                        fill_val = int(np.median(o_sm[ring_sm])) if ring_sm.any() else 128
+                        a_sm = cv2.GaussianBlur(in_sm, (7, 7), 1.75)
+                        a_u8 = cv2.resize(a_sm, (rw, rh), interpolation=cv2.INTER_LINEAR)
+                        nz = a_u8 > 0
+                        if nz.any():
+                            av = a_u8[nz].astype(np.uint16)
+                            ov = o_roi[nz].astype(np.uint16)
+                            o_roi[nz] = ((ov * (255 - av) + fill_val * av + 127) // 255).astype(np.uint8)
+                    else:
+                        inner = cv2.dilate(gm_roi, self._glare_k)
+                        outer = cv2.dilate(inner, self._glare_ring_k)
+                        ring = (outer > 0) & (inner == 0)
+                        fill_val = int(np.median(o_roi[ring])) if ring.any() else 128
+                        alpha = cv2.GaussianBlur(inner.astype(np.float32) * (1.0 / 255.0), (29, 29), 7.0)
+                        o_roi[:] = np.clip(
+                            o_roi.astype(np.float32) * (1.0 - alpha) + float(fill_val) * alpha,
+                            0.0, 255.0,
+                        ).astype(np.uint8)
             return out
         out = self.apply(img_u8, lut, dst=dst)
         if 0.0 < self.glare_thr <= 255.0 and int(img_u8.max()) >= self.glare_thr:
             glare = img_u8 >= self.glare_thr
             n_glare = int(np.count_nonzero(glare))
-            if 0 < n_glare < int(0.25 * img_u8.size):
+            if 0 < n_glare < int(self.glare_max_frac * img_u8.size):
                 np.copyto(out, np.minimum(out, np.uint8(200)), where=glare)
         return out
 
@@ -525,13 +553,15 @@ class AutoExposure:
         ratio = 4.0 if sig < 1 else (eff_target - BLACK) / sig
         if not math.isfinite(ratio) or ratio <= 0.0:
             return
-        # Hysteresis highlight guard (stops lamp limit-cycle oscillation: 37 writes/5 s on 2026-12-03)
+        # Hysteresis highlight guard (stops lamp limit-cycle oscillation: 37 writes/5 s on 2026-12-03).
+        # Faster indoor<->sunlight transition (log32 2026-12-19: 12000->538 us previously took 4.2 s down
+        # and 7+ s back up indoors because sat_roi capped down-step at 0.65-0.75x and ratio 2.5 < 3.0 was non-urgent).
         if sat_roi > sat_lim:
-            ratio = min(ratio, 0.65 if sat_roi > 0.25 else 0.75)
+            ratio = min(ratio, 0.45 if sat_roi > 0.25 else 0.65)
             self._grad_boost = max(0.70, self._grad_boost * 0.85)
         elif sat_roi > 0.5 * sat_lim and ratio > 1.0:
             ratio = 1.0
-        urgent = (ratio > 3.0 or ratio < 1.0 / 3.0 or sat_roi > 0.15)
+        urgent = (ratio > 2.0 or ratio < 0.50 or sat_roi > 0.15)
         if alt:
             # Photometric Log LUT absorbs +/-2.2x seamlessly at 15 Hz -> hardware writes only when
             # light genuinely moves outside [0.45x .. 2.20x] for 3 consecutive clean frames (0.2 s),
@@ -969,8 +999,10 @@ def main():
                     help="log LUT highlight headroom factor with --tone-map")
     ap.add_argument("--tm-clahe", type=float, default=1.2,
                     help="post-LUT CLAHE clip limit with --tone-map (0 = LUT only; OpenVINS uses histogram_method NONE)")
-    ap.add_argument("--tm-glare-thr", type=float, default=230.0,
-                    help="raw DN threshold (>= 230) for specular glare soft-clamp (0 = off)")
+    ap.add_argument("--tm-glare-thr", type=float, default=248.0,
+                    help="raw DN threshold (>= 248) for compact specular glare soft-clamp (0 = off)")
+    ap.add_argument("--tm-glare-max-frac", type=float, default=0.05,
+                    help="max bright-pixel fraction for glare soft-clamp (0.05: suppresses small lamp glares without blurring sunlit doorways)")
     ap.add_argument("--exposure", type=float, default=0,
                     help="us, fixed; 0 (default) = this script's controller (module docstring)")
     ap.add_argument("--gain", type=float, default=160, help="with a fixed --exposure")
@@ -1032,11 +1064,15 @@ def main():
 
     if rs is None or not len(rs.context().devices):
         sys.exit("no RealSense found (is the depth supervisor holding it? kill $(cat ~/.cache/ps4cam/startup.lock))")
+    # Cap OpenCV worker pool to 2 threads on 4-core Jetson Nano: faster CLAHE (7.1 vs 8.5 ms/img)
+    # and leaves 2 cores free for OpenVINS, lidar UART, and supervisor.
+    if cv2 is not None and hasattr(cv2, "setNumThreads"):
+        cv2.setNumThreads(2)
     cam = Camera(a)
     if a.exposure <= 0 and not cam.camera_ae():
         cam.ae = AutoExposure(a, cam.depth_sensor, cam.lock)
     tone = ToneMapper(c=a.tm_c, headroom=a.tm_headroom, clahe_clip=a.tm_clahe,
-                      glare_thr=a.tm_glare_thr) if a.tone_map else None
+                      glare_thr=a.tm_glare_thr, glare_max_frac=a.tm_glare_max_frac) if a.tone_map else None
     # Reset on start: after the depth supervisor (or a killed run) the D430 can open fine and then
     # never deliver a frame ("Frame didn't arrive"); a hardware reset clears it (2026-11-16).
     if not cam.open(reset=not a.no_reset) and not cam.recover(lambda: False):

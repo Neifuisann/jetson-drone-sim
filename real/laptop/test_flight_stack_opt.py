@@ -1131,10 +1131,10 @@ class TestNanoCpuOpt(unittest.TestCase):
             self.assertAlmostEqual(sat, float((sub >= 250).mean()), places=12)
             self.assertAlmostEqual(mean, float(im[::4, ::4].mean()), places=9)
 
-        # 2) Bit-for-bit ToneMapper.process match (clean, ring-median + 29x29 Gaussian feathered glare,
+        # 2) Bit-for-bit ToneMapper.process match (clean, 1/4-scale ring-median + Gaussian feathered glare,
         #    fractional thr, clahe=0, dst=None vs dst=view)
-        k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
-        k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        k_inner_q = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        k_ring_q = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
         def ref_process(tm_obj, img_u8, lut):
             out = cv2.LUT(img_u8, lut)
@@ -1149,16 +1149,24 @@ class TestNanoCpuOpt(unittest.TestCase):
                     xs = np.flatnonzero(glare_m.any(axis=0))
                     ry0, ry1 = max(0, int(ys[0]) - 40), min(h, int(ys[-1]) + 41)
                     rx0, rx1 = max(0, int(xs[0]) - 40), min(w, int(xs[-1]) + 41)
-                    inner = cv2.dilate(glare_m[ry0:ry1, rx0:rx1].astype(np.uint8) * 255, k_inner)
-                    outer = cv2.dilate(inner, k_ring)
-                    ring = (outer > 0) & (inner == 0)
+                    gm_roi = glare_m[ry0:ry1, rx0:rx1].astype(np.uint8) * 255
                     o_roi = out[ry0:ry1, rx0:rx1]
-                    fill_val = int(np.median(o_roi[ring])) if ring.any() else 128
-                    alpha = cv2.GaussianBlur(inner.astype(np.float32) * (1.0 / 255.0), (29, 29), 7.0)
-                    o_roi[:] = np.clip(
-                        o_roi.astype(np.float32) * (1.0 - alpha) + float(fill_val) * alpha,
-                        0.0, 255.0,
-                    ).astype(np.uint8)
+                    rh, rw = gm_roi.shape[:2]
+                    sh, sw = max(4, (rh + 3) // 4), max(4, (rw + 3) // 4)
+                    g_sm = cv2.resize(gm_roi, (sw, sh), interpolation=cv2.INTER_AREA)
+                    _, g_sm = cv2.threshold(g_sm, 0, 255, cv2.THRESH_BINARY)
+                    in_sm = cv2.dilate(g_sm, k_inner_q)
+                    out_sm = cv2.dilate(in_sm, k_ring_q)
+                    ring_sm = (out_sm > 0) & (in_sm == 0)
+                    o_sm = cv2.resize(o_roi, (sw, sh), interpolation=cv2.INTER_NEAREST)
+                    fill_val = int(np.median(o_sm[ring_sm])) if ring_sm.any() else 128
+                    a_sm = cv2.GaussianBlur(in_sm, (7, 7), 1.75)
+                    a_u8 = cv2.resize(a_sm, (rw, rh), interpolation=cv2.INTER_LINEAR)
+                    nz = a_u8 > 0
+                    if nz.any():
+                        av = a_u8[nz].astype(np.uint16)
+                        ov = o_roi[nz].astype(np.uint16)
+                        o_roi[nz] = ((ov * (255 - av) + fill_val * av + 127) // 255).astype(np.uint8)
             return out
 
         clean = np.clip(rng.normal(85, 25, size=(480, 640)), 18, 220).astype(np.uint8)
@@ -1973,6 +1981,477 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
         self.assertTrue(ps._accept_search_fix(False, r2_fix, close, prior, 0.50))
         self.assertTrue(ps._accept_search_fix(False, None, close, prior, 0.50))
         self.assertTrue(ps._accept_search_fix(True, r2_fix, alias, prior, 0.50))
+
+    def test_log31_inplace_yaw_relaxes_lidar_pos_std_and_keeps_hover_calm(self):
+        """log31 (2026-12-18) Turn #1 regression: pure yaw-stick rotation keeps xy_sticks_centred=True
+        (hover_calm jump damping stays active), relaxes lidar pos_std to pos_std_lidar_yaw (0.90 m)
+        while keeping yaw_std=0.10 rad tight, respects 10/6 deg/s hysteresis, and immediately tightens
+        back when moving, auto_nav=True, or EKF velocity is suspect."""
+        import pos_supervisor as ps
+        dt = 0.1
+        sup = ps.PositionSupervisor(rate_hz=10.0, allow_vio=False, allow_lidar=True)
+        q_yaw = lambda y: (math.cos(0.5 * y), 0.0, 0.0, math.sin(0.5 * y))
+        t = 10.0
+        # 1. Establish steady rank-3 hover lock
+        for k in range(8):
+            ti = t + k * dt
+            sup.on_ekf_att(ti, q_yaw(0.0))
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.0)
+            sup.on_lidar_fix(ti, (0.0, 0.0, 0.0), 3, 0.85, 50, now=ti)
+            out = sup.step(ti, vel_aiding_ok=True)
+        self.assertTrue(sup.hover_hold)
+        self.assertTrue(sup.xy_sticks_centred)
+        self.assertTrue(sup.sticks_centred)
+        self.assertAlmostEqual(out["pos_std"], 0.20, places=3)
+
+        # 2. Pure yaw rotation (+20 deg/s, roll=0, pitch=0, yaw=+0.45):
+        #    sticks_centred=False (leaves hover_hold), xy_sticks_centred=True (keeps hover_calm),
+        #    and lidar pos_std relaxes to 0.90 m while yaw_std stays 0.10 rad!
+        yaw_rad = 0.0
+        t = 10.8
+        for k in range(10):
+            ti = t + k * dt
+            yaw_rad += math.radians(20.0) * dt
+            sup.on_ekf_att(ti, q_yaw(yaw_rad))
+            sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.02, -0.02, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_rc(ti, 0.0, 0.0, 0.45)
+            sup.on_lidar_fix(ti, (0.0, 0.0, -yaw_rad), 3, 0.82, 48, now=ti)
+            out = sup.step(ti, vel_aiding_ok=True)
+        self.assertFalse(sup.hover_hold)
+        self.assertFalse(sup.sticks_centred)
+        self.assertTrue(sup.xy_sticks_centred)
+        self.assertTrue(sup._prev_hover_calm)
+        self.assertAlmostEqual(out["pos_std"], 0.90, places=3)
+        self.assertAlmostEqual(out["yaw_std"], 0.10, places=3)
+
+        # 3. Sudden 0.25 m lidar clutter jump during pure yaw must be damped by hover_calm (<= 0.01 m/s)
+        prev_xy = list(out["pos"][:2])
+        ti = t + 10 * dt
+        yaw_rad += math.radians(20.0) * dt
+        sup.on_ekf_att(ti, q_yaw(yaw_rad))
+        sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.02, -0.02, 0.0, hagl=1.2, hagl_valid=True)
+        sup.on_rc(ti, 0.0, 0.0, 0.45)
+        sup.on_lidar_fix(ti, (-0.25, 0.0, -yaw_rad), 3, 0.65, 38, now=ti)
+        out_j = sup.step(ti, vel_aiding_ok=True)
+        self.assertLessEqual(math.hypot(out_j["pos"][0] - prev_xy[0], out_j["pos"][1] - prev_xy[1]), 0.005)
+        self.assertAlmostEqual(out_j["pos_std"], 0.90, places=3)
+
+        # 4. Hysteresis: slowing yaw to 7 deg/s (>= 6 deg/s) keeps pos_std=0.90; stopping (< 6 deg/s) tightens back
+        ti += dt
+        yaw_rad += math.radians(7.0) * dt
+        sup.on_ekf_att(ti, q_yaw(yaw_rad))
+        sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.01, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        sup.on_rc(ti, 0.0, 0.0, 0.15)
+        sup.on_lidar_fix(ti, (0.0, 0.0, -yaw_rad), 3, 0.82, 48, now=ti)
+        out_h = sup.step(ti, vel_aiding_ok=True)
+        self.assertAlmostEqual(out_h["pos_std"], 0.90, places=3)
+
+        # Guardrails: EKF vel suspect, auto_nav=True, or XY stick deflection immediately re-tighten lidar pos_std
+        ti += dt
+        yaw_rad += math.radians(20.0) * dt
+        sup.ekf_vel_suspect_until = ti + 5.0
+        sup.on_ekf_att(ti, q_yaw(yaw_rad))
+        sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.01, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        sup.on_rc(ti, 0.0, 0.0, 0.45)
+        sup.on_lidar_fix(ti, (0.0, 0.0, -yaw_rad), 3, 0.82, 48, now=ti)
+        out_s = sup.step(ti, vel_aiding_ok=True)
+        self.assertLessEqual(out_s["pos_std"], 0.221)
+        sup.ekf_vel_suspect_until = -1e18
+
+        ti += dt
+        yaw_rad += math.radians(20.0) * dt
+        sup.auto_nav = True
+        sup.on_ekf_att(ti, q_yaw(yaw_rad))
+        sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.01, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        sup.on_rc(ti, 0.0, 0.0, 0.45)
+        sup.on_lidar_fix(ti, (0.0, 0.0, -yaw_rad), 3, 0.82, 48, now=ti)
+        out_a = sup.step(ti, vel_aiding_ok=True)
+        self.assertLessEqual(out_a["pos_std"], 0.221)
+        sup.auto_nav = False
+
+        ti += dt
+        yaw_rad += math.radians(20.0) * dt
+        sup.on_ekf_att(ti, q_yaw(yaw_rad))
+        sup.on_ekf_lpos(ti, 0.0, 0.0, -1.2, 0.01, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        sup.on_rc(ti, 0.35, 0.0, 0.45)  # roll stick deflected
+        sup.on_lidar_fix(ti, (0.0, 0.0, -yaw_rad), 3, 0.82, 48, now=ti)
+        out_m = sup.step(ti, vel_aiding_ok=True)
+        self.assertLessEqual(out_m["pos_std"], 0.221)
+
+        # Rank-2 corridor cross-wall std_c also relaxes during manual in-place yaw
+        sup2 = ps.PositionSupervisor(rate_hz=10.0, allow_vio=False, allow_lidar=True)
+        t2 = 20.0
+        for k in range(3):
+            sup2.on_ekf_att(t2 + k * dt, q_yaw(0.0))
+            sup2.on_ekf_lpos(t2 + k * dt, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup2.on_lidar_fix(t2 + k * dt, (0.0, 0.0, 0.0), 3, 0.85, 50, now=t2 + k * dt)
+            sup2.step(t2 + k * dt, vel_aiding_ok=True)
+        y2 = 0.0
+        for k in range(3, 8):
+            t2k = t2 + k * dt
+            y2 += math.radians(20.0) * dt
+            sup2.on_ekf_att(t2k, q_yaw(y2))
+            sup2.on_ekf_lpos(t2k, 0.0, 0.0, -1.2, 0.01, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup2.on_rc(t2k, 0.0, 0.0, 0.45)
+            sup2.on_lidar_fix(t2k, (0.0, 0.0, -y2), 2, 0.80, 40, now=t2k, u_perp=(0.0, 1.0), lxy=(2.0, 30.0))
+            out_r2 = sup2.step(t2k, vel_aiding_ok=True)
+        self.assertEqual(out_r2["source"], "lidar_r2")
+        self.assertAlmostEqual(math.sqrt(out_r2["pos_var"][1]), 0.90, places=2)
+
+    def test_log31_belly_vel_soft_nin_hysteresis_and_cold_start_guard(self):
+        """Flight #2 (log31) regression: BellyVel keeps min_nin=25 for cold-start acquisition (blocks
+        white-floor false starts), bridges non-yaw dips to 20 <= nin < 25 after a strong lock at 1.45x std
+        ('ok soft') without refreshing strong-lock age, and hard-times-out after soft_hold_s=3.0 s."""
+        import belly_vel as bv_mod
+        calib = os.path.join(REPO, "real/jetson/belly_calib.json")
+        bv = bv_mod.BellyVel(calib, enabled=True)
+        self.assertEqual(bv.min_nin, 25)
+        self.assertEqual(bv.soft_min_nin, 20)
+        self.assertAlmostEqual(bv.soft_hold_s, 3.0)
+        dt = 2.0 / 30.0
+        t0 = 2000.0
+        for k in range(30):
+            tk = t0 + k * 0.02
+            bv.on_att(tk, (1.0, 0.0, 0.0, 0.0))
+            bv.on_gyro(tk, 0.0, 0.0, 0.0)
+            bv.on_lpos(tk, 0.0, 0.0, 0.0, 1.2, True)
+        # 1) Cold-start at nin=21 (no prior strong lock) MUST be rejected
+        for j in range(4):
+            bv.on_frame({"t": t0 + 0.15 + j * dt + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 21})
+        self.assertIsNone(bv.velocity(t0 + 0.40))
+        self.assertEqual(bv.why, "tracking weak")
+        # 2) Strong lock at nin=45 succeeds as "ok"
+        for j in range(4):
+            bv.on_frame({"t": t0 + 0.45 + j * dt + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 45})
+        for k in range(20):
+            tk = t0 + 0.60 + k * 0.02
+            bv.on_gyro(tk, 0.0, 0.0, 0.0)
+            bv.on_lpos(tk, 0.0, 0.0, 0.0, 1.2, True)
+        r_hi = bv.velocity(t0 + 0.70)
+        self.assertIsNotNone(r_hi)
+        self.assertEqual(bv.why, "ok")
+        var_hi = r_hi[1][0]
+        # 3) Dip to nin=21 with good=1.00 within 3.0 s -> "ok soft" with 1.45x std (~2.10x var)
+        t_cur = t0 + 0.70
+        for step in range(1, 26):  # +0.1..+2.5 s (< 3.0 s)
+            t_cur = t0 + 0.70 + step * 0.10
+            bv.on_gyro(t_cur, 0.0, 0.0, 0.0)
+            bv.on_lpos(t_cur, 0.0, 0.0, 0.0, 1.2, True)
+            bv.on_frame({"t": t_cur - dt + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 21})
+            bv.on_frame({"t": t_cur + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 21})
+            r_s = bv.velocity(t_cur)
+            self.assertIsNotNone(r_s, "Expected soft lock at +%.1fs (why=%s)" % (step * 0.1, bv.why))
+            if step >= 4:
+                self.assertEqual(bv.why, "ok soft")
+                self.assertGreater(r_s[1][0], var_hi * 1.95)
+        # 4) Beyond soft_hold_s=3.0 s without nin>=25 -> hard timeout back to "tracking weak"
+        for step in range(26, 35):  # +2.6..+3.4 s
+            t_cur = t0 + 0.70 + step * 0.10
+            bv.on_gyro(t_cur, 0.0, 0.0, 0.0)
+            bv.on_lpos(t_cur, 0.0, 0.0, 0.0, 1.2, True)
+            bv.on_frame({"t": t_cur - dt + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 21})
+            bv.on_frame({"t": t_cur + bv.lat_s, "dt": dt, "dx": 0.0, "dy": 0.0, "nin": 21})
+            r_to = bv.velocity(t_cur)
+        self.assertIsNone(r_to, "soft_nin must hard-timeout after soft_hold_s=3.0 s")
+        self.assertEqual(bv.why, "tracking weak")
+
+    def test_log31_vio_dim_room_feature_curve_and_gentle_std(self):
+        """Flight #2 (log31) regression: vio_feat_min=2 / vio_feat_good=8 keeps n<=4 rejected, allows n=5
+        to stay usable at gentle pos_std=0.45 m, and recovers cleanly at n=6 (q=66 >= q_recover=65)."""
+        import pos_supervisor as ps
+        sup = ps.PositionSupervisor(allow_lidar=False, allow_vio=True)
+        self.assertEqual(sup.vio_feat_min, 2)
+        self.assertEqual(sup.vio_feat_good, 8)
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        # Warm up with n=8 (q=100) past settle_s=0.8 s and q_hold=0.5 s
+        for k in range(25):
+            t = 10.0 + k * 0.1
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_features("slam", 8, t)
+            sup.on_vio_pose(t, (0.0, 0.0, -1.2), (0.0, 0.0, 0.0, 1.0), None, t, prealigned_ned=True)
+            out = sup.step(t, vel_aiding_ok=True)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["source"], "vio")
+        self.assertLessEqual(out["pos_std"], 0.351)
+        # Drop to n=5 -> q=50 stays usable (zero holdover) with gentle pos_std=0.45 m
+        for k in range(25, 35):
+            t = 10.0 + k * 0.1
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_features("slam", 5, t)
+            sup.on_vio_pose(t, (0.0, 0.0, -1.2), (0.0, 0.0, 0.0, 1.0), None, t, prealigned_ned=True)
+            out = sup.step(t, vel_aiding_ok=True)
+        self.assertEqual(out["source"], "vio")
+        self.assertAlmostEqual(out["pos_std"], 0.45, places=2)
+        # Drop to n=4 -> q=33 MUST be rejected (falls to holdover)
+        for k in range(35, 42):
+            t = 10.0 + k * 0.1
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_features("slam", 4, t)
+            sup.on_vio_pose(t, (0.0, 0.0, -1.2), (0.0, 0.0, 0.0, 1.0), None, t, prealigned_ned=True)
+            out = sup.step(t, vel_aiding_ok=True)
+        self.assertEqual(out["source"], "holdover")
+        # Recover at n=6 (q=66 >= 65) after q_hold=0.5 s -> back to "vio" at gentle pos_std=0.45 m
+        for k in range(42, 52):
+            t = 10.0 + k * 0.1
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_features("slam", 6, t)
+            sup.on_vio_pose(t, (0.0, 0.0, -1.2), (0.0, 0.0, 0.0, 1.0), None, t, prealigned_ned=True)
+            out = sup.step(t, vel_aiding_ok=True)
+        self.assertEqual(out["source"], "vio")
+        self.assertAlmostEqual(out["pos_std"], 0.45, places=2)
+
+    def test_log31_automap_repeatable_cell_gating_stops_1cell_spam(self):
+        """Flight #2 (log31) regression: AutoMap must not trigger rebuilds on scattered 1-hit transient rays
+        that produce < extend_min_new_cells repeatable occupied cells, while still triggering promptly on
+        real frontier walls and decrementing hit counts accurately on eviction."""
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        xs = np.linspace(-2.0, 2.0, 41)
+        pts = np.repeat(np.vstack([np.column_stack([xs, np.full_like(xs, -2.0)]),
+                                   np.column_stack([np.full_like(xs, 2.0), xs])]), 2, axis=0)
+        g = GridMap.build(pts, res=0.05, min_hits=2)
+        am = ps.AutoMap(mode="auto", map_dir="/tmp", extend_period_s=4.0, extend_min_scans=5,
+                        extend_min_novel_pts=40, max_ext_scans=12)
+        am.on_self_map_built("/tmp/dummy_cells.npz", g)
+        # 1) 15 scans each with 10 distinct 1-hit stray points (>100 raw novel pts, 0 repeatable cells) -> NEVER triggers
+        base_wall = np.column_stack([xs[:20], np.full(20, -2.0)])
+        for k in range(15):
+            stray = np.column_stack([np.full(10, -4.0 - 0.20 * k), np.linspace(-1.0, 1.0, 10)])
+            L = np.vstack([base_wall, stray])
+            trig = am.record_fix(10.0 + k * 0.5, L, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                                 "ok", 3, 0.65, 0.1, 1.0, g, lxy=(18.0, 30.0))
+            self.assertFalse(trig, "1-hit transient rays falsely triggered AutoMap rebuild at k=%d" % k)
+        self.assertEqual(am._ext_ready_cells, 0)
+        self.assertLessEqual(len(am._ext_cell_sets), 12)
+        # 2) 5 scans observing 12 repeatable frontier cells -> triggers fast_frontier cleanly
+        wall_new = np.column_stack([np.full(12, -3.5), np.linspace(-0.6, 0.6, 12)])
+        L_real = np.vstack([base_wall, wall_new])
+        triggered = False
+        for k in range(5):
+            trig = am.record_fix(30.0 + k * 0.8, L_real, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                                 "ok", 3, 0.65, 0.1, 1.0, g, lxy=(18.0, 30.0))
+            triggered = triggered or trig
+        self.assertTrue(triggered, "Genuine 12-cell repeatable wall failed to trigger AutoMap")
+        self.assertGreaterEqual(am._ext_ready_cells, 10)
+
+    def test_log31_sparse_locked_r3_and_bbox_overlap_skip(self):
+        """Flight #2 (log31) regression: locked high-inl well-conditioned sparse rank-3 scans (18 <= n < 24)
+        maintain lidar lock at gentle pos_std=0.28 m without triggering wide search, while weak/lost sparse
+        scans stay strictly rejected; _scan_overlaps_map_bbox skips searches far outside the map."""
+        import pos_supervisor as ps
+        from scan_loc import GridMap
+        sup = ps.PositionSupervisor(rate_hz=10.0, allow_vio=False, allow_lidar=True)
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        # Lock map_to_ekf with 2 normal rank-3 scans
+        for k in range(3):
+            t = 10.0 + k * 0.2
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            sup.on_lidar_fix(t, (0.0, 0.0, 0.0), 3, 0.85, 40, now=t, lxy=(20.0, 30.0), thr=5.0)
+            sup.step(t, vel_aiding_ok=True)
+        self.assertFalse(sup.lidar_lost)
+        # 1) Locked sparse rank-3 (n=19, inl=0.72, lxy0=9.0 >= 1.5*5.0) -> accepted ("ok") at pos_std=0.28 m
+        t1 = 10.8
+        sup.on_ekf_att(t1, q0)
+        sup.on_ekf_lpos(t1, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        st_ok = sup.on_lidar_fix(t1, (0.02, 0.0, 0.0), 3, 0.72, 19, now=t1, lxy=(9.0, 20.0), thr=5.0)
+        self.assertEqual(st_ok, "ok")
+        out = sup.step(t1, vel_aiding_ok=True)
+        self.assertEqual(out["source"], "lidar")
+        self.assertFalse(out["hover_hold"])
+        self.assertAlmostEqual(out["pos_std"], 0.28, places=2)
+        self.assertFalse(ps._should_lidar_search(
+            False, {"pose": np.zeros(3), "rank": 3, "inl": 0.72, "n": 19, "lxy": (9.0, 20.0), "thr": 5.0},
+            False, 0.50, 24))
+        # 2) Same n=19 with weak geometry (lxy0=6.0 < 1.5*5.0) or low inl (0.60 < 0.65) -> rejected ("bad_fix")
+        for dt_k, inl_k, lxy_k in ((0.2, 0.72, (6.0, 20.0)), (0.4, 0.60, (10.0, 20.0))):
+            sup.on_ekf_att(t1 + dt_k, q0)
+            sup.on_ekf_lpos(t1 + dt_k, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            self.assertEqual(sup.on_lidar_fix(t1 + dt_k, (0.02, 0.0, 0.0), 3, inl_k, 19, now=t1 + dt_k,
+                                              lxy=lxy_k, thr=5.0), "bad_fix")
+        # 3) While lidar_lost=True (relock): n=19 MUST remain strictly rejected!
+        sup.lidar_lost = True
+        sup.on_ekf_att(t1 + 0.6, q0)
+        sup.on_ekf_lpos(t1 + 0.6, 0.0, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        self.assertEqual(sup.on_lidar_fix(t1 + 0.6, (0.02, 0.0, 0.0), 3, 0.85, 19, now=t1 + 0.6,
+                                          lxy=(12.0, 20.0), thr=5.0), "bad_fix")
+        # 4) _scan_overlaps_map_bbox: inside map -> True, 6 m outside -> False
+        xs = np.linspace(-2.0, 2.0, 41)
+        pts = np.repeat(np.vstack([np.column_stack([xs, np.full_like(xs, -2.0)]),
+                                   np.column_stack([np.full_like(xs, 2.0), xs])]), 2, axis=0)
+        g = GridMap.build(pts, res=0.05, min_hits=2)
+        L_ring = np.column_stack([1.5 * np.cos(np.linspace(0, 2 * math.pi, 36, endpoint=False)),
+                                  1.5 * np.sin(np.linspace(0, 2 * math.pi, 36, endpoint=False))])
+        self.assertTrue(ps._scan_overlaps_map_bbox(g, L_ring, (0.0, 0.0, 0.0), 0.6, 6.0))
+        self.assertFalse(ps._scan_overlaps_map_bbox(g, L_ring, (-8.0, 0.0, 0.0), 0.6, 6.0))
+
+    def test_log32_obstacle_lidar_persist_blocks_1scan_rear_self_hit(self):
+        """Flight #3 (log32 CP#7) regression: single-scan 47 cm rear self-hit at 180 deg must be blocked by
+        both lidar_rmin=0.50 and persist_lidar_close(), while real approaching walls pass with 0 ms extra lag."""
+        import obstacle_px4 as op
+        # 1) rmin=0.50 drops 37-47 cm rear mast rays directly
+        n = 360
+        ranges = np.full(n, 5.0, dtype=np.float64)
+        ranges[178:184] = [0.473, 0.379, 0.373, 0.48, 0.49, 0.45]
+        bins_50 = op.lidar_bins(ranges, 0.0, 2.0 * math.pi / n, 0.0, 0.0, 1.2, rmin=0.50, kth=3)
+        self.assertGreaterEqual(int(bins_50[36]), 500, "rmin=0.50 failed to drop 37-49 cm self-hit rays")
+        # 2) persist_lidar_close blocks a 1-scan sudden jump 120 -> 55 cm at 180 deg (bin 36)
+        prev = np.full(op.NB, 801, dtype=np.int64)
+        prev[35:38] = 120
+        glitch = prev.copy()
+        glitch[36] = 55
+        out1 = op.persist_lidar_close(glitch, prev, dyaw_deg=0.0, close_cm=85)
+        self.assertEqual(int(out1[36]), 120, "1-scan sudden close glitch leaked through persist_lidar_close!")
+        # 3) Confirmed on 2nd consecutive scan -> passes immediately
+        out2 = op.persist_lidar_close(glitch, glitch, dyaw_deg=0.0, close_cm=85)
+        self.assertEqual(int(out2[36]), 55)
+        # 4) Real approaching wall (prev=110 cm < 85+35=120 cm -> curr=75 cm) passes with 0-scan extra lag!
+        prev_app = np.full(op.NB, 801, dtype=np.int64)
+        prev_app[0] = 110
+        curr_app = prev_app.copy()
+        curr_app[0] = 75
+        out_app = op.persist_lidar_close(curr_app, prev_app, dyaw_deg=0.0, close_cm=85)
+        self.assertEqual(int(out_app[0]), 75, "Approaching wall was delayed by persist_lidar_close!")
+
+    def test_log32_tonemapper_sunlight_doorway_stays_sharp_and_fast_ae(self):
+        """Flight #3 (log32) regression: ToneMapper keeps sunlit outdoor doorway (>5% frame) sharp instead of
+        smearing into blurry grey, still soft-clamps compact <5% lamp glares, and AutoExposure marks dark
+        indoor return (ratio ~2.5) urgent with stronger highlight drop."""
+        import types
+        import threading
+        import cv2
+        import rs_ir_pub as rip
+        rng = np.random.default_rng(3201)
+        img = np.clip(rng.normal(60, 12, size=(240, 320)), 20, 120).astype(np.uint8)
+        # Sunlit doorway covering 15% of frame (120x100 = 12000 / 76800 = 15.6%) with bright 240-255 edge
+        img[40:160, 110:210] = 250
+        img[70:130, 140:180] = 235  # indoor/outdoor window mullion contrast
+        tm = rip.ToneMapper()
+        self.assertAlmostEqual(tm.glare_thr, 248.0)
+        self.assertAlmostEqual(tm.glare_max_frac, 0.05)
+        lut = tm.lut(65.0, 12000.0, 32.0)
+        out = tm.process(img, lut)
+        # Sunlit doorway must remain bright & crisp (not overwritten with dark indoor median ~60-120!)
+        self.assertGreater(float(np.median(out[45:65, 115:205])), 190.0,
+                           "ToneMapper painted over sunlit doorway with dark grey blur!")
+        # Compact 2% lamp glare spot (>= 248 DN) IS still suppressed
+        lamp = np.clip(rng.normal(60, 8, size=(240, 320)), 20, 120).astype(np.uint8)
+        lamp[20:55, 140:180] = 252  # 35x40 = 1400 / 76800 = 1.8% < 5%
+        out_l = tm.process(lamp, lut)
+        self.assertLess(float(np.median(out_l[25:50, 145:175])), 170.0,
+                        "Compact 1.8% lamp glare spot was not soft-clamped!")
+        # AutoExposure urgent response on indoor dark return (p50=42 -> ratio~2.5) and heavy sat_roi=0.30
+        a = types.SimpleNamespace(
+            ae_exp_min=50.0, ae_exp_knee=12000.0, ae_exp_max=14000.0,
+            ae_gain_base=16.0, ae_gain_max=248.0, ae_target=80.0,
+            ae_sat_max=0.08, alt_ae_gap=1.5, alternate=True,
+        )
+        ae = rip.AutoExposure(a, lambda: None, threading.Lock())
+        try:
+            ae.cmd = (2000, 16)
+            ae.t_cmd = None
+            # Single frame at p50=42 (ratio ~ 2.49 > 2.0) -> immediately urgent (no 3-frame oor_streak wait!)
+            ae.update(42.0, 0.0, 2000.0, 16.0)
+            self.assertGreater(ae.cmd[0], 3500, "Dark indoor return (p50=42) did not trigger immediate urgent AE step!")
+            # Heavy sunlight sat_roi=0.30 -> drops by <= 0.45x in one step
+            ae.cmd = (12000, 16)
+            ae.t_cmd = None
+            ae.update(80.0, 0.30, 12000.0, 16.0)
+            self.assertLessEqual(ae.cmd[0], 5600, "Heavy sunlight sat_roi=0.30 did not step down by 0.45x!")
+        finally:
+            ae.stop()
+
+    def test_log32_strong_relock_ydlidar_50ray_no_thrash(self):
+        """Flight #3 (log32 t=397..411 s) regression: 50-ray YDLIDAR S2 return-to-desk relock (n=50, inl=0.94,
+        lxy0=22.0 >= 3*5.0) must open decaying prior headroom without relock-drop thrashing, while a weak
+        corridor alias (n=30, inl=0.73) keeps prior capped at 0.45 m."""
+        import pos_supervisor as ps
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        sup = ps.PositionSupervisor(rate_hz=10.0, allow_vio=False, allow_lidar=True)
+        sup.map_to_ekf = (0.0, 0.0, 0.0)
+        sup.lidar_lost = True
+        for k in range(2):
+            t = 397.0 + k * 0.2
+            sup.on_ekf_att(t, q0)
+            sup.on_ekf_lpos(t, 1.55, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            st = sup.on_lidar_fix(t, (0.0, 0.0, 0.0), 3, 0.94, 50, now=t, lxy=(22.0, 44.0), thr=5.0)
+        self.assertEqual(st, "relock")
+        sup.on_ekf_att(397.4, q0)
+        sup.on_ekf_lpos(397.4, 1.50, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+        prior, need_s, _ = sup.map_prior_from_ekf(397.4)
+        self.assertFalse(need_s)
+        self.assertLess(abs(float(prior[0])), 0.12, "50-ray strong relock snapped prior away to %.2f m!" % prior[0])
+
+        # Weak corridor alias (n=30, inl=0.73) MUST stay capped at lidar_prior_err_cap=0.45 m
+        sup2 = ps.PositionSupervisor(rate_hz=10.0, allow_vio=False, allow_lidar=True)
+        sup2.map_to_ekf = (0.0, 0.0, 0.0)
+        sup2.lidar_lost = True
+        for k in range(2):
+            t = 194.0 + k * 0.2
+            sup2.on_ekf_att(t, q0)
+            sup2.on_ekf_lpos(t, 1.70, 0.0, -1.2, 0.0, 0.0, 0.0, hagl=1.2, hagl_valid=True)
+            st2 = sup2.on_lidar_fix(t, (0.0, 0.0, 0.0), 3, 0.73, 30, now=t, lxy=(21.7, 24.9), thr=5.0)
+        self.assertEqual(st2, "relock")
+        self.assertAlmostEqual(sup2._lidar_prior_allow[1], sup2.lidar_prior_err_cap, places=3)
+
+    def test_log33_deskew_scan_yaw_45dps_and_gyro_rate(self):
+        """Flight #4 (log33 -> 45 deg/s yaw) regression: deskew_scan_yaw removes +-3.75 deg / +-26 cm
+        intra-scan rotational smear of a 6 Hz CW YDLIDAR S2 revolution for both CW and CCW spins,
+        stays a no-op in --sim (scan_time=0) and at rest, and scan_yaw_rate_ned averages gyro_buf."""
+        import pos_supervisor as ps
+        import scan_loc as sl
+
+        # Build a clean 8 m x 8 m square room (walls at x=+-4, y=+-4) and simulate a 6 Hz CW scan at +-45 deg/s
+        half = 4.0
+        n_rays = 180
+        angles = np.linspace(-math.pi, math.pi, n_rays, endpoint=False)
+        scan_time = 1.0 / 6.0
+        for wz_deg in (45.0, -45.0, 60.0):
+            wz_ned = math.radians(wz_deg)
+            wz_flu = -wz_ned
+            # For each CW lidar beam at CCW angle a, its measurement time relative to scan midpoint is dt_i
+            frac = ((-angles) / (2.0 * math.pi)) % 1.0
+            dt_i = (frac - 0.5) * scan_time
+            # World ray angle when beam fires: beam_world = body_yaw_flu(t_i) + a = wz_flu * dt_i + a
+            world_a = wz_flu * dt_i + angles
+            ca, sa = np.cos(world_a), np.sin(world_a)
+            rx = np.where(np.abs(ca) > 1e-9, half / np.abs(ca), 1e9)
+            ry = np.where(np.abs(sa) > 1e-9, half / np.abs(sa), 1e9)
+            ranges = np.minimum(rx, ry)
+            L_raw = np.column_stack((ranges * np.cos(angles), ranges * np.sin(angles)))
+            # Raw skewed points deviate sharply from the x=+-4 / y=+-4 walls (up to ~26-35 cm at corners!)
+            err_raw = np.minimum(np.abs(np.abs(L_raw[:, 0]) - half), np.abs(np.abs(L_raw[:, 1]) - half))
+            self.assertGreater(float(np.max(err_raw)), 0.18, "Synthetic %g deg/s scan should smear >18 cm" % wz_deg)
+
+            L_fix = ps.deskew_scan_yaw(L_raw, angles, wz_ned, scan_time, yaw_off=0.0, ref_frac=0.5)
+            err_fix = np.minimum(np.abs(np.abs(L_fix[:, 0]) - half), np.abs(np.abs(L_fix[:, 1]) - half))
+            self.assertLess(float(np.max(err_fix)), 1e-6, "Deskewed %g deg/s scan residual %.4f m!" % (wz_deg, float(np.max(err_fix))))
+
+        # Edge cases: sim (scan_time=0), stationary (<0.5 deg), NaN, empty
+        L0 = np.array([[2.0, 0.0], [0.0, 2.0]])
+        a0 = np.array([0.0, math.pi * 0.5])
+        self.assertTrue(np.array_equal(ps.deskew_scan_yaw(L0, a0, 1.0, 0.0), L0))
+        self.assertTrue(np.array_equal(ps.deskew_scan_yaw(L0, a0, 0.01, scan_time), L0))
+        self.assertTrue(np.array_equal(ps.deskew_scan_yaw(L0, a0, float("nan"), scan_time), L0))
+        self.assertEqual(len(ps.deskew_scan_yaw(np.zeros((0, 2)), np.zeros(0), 1.0, scan_time)), 0)
+
+        # PositionSupervisor.scan_yaw_rate_ned averages gyro_buf over [t_start, t_start + scan_time]
+        sup = ps.PositionSupervisor(rate_hz=10.0)
+        wz_true = math.radians(45.0)
+        for k in range(40):
+            tk = 10.0 + k * 0.01
+            sup.on_ekf_gyro(tk, wz_true * 0.01, wz_true)
+        wz_got = sup.scan_yaw_rate_ned(10.05, scan_time)
+        self.assertAlmostEqual(wz_got, wz_true, places=3)
+        # Fallback to ekf_yaw_rate when gyro_buf does not cover t_start
+        sup2 = ps.PositionSupervisor(rate_hz=10.0)
+        sup2.ekf_yaw_rate = -0.65
+        self.assertAlmostEqual(sup2.scan_yaw_rate_ned(100.0, scan_time), -0.65, places=6)
 
 
 if __name__ == "__main__":

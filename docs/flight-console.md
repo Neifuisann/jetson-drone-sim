@@ -36,7 +36,8 @@ The left of the window is one painted stage, the right a side panel (checks, sta
   (`http://127.0.0.1:14680`, HTTP 503 if offline). `Set home here` also syncs `POST /home/set`. Active mission waypoints
   render as a green dashed path with numbered circles on the map.
 - **Attitude ball** (bottom dock): heading-up, horizon from roll / pitch, compass ring, obstacles closer than
-  4 m as arcs (red < CP_DIST + 0.2 m, orange < 1.5 m), home direction `H` with a dashed line, heading on top.
+  4 m as arcs (red < CP_DIST + 0.2 m, orange < max(1.5 m, CP_DIST + 0.6 m); default CP_DIST 1.2 m, synced from
+  FC preflight checks), home direction `H` with a dashed line, heading on top.
 - **Flight numbers**: `D` distance to home (m), `H` height over home (m, EKF), `H.S` / `V.S` (m/s),
   `AGL` PB04 (cm), nearest obstacle (cm and bearing), and what EKF2 fuses.
 

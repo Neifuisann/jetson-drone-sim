@@ -1,0 +1,12 @@
+# Tarot T810 / Kakute H7 (PX4 v1.18.0): eliminate StickAccelerationXY braking wobble + 45 deg/s yaw (2026-12-19)
+# Evidence: log32/log33 (sess255/sess256):
+#   - StickAccelerationXY.cpp (MPC_POS_MODE=4, MPC_VEL_MANUAL=1.0): MPC_ACC_HOR=1.5 + MPC_JERK_MAX=3.5 gave
+#     virtual braking drag 6-12 s^-1 (1.96-2.30 m/s^2) that JERK=3.5 could not unwind before zero crossing,
+#     producing 4-6 oscillations (+0.25 m/s overshoot, 2.0-3.6 s wobble before lock). MPC_ACC_HOR=0.9 +
+#     MPC_JERK_MAX=4.5 eliminates all setpoint reversals (coupled rebound 6.7 -> 0.9 deg, lock ~1.0 s).
+#   - MPC_MAN_Y_MAX 20 -> 45 deg/s, MPC_MAN_Y_TAU 0.20 -> 0.25 s (paired with pos_supervisor.py lidar gyro deskew;
+#     belly_vel held 93.3% airborne during log33 yaw turns and supports up to 68.8 deg/s).
+1	1	MPC_ACC_HOR	0.9	9
+1	1	MPC_JERK_MAX	4.5	9
+1	1	MPC_MAN_Y_MAX	45.0	9
+1	1	MPC_MAN_Y_TAU	0.25	9

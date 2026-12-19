@@ -41,12 +41,18 @@ Why each default is what it is:
                      and yaw reset. Instead, VIO jumps, restarts, quality drops, and lidar <-> VIO
                      switches are absorbed internally by re-anchoring to the current EKF pose (or
                      into the unpaid offset corr_xy for lidar relocks), producing zero step.
-  --pos-std-hover 0.20 m / --pos-std-lidar 0.35 m / --pos-std-vio 0.45 m
+  --pos-std-hover 0.20 m / --pos-std-lidar 0.22 m / --pos-std-lidar-yaw 0.90 m / --pos-std-vio 0.35 m
                      Large variance makes fusion gentle by construction (EKF2_EV_NOISE_MD 0 uses
                      max(msg_var, EKF2_EVP_NOISE^2); keep EKF2_EVP_NOISE 0.15 so these pass through).
                      Hover-hold tightens lidar to 0.20 m only when sticks are centred, speed < 0.10 m/s,
-                     tilt < 5.0 deg, rank-3 fix, >= 50 matched points, inliers >= 0.60, held >= 0.5 s.
-                     Moving or tilted immediately falls back to 0.35 m (lidar) or 0.45 m (VIO).
+                     tilt < 10.0 deg, rank-3 fix, >= 28 matched points, inliers >= 0.60, held >= 0.5 s.
+                     During in-place manual yaw (|wz| >= 10 deg/s, XY sticks centred, speed < 0.25 m/s,
+                     EKF velocity healthy), lidar pos_std relaxes to --pos-std-lidar-yaw (0.90 m) while
+                     yaw_std stays 0.10 rad: log31 (2026-12-18) showed tight 0.20 m lidar EV_pos across
+                     PX4's 200 ms delayed fusion horizon + EKF2_TAU_POS=0.25 s created +260 ms position
+                     phase lag vs EKF velocity (4.4 s orbit, 0.27 m max_ex), whereas loose EV_pos in the
+                     same flight (Turn #5) and log17 Turn #3 held 0.08-0.12 m centroid radius. Pure yaw
+                     stick keeps xy_sticks_centred=True so hover_calm jump absorption stays active.
   --vio-jump 0.25 m, --vio-ekf-err 0.35 m, --speed-max 2.5 m/s
                      log79/log80 (2026-12-03) had OpenVINS run away at ~1 m/s and step up to 3.76 m
                      while hovering. Any single-frame VIO jump > 0.25 m (or > (ekf_speed + 1.5)*dt),
@@ -119,6 +125,19 @@ Why each default is what it is:
                          does not stop EV_pos and trigger startEvPosFusion() xy_reset_counter++.
                      (5) VIO velocity lag compensation: propagate differentiated OpenVINS velocity forward
                          from its window midpoint (~250 ms behind) via tilt F=ma integral (zero EKF vel feedback).
+  Flight #2 (log31, 2026-12-18) dim-room VIO, AutoMap, and sparse-lidar optimizations:
+                     (1) Dim-room VIO feature curve (--feat-min 2 --feat-good 8, was 3 / 10): rec_20261218_134722
+                         showed OpenVINS 1 s accuracy at feat 5-7 (p50 0.032-0.045 m, p90 0.096-0.126 m) matched
+                         feat >= 8 (0.030 / 0.101 m), while n <= 4 degraded; n <= 4 remains rejected (q <= 33),
+                         n = 5 stays usable (q = 50 at gentle pos_std 0.45 m), and n = 6 recovers (q = 66 >= 65),
+                         eliminating both airborne holdover->none EKF XY resets in log31.
+                     (2) AutoMap repeatable-cell gating (extend_min_new_cells=6, fast_frontier >= 10 cells with
+                         >= extend_min_hits hits): stops 1-cell transient-ray rebuild spam (log31 ran 24 rebuilds
+                         / 26.1 s CPU, 10 adding 0-4 cells) while still extending promptly into new rooms.
+                     (3) Locked sparse rank-3 lidar tracking (18 <= n < 24 when already locked, inl >= 0.65,
+                         lxy0 >= 1.5*thr, gentle pos_std 0.28 m; relock stays strict) + out-of-map bbox overlap
+                         check + consecutive-unusable search backoff + skip impossible wide_search when
+                         n_raw < relock_min_pts (cuts log31 did_search Nano CPU burn without missing relocks).
   ESC telemetry      Subscribes gracefully to /fmu/out/esc_status (when published by PX4 dds_topics.yaml) and
                      exposes fc.esc + top-level esc_max_c / esc_temps_c in .vio_px4.json (ignores AM32 EDT
                      esc_voltage which drifted 16.5 -> 21.8 V with heat in log13).
@@ -216,6 +235,33 @@ def quat_from_rpy_wxyz(roll, pitch, yaw):
 def rot2_xy(angle, x, y):
     c, s = math.cos(angle), math.sin(angle)
     return c * x - s * y, s * x + c * y
+
+
+def deskew_scan_yaw(L, beam_angles, wz_ned, scan_time, yaw_off=0.0, ref_frac=0.5):
+    """Un-skew a clockwise YDLIDAR S2 revolution in FLU body frame using gyro yaw rate.
+
+    ydlidar_s2.py stamps each scan at the revolution's first packet (lidar 0 deg mark) and sweeps
+    clockwise over scan_time (~0.167 s at 6 Hz), publishing CCW angles a = -rad(cw_deg) + yaw_off.
+    Rotating each beam by d_yaw_flu = (-wz_ned) * (frac - ref_frac) * scan_time projects all beams
+    to the exact body FLU frame at t_ref = t_start + ref_frac * scan_time (removes 7.5 deg / +-26 cm
+    smear at 45 deg/s yaw; no-op when scan_time <= 0 or |wz_ned| * scan_time < 0.5 deg).
+    """
+    if L is None or len(L) == 0:
+        return L
+    if not (math.isfinite(wz_ned) and math.isfinite(scan_time)) or scan_time <= 0.0:
+        return L
+    st = max(0.03, min(0.50, float(scan_time)))
+    wz = max(-3.5, min(3.5, float(wz_ned)))
+    if abs(wz) * st < math.radians(0.5):
+        return L
+    ang = np.asarray(beam_angles, dtype=float)
+    if len(ang) != len(L):
+        return L
+    frac = (-(ang - float(yaw_off)) / (2.0 * math.pi)) % 1.0
+    d_yaw_flu = (-wz) * (frac - float(ref_frac)) * st
+    c = np.cos(d_yaw_flu)
+    s = np.sin(d_yaw_flu)
+    return np.column_stack((c * L[:, 0] - s * L[:, 1], s * L[:, 0] + c * L[:, 1]))
 
 
 def _thick_wall_tables_of(g):
@@ -1353,7 +1399,8 @@ class AutoMap(object):
                  probe_scans=4, probe_dt=0.4, min_inl=0.60, min_pts=24, max_res_m=0.055, min_agree=3,
                  extend_period_s=8.0, extend_min_scans=8, extend_min_novel_pts=40, max_search_attempts=2,
                  max_ext_scans=120, probe_min_hagl=0.75, probe_max_vz=0.30,
-                 extend_min_inl=0.55, extend_min_lxy0=12.0, extend_min_hits=3, max_occ=8000):
+                 extend_min_inl=0.55, extend_min_lxy0=12.0, extend_min_hits=3, max_occ=8000,
+                 extend_min_new_cells=None):
         self.mode = str(mode)
         self.map_dir = str(map_dir or "")
         self.max_candidates = int(max_candidates)
@@ -1370,6 +1417,10 @@ class AutoMap(object):
         self.extend_period_s = float(extend_period_s)
         self.extend_min_scans = int(extend_min_scans)
         self.extend_min_novel_pts = int(extend_min_novel_pts)
+        self.extend_min_new_cells = (
+            int(max(1, extend_min_new_cells)) if extend_min_new_cells is not None
+            else max(2, int(self.extend_min_novel_pts // 6))
+        )
         self.max_search_attempts = int(max_search_attempts)
         self.max_ext_scans = int(max(extend_min_scans, max_ext_scans))
         self.probe_min_hagl = float(probe_min_hagl)
@@ -1397,6 +1448,9 @@ class AutoMap(object):
         self._ext_pts = []
         self._ext_poses = []
         self._ext_novel_counts = []
+        self._ext_cell_sets = []
+        self._ext_cell_hits = {}
+        self._ext_ready_cells = 0
         self._ext_err_hist = collections.deque(maxlen=40)
         self._ext_scans = 0
         self._ext_novel_pts = 0
@@ -1676,38 +1730,73 @@ class AutoMap(object):
             sparse_gap = ((dc <= 0.08) & (c3 <= 2) & (c5 <= 4)) | ((dc > 0.08) & (c5 <= 1))
             keep_mask[np.flatnonzero(cand_gap)[sparse_gap]] = True
         if self._last_extend_t is not None and t_f < self._last_extend_t - 0.5:
-            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+            self._clear_ext_buf()
             self._ext_err_hist.clear()
-            self._ext_scans, self._ext_novel_pts = 0, 0
             self._last_extend_t = t_f
-        self._ext_pts.append(W[keep_mask])
+        W_keep = W[keep_mask]
+        W_nov = W[novel_mask]
+        res_g = float(gmap.res) if gmap.res > 0 else 0.05
+        ox_g, oy_g = float(gmap.origin[0]), float(gmap.origin[1])
+        ix_k = np.floor((W_nov[:, 0] - ox_g) / res_g).astype(np.int32)
+        iy_k = np.floor((W_nov[:, 1] - oy_g) / res_g).astype(np.int32)
+        scan_cells = set(zip(ix_k.tolist(), iy_k.tolist()))
+        self._ext_pts.append(W_keep)
         self._ext_poses.append((t_f, mx, my, myaw))
         self._ext_novel_counts.append(novel)
+        self._ext_cell_sets.append(scan_cells)
         self._ext_novel_pts += novel
+        min_h = self.extend_min_hits
+        for cell in scan_cells:
+            c_new = self._ext_cell_hits.get(cell, 0) + 1
+            self._ext_cell_hits[cell] = c_new
+            if c_new == min_h:
+                self._ext_ready_cells += 1
         # Bound RAM & pipe payload on 4 GB Jetson Nano: evict stale novel scans and cap total buffered scans
         max_age_s = max(2.0 * self.extend_period_s, 30.0)
         while self._ext_poses and (t_f - self._ext_poses[0][0]) > max_age_s:
-            self._ext_pts.pop(0)
-            self._ext_poses.pop(0)
-            self._ext_novel_pts -= self._ext_novel_counts.pop(0)
+            self._evict_oldest_ext()
         while len(self._ext_pts) > self.max_ext_scans:
-            self._ext_pts.pop(0)
-            self._ext_poses.pop(0)
-            self._ext_novel_pts -= self._ext_novel_counts.pop(0)
+            self._evict_oldest_ext()
         self._ext_scans = len(self._ext_pts)
         if self._last_extend_t is None:
             self._last_extend_t = t_f
         due_time = (t_f - self._last_extend_t) >= self.extend_period_s
-        enough_novel = self._ext_novel_pts >= self.extend_min_novel_pts
+        enough_novel = (
+            self._ext_novel_pts >= self.extend_min_novel_pts
+            and self._ext_ready_cells >= self.extend_min_new_cells
+        )
         # Fast frontier trigger when flying into newly unmapped space (e.g. log27 -8 m excursion):
-        # rebuild promptly (>= 5 verified rank-3 scans, >= 40 novel pts, >= 3.0 s cooldown) so ICP
-        # retains corridor lock while exploring deeper into the room.
+        # require >= max(extend_min_new_cells, 10) repeatable novel cells (50 cm of real wall with >= min_hits
+        # hits) instead of raw transient noise rays, stopping 1-cell rebuild spam (log31: 24 rebuilds, 26.1 s CPU).
         fast_frontier = (
             self._ext_novel_pts >= max(self.extend_min_novel_pts, 40)
+            and self._ext_ready_cells >= max(self.extend_min_new_cells, 10)
             and self._ext_scans >= min(self.extend_min_scans, 5)
             and (t_f - self._last_extend_t) >= min(self.extend_period_s, 3.0)
         )
         return bool((due_time and self._ext_scans >= self.extend_min_scans and enough_novel) or fast_frontier)
+
+    def _clear_ext_buf(self):
+        self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
+        self._ext_cell_sets = []
+        self._ext_cell_hits = {}
+        self._ext_ready_cells = 0
+        self._ext_scans, self._ext_novel_pts = 0, 0
+
+    def _evict_oldest_ext(self):
+        self._ext_pts.pop(0)
+        self._ext_poses.pop(0)
+        self._ext_novel_pts -= self._ext_novel_counts.pop(0)
+        old_cells = self._ext_cell_sets.pop(0) if self._ext_cell_sets else ()
+        min_h = self.extend_min_hits
+        for cell in old_cells:
+            c_prev = self._ext_cell_hits.get(cell, 0)
+            if c_prev == min_h:
+                self._ext_ready_cells = max(0, self._ext_ready_cells - 1)
+            if c_prev <= 1:
+                self._ext_cell_hits.pop(cell, None)
+            else:
+                self._ext_cell_hits[cell] = c_prev - 1
 
     def run_extend(self, t, gmap, worker=None):
         """Merge buffered novel scans into gmap off-GIL, run sanity checks, and save atomically."""
@@ -1715,15 +1804,13 @@ class AutoMap(object):
             return False, None, "nothing_to_extend"
         orig_occ = int(gmap.occ.sum())
         if self.max_occ > 0 and orig_occ >= self.max_occ:
-            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
-            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._clear_ext_buf()
             self._last_extend_t = float(t)
             self.info = "update skipped (max_occ_reached_%d)" % orig_occ
             return False, None, "max_occ_reached"
         valid_ext = [w for w in self._ext_pts if len(w) > 0]
         if not valid_ext:
-            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
-            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._clear_ext_buf()
             self._last_extend_t = float(t)
             return False, None, "nothing_to_extend"
         prev_status = self.status
@@ -1760,13 +1847,11 @@ class AutoMap(object):
         except Exception as e:  # noqa: BLE001
             self.status = prev_status
             self.info = "update error: %r" % e
-            self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
-            self._ext_scans, self._ext_novel_pts = 0, 0
+            self._clear_ext_buf()
             self._last_extend_t = float(t)
             return False, None, repr(e)
 
-        self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
-        self._ext_scans, self._ext_novel_pts = 0, 0
+        self._clear_ext_buf()
         self._ext_occ_ref = self._ext_n3 = self._ext_n5 = None
         self._last_extend_t = float(t)
         self.status = prev_status
@@ -2024,6 +2109,7 @@ class PositionSupervisor(object):
         max_yaw_lead_deg=12.0,
         pos_std_hover=0.20,
         pos_std_lidar=0.22,
+        pos_std_lidar_yaw=0.90,
         pos_std_vio=0.35,
         pos_std_r2_vio=0.45,
         pos_std_r2_unconstrained=10.0,
@@ -2051,8 +2137,8 @@ class PositionSupervisor(object):
         holdover_vel_s=9.0,
         pos_std_holdover=1.50,
         yaw_std_holdover=0.50,
-        vio_feat_min=3,
-        vio_feat_good=10,
+        vio_feat_min=2,
+        vio_feat_good=8,
         vio_sigma_rate=0.05,
         vio_settle_s=0.8,
         vio_speed_max=2.5,
@@ -2097,6 +2183,7 @@ class PositionSupervisor(object):
 
         self.pos_std_hover = float(pos_std_hover)
         self.pos_std_lidar = float(pos_std_lidar)
+        self.pos_std_lidar_yaw = float(pos_std_lidar_yaw)
         self.pos_std_vio = float(pos_std_vio)
         self.pos_std_r2_vio = float(pos_std_r2_vio)
         self.pos_std_r2_unconstrained = float(pos_std_r2_unconstrained)
@@ -2194,7 +2281,9 @@ class PositionSupervisor(object):
 
         # RC sticks
         self.rc_t = None
+        self.xy_sticks_centred = True
         self.sticks_centred = True
+        self._prev_yaw_inplace = False
 
         # Lidar map -> EKF NED rigid 2D transform: (tx, ty, dyaw)
         # Map pose (mx, my, myaw) in NWU/FLU converts to NED-handed (mx, -my, -myaw), then:
@@ -2475,6 +2564,18 @@ class PositionSupervisor(object):
         f = (t - b0[0]) / max(b1[0] - b0[0], 1e-6)
         return b0[1] + f * (b1[1] - b0[1])
 
+    def scan_yaw_rate_ned(self, t_start, scan_time):
+        """Average NED yaw rate (rad/s) over [t_start, t_start + scan_time] for lidar scan deskew."""
+        if not (math.isfinite(scan_time) and scan_time > 0.01):
+            return 0.0
+        gy0 = self.gyro_yaw_at(t_start)
+        gy1 = self.gyro_yaw_at(t_start + scan_time)
+        if gy0 is not None and gy1 is not None:
+            wz = (gy1 - gy0) / float(scan_time)
+            if math.isfinite(wz):
+                return wz
+        return float(self.ekf_yaw_rate) if math.isfinite(self.ekf_yaw_rate) else 0.0
+
     def _gyro_pred_yaw(self, t):
         if self.yaw_anchor is None:
             return None
@@ -2551,7 +2652,8 @@ class PositionSupervisor(object):
                 and math.isfinite(float(pitch)) and math.isfinite(float(yaw))):
             return
         self.rc_t = float(t)
-        self.sticks_centred = (math.hypot(roll, pitch) < self.stick_dz and abs(yaw) < self.stick_dz)
+        self.xy_sticks_centred = (math.hypot(roll, pitch) < self.stick_dz)
+        self.sticks_centred = (self.xy_sticks_centred and abs(yaw) < self.stick_dz)
 
     def ekf_at(self, t):
         """Interpolate EKF state (x, y, z, vx, vy, vz, roll, pitch, yaw, hagl) at timestamp t."""
@@ -2686,7 +2788,9 @@ class PositionSupervisor(object):
             except (TypeError, ValueError, IndexError):
                 r2_lxy1_ok = False
         # Allow valid rank-2 corridor constraints (including sparse n>=16 wall hits and bounded lateral-only
-        # aid while lidar_lost=True during yaw turns as in log27 air_t=90-110 s).
+        # aid while lidar_lost=True during yaw turns as in log27 air_t=90-110 s), and allow high-confidence
+        # sparse rank-3 scans (18 <= n < lidar_min_pts, inl >= 0.65, lxy0 >= 1.5*thr) ONLY while already locked
+        # so sparse YDLIDAR S2 hallway scans (log31: 25-31 total rays) do not trigger false lidar_lost drops.
         r2_min_pts = min(self.lidar_min_pts, 16)
         allow_r2 = (
             self.map_to_ekf is not None
@@ -2697,7 +2801,28 @@ class PositionSupervisor(object):
             and n_pts >= r2_min_pts
             and r2_lxy1_ok
         )
-        req_pts = r2_min_pts if allow_r2 else self.lidar_min_pts
+        sparse_r3_min_pts = min(self.lidar_min_pts, 18)
+        sparse_r3_cond_ok = False
+        if lxy is not None and thr is not None:
+            try:
+                l0_f, thr_f = float(lxy[0]), float(thr)
+                sparse_r3_cond_ok = (math.isfinite(l0_f) and math.isfinite(thr_f)
+                                     and thr_f > 0.0 and l0_f >= self.lidar_relock_min_cond * thr_f)
+            except (TypeError, ValueError, IndexError):
+                sparse_r3_cond_ok = False
+        is_gap_pre = (self.lidar_last_good_err is not None
+                      and t_scan - self.lidar_last_good_err[0] > self.lidar_relock_gap_s)
+        allow_sparse_r3 = (
+            self.map_to_ekf is not None
+            and not self.lidar_lost
+            and not is_gap_pre
+            and rank == 3
+            and inl_ok
+            and inl_f >= max(self.lidar_min_inl, 0.65)
+            and n_pts >= sparse_r3_min_pts
+            and sparse_r3_cond_ok
+        )
+        req_pts = r2_min_pts if allow_r2 else (sparse_r3_min_pts if allow_sparse_r3 else self.lidar_min_pts)
         if not pose_ok or (rank < 3 and not allow_r2) or not inl_ok or n_pts < req_pts:
             if pose_ok and rank < 3:
                 self.lidar_stats["low_rank"] += 1
@@ -2841,9 +2966,12 @@ class PositionSupervisor(object):
                         "u_ned": None,
                     }
                     self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
+                    l0_strong = (max(15.0, 3.0 * float(thr))
+                                 if (thr is not None and math.isfinite(float(thr)) and float(thr) > 0.0)
+                                 else 15.0)
                     strong_relock = (
-                        inl >= 0.85 and lxy is not None
-                        and math.isfinite(float(lxy[0])) and float(lxy[0]) >= 50.0
+                        inl >= 0.85 and n_pts >= 36 and lxy is not None
+                        and math.isfinite(float(lxy[0])) and float(lxy[0]) >= l0_strong
                     )
                     allow_r = (max(self.lidar_prior_err_cap, math.hypot(err_x, err_y) + 0.15)
                                if strong_relock else self.lidar_prior_err_cap)
@@ -2895,9 +3023,12 @@ class PositionSupervisor(object):
                 self.lidar_last_good_err[0], self.lidar_last_good_err[1], self.lidar_last_good_err[2],
                 lx, ly, ex, ey,
             ))
+        l0_strong = (max(15.0, 3.0 * float(thr))
+                     if (thr is not None and math.isfinite(float(thr)) and float(thr) > 0.0)
+                     else 15.0)
         strong_2d_lock = (
-            inl >= 0.85 and lxy is not None
-            and math.isfinite(float(lxy[0])) and float(lxy[0]) >= 50.0
+            inl >= 0.85 and n_pts >= 36 and lxy is not None
+            and math.isfinite(float(lxy[0])) and float(lxy[0]) >= l0_strong
         )
         if rank == 3 and not strong_2d_lock and t_scan >= self.ekf_vel_suspect_until and len(self._lidar_err_hist) >= 3:
             old = None
@@ -2933,6 +3064,7 @@ class PositionSupervisor(object):
             "ekf_x": ex, "ekf_y": ey, "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": eyaw,
             "gyaw": self.gyro_yaw_at(t_scan), "xy_rst": self.ekf_rst_counts["xy"],
             "u_ned": u_ned,
+            "sparse_r3": bool(allow_sparse_r3 and n_pts < self.lidar_min_pts),
         }
         self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
         if rank == 3:
@@ -4053,6 +4185,7 @@ class PositionSupervisor(object):
             self.hover_hold = False
             self.hover_since = None
             self._prev_hover_calm = False
+            self._prev_yaw_inplace = False
             self._log_none(now)
             return None
         if now - self.ekf_lpos_t > self.stale_s or now - self.ekf_att_t > self.stale_s:
@@ -4061,6 +4194,7 @@ class PositionSupervisor(object):
             self.hover_hold = False
             self.hover_since = None
             self._prev_hover_calm = False
+            self._prev_yaw_inplace = False
             self._log_none(now)
             return None
 
@@ -4120,7 +4254,7 @@ class PositionSupervisor(object):
             and lf is not None
             and lf["rank"] == 3
             and lf["inl"] >= self.lidar_min_inl
-            and lf["n"] >= self.lidar_min_pts
+            and (lf["n"] >= self.lidar_min_pts or lf.get("sparse_r3", False))
             and ((-0.10 <= lidar_age <= self.lidar_stale_s) or lidar_in_grace)
         )
         lidar_fresh = bool(self.allow_lidar and (r3_locked_ok or r2_locked_ok or r2_aid_ok))
@@ -4254,6 +4388,7 @@ class PositionSupervisor(object):
             self.hover_hold = False
             self.hover_since = None
             self._prev_hover_calm = False
+            self._prev_yaw_inplace = False
             self._log_none(now)
             return None
 
@@ -4270,14 +4405,15 @@ class PositionSupervisor(object):
                          and self._r2_using_vio != bool(vio_r2_fresh))
         c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
         speed_xy_now = math.hypot(self.ekf_vel[0], self.ekf_vel[1])
-        # Hands-off hover (manual/hold modes only, not OFFBOARD/MISSION/RTL):
-        # live RC sticks centred & low horizontal speed (with 0.15/0.22 m/s hysteresis to avoid chatter).
+        # Hands-off XY hover (manual/hold modes only, not OFFBOARD/MISSION/RTL):
+        # live roll/pitch sticks centred & low horizontal speed (with 0.15/0.22 m/s hysteresis to avoid chatter).
+        # Pure yaw-stick rotation keeps hover_calm active so sudden lidar clutter jumps are damped instead of yanking XY.
         spd_calm_lim = 0.22 if self._prev_hover_calm else 0.15
         hover_calm = (
             not self.auto_nav
             and self.rc_t is not None
             and 0.0 <= (now - self.rc_t) <= 1.0
-            and self.sticks_centred
+            and self.xy_sticks_centred
             and speed_xy_now < spd_calm_lim
         )
         vio_of_guard = (
@@ -4518,37 +4654,61 @@ class PositionSupervisor(object):
             self.hover_hold = False
 
         if self.hover_hold:
+            self._prev_yaw_inplace = False
             pos_std, yaw_std = self.pos_std_hover, self.yaw_std_hover
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
-        elif self.active_source == "lidar":
-            if lidar_in_grace:
-                pos_std = max(self.pos_std_lidar, 0.35)
-            elif (lf is not None and lf["inl"] >= 0.85 and lf["n"] >= 60
-                    and (abs(self.ekf_yaw_rate) < math.radians(15.0) or self.gyro_t is not None)):
-                pos_std = min(self.pos_std_lidar, 0.16)
-            elif lf is not None and lf["inl"] >= 0.80 and lf["n"] >= 45 and abs(self.ekf_yaw_rate) < math.radians(15.0):
-                pos_std = min(self.pos_std_lidar, 0.18)
-            elif lf is not None and lf["inl"] >= 0.75 and lf["n"] >= 36:
-                pos_std = min(self.pos_std_lidar, 0.20)
+        elif self.active_source in ("lidar", "lidar_r2"):
+            rc_xy_ok = (self.rc_t is None or now - self.rc_t > 1.0) or self.xy_sticks_centred
+            yaw_thr = math.radians(6.0 if self._prev_yaw_inplace else 10.0)
+            yaw_inplace = (
+                not self.auto_nav
+                and rc_xy_ok
+                and speed_xy < 0.25
+                and abs(self.ekf_yaw_rate) >= yaw_thr
+                and now >= self.ekf_vel_suspect_until
+            )
+            self._prev_yaw_inplace = bool(yaw_inplace)
+            if self.active_source == "lidar":
+                if yaw_inplace and self.pos_std_lidar_yaw > 0.0:
+                    # Relax lidar XY pull during manual in-place yaw while keeping yaw_std tight (log31 Turn #1):
+                    # avoids +260 ms delayed-horizon EKF position phase-lag limit cycles while belly_vel/OF hold XY.
+                    pos_std = max(self.pos_std_lidar, self.pos_std_lidar_yaw)
+                elif lidar_in_grace:
+                    pos_std = max(self.pos_std_lidar, 0.35)
+                elif (lf is not None and lf["inl"] >= 0.85 and lf["n"] >= 60
+                        and (abs(self.ekf_yaw_rate) < math.radians(15.0) or self.gyro_t is not None)):
+                    pos_std = min(self.pos_std_lidar, 0.16)
+                elif lf is not None and lf["inl"] >= 0.80 and lf["n"] >= 45 and abs(self.ekf_yaw_rate) < math.radians(15.0):
+                    pos_std = min(self.pos_std_lidar, 0.18)
+                elif lf is not None and lf["inl"] >= 0.75 and lf["n"] >= 36:
+                    pos_std = min(self.pos_std_lidar, 0.20)
+                elif lf is not None and lf.get("sparse_r3", False):
+                    pos_std = max(self.pos_std_lidar, 0.28)
+                else:
+                    pos_std = self.pos_std_lidar
+                yaw_std = self.yaw_std_lidar
+                pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
             else:
-                pos_std = self.pos_std_lidar
-            yaw_std = self.yaw_std_lidar
-            pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
-        elif self.active_source == "lidar_r2":
-            std_c = min(self.pos_std_lidar, 0.20) if (lf is not None and lf["inl"] >= 0.75 and lf["n"] >= 36) else self.pos_std_lidar
-            std_u = min(self.pos_std_vio, self.pos_std_r2_vio) if self._r2_using_vio else self.pos_std_r2_unconstrained
-            unx, uny = self._last_r2_uned
-            pos_var_xy = [(unx * std_c) ** 2 + (uny * std_u) ** 2,
-                          (uny * std_c) ** 2 + (unx * std_u) ** 2]
-            pos_std = math.sqrt(0.5 * (pos_var_xy[0] + pos_var_xy[1]))
-            yaw_std = self.yaw_std_lidar
+                if yaw_inplace and self.pos_std_lidar_yaw > 0.0:
+                    std_c = max(self.pos_std_lidar, self.pos_std_lidar_yaw)
+                else:
+                    std_c = min(self.pos_std_lidar, 0.20) if (lf is not None and lf["inl"] >= 0.75 and lf["n"] >= 36) else self.pos_std_lidar
+                std_u = min(self.pos_std_vio, self.pos_std_r2_vio) if self._r2_using_vio else self.pos_std_r2_unconstrained
+                unx, uny = self._last_r2_uned
+                pos_var_xy = [(unx * std_c) ** 2 + (uny * std_u) ** 2,
+                              (uny * std_c) ** 2 + (unx * std_u) ** 2]
+                pos_std = math.sqrt(0.5 * (pos_var_xy[0] + pos_var_xy[1]))
+                yaw_std = self.yaw_std_lidar
         elif self.active_source == "holdover":
+            self._prev_yaw_inplace = False
             pos_std, yaw_std = self.pos_std_holdover, self.yaw_std_holdover
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         elif self.active_source == "land":
+            self._prev_yaw_inplace = False
             pos_std, yaw_std = self.pos_std_land, self.yaw_std_holdover   # yaw = the EKF's own: no pull
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         else:
+            self._prev_yaw_inplace = False
             pos_std, yaw_std = self.pos_std_vio, self.yaw_std_vio
             if vio_of_guard:
                 # Stiffen EV_pos immediately on early_of_guard or ekf_suspect (var 0.0225 vs 0.1225 m^2 = 5.4x)
@@ -4558,6 +4718,9 @@ class PositionSupervisor(object):
                     and self.last_vio_phys_err is not None and self.last_vio_phys_err <= 0.12):
                 # F=ma-verified healthy VIO reduces acceleration tracking lag from ~5 cm to ~2 cm.
                 pos_std = min(pos_std, 0.22)
+            elif vs is not None and vs["q"] < 70:
+                # Dim-room low-feature VIO (n=5..6 -> q=50..66): keep continuous EV_pos with gentler weight.
+                pos_std = max(pos_std, 0.45)
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
         qual = 55 if self.active_source == "holdover" else 100
 
@@ -4618,11 +4781,65 @@ class PositionSupervisor(object):
         return out
 
 
+def _map_occ_bbox(gmap):
+    """Return cached (xmin, xmax, ymin, ymax, has_occ) world bounding box of occupied cells in gmap."""
+    bbox = getattr(gmap, "_occ_bbox", None)
+    if bbox is not None:
+        return bbox
+    ys, xs = np.nonzero(gmap.occ)
+    if len(xs) == 0:
+        bbox = (0.0, 0.0, 0.0, 0.0, False)
+    else:
+        ox, oy, res = float(gmap.origin[0]), float(gmap.origin[1]), float(gmap.res)
+        bbox = (
+            ox + float(xs.min()) * res,
+            ox + float(xs.max()) * res,
+            oy + float(ys.min()) * res,
+            oy + float(ys.max()) * res,
+            True,
+        )
+    try:
+        gmap._occ_bbox = bbox
+    except Exception:  # noqa: BLE001
+        pass
+    return bbox
+
+
+def _scan_overlaps_map_bbox(gmap, L, prior_ekf, search_xy, search_yaw_deg, min_overlap=12):
+    """Fast O(N) check whether enough scan points can reach gmap's occupied bbox inside the search window.
+    Skips wasted grid searches when flying outside the mapped room without missing re-entry relocks."""
+    if gmap is None or L is None or len(L) < int(min_overlap) or prior_ekf is None:
+        return False
+    x0, x1, y0, y1, has_occ = _map_occ_bbox(gmap)
+    if not has_occ:
+        return False
+    px, py, pyaw = float(prior_ekf[0]), float(prior_ekf[1]), float(prior_ekf[2])
+    if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
+        return False
+    L_arr = np.asarray(L, dtype=np.float64)
+    if L_arr.ndim != 2 or L_arr.shape[1] < 2 or len(L_arr) < int(min_overlap):
+        return False
+    Lx, Ly = L_arr[:, 0], L_arr[:, 1]
+    fin = np.isfinite(Lx) & np.isfinite(Ly)
+    if int(np.sum(fin)) < int(min_overlap):
+        return False
+    Lx, Ly = Lx[fin], Ly[fin]
+    max_r = float(np.max(np.hypot(Lx, Ly)))
+    rot_pad = min(4.0, max_r * math.sin(min(math.radians(abs(float(search_yaw_deg))), 0.5 * math.pi)))
+    pad = abs(float(search_xy)) + rot_pad + 0.6
+    c, s = math.cos(pyaw), math.sin(pyaw)
+    wx = c * Lx - s * Ly + px
+    wy = s * Lx + c * Ly + py
+    in_box = (wx >= x0 - pad) & (wx <= x1 + pad) & (wy >= y0 - pad) & (wy <= y1 + pad)
+    return int(np.sum(in_box)) >= int(min_overlap)
+
+
 def _should_lidar_search(need_search, fix, local_relock_ok, min_inl, min_pts):
     """Return True only when local ICP needs a wider grid search.
     When already locked (not need_search), never burn CPU or risk corridor-alias hijacking on a
-    wide search while local ICP already holds a valid rank-3 lock OR a valid oriented rank-2
-    corridor lock (u_perp finite, inl >= min_inl, n >= min_pts: log26/log27/Mode 7 #135)."""
+    wide search while local ICP already holds a valid rank-3 lock, a well-conditioned high-inl
+    sparse rank-3 lock (n >= 18, inl >= 0.65, lxy0 >= 1.5*thr), OR a valid oriented rank-2
+    corridor lock (u_perp finite, inl >= max(min_inl, 0.55), n >= 16: log26/log27/log31/Mode 7 #135)."""
     if need_search:
         return not local_relock_ok
     if fix is None:
@@ -4630,6 +4847,8 @@ def _should_lidar_search(need_search, fix, local_relock_ok, min_inl, min_pts):
     rk = fix.get("rank", 0)
     if rk < 2:
         return True
+    inl_v = float(fix.get("inl", 0.0))
+    n_v = int(fix.get("n", 0))
     if rk == 2:
         up = fix.get("u_perp")
         if up is None:
@@ -4639,9 +4858,30 @@ def _should_lidar_search(need_search, fix, local_relock_ok, min_inl, min_pts):
                 return True
         except (TypeError, ValueError, IndexError):
             return True
-    if fix.get("inl", 0.0) < min_inl or fix.get("n", 0) < min_pts:
+        lxy = fix.get("lxy")
+        if lxy is not None:
+            try:
+                if not (math.isfinite(float(lxy[1])) and float(lxy[1]) >= 10.0):
+                    return True
+            except (TypeError, ValueError, IndexError):
+                return True
+        return inl_v < max(min_inl, 0.55) or n_v < min(min_pts, 16)
+    if inl_v < min_inl:
         return True
-    return False
+    if n_v >= min_pts:
+        return False
+    # Locked high-confidence sparse rank-3 (log31 hallway): skip search when geometry is verified
+    if n_v >= min(min_pts, 18) and inl_v >= max(min_inl, 0.65):
+        lxy = fix.get("lxy")
+        thr = fix.get("thr")
+        if lxy is not None and thr is not None:
+            try:
+                l0_f, thr_f = float(lxy[0]), float(thr)
+                if math.isfinite(l0_f) and math.isfinite(thr_f) and thr_f > 0.0 and l0_f >= 1.5 * thr_f:
+                    return False
+            except (TypeError, ValueError, IndexError):
+                pass
+    return True
 
 
 def _accept_search_fix(need_search, fix, fix_s, prior_ekf, min_inl, min_pts=24):
@@ -4726,6 +4966,8 @@ def main():
 
     ap.add_argument("--pos-std-hover", type=float, default=0.20, help="m, position std in hover-hold lidar")
     ap.add_argument("--pos-std-lidar", type=float, default=0.22, help="m, position std for moving/tilted lidar")
+    ap.add_argument("--pos-std-lidar-yaw", type=float, default=0.90,
+                    help="m, lidar position std during manual in-place yaw rotation (0 disables)")
     ap.add_argument("--pos-std-vio", type=float, default=0.35, help="m, position std for VIO backup")
     ap.add_argument("--pos-std-r2-vio", type=float, default=0.45,
                     help="m, along-corridor position std for lidar_r2 with fresh VIO")
@@ -4753,9 +4995,9 @@ def main():
     ap.add_argument("--scan-topic", default="/scan")
     ap.add_argument("--points-prefix", default="/ov_msckf/points_")
     ap.add_argument("--no-features", action="store_true")
-    ap.add_argument("--feat-min", type=int, default=3)
-    ap.add_argument("--feat-good", type=int, default=10,
-                    help="feature count for q=100 (10: n=8 steady hover SLAM -> q=71 >= q_recover; n<=6 -> q<=42)")
+    ap.add_argument("--feat-min", type=int, default=2)
+    ap.add_argument("--feat-good", type=int, default=8,
+                    help="feature count for q=100 (8: n=5 -> q=50 usable, n=6 -> q=66 >= q_recover, n<=4 -> q<=33 rejected)")
     ap.add_argument("--speed-max", type=float, default=2.5)
     ap.add_argument("--vio-jump", type=float, default=0.25)
     ap.add_argument("--vio-ekf-err", type=float, default=0.35)
@@ -4959,6 +5201,7 @@ def main():
         max_yaw_lead_deg=a.max_yaw_lead,
         pos_std_hover=a.pos_std_hover,
         pos_std_lidar=a.pos_std_lidar,
+        pos_std_lidar_yaw=a.pos_std_lidar_yaw,
         pos_std_vio=a.pos_std_vio,
         pos_std_r2_vio=a.pos_std_r2_vio,
         pos_std_r2_unconstrained=a.pos_std_r2_unconstrained,
@@ -5293,8 +5536,9 @@ def main():
 
     def on_scan(m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        st = float(getattr(m, "scan_time", 0.0))
         with lock:
-            newest_scan["data"] = (t, np.array(m.ranges, float), float(m.angle_min), float(m.angle_increment))
+            newest_scan["data"] = (t, np.array(m.ranges, float), float(m.angle_min), float(m.angle_increment), st)
         scan_wake.set()
 
     mapst = {"gmap": gmap, "rmax": r_max_scan, "self_map_active": (self_map is not None)}
@@ -5384,7 +5628,9 @@ def main():
                 sc, newest_scan["data"] = newest_scan["data"], None
             if sc is None:
                 continue
-            t_scan, ranges, angle_min, angle_inc = sc
+            t_start, ranges, angle_min, angle_inc, scan_time = sc
+            deskew_dt = float(scan_time) if (not a.sim and math.isfinite(scan_time) and 0.03 < scan_time < 0.50) else 0.0
+            t_scan = t_start + 0.5 * deskew_dt
             with lock:
                 gmap = mapst["gmap"]
                 r_max_cur = mapst["rmax"]
@@ -5393,10 +5639,13 @@ def main():
                 # Auto-Map search & parallel SelfMap collection (zero wasted time if no saved map matches)
                 with lock:
                     ek = sup.ekf_at(t_scan)
+                    wz_scan = sup.scan_yaw_rate_ned(t_start, deskew_dt) if deskew_dt > 0.0 else 0.0
                 if ek is None or ek[9] < a.lidar_min_height:
                     continue
-                L, _ = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
-                                  rmin=rmin_scan, rmax=r_max_cur, height=ek[9])
+                L, beam_a = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
+                                       rmin=rmin_scan, rmax=r_max_cur, height=ek[9])
+                if deskew_dt > 0.0 and len(L):
+                    L = deskew_scan_yaw(L, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
                 if auto_map.mode == "auto" and auto_map.status == "searching" and not auto_map.searching_bg:
                     auto_map.add_probe(t_scan, L, ek)
                     if auto_map.probe_ready(t_scan):
@@ -5428,6 +5677,7 @@ def main():
                 has_map = (sup.map_to_ekf is not None)
                 relock_min_pts = sup.lidar_relock_min_pts
                 relock_min_inl = sup.lidar_relock_min_inl
+                wz_scan = sup.scan_yaw_rate_ned(t_start, deskew_dt) if deskew_dt > 0.0 else 0.0
             if ek is None or prior is None:
                 continue
             hagl = ek[9]
@@ -5436,8 +5686,10 @@ def main():
             c0 = time.time()
             w_now = time.monotonic()
             # FRD roll/pitch -> FLU levelling: roll same sign, pitch negated
-            L, _ = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
-                              rmin=rmin_scan, rmax=r_max_cur, height=hagl)
+            L, beam_a = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
+                                   rmin=rmin_scan, rmax=r_max_cur, height=hagl)
+            if deskew_dt > 0.0 and len(L):
+                L = deskew_scan_yaw(L, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
             n_raw = len(L)
             prior_ekf = prior.copy()
             prior_icp = prior.copy()
@@ -5506,14 +5758,25 @@ def main():
                     and fix["inl"] >= max(0.80, relock_min_inl)
                     and fix["n"] >= relock_min_pts
                 )
-                if fix is None or fix.get("n", 0) == 0:
+                local_usable = (
+                    fix is not None
+                    and fix.get("rank", 0) >= 2
+                    and fix.get("inl", 0.0) >= a.lidar_min_inl
+                    and fix.get("n", 0) >= min(a.lidar_min_pts, 16)
+                )
+                if not local_usable:
                     consec_empty += 1
                 else:
                     consec_empty = 0
                 want_search = _should_lidar_search(need_search, fix, local_relock_ok, a.lidar_min_inl, a.lidar_min_pts)
-                srch_period = 1.0 if (need_search and consec_empty >= 3) else 0.40
-                wide_period = 3.0 if (need_search and consec_empty >= 3) else 1.50
-                if want_search and (w_now - last_search_w) >= srch_period:
+                if need_search and consec_empty >= 12:
+                    srch_period, wide_period = 1.50, 4.00
+                elif need_search and consec_empty >= 4:
+                    srch_period, wide_period = 1.00, 3.00
+                else:
+                    srch_period, wide_period = 0.40, 1.50
+                if (want_search and (w_now - last_search_w) >= srch_period
+                        and _scan_overlaps_map_bbox(gmap, L, prior_ekf, a.search_xy, a.search_yaw)):
                     last_search_w = w_now
                     prior_s, _ = search(gmap, L, prior_ekf, xy=a.search_xy, yaw_deg=a.search_yaw)
                     fix_s = icp(gmap, L, prior_s)
@@ -5521,15 +5784,19 @@ def main():
                     if _accept_search_fix(need_search, fix, fix_s, prior_ekf, a.lidar_min_inl, a.lidar_min_pts):
                         fix = fix_s
                         prior_icp = prior_s
-                        if fix.get("n", 0) > 0:
+                        if (fix.get("rank", 0) >= 2 and fix.get("inl", 0.0) >= a.lidar_min_inl
+                                and fix.get("n", 0) >= min(a.lidar_min_pts, 16)):
                             consec_empty = 0
-                if (need_search and (fix is None or fix["rank"] < 3
-                                     or fix["inl"] < max(a.lidar_min_inl, relock_min_inl)
-                                     or fix["n"] < relock_min_pts)
+                if (need_search and n_raw >= relock_min_pts
+                        and (fix is None or fix["rank"] < 3
+                             or fix["inl"] < max(a.lidar_min_inl, relock_min_inl)
+                             or fix["n"] < relock_min_pts)
                         and (w_now - last_wide_w) >= wide_period):
                     wide_xy = max(a.search_xy, 1.5)
                     wide_yaw = max(a.search_yaw, 15.0)
-                    if wide_xy > a.search_xy or wide_yaw > a.search_yaw:
+                    if ((wide_xy > a.search_xy or wide_yaw > a.search_yaw)
+                            and _scan_overlaps_map_bbox(gmap, L, prior_ekf, wide_xy, wide_yaw,
+                                                        min_overlap=min(relock_min_pts, 16))):
                         last_wide_w = w_now
                         prior_w, _ = search(gmap, L, prior_ekf, xy=wide_xy, yaw_deg=wide_yaw)
                         fix_w = icp(gmap, L, prior_w)
@@ -5537,7 +5804,8 @@ def main():
                         if _accept_search_fix(need_search, fix, fix_w, prior_ekf, a.lidar_min_inl, a.lidar_min_pts):
                             fix = fix_w
                             prior_icp = prior_w
-                            if fix.get("n", 0) > 0:
+                            if (fix.get("rank", 0) == 3 and fix.get("inl", 0.0) >= max(a.lidar_min_inl, relock_min_inl)
+                                    and fix.get("n", 0) >= relock_min_pts):
                                 consec_empty = 0
             dt_ms = (time.time() - c0) * 1e3
             with lock:

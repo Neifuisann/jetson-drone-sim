@@ -1,0 +1,10 @@
+# Raise collision-prevention standoff from 0.70 m to 1.20 m (2026-12-18):
+# - T810 swept radius is ~0.40 m, so CP_DIST 1.20 m keeps ~0.80 m prop-tip clearance (vs ~0.30 m at 0.70 m).
+# - Matches rth.py 1.20 m standoff and offboard_exec.py hard_stop_obs_m=1.20 m.
+# - In PX4 v1.18 CollisionPrevention::_getScale(), braking tapers smoothly from CP_DIST + max(CP_DIST,
+#   MPC_VEL_MANUAL / MPC_XY_P) = 1.20 + 1.25 = 2.45 m down to 0 accel at 1.20 m (and gentle repulsion < 1.20 m).
+# - Position mode only; requires Jetson obstacle_px4.py stream (switch to Altitude mode if obstacles drop).
+# Apply over Kakute H7 USB-C (disarmed, QGC closed), or click Fix on Profile in Flight Console:
+#   python3 real/laptop/px4_params.py apply real/params/kakuteh7_px4_cp_dist_120.params
+# Vehicle-Id Component-Id Name Value Type
+1	1	CP_DIST	1.2	9

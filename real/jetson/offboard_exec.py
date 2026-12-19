@@ -265,7 +265,8 @@ class ExecConfig(object):
         "min_agl_m": 0.25,
         "max_agl_m": 3.0,
         "geofence_action": "rth",  # "rth" or "hold"
-        # Independent obstacle safety shield (CP does NOT run in Offboard! CP_DIST=0.70, CP_DELAY=0.25 s)
+        # Independent obstacle safety shield (CP does NOT run in Offboard! Manual CP_DIST=1.20, CP_DELAY=0.25 s;
+        # kept at 0.85 m < MissionNav's 0.95 m inflation so 2.2 m indoor corridors never deadlock, while RTH plans 1.20 m)
         "swept_radius_m": 0.40,
         "critical_obs_m": 0.75,
         "hard_stop_obs_m": 0.85,  # 0.40 m swept radius + 0.45 m minimum clearance

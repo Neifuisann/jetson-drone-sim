@@ -12,12 +12,20 @@ real/laptop/belly_flow_eval.py -> belly_calib.json):
              "now" with the EKF's own velocity change over that delay, so the exact value matters little.
   avg_s 0.25 frames averaged per output: 10 Hz output, 3-4 frames each at belly_cam.sh's 15 fps (was 0.2 s,
              which held only 2-3 frames and falsely tripped good < 0.6 on 101 ticks in log145 and high-nin
-             moving frames in log0/log13 when one frame hit dt > 0.15 s). Valid frame dt ceiling raised to 0.22 s
-             (log145 p99 = 0.198 s, recovering 273 valid frames) while keeping nin_med >= 25 on valid frames
-             (measured log145 median error: 0.066 m/s for nin>=41, 0.112 m/s for 25-40, 0.200 m/s for 18-24).
+             moving frames in log0/log13 when one frame hit dt > 0.15 s). Since 2026-12-18 (log30 yaw-turn
+             audit), frames inside avg_s are recency-weighted (3.5x newest -> 1.0x oldest, cutting window
+             lag from 140 ms to 80 ms) and gyro-derotated across ft -> newest -> now when |wz| >= 0.05 rad/s
+             so yaw turns do not smear body-frame velocity. Valid frame dt ceiling raised to 0.22 s
+             (log145 p99 = 0.198 s, recovering 273 valid frames). Acquisition requires nin_med >= 25
+             (blocking cold-start onto featureless white floors, log27: 0 false sends), while a recent
+             strong lock (<= 3.0 s) bridges smooth-tile dips down to soft_min_nin = 20 with good >= 0.65
+             at 1.45x std inflation ("ok soft", never refreshes strong lock; log31 2026-12-18 with the
+             160-corner FB+NCC+MAD belly_flow.py: 20 <= nin < 25 moving median error 0.105 m/s vs 0.118 m/s
+             for 25-34, recovering 214/220 dim-hallway tracking-weak ticks).
   async log  CSV writes run on a background daemon thread so SD card dirty-page writeback never stalls
              pos_supervisor.py's 10 Hz EV tick (docs/gotchas.md).
-  std 0.12 m/s + 10 % of speed (1.25x when 25 <= nin_med < 35): offline error median 0.042, p95 0.13 m/s.
+  std 0.12 m/s + 10 % of speed (1.25x when 25 <= nin_med < 35, 1.45x when soft 20 <= nin_med < 25):
+             offline error median 0.042, p95 0.13 m/s.
   gate       never send a velocity further than min(0.4 m/s, 2.5 x its own sigma) from the EKF's. PX4 gates at
              EKF2_EVV_GATE 3 sigma of (our variance + its own), so what we send always passes; PX4 resets its
              velocity to the vision value after 1 s of rejected fusion (ev_vel_control.cpp: the log67 crash path,
@@ -131,7 +139,8 @@ class BellyVel(object):
     def __init__(self, calib_path, flag_path=None, enabled=True, lat_s=0.06, avg_s=0.25, gate=0.4,
                  h_min=0.12, h_max=3.0, tilt_max_deg=25.0, std0=0.12, cam_above_rng=0.0, log_path=None, fps=30,
                  ground_gate=1.0, dt_max=0.22, min_nin=25, min_good=0.50,
-                 yaw_min_nin=18, yaw_min_good=0.75, yaw_wz_min=0.20, yaw_wz_max=1.20,
+                 soft_min_nin=20, soft_min_good=0.65, soft_hold_s=3.0,
+                 yaw_min_nin=16, yaw_min_good=0.75, yaw_wz_min=0.20, yaw_wz_max=1.20,
                  yaw_tilt_max_deg=15.0, yaw_nin_hold_s=1.5, yaw_hold_s=0.35,
                  yaw_hold_max_speed=0.60, yaw_hold_min_good=0.50):
         with open(calib_path) as f:
@@ -148,6 +157,9 @@ class BellyVel(object):
         self.dt_max = float(dt_max)
         self.min_nin = int(min_nin)
         self.min_good = float(min_good)
+        self.soft_min_nin = int(soft_min_nin)
+        self.soft_min_good = float(soft_min_good)
+        self.soft_hold_s = float(soft_hold_s)
         self.yaw_min_nin = int(yaw_min_nin)
         self.yaw_min_good = float(yaw_min_good)
         self.yaw_wz_min = float(yaw_wz_min)
@@ -325,8 +337,9 @@ class BellyVel(object):
             return False, 0.0
         return (self.yaw_wz_min <= abs(wz) <= self.yaw_wz_max), wz
 
-    def _has_recent_strong_lock(self, now):
-        if self._last_strong_frame is None or not (0.0 <= now - self._last_strong_ok_t <= self.yaw_nin_hold_s):
+    def _has_recent_strong_lock(self, now, max_age=None):
+        lim = self.yaw_nin_hold_s if max_age is None else float(max_age)
+        if self._last_strong_frame is None or not (0.0 <= now - self._last_strong_ok_t <= lim):
             return False
         ref = self._last_strong_frame
         for f in reversed(self.frames):
@@ -449,7 +462,7 @@ class BellyVel(object):
             newest = self.frames[-1][0]
             sel_n = g_n = 0
             g_last = None
-            sum_t = sum_vf = sum_vr = 0.0
+            g_valid = []
             g_nins = []
             sel_nins = []
             if math.isfinite(newest):
@@ -466,16 +479,14 @@ class BellyVel(object):
                             if g_last is None:
                                 g_last = f
                             g_n += 1
-                            sum_t += ft
-                            sum_vf += f[1]
-                            sum_vr += f[2]
+                            g_valid.append((ft, f[1], f[2]))
                             g_nins.append(f[3])
             good = (g_n / float(sel_n)) if sel_n else 0.0
             # Compute median inliers over valid tracked frames (so a single keyframe reset with nin=0
             # does not drag nin_med down when the other frames have 90-218 inliers).
             nin_med = _median_int(g_nins) if g_n else _median_int(sel_nins)
             e_now = self.ekf[-1] if self.ekf else None
-            yaw_active, _wz_now = self._yaw_turn_active(now)
+            yaw_active, wz_now = self._yaw_turn_active(now)
             rng_ok = (self.R is not None and e_now is not None and e_now[3] and abs(now - e_now[0]) <= 0.5)
             h_ok = (rng_ok and math.isfinite(e_now[2])
                     and self.h_min <= e_now[2] + self.cam_above_rng <= self.h_max)
@@ -484,7 +495,15 @@ class BellyVel(object):
                 and g_n >= 2
                 and good >= self.yaw_min_good
                 and self.yaw_min_nin <= nin_med < self.min_nin
-                and self._has_recent_strong_lock(now)
+                and self._has_recent_strong_lock(now, max_age=self.yaw_nin_hold_s)
+            )
+            soft_nin = (
+                not yaw_active
+                and self.soft_hold_s > 0.0
+                and g_n >= 2
+                and good >= self.soft_min_good
+                and self.soft_min_nin <= nin_med < self.min_nin
+                and self._has_recent_strong_lock(now, max_age=self.soft_hold_s)
             )
             if not sel_n or not math.isfinite(newest) or now - newest > 0.25 + self.lat_s or newest - now > 0.5:
                 self.why = "frames stale"
@@ -494,20 +513,41 @@ class BellyVel(object):
                 self.why = "height %.2f m" % e_now[2]
             elif self.tilt > self.tilt_max:
                 self.why = "tilt"
-            elif (g_n < 2 or good < self.min_good or nin_med < self.min_nin) and not soft_yaw:
+            elif (g_n < 2 or good < self.min_good or nin_med < self.min_nin) and not (soft_nin or soft_yaw):
                 self.why = "tracking weak"
             else:
-                inv_g = 1.0 / g_n
-                e_mid = self._ekf_at(sum_t * inv_g)
                 ef = float(e_now[1][0])
                 er = float(e_now[1][1])
                 vz = float(e_now[1][2])
-                if e_mid is not None:
-                    vf = sum_vf * inv_g + (ef - float(e_mid[1][0]))
-                    vr = sum_vr * inv_g + (er - float(e_mid[1][1]))
-                else:
-                    vf = sum_vf * inv_g
-                    vr = sum_vr * inv_g
+                derot = abs(wz_now) >= 0.05
+                inv_avg = 1.0 / max(self.avg_s, 1e-3)
+                sum_w = sum_vf = sum_vr = 0.0
+                for ft, f_vf, f_vr in g_valid:
+                    dt_f = max(0.0, newest - ft)
+                    w = 1.0 + 2.5 * max(0.0, 1.0 - dt_f * inv_avg)
+                    e_f = self._ekf_at(ft)
+                    if e_f is not None:
+                        df = f_vf - float(e_f[1][0])
+                        dr = f_vr - float(e_f[1][1])
+                        if derot and now > ft + 1e-3:
+                            dpsi_f = self._gyro_dpsi(ft, now)
+                            if dpsi_f is not None and abs(dpsi_f) <= math.radians(60.0):
+                                cf, sf = math.cos(dpsi_f), math.sin(dpsi_f)
+                                df, dr = cf * df + sf * dr, -sf * df + cf * dr
+                        sum_vf += w * (ef + df)
+                        sum_vr += w * (er + dr)
+                    else:
+                        if derot and now > ft + 1e-3:
+                            dpsi_f = self._gyro_dpsi(ft, now)
+                            if dpsi_f is not None and abs(dpsi_f) <= math.radians(60.0):
+                                cf, sf = math.cos(dpsi_f), math.sin(dpsi_f)
+                                f_vf, f_vr = cf * f_vf + sf * f_vr, -sf * f_vf + cf * f_vr
+                        sum_vf += w * f_vf
+                        sum_vr += w * f_vr
+                    sum_w += w
+                inv_w = 1.0 / max(sum_w, 1e-9)
+                vf = sum_vf * inv_w
+                vr = sum_vr * inv_w
                 h = e_now[2]
                 if not (math.isfinite(vf) and math.isfinite(vr) and math.isfinite(ef) and
                         math.isfinite(er) and math.isfinite(vz)):
@@ -515,7 +555,9 @@ class BellyVel(object):
                 else:
                     sd = self.std0 + 0.1 * math.hypot(vf, vr)
                     if soft_yaw:
-                        sd *= 1.6   # yaw-turn continuity band (18 <= nin < 25): lighter weight, still outvotes MTF-01
+                        sd *= 1.6   # yaw-turn continuity band (16 <= nin < 20): lighter weight, still outvotes MTF-01
+                    elif soft_nin:
+                        sd *= 1.45  # smooth-tile hysteresis band (20 <= nin < 25 after strong lock; log31 moving med 0.105 m/s)
                     elif nin_med < 35:
                         sd *= 1.25  # measured log145 median error 0.112 m/s (nin 25-40) vs 0.066 m/s (nin 41+)
                     gate = self.ground_gate if self.ground else min(self.gate, 2.5 * sd)
@@ -531,11 +573,11 @@ class BellyVel(object):
                         self.why = "disagrees with EKF"
                     else:
                         out = ([vf, vr, vz], [sd * sd, sd * sd, 100.0])
-                        self.why = "ok ground" if self.ground else ("ok yaw" if soft_yaw else "ok")
+                        self.why = "ok ground" if self.ground else ("ok yaw" if soft_yaw else ("ok soft" if soft_nin else "ok"))
                         self.n_out += 1
                         if self._last_ok is None or g_last is not self._last_ok[4]:
                             self._last_ok = (now, vf, vr, sd, g_last)
-                        if not soft_yaw and g_last is not self._last_strong_frame:
+                        if not soft_yaw and not soft_nin and g_last is not self._last_strong_frame:
                             self._last_strong_ok_t = now
                             self._last_strong_frame = g_last
             # Bounded gyro-de-rotated yaw-turn blink holdover (never fires on white-floor all-NaN,

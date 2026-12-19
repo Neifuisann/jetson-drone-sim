@@ -35,6 +35,7 @@ import html
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -455,7 +456,7 @@ class ObstacleModel:
 
     def __init__(self):
         self.bins = None
-        self.cp = 0.7
+        self.cp = 1.2
         self.rmax = 4.0
         self.depth = None
         self.depth_mono = 0.0
@@ -501,7 +502,8 @@ class ObstacleModel:
                     col, rr = QtGui.QColor(80, 80, 80, 70), self.rmax
                 else:
                     rr = min(d / 100.0, self.rmax)
-                    col = QtGui.QColor(C_RED if rr < self.cp + 0.2 else (C_ORANGE if rr < 1.5 else "#2e9e5b"))
+                    warn_m = max(1.5, self.cp + 0.6)
+                    col = QtGui.QColor(C_RED if rr < self.cp + 0.2 else (C_ORANGE if rr < warn_m else "#2e9e5b"))
                     col.setAlpha(190 if d < 790 else 35)  # >= 790 cm: nothing seen (clear to 8 m), faint
                 pts = [QtCore.QPointF(cx, cy)] + [QtCore.QPointF(cx + rr * s * math.sin(a), cy - rr * s * math.cos(a))
                                                   for a in (a0, a1)]
@@ -1020,6 +1022,15 @@ class Main(QtWidgets.QWidget):
             self.table.setItem(r, 0, it)
             self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(c["name"]))
             self.table.setItem(r, 2, QtWidgets.QTableWidgetItem(c["detail"]))
+            if c.get("name") == "Collision prevention":
+                m_cp = re.search(r"CP_DIST\s+([0-9.]+)\s*m", str(c.get("detail") or ""))
+                if m_cp:
+                    try:
+                        cp_v = float(m_cp.group(1))
+                        if 0.2 <= cp_v <= 4.0:
+                            self.obs.cp = cp_v
+                    except ValueError:
+                        pass
             if c.get("fix") and c["fix"] in pf.FIXES:
                 b = QtWidgets.QPushButton("Fix")
                 b.setToolTip(pf.FIXES[c["fix"]][0])
@@ -2305,7 +2316,8 @@ class Main(QtWidgets.QWidget):
                 if d is None or d < 0 or d >= UNKNOWN or d >= 400:
                     continue
                 rr = Ri * (0.28 + 0.72 * d / 400.0)
-                col = C_RED if d < (self.obs.cp + 0.2) * 100 else (C_ORANGE if d < 150 else C_HOME)
+                warn_cm = max(150.0, (self.obs.cp + 0.6) * 100.0)
+                col = C_RED if d < (self.obs.cp + 0.2) * 100 else (C_ORANGE if d < warn_cm else C_HOME)
                 g.setPen(QtGui.QPen(QtGui.QColor(col), 4, QtCore.Qt.SolidLine, QtCore.Qt.FlatCap))
                 g.drawArc(QtCore.QRectF(-rr, -rr, 2 * rr, 2 * rr), int((90 - i * inc - inc / 2) * 16), int(inc * 16))
         # compass ring: ticks rotate with heading
@@ -2371,7 +2383,7 @@ class Main(QtWidgets.QWidget):
             ("AGL  PB04", f(agl * 100 if agl is not None else None, "%.0f", "cm"),
              "#ffffff" if rng.get("dist_bottom_valid", True) else C_ORANGE),
             ("NEAREST", ("%d" % near[0], "cm @%d°" % int(round(near[1]))) if near else ("-", ""),
-             (C_RED if near[0] < (self.obs.cp + 0.2) * 100 else (C_ORANGE if near[0] < 150 else "#ffffff")) if near else "#ffffff"),
+             (C_RED if near[0] < (self.obs.cp + 0.2) * 100 else (C_ORANGE if near[0] < max(150.0, (self.obs.cp + 0.6) * 100.0) else "#ffffff")) if near else "#ffffff"),
         ]
         cols, rows = 2, 3
         cw, rh = r.width() / cols, (r.height() - 22) / rows

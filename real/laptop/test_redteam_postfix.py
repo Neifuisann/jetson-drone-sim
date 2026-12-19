@@ -111,7 +111,7 @@ class TestRT1BellyDoubleHoldAndGateBypass(unittest.TestCase):
                 bv.on_frame(_belly_packet_for_vel(bv, t, 0.3, 0.0, 0.5))
             r_bv = bv.velocity(t)
             r_sup = sup.filter_belly_vel(t, r_bv)
-            if r_bv is not None and bv.why in ("ok", "ok yaw", "ok ground"):
+            if r_bv is not None and bv.why in ("ok", "ok yaw", "ok ground", "ok soft"):
                 last_live_t = t
             if r_sup is not None:
                 last_sup_emit_t = t
@@ -1090,7 +1090,7 @@ class TestRT6CrossModuleJsonContracts(unittest.TestCase):
         """[P2 RT-12] preflight.py:730 + belly_vel.py:467,505:
         BellyVel now emits 'ok yaw' and 'ok yaw hold' during yaw-turn continuity, but
         preflight.belly_check() hardcodes why in ('ok', 'ok ground') and falsely flags WARN!"""
-        for why_s in ("ok", "ok ground", "ok yaw", "ok yaw hold"):
+        for why_s in ("ok", "ok ground", "ok yaw", "ok soft", "ok yaw hold"):
             chk = pf.belly_check({"belly": {"on": True, "why": why_s, "sent": 50}}, {})
             self.assertEqual(
                 chk["level"], pf.OK,

@@ -1,0 +1,16 @@
+# Tarot T810 / Kakute H7 motor cooling (40.6 Hz pitch/roll chatter suppression) (2026-12-19)
+# Evidence: log32 (sess255/log100.ulg, 335 s indoor hover):
+#   - ESC temps hit 84/81/70/83 C (warn 90 C), motors ~60-70 C; calm-hover PSD showed sharp 40.6 Hz pitch/roll
+#     oscillation right at IMU_GYRO_CUTOFF=40 Hz (torque_pitch 30-49 Hz rms=0.0162 = 5.2x flight torque,
+#     actuator_motors |d1|_p95=4.3-5.0% every 10 ms). Static notch at 40.5 Hz + lower gyro/D cutoffs + trimmed
+#     roll/pitch D & pitch P suppress the 40.6 Hz chatter without affecting low-freq hover response.
+#   - Note: PX4 v1.18.0 has no throttle-only MPC_HOLD_DZ (only shared MAN_DEADZONE=0.14 across roll/pitch/yaw/thr),
+#     so MAN_DEADZONE was kept at 0.14 to avoid dulling roll/pitch/yaw; use an EdgeTX throttle-only deadband or
+#     raise MAN_DEADZONE to 0.18-0.20 explicitly if desired.
+1	1	IMU_GYRO_NF0_FRQ	40.5	9
+1	1	IMU_GYRO_NF0_BW	10.0	9
+1	1	IMU_GYRO_CUTOFF	30.0	9
+1	1	IMU_DGYRO_CUTOFF	15.0	9
+1	1	MC_PITCHRATE_D	0.0024	9
+1	1	MC_ROLLRATE_D	0.0028	9
+1	1	MC_PITCHRATE_P	0.115	9
