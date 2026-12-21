@@ -52,6 +52,7 @@
 #   BELLY_PAD_SHM=1      RTH/landing-gated A3 precision-pad detector publishing .pad_fix.json (0 to disable).
 # The branch sits behind a 1-buffer leaky queue: a busy tracker drops flow frames, never the live video.
 [ -f /etc/default/wfb-link ] && . /etc/default/wfb-link
+[ -f /home/neifui/drone_ws/wfb.env ] && . /home/neifui/drone_ws/wfb.env
 V4L2CTL=${V4L2CTL:-$HOME/bin/v4l2-ctl}
 HOST=${BELLY_HOST:-127.0.0.1}
 SIZE=${BELLY_SIZE:-1280x720}
@@ -123,8 +124,8 @@ while true; do
   # No -e: after an error, gst-launch -e waits for an EOS that never comes and the loop never restarts.
   gst-launch-1.0 -q v4l2src device="$DEV" do-timestamp=true \
     ! image/jpeg,width=$W,height=$H,framerate=$FPS/1 ! tee name=t \
-    t. ! queue max-size-buffers=4 ! jpegparse ! nvv4l2decoder mjpeg=1 ! tee name=d \
-    d. ! queue max-size-buffers=4 ! nvvidconv ! "video/x-raw(memory:NVMM),format=NV12" \
+    t. ! queue leaky=downstream max-size-buffers=1 ! jpegparse ! nvv4l2decoder mjpeg=1 ! tee name=d \
+    d. ! queue leaky=downstream max-size-buffers=1 ! nvvidconv ! "video/x-raw(memory:NVMM),format=NV12" \
     ! nvv4l2h264enc bitrate=$((KBPS * 1000)) control-rate=1 iframeinterval=$GOP idrinterval=$GOP \
         insert-sps-pps=true preset-level=1 maxperf-enable=1 \
     ! h264parse config-interval=-1 ! rtph264pay pt=96 mtu=1400 config-interval=-1 \

@@ -68,7 +68,7 @@ def video_pipe(port, jitter_ms=None):
     jb = ("rtpjitterbuffer latency=%d drop-on-latency=true ! " % jitter_ms) if jitter_ms > 0 else ""
     return ('udpsrc port=%d buffer-size=1048576 '
             'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
-            '! %srtph264depay ! h264parse ! avdec_h264 output-corrupt=false '
+            '! %srtph264depay ! h264parse ! avdec_h264 max-threads=1 output-corrupt=false '
             '! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false' % (port, jb))
 PRESETS = [("Auto", 0, 160), ("Dim room", 8000, 160), ("Daylight indoor", 3000, 160), ("Outdoor shade", 1000, 64),
            ("Outdoor sun", 300, 32)]

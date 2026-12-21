@@ -6,24 +6,31 @@
 # Laptop side: real/laptop/wfb_gs.sh. Started as root by wfb-link.service (install_wfb.sh), or by
 # hand: sudo bash wfb_drone.sh. Stops with the service (all children are in its cgroup).
 #
-# Defaults (override in /etc/default/wfb-link):
+# Defaults (override in /etc/default/wfb-link or ~/drone_ws/wfb.env):
 #   WFB_CHANNEL=165  5825 MHz, 20 MHz wide, non-DFS. On 2026-11-21 at the lab, 149-161 and 36-48
 #                    had 5-6 networks each, 165 none. Both ends must match (wfb_gs.sh --channel).
-#   WFB_MCS=1        QPSK 1/2, ~13 Mbit/s on air at 20 MHz; with video FEC 8/12 the video
-#                    (3 Mbit/s, belly_cam.sh) + tunnel use ~40 % of it. Low MCS = long range.
+#   WFB_MCS=3        16-QAM 1/2, ~28.9 Mbit/s PHY with short GI (indoor < 200 m). Cuts TX airtime
+#                    duty cycle ~55% vs MCS 1 so the 8812EU runs cooler (< 50 C) with lower latency.
+#   WFB_GI=short     short guard interval (short|long). Must match wfb_gs.sh.
+#   WFB_VIDEO_K/N    4/6 (same 50% FEC redundancy as 8/12, half the block latency).
 #   STBC 1, LDPC 1   the 8812EU has 2 antennas on both ends.
 #   Tunnel FEC 1/2   every packet sent twice: small, latency-free protection for ssh/HTTP.
 #   WFB_TXPOWER=1000 mBm per path (10 dBm, ~13 dBm with both antennas). The driver's default was 16
 #                    dBm per path (MCS1) and its thermal_state read 82 C on the bench on 2026-11-21, with
-#                    no airflow. 10 dBm still covers a bench walk; raise it (max ~2000) for range tests.
+#                    no airflow. 10 dBm still covers indoor < 200 m; raise it (max ~2000) for long range.
 # The card's driver is loaded with wfb-ng's power options (rtw_tx_pwr_by_rate=0
 # rtw_tx_pwr_lmt_enable=0); this script reloads it when it is still in Wi-Fi mode, so the Jetson
 # has no Wi-Fi client while the link runs. Back to Wi-Fi: sudo bash wifi_mode.sh wifi (stops this).
 set -euo pipefail
 # shellcheck source=/dev/null
 if [ -f /etc/default/wfb-link ]; then . /etc/default/wfb-link; fi
+# shellcheck source=/dev/null
+if [ -f /home/neifui/drone_ws/wfb.env ]; then . /home/neifui/drone_ws/wfb.env; fi
 CH=${WFB_CHANNEL:-165}
-MCS=${WFB_MCS:-1}
+MCS=${WFB_MCS:-3}
+GI=${WFB_GI:-short}
+VID_K=${WFB_VIDEO_K:-4}
+VID_N=${WFB_VIDEO_N:-6}
 KEY=${WFB_KEY:-/home/neifui/wfb/drone.key}
 LINK=${WFB_LINK_ID:-7669}   # any decimal number, the same on both ends (keeps other wfb-ng links apart)
 TXP=${WFB_TXPOWER:-1000}
@@ -40,6 +47,12 @@ require_decimal WFB_CHANNEL "$CH"
 require_decimal WFB_MCS "$MCS"
 require_decimal WFB_LINK_ID "$LINK"
 require_decimal WFB_TXPOWER "$TXP"
+require_decimal WFB_VIDEO_K "$VID_K"
+require_decimal WFB_VIDEO_N "$VID_N"
+case "$GI" in
+  short|long) ;;
+  *) echo "wfb_drone.sh: WFB_GI must be 'short' or 'long', got '$GI'" >&2; exit 1 ;;
+esac
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 LOG=/run/wfb; mkdir -p "$LOG"; chmod 755 "$LOG"
@@ -95,7 +108,7 @@ iw dev "$IF" set txpower fixed "$TXP" || echo "could not set txpower $TXP mBm"
 echo "wfb link on $IF, channel $CH, MCS $MCS, txpower $TXP mBm"
 
 # wfb-ng parses -p/-i with atoi: decimal only (0x20 silently became port 0)
-RADIO=(-B 20 -G long -S 1 -L 1 -M "$MCS" -i "$LINK")
+RADIO=(-B 20 -G "$GI" -S 1 -L 1 -M "$MCS" -i "$LINK")
 pids=()
 pid_names=()
 # append mode, so trimming the file below does not leave the writer's offset past its end
@@ -108,7 +121,7 @@ run() {
   pid_names+=("$name")
 }
 # drone -> laptop video; belly_cam.sh sends RTP to UDP 5602
-run video_tx  "$BIN/wfb_tx" -K "$KEY" -p 0 -u 5602 -k 8 -n 12 "${RADIO[@]}" -l 1000 "$IF"
+run video_tx  "$BIN/wfb_tx" -K "$KEY" -p 0 -u 5602 -k "$VID_K" -n "$VID_N" "${RADIO[@]}" -l 1000 "$IF"
 # tunnel: wfb_tun reads/writes the tun device; to wfb_tx on 5801, from wfb_rx on 5800
 run tun_tx    "$BIN/wfb_tx" -K "$KEY" -p 32 -u 5801 -k 1 -n 2 "${RADIO[@]}" -l 1000 "$IF"
 run tun_rx    "$BIN/wfb_rx" -K "$KEY" -p 160 -i "$LINK" -c 127.0.0.1 -u 5800 -l 1000 "$IF"

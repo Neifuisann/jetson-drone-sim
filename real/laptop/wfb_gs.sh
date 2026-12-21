@@ -9,9 +9,9 @@
 #   real/laptop/wfb_gs.sh status                       link stats (no sudo)
 # Auto-start (2026-12-03): sudo real/laptop/install_wfb_gs_autostart.sh once, then plugging the radio in
 # starts wfb-gs.service (this script's "run"); start/stop above then go through that service.
-# Defaults must match the Jetson's /etc/default/wfb-link: channel 165 (5825 MHz, 20 MHz, non-DFS;
-# the only clear one at the lab on 2026-11-21), MCS 1, link id 7669. Uses ~/.config/wfb/gs.key.
-# Logs (one stats line per second): /run/wfb-gs/*.log, read by bench_gui.py.
+# Defaults must match the Jetson's /etc/default/wfb-link (or ~/drone_ws/wfb.env):
+# channel 165 (5825 MHz, 20 MHz, non-DFS), MCS 3, GI short (indoor < 200 m, cool/low-latency), link id 7669.
+# Uses ~/.config/wfb/gs.key. Logs (one stats line per second): /run/wfb-gs/*.log, read by bench_gui.py.
 #
 # Supervisor ("run", started by "start"): every 2 s it checks that the card is there, in monitor
 # mode on the channel, and that the 4 processes live; it fixes whatever is not. Replugging the USB
@@ -19,7 +19,7 @@
 # without this the link stayed dead until a manual restart.
 set -eu
 CMD=${1:-status}; shift || true
-CH=165; MCS=1; LINK=${WFB_LINK_ID:-7669}
+CH=165; MCS=3; GI=${WFB_GI:-short}; LINK=${WFB_LINK_ID:-7669}
 while [ $# -gt 0 ]; do
   case "$1" in
   --channel)
@@ -90,7 +90,7 @@ start)
   [ -f "$KEY" ] || { echo "no $KEY (real/laptop/wfb_build_jetson.sh makes it)"; exit 1; }
   "$0" stop >/dev/null 2>&1 || true
   mkdir -p "$LOG"; chmod 755 "$LOG"
-  if [ -f "$UNIT" ] && [ "$CH" = 165 ] && [ "$MCS" = 1 ] && [ "$LINK" = 7669 ]; then
+  if [ -f "$UNIT" ] && [ "$CH" = 165 ] && [ "$MCS" = 3 ] && [ "$LINK" = 7669 ]; then
     systemctl start wfb-gs.service   # installed auto-start: the service owns the supervisor
   else
     (setsid "$0" run --channel "$CH" --mcs "$MCS" >> "$LOG/supervisor.log" 2>&1 < /dev/null &)
@@ -110,7 +110,7 @@ run)
   set +e   # a supervisor must not die on one failed command
   echo $$ > "$PIDF"
   # wfb-ng parses -p/-i with atoi: decimal only (0x20 silently became port 0); rx needs -i too
-  RADIO=(-B 20 -G long -S 1 -L 1 -M "$MCS" -i "$LINK")
+  RADIO=(-B 20 -G "$GI" -S 1 -L 1 -M "$MCS" -i "$LINK")
   declare -A PID
   stop_children() {
     local n p
