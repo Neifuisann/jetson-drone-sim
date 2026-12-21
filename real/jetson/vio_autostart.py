@@ -77,6 +77,14 @@ def uptime():
 
 
 def container_running():
+    # Same low-overhead Docker probe as the dashboard. Retain standalone startup.
+    try:
+        from bench_ctl import _docker_status
+        running = _docker_status()
+        if running is not None:
+            return running
+    except ImportError:
+        pass
     try:
         out = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
                                       stderr=subprocess.DEVNULL, timeout=10)

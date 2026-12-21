@@ -25,6 +25,7 @@ the Jetson's own AP DroneJetson5G (10.43.0.0/24, wifi_mode.sh ap), localhost, an
                           attitude, obstacle bins, 80x60 depth preview, offboard/mission/RTH state), each with age
   POST /mission/{upload,start,pause,resume,cancel}
   POST /rth/{start,cancel}
+  POST /pad/set           opt-in precision-pad guidance toggle (offboard_node.py :14680)
   POST /home/set          proxy to local offboard_node.py HTTP IPC (http://127.0.0.1:14680); never arms FC
   GET  /checks            Jetson-side pre-flight checks [{name, level ok|warn|fail|info, detail, fix}]
                           (real/laptop/preflight.py adds the laptop, link and FC checks)
@@ -48,6 +49,7 @@ when the disk has < 3 GB free, or when the Jetson has < 300 MB of memory availab
 going when the radio link drops: the Jetson does not need the laptop to finish a run.
 """
 import argparse
+import http.client
 import json
 import math
 import os
@@ -94,7 +96,7 @@ VIEW = "http://127.0.0.1:8091"
 OFFBOARD_URL = os.environ.get("OFFBOARD_IPC_URL", "http://127.0.0.1:14680")
 OFFBOARD_PATHS = (
     "/mission/upload", "/mission/start", "/mission/pause", "/mission/resume", "/mission/cancel",
-    "/rth/start", "/rth/cancel", "/home/set",
+    "/rth/start", "/rth/cancel", "/home/set", "/live/set", "/pad/set",
 )
 TOPICS = ["/fmu_imu", "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw",
           "/camera/infra1/exposure", "/ov_msckf/poseimu"]  # exposure: per-frame exposure/gain/mean grey
@@ -201,7 +203,37 @@ def sh(cmd, timeout=20):
         return -1, "timeout"
 
 
+def _docker_status(image=False):
+    """Read only the two fixed health endpoints. None means retry using the CLI.
+
+    Starting two docker CLI processes every 3 s on the Nano competes with IR.
+    Never accept a path from the dashboard or return the inspect payload to it.
+    """
+    path = "/images/drone-ros:vio/json" if image else "/containers/drone-ros-vio/json"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1.0)
+            sock.connect("/var/run/docker.sock")
+            sock.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n" % path).encode("ascii"))
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                if response.status == 404:
+                    return False
+                if response.status != 200:
+                    return None
+                doc = json.loads(response.read(1024 * 1024))
+                if image:
+                    return bool(doc["Id"])
+                running = doc["State"]["Running"]
+                return running if isinstance(running, bool) else None
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+        return None
+
+
 def container_running():
+    running = _docker_status()
+    if running is not None:
+        return running
     rc, out = sh(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], timeout=10)
     return rc == 0 and out.strip() == "true"
 
@@ -213,7 +245,7 @@ _STATIC_LOCK = threading.Lock()
 _STATIC_WAKE = threading.Event()
 
 
-def d430_usb_speed():
+def d430_usb_speed(devices=None):
     """Negotiated USB speed (Mbit/s int, e.g. 5000 for USB 3 or 480 for USB 2) of the D430 via sysfs."""
     root = "/sys/bus/usb/devices"
     try:
@@ -231,6 +263,8 @@ def d430_usb_speed():
                 pid = fp.read().strip().lower()
             if not (pid.startswith("0ad") or pid.startswith("0b0")):
                 continue
+            if devices is not None:
+                devices.append("ID %s:%s Intel RealSense" % (vid, pid))
             with open(os.path.join(d, "speed")) as fp:
                 spd = fp.read().strip()
             return int(float(spd))
@@ -253,9 +287,16 @@ def _refresh_static_once(units=None):
     wifi = _read_wifi_addr()
     if units is None:
         units = ("belly-cam",) if wifi else ("wfb-link", "belly-cam")
-    _, usb = sh(["lsusb"], timeout=5)
-    spd = d430_usb_speed()
-    _, img = sh(["docker", "images", "-q", "drone-ros:vio"], timeout=10)
+    devices = []
+    spd = d430_usb_speed(devices)
+    usb = "\n".join(devices)
+    if not usb:
+        _, usb = sh(["lsusb"], timeout=5)
+    present = _docker_status(image=True)
+    if present is None:
+        _, img = sh(["docker", "images", "-q", "drone-ros:vio"], timeout=10)
+    else:
+        img = "drone-ros:vio" if present else ""
     run = container_running()
     bel = belly_running()
     um = {u: (sh(["systemctl", "is-active", "-q", u], timeout=5)[0] == 0) for u in units}
@@ -293,15 +334,98 @@ def _static_info(units):
     return _refresh_static_once(units)
 
 
-def dexec(script, stdin_data=None, timeout=20):
-    cmd = ["docker", "exec"] + (["-i"] if stdin_data is not None else []) + \
-        [CONTAINER, "/ros_entrypoint.sh", "bash", "-c", script]
+def _wrap_ros_env(script):
+    """Run script directly when the container already carries vio_bench.sh's cached ROS env
+    (--env-file data/.ros_env_*, ~0 s overhead); fall back to /ros_entrypoint.sh only when
+    AMENT_PREFIX_PATH or ros2 is missing. Avoids the ~19.75 s re-sourcing stall under Nano
+    flight CPU load (Flight #11, 2026-12-19)."""
+    return (
+        'if [ -n "${AMENT_PREFIX_PATH:-}" ] && command -v ros2 >/dev/null 2>&1; then\n'
+        "%s\n"
+        "else\n"
+        "exec /ros_entrypoint.sh bash -c %s\n"
+        "fi"
+    ) % (script, shlex.quote(script))
+
+
+def dexec(script, stdin_data=None, timeout=20, ros_env=False):
+    """Run a shell snippet inside the VIO container.
+
+    ros_env=False (default): plain `docker exec CONTAINER bash -c ...` (~0.2 s) for lightweight
+    commands like `kill -INT` that do not need ROS setup.
+    ros_env=True: skips `/ros_entrypoint.sh` when the container already has the cached ROS env
+    from `vio_bench.sh --env-file` (falling back to `/ros_entrypoint.sh` only if absent) and sets
+    `ROS2CLI_NO_DAEMON=1` so `ros2` CLI commands never stall waiting on a daemon.
+    """
+    cmd = ["docker", "exec"] + (["-i"] if stdin_data is not None else [])
+    if ros_env:
+        cmd += ["-e", "ROS2CLI_NO_DAEMON=1", CONTAINER, "bash", "-c", _wrap_ros_env(script)]
+    else:
+        cmd += [CONTAINER, "bash", "-c", script]
     try:
         p = subprocess.run(cmd, input=stdin_data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=timeout, universal_newlines=True)
         return p.returncode, p.stdout
     except subprocess.TimeoutExpired:
         return -1, "timeout"
+
+
+def allocate_rec_name(data_dir, now_utc=None):
+    """Atomically reserve an unused `rec_YYYYMMDD_HHMMSS[_NN]` name in `data_dir` without creating
+    the bag directory itself (`ros2 bag record` refuses to start if its output folder exists).
+
+    The Jetson Nano has no RTC battery, so a reboot can reset the clock back to a date/second
+    (e.g. 2026-12-09 10:36) whose bag folder already exists in `data_dir` (Flight #11 collision).
+    This checks `os.path.lexists(bag_dir)` and atomically claims a hidden `.rec_lock_<name>` file
+    with `O_CREAT | O_EXCL` so neither clock resets nor concurrent starts can collide or overwrite
+    an older bag's sidecars. Returns `(name, lock_path)`.
+    """
+    ts = time.gmtime(time.time() if now_utc is None else float(now_utc))
+    base = time.strftime("rec_%Y%m%d_%H%M%S", ts)
+    os.makedirs(data_dir, exist_ok=True)
+    candidates = [base] + ["%s_%02d" % (base, i) for i in range(2, 100)]
+    for cand in candidates:
+        bag_path = os.path.join(data_dir, cand)
+        lock_path = os.path.join(data_dir, ".rec_lock_%s" % cand)
+        if os.path.lexists(bag_path):
+            continue
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        try:
+            os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+        if os.path.lexists(bag_path):
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+            continue
+        return cand, lock_path
+    for _ in range(32):
+        cand = "%s_%d_%s" % (base, os.getpid(), os.urandom(3).hex())
+        bag_path = os.path.join(data_dir, cand)
+        lock_path = os.path.join(data_dir, ".rec_lock_%s" % cand)
+        if os.path.lexists(bag_path):
+            continue
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        try:
+            os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+        if os.path.lexists(bag_path):
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+            continue
+        return cand, lock_path
+    raise RuntimeError("could not allocate unique recording name in %s" % data_dir)
 
 
 def tail(path, n=4000):
@@ -496,6 +620,16 @@ class Recorder:
         self.auto_started = False
         self._auto_disarmed_since = None
         self._auto_suppressed = False
+        self._lock_path = None
+
+    def _release_lock(self):
+        lp = self._lock_path
+        self._lock_path = None
+        if lp:
+            try:
+                os.unlink(lp)
+            except OSError:
+                pass
 
     def active(self):
         with self.lock:
@@ -532,7 +666,9 @@ class Recorder:
             free = shutil.disk_usage(DATA).free / 1e9
             if free < MIN_FREE_GB + 1:
                 return False, "only %.1f GB free on the Jetson" % free
-            self.name = time.strftime("rec_%Y%m%d_%H%M%S", time.gmtime())
+            name, lock_path = allocate_rec_name(DATA)
+            self.name = name
+            self._lock_path = lock_path
             self.max_s = max(10, min(int(m_val), 3600))
             self.marks = [(time.time(), "start")]
             if auto and reason:
@@ -551,14 +687,25 @@ class Recorder:
             # a consistent .db3 (the default journal mode can leave it unreadable); a small write cache, so a
             # cut loses seconds, not the 100 MiB default (minutes of a ~150 KB/s flight bag held in RAM).
             # The bag's metadata.yaml is only written on a clean stop: repair_cut_recordings() rebuilds it.
+            # Skip /ros_entrypoint.sh when vio_bench.sh already injected the cached ROS env (--env-file),
+            # eliminating the ~19.75 s startup stall observed in Flight #11 (2026-12-19), and disable the
+            # ros2 CLI daemon so bag discovery begins immediately.
             cache = 20 * 1024 * 1024 if self.has_images else 1024 * 1024
             script = ("echo $$ > /data/.rec_pid; exec timeout -s INT %d ros2 bag record -o /data/%s "
                       "--storage-preset-profile resilient --max-cache-size %d %s "
                       "< /dev/null > /data/.rec_log 2>&1") % (self.max_s + 30, self.name, cache,
                                                               " ".join(self.topics))
-            self.proc = subprocess.Popen(["docker", "exec", CONTAINER, "/ros_entrypoint.sh", "bash", "-c", script],
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
+            try:
+                self.proc = subprocess.Popen(
+                    ["docker", "exec", "-e", "ROS2CLI_NO_DAEMON=1", CONTAINER, "bash", "-c",
+                     _wrap_ros_env(script)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                self._release_lock()
+                self.name = None
+                raise
             self.t0 = time.time()
             self.t_writing = None  # when the bag first has image data in it (watch() sets it)
             print("recording %s (max %d s%s)" % (self.name, self.max_s, ", auto" if auto else ""), flush=True)
@@ -587,15 +734,20 @@ class Recorder:
                     self._auto_suppressed = True
             self.stop_reason = reason
             self.marks.append((time.time(), "stop"))
-            dexec("kill -INT $(cat /data/.rec_pid)", timeout=10)
-            try:
-                self.proc.wait(timeout=25)
-            except subprocess.TimeoutExpired:
-                dexec("kill -TERM $(cat /data/.rec_pid)", timeout=10)
+            if not isinstance(self.proc, _Dead):
+                # ros_env=False (default): plain `docker exec bash -c` (~0.2 s) instead of
+                # `/ros_entrypoint.sh` (~19.75 s), fixing the 28 s auto-stop delay from Flight #11.
+                dexec('pid=$(cat /data/.rec_pid 2>/dev/null); [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null || true',
+                      timeout=10)
                 try:
-                    self.proc.wait(timeout=10)
+                    self.proc.wait(timeout=25)
                 except subprocess.TimeoutExpired:
-                    self.proc.kill()
+                    dexec('pid=$(cat /data/.rec_pid 2>/dev/null); [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true',
+                          timeout=10)
+                    try:
+                        self.proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
             # .rec_pid is `timeout`, not ros2 bag: if that wrapper or the docker exec died on its own ("recorder
             # exited by itself"), the bag recorder kept running with no time limit (2026-12-09 test). Stop any
             # recorder still writing this folder. pkill runs directly under docker exec (no bash -c around it,
@@ -618,6 +770,7 @@ class Recorder:
             print("recording %s stopped (%s): %.0f s, %.2f GB" % (self.name, reason, dur, self.bytes / 1e9),
                   flush=True)
             self.proc = None
+            self._release_lock()
             return True, self.last
 
     @staticmethod
@@ -639,6 +792,9 @@ class Recorder:
             topics_snap = list(self.topics)
         if not name or t0 is None:
             return
+        bag_dir = os.path.join(DATA, name)
+        if not os.path.isdir(bag_dir):
+            return
         dur = time.time() - t0 if dur is None else dur
         marks = "t_unix,label\n" + "".join("%.3f,%s\n" % (t, _sanitize_mark_label(lbl)) for t, lbl in marks_snap)
         meta = json.dumps({"name": name, "duration_s": round(dur, 1), "stop": stop, "t_start": t0,
@@ -651,10 +807,17 @@ class Recorder:
         # Each file goes to .tmp, is fsync'ed, then renamed, so a cut leaves the old or the new file, never half.
         files = {d + "/marks.csv": marks, d + "/meta.json": meta}
         py = ("import json,os,sys,glob,shutil\n"
+              "if not os.path.isdir(%r):\n"
+              "    sys.exit(0)\n"
               "for p,c in json.load(sys.stdin).items():\n"
               "    f=open(p+'.tmp','w'); f.write(c); f.flush(); os.fsync(f.fileno()); f.close(); os.replace(p+'.tmp',p)\n"
               "for y in glob.glob('/config/*.yaml'):\n"
-              "    shutil.copy(y, %r)\n" % d)
+              "    shutil.copy(y, %r)\n"
+              "try:\n"
+              "    if os.path.isfile('/data/.rec_log'):\n"
+              "        shutil.copy('/data/.rec_log', %r + '/rec.log')\n"
+              "except OSError:\n"
+              "    pass\n" % (d, d, d))
         with self._sidecar_lock:
             try:
                 subprocess.run(["docker", "exec", "-i", CONTAINER, "python3", "-c", py], input=json.dumps(files),
@@ -713,9 +876,10 @@ class Recorder:
                     need_writing = (self.t_writing is None)
                 el = time.time() - t0_snap
                 if need_writing:
-                    # ros2 bag record takes 1.5-6 s to start under OpenVINS (rec_20261121_092048: 6.0 s,
-                    # leaving 2.2 s of stillness before "go"): tell the GUI when the bag really has data
-                    b = du(os.path.join(DATA, name_snap))
+                    # ros2 bag record takes ~1.5-4 s to start under OpenVINS once /ros_entrypoint.sh is
+                    # skipped (cached ROS env): tell the GUI when the bag folder actually has data.
+                    bag_dir = os.path.join(DATA, name_snap)
+                    b = du(bag_dir) if os.path.isdir(bag_dir) else 0
                     thresh = 2e6 if has_images_snap else 150e3  # 2 MB for IR bags (~9 MB/s), 150 KB for telemetry (~120 KB/s)
                     if b > thresh:
                         with self.lock:
@@ -794,7 +958,7 @@ def repair_cut_recordings(rec):
                         "for f in *.db3; do python3 -c \"import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
                         "c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()\" \"$f\"; ln \"$f\" \"$tmp/$f\"; done; "
                         "ros2 bag reindex \"$tmp\" -s sqlite3; mv \"$tmp/metadata.yaml\" .; rm -rf \"$tmp\"" % (qn, qn),
-                        timeout=600)
+                        timeout=600, ros_env=True)
         meta = read_json(os.path.join(d, "meta.json")) or {"name": n}
         meta["stop"] = "power cut or crash (metadata rebuilt by ros2 bag reindex at boot%s)" % (
             "" if rc == 0 else ", reindex FAILED rc %s" % rc)

@@ -277,6 +277,13 @@ class TestSyncCompletenessAndSafety(unittest.TestCase):
                 src = os.path.join(JETSON_DIR, fn)
                 if os.path.isfile(src):
                     os.symlink(src, os.path.join(tmp, "real", "jetson", fn))
+            gpu_src = os.path.join(JETSON_DIR, "gpu")
+            gpu_dst = os.path.join(tmp, "real", "jetson", "gpu")
+            os.makedirs(gpu_dst)
+            for fn in os.listdir(gpu_src):
+                if fn == "__pycache__":
+                    continue
+                os.symlink(os.path.join(gpu_src, fn), os.path.join(gpu_dst, fn))
             os.symlink(os.path.join(REPO, "real", "loopclose", "scan_loc.py"),
                        os.path.join(tmp, "real", "loopclose", "scan_loc.py"))
             os.symlink(os.path.join(REPO, "scripts", "px4_imu_to_ros.py"),
@@ -296,6 +303,7 @@ class TestSyncCompletenessAndSafety(unittest.TestCase):
                 ("real/jetson/pad.py", "def f(xs):\n    if (n := len(xs)) > 0:\n        return n\n", "Py3.8 walrus"),
                 ("real/jetson/pad.py", "from __future__ import annotations\ndef f(x: int) -> int:\n    return x\n", "future annotations"),
                 ("real/jetson/pad.py", "def f(x):\n    return f'{x=}'\n", "f-string debug ="),
+                ("real/jetson/gpu/vpi_backend.py", "def g(xs):\n    if (n := len(xs)) > 0:\n        return n\n", "Py3.8 walrus in gpu/"),
                 ("real/jetson/wfb_drone.sh", "#!/bin/bash\nif [ 1 = 1 ]; then\n  echo missing_fi\n", "broken bash"),
                 ("real/jetson/belly_calib.json", "{not valid json", "broken json"),
             ]
@@ -330,6 +338,18 @@ class TestSyncCompletenessAndSafety(unittest.TestCase):
                         self.assertNotEqual(alias.name.split(".")[0], "pymavlink", "%s imports pymavlink on Jetson" % path)
                 if isinstance(node, ast.ImportFrom) and node.module:
                     self.assertNotEqual(node.module.split(".")[0], "pymavlink", "%s imports pymavlink on Jetson" % path)
+
+    def test_docker_launchers_mount_host_gpu_dir_and_sync_refs(self):
+        """MF-1 / MF-2: vio_bench.sh & run.sh mount host gpu dir at /opt/drone_gpu:ro and pass bash -n."""
+        for name in ("vio_bench.sh", "run.sh"):
+            script = os.path.join(JETSON_DIR, name)
+            p = subprocess.run(["bash", "-n", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(p.returncode, 0, "bash -n failed on %s: %s" % (name, p.stderr))
+            txt = _read_text(script)
+            self.assertIn('-v "$PWD/gpu:/opt/drone_gpu:ro"', txt, "%s missing host gpu mount" % name)
+        sync_txt = _read_text(os.path.join(JETSON_DIR, "sync.sh"))
+        self.assertIn("real/jetson/flight_physics.py", sync_txt)
+        self.assertIn("real/jetson/gpu/Dockerfile.gpu", sync_txt)
 
 
 class TestWfbScriptsSafety(unittest.TestCase):

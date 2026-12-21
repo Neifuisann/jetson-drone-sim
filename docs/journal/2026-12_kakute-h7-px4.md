@@ -1590,3 +1590,51 @@ Files: `data_bench/fclog/fc_20261216_7/log27_20000101_070510.ulg` (`29.7 MB`), `
 
 **Not verified yet**: Gazebo SITL re-run after the 3 final Teamwork-audit bug fixes in `pos_supervisor.py`; fixes for
 the 3 Flight #7 issues above; charger refill mAh check on `BAT1_A_PER_V 84`.
+
+## 2026-12-19 16:21: Flight #8 (`sess257/log100`, 7.2 min), depth phantoms facing the sunlit doorway, ESC heat
+
+Data: `data_bench/flight_20261219_1621/` (`sess257_log100.ulg`, `console.jsonl`, Jetson bag `rec_20261209_103701`
+— the Jetson clock restarts at 2026-12-09 17:36 every boot — and `jetson/` supervisor CSVs). Params: `brake_yaw45` set.
+The pilot reports no wobble on stick release and good yaw. `flight_report.py`: airborne 429.3 s, 0 EKF resets,
+EV 10 Hz (7 gaps > 200 ms, max 328 ms), obstacles 9.3 Hz, BDShot 0 slip / desync / link loss, max tilt 12.6 deg,
+battery 16.63 -> 14.83 V in the air (min 13.84 V = 3.46 V/cell), 2469 mAh, 20.9 A median, R_int 10.1 mOhm/cell,
+FC CPU 72.6 % median, 135 lidar <-> VIO re-anchors.
+
+**Depth phantoms.** At x = -5.8 m facing -x (the sunlit doorway, exposure 6.3-11.7 ms at gain 16) the drone would
+not go forward on full stick (console t_rel 103-112 s and 166 s). Front bins 70-2 read 81-285 cm while the lidar
+(+-15 deg) read 9.9-11.0 m; 10 episodes in the bag, the longest 12.4 s. Flying backwards or sideways over the same
+ground reached x = -8.4 m. The phantom ranges recur: 81, 105, 152, 283 cm = disparity 23.7, 18.3, 12.6, 6.8 px
+(fx 385 px, baseline 49.9 mm), even ~5.6 px steps above the real ~1.9 px: a repeating texture outside matched 1-4
+periods off. With the old `persist_depth` a published value is max of 2 frames, so a 81 cm bin means both frames
+were <= 81 cm: the aliasing is stable frame to frame. An approximate replay of the bag's published front bins
+through a range-agreement rule cut confirmed phantoms only 188 -> 177 (the bag holds post-filter values, not raw).
+
+Camera depth control read live (advanced mode on): librealsense Default values, `deepSeaSecondPeakThreshold 325`,
+texture thresholds 0, `lrAgreeThreshold 24`. Live A/B at the desk (`data_bench/depth_cap/sp_sweep/`, 6 s each,
+written while rs_ir_pub streamed, restored to 325 after): depth fill 90.8 % at 325, 85.6 % at 645, 65.3 % at 1000
+(< 3 m fill 32.0 / 30.6 / 23.2 %); 1023 is the maximum (1500 is refused).
+
+Fixes (synced to the Jetson 2026-12-19, active from the next Jetson boot; not flown):
+1. `rs_ir_pub.py --depth-second-peak 645` (default; 0 = leave the camera's), applied with the other camera
+   settings, so a camera reset re-applies it. Log line `depth second-peak threshold 325 -> 645`.
+2. `rs_ir_pub.py --depth-sat-thr 250 --depth-sat-grow 8`: depth zeroed where the dotted left IR frame is
+   saturated, grown 8 px (`mask_saturated_depth`; Nano 0.13 ms with nothing saturated, 3.3 ms with 15 % of the
+   frame saturated). The 5 s log line gains `depth masked (IR >= 250) x %`.
+3. `obstacle_px4.persist_depth`: two frames must also agree on the range (+-max(30 cm, 25 %)), else UNKNOWN, so
+   the lidar decides in `merge()`. Catches the flicker cases (bin 70: 283 / 154 / 281 / 83 cm), not the stable aliases.
+4. IR haze: at the desk (`data_bench/depth_cap/depth_cap_desk.npz`, new `real/jetson/depth_capture.py`) the clean IR
+   had a flat grey patch over ~13 % of the middle of the view in both cameras (Laplacian 0.7 vs 6-7 elsewhere):
+   the glare fill merged scattered saturated pixels (windows between people) into one region. `ToneMapper` now
+   leaves a grown region alone when it is > 4 % of the frame and < 20 % saturated (`--tm-glare-blob-max-frac 0.04`);
+   solid lamps (35-45 % dense after the grow) are filled as before.
+Tests: `TestBrightDoorwayDepth` in `test_flight_stack_opt.py`; laptop suites 626 passed, 6 failed on missing
+`rl/runs/2026-12-17_colab_rd` files only.
+Still to verify: a fixed-length `depth_capture.py` facing the doorway in daylight (fill and front bins), then fly.
+
+**ESC heat.** Per-ESC temperature at arm -> end: 42 -> 83 (max 85), 36 -> 77, 28 -> 68, 40 -> 79 C; every ESC rose
++39 to +41 C, so the 14 C spread is sensor offset / position in the stack, not load. Steady state ~3 min, still
++0.5 C/min at 7 min. RPM median 6314 / 6085 / 5900 / 5971 at equal commands (0.445 / 0.446 / 0.438 / 0.438): the CCW
+pair (ESC 0, 1) spins 3-7 % faster (props differ?). Battery 311 W median (20.8 A). `esc_thermal_model.py` predicted
+74 C for ESC 1 at 16 kHz + auto advance; the flight peaked 85 C, so the PWM change gave ~-4 C, not -10 C.
+The remaining lever is the thermal path (model: -40 % R_th = -16 C): ESC out of the closed stack or into prop wash,
+or a thermal pad + small heatsink.

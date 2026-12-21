@@ -105,6 +105,7 @@ first: kill $(cat ~/.cache/ps4cam/startup.lock)
 """
 import argparse
 import array
+import json
 import math
 import os
 import sys
@@ -120,9 +121,17 @@ try:
     import cv2
 except ImportError:
     cv2 = None
+try:
+    _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    from gpu import accel as _gpu_accel
+except Exception:
+    _gpu_accel = None
 
 BLACK = 17.0  # grey level with no light (hall sweep 2026-11-21, docs/journal)
 MD = rs.frame_metadata_value if rs is not None else None
+DEFAULT_IR_TEXTURE_SHM = "/dev/shm/drone_vio/.ir_texture.json"
 
 
 def parse_roi(spec, w, h):
@@ -137,6 +146,147 @@ def parse_roi(spec, w, h):
     x1 = max(x0 + 2, min(w, int(round(vals[2] * w))))
     y1 = max(y0 + 2, min(h, int(round(vals[3] * h))))
     return x0, y0, x1, y1
+
+
+def _dense_saturated_mask(ir_u8, thr, block_px=16, min_fill=0.40):
+    """Keep only saturated pixels (>= thr) inside a block_px x block_px window with >= min_fill saturated fill.
+
+    Fallback when clean IR is unavailable/stale (> 0.08 s) or unconfirmed during warmup in --alternate mode:
+    sparse 150 mW laser dots fill only ~5-25% of a 16x16 block (0% masked), whereas a solid sunlit doorway
+    fills 40-100% (masked).
+    """
+    blk = max(4, int(block_px))
+    need = int(math.ceil(float(min_fill) * float(blk * blk) - 1e-9))
+    if cv2 is not None:
+        sat_01 = cv2.threshold(np.ascontiguousarray(ir_u8), float(int(thr) - 1), 1, cv2.THRESH_BINARY)[1]
+        cnt = cv2.boxFilter(sat_01, cv2.CV_16S, (blk, blk), normalize=False, borderType=cv2.BORDER_REPLICATE)
+        return np.where((sat_01 > 0) & (cnt >= need), np.uint8(255), np.uint8(0))
+    sat_b = (ir_u8 >= int(thr))
+    p0 = blk // 2
+    p1 = blk - 1 - p0
+    pad = np.pad(sat_b.astype(np.int32), ((p0, p1), (p0, p1)), mode="edge")
+    ii = np.pad(pad, ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+    cnt = ii[blk:, blk:] - ii[:-blk, blk:] - ii[blk:, :-blk] + ii[:-blk, :-blk]
+    return np.where(sat_b & (cnt >= need), np.uint8(255), np.uint8(0))
+
+
+def _exp_gain_match(eg1, eg2):
+    """True when (exp_us, gain) metadata match within hardware quantization, or both are omitted."""
+    if eg1 is None and eg2 is None:
+        return True
+    if eg1 is None or eg2 is None or len(eg1) < 2 or len(eg2) < 2:
+        return False
+    try:
+        e1, g1 = float(eg1[0]), float(eg1[1])
+        e2, g2 = float(eg2[0]), float(eg2[1])
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(e1) and math.isfinite(g1) and math.isfinite(e2) and math.isfinite(g2)):
+        return False
+    if e1 <= 0.0 or g1 <= 0.0 or e2 <= 0.0 or g2 <= 0.0:
+        return False
+    return (abs(e1 - e2) <= max(2.0, 0.01 * max(e1, e2))) and (abs(g1 - g2) <= 1.0)
+
+
+def _clean_ir_if_confirmed(alt_confirmed, clean_ir, clean_t, now_t, clean_eg):
+    """Expose cached clean IR to mask_saturated_depth ONLY once --alternate phase is confirmed by nfill."""
+    if not alt_confirmed or clean_ir is None or clean_t <= -1e8:
+        return None, None, None
+    return clean_ir, (now_t - clean_t), clean_eg
+
+
+def mask_saturated_depth(depth_u16, ir_u8, thr=250, grow_px=8, out=None,
+                         clean_ir_u8=None, clean_age_s=None, max_clean_age_s=0.08,
+                         dense_block_px=16, dense_min_fill=0.40, use_dense_guard=False,
+                         clean_exp_gain=None, curr_exp_gain=None):
+    """Zero depth where the left IR is saturated, grown by ~grow_px (D4xx depth is in the left IR
+    camera's pixel grid). Returns (depth to publish, masked pixel fraction).
+
+    Why (2026-12-19, sess257): facing a sunlit doorway (exposure 6-8 ms at gain 16) the ASIC gave near depth
+    (0.8-2.8 m, a different value each frame) where the lidar saw 10 m, and PX4 stopped the drone on full
+    stick. Saturated areas have no texture and their edges bloom differently in the two imagers, so stereo
+    matches there and at their rims are not trustworthy.
+
+    Night laser-dot self-blinding fix (2026-12-20, Flight #11): in --alternate mode, running this on the
+    DOTTED left IR frame caused 150 mW laser dots on close surfaces (< 1 m floor/wall) to saturate >= 250 DN
+    and wipe out 29-60% of night depth. Pass clean_ir_u8 (captured 33 ms earlier, 0 dots, identical sunlight
+    and matching (exp_us, gain)); if clean_ir_u8 is unavailable, unconfirmed during warmup, mismatched in
+    (exp_us, gain), or stale (> max_clean_age_s = 0.08 s), falls back to ir_u8 with a dense-blob guard
+    (>= 40% saturated fill inside a 16x16 block) so sparse laser dots never trigger masking.
+
+    Fast-paths n_sat == 0 with zero copy, and delegates to _gpu_accel.mask_saturated_depth() when available."""
+    if depth_u16 is None or not (0 < thr <= 255):
+        return depth_u16, 0.0
+    clean_ok = (
+        clean_ir_u8 is not None
+        and getattr(clean_ir_u8, "shape", None) == depth_u16.shape
+        and _exp_gain_match(clean_exp_gain, curr_exp_gain)
+        and (clean_age_s is None or (
+            isinstance(clean_age_s, (int, float))
+            and math.isfinite(float(clean_age_s))
+            and 0.0 <= float(clean_age_s) <= float(max_clean_age_s)
+        ))
+    )
+    if clean_ok:
+        ir_src = clean_ir_u8
+        apply_dense = False
+    else:
+        if ir_u8 is None or getattr(ir_u8, "shape", None) != depth_u16.shape:
+            return depth_u16, 0.0
+        ir_src = ir_u8
+        apply_dense = bool(use_dense_guard or (clean_ir_u8 is not None) or (clean_age_s is not None))
+    h, w = ir_src.shape[:2]
+    if h == 0 or w == 0:
+        return depth_u16, 0.0
+    eff_thr = int(thr)
+    if apply_dense:
+        if int(ir_src.max()) < eff_thr:
+            return depth_u16, 0.0
+        ir_src = _dense_saturated_mask(ir_src, eff_thr, block_px=dense_block_px, min_fill=dense_min_fill)
+        eff_thr = 128
+    # Zero-copy fast path when no ::4 sample is saturated (avoids 614 KB full-frame memcpy on clean frames)
+    if int(ir_src[::4, ::4].max()) < eff_thr:
+        return depth_u16, 0.0
+    if (_gpu_accel is not None and _gpu_accel.get_backend() != "numpy"
+            and depth_u16.dtype == np.uint16 and ir_src.dtype == np.uint8):
+        return _gpu_accel.mask_saturated_depth(depth_u16, ir_src, thr=eff_thr, grow_px=float(grow_px), out=out)
+    sh, sw = (h + 3) // 4, (w + 3) // 4
+    r = max(0, int(math.ceil(float(grow_px) / 4.0)))
+    if cv2 is not None:
+        small = cv2.threshold(np.ascontiguousarray(ir_src[::4, ::4]), float(eff_thr - 1), 255,
+                              cv2.THRESH_BINARY)[1]
+        if cv2.countNonZero(small) == 0:
+            return depth_u16, 0.0
+        if r > 0:
+            small = cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+        frac_n = cv2.countNonZero(small)
+        bx, by, bw, bh = cv2.boundingRect(small)
+    else:
+        small = (ir_src[::4, ::4] >= eff_thr)
+        if not small.any():
+            return depth_u16, 0.0
+        for _ in range(r):
+            g = small.copy()
+            g[1:] |= small[:-1]
+            g[:-1] |= small[1:]
+            g[:, 1:] |= small[:, :-1]
+            g[:, :-1] |= small[:, 1:]
+            small = g
+        frac_n = int(np.count_nonzero(small))
+        ys, xs = np.nonzero(small)
+        bx, by, bw, bh = int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+    if out is None or out.shape != depth_u16.shape or out.dtype != depth_u16.dtype:
+        out = np.empty_like(depth_u16)
+    np.copyto(out, depth_u16)
+    y0, x0 = by * 4, bx * 4
+    y1, x1 = min(h, (by + bh) * 4), min(w, (bx + bw) * 4)
+    m_sm = small[by:by + bh, bx:bx + bw]
+    if cv2 is not None:
+        m = cv2.resize(m_sm, (bw * 4, bh * 4), interpolation=cv2.INTER_NEAREST)[:y1 - y0, :x1 - x0] > 0
+    else:
+        m = np.repeat(np.repeat(m_sm, 4, axis=0), 4, axis=1)[:y1 - y0, :x1 - x0]
+    out[y0:y1, x0:x1][m] = 0
+    return out, float(frac_n) / float(sh * sw)
 
 
 def roi_stats(img, roi):
@@ -172,7 +322,12 @@ def roi_gradient_score(img, roi):
     Fast (~0.22 ms laptop, ~1.5 ms Nano) opt-in HDR exposure metric (--gradient-ae): ignores
     blown-out saturated borders (>= 250 DN) and scores top-30% non-saturated structural gradients.
     """
-    if cv2 is None or img is None or img.size == 0:
+    if img is None or img.size == 0:
+        return float("nan")
+    if _gpu_accel is not None and _gpu_accel.get_backend() != "numpy" and img.dtype == np.uint8:
+        met = _gpu_accel.ir_roi_metrics(img, roi, compute_grad=True, compute_texture=False)
+        return float(met["grad_score"])
+    if cv2 is None:
         return float("nan")
     x0, y0, x1, y1 = roi
     sub = img[y0:y1:4, x0:x1:4]
@@ -186,6 +341,24 @@ def roi_gradient_score(img, roi):
     flat = np.sort(gmag.ravel())
     k0 = int(0.70 * flat.size)
     return float(flat[k0:].mean()) if k0 < flat.size else 0.0
+
+
+def roi_texture_metrics(img, roi):
+    """Real-time 4x5 visual texture & FAST-9 corner richness score (for perception-aware yaw / adaptive CLAHE).
+
+    Returns dict with keys: texture_score, left_richness, center_richness, right_richness,
+    fast_corner_est, grid_richness (20 floats matching OpenVINS grid_y=4 x grid_x=5).
+    Uses fused C++/CUDA kernel in real/jetson/gpu/accel.py when available.
+    """
+    if _gpu_accel is not None and img is not None and img.size > 0 and img.dtype == np.uint8:
+        return _gpu_accel.ir_roi_metrics(img, roi, compute_grad=False, compute_texture=True)
+    return {
+        "p50_roi": float("nan"), "sat_frac_roi": 0.0, "mean_full": float("nan"),
+        "grad_score": float("nan"), "texture_score": 0.0,
+        "left_richness": 0.0, "center_richness": 0.0, "right_richness": 0.0,
+        "fast_corner_est": 0, "glare_pixels": 0, "glare_applied": False,
+        "grid_richness": [0.0] * 20,
+    }
 
 
 def _ros_stamp(t):
@@ -204,15 +377,31 @@ def _ros_stamp(t):
     return sec, nsec
 
 
+def _finite_float(v, default=0.0):
+    try:
+        fv = float(v)
+        return fv if math.isfinite(fv) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _atomic_write_text(path, text):
-    """Write text atomically via sibling temp file + os.replace."""
+    """Write text atomically via sibling temp file + os.replace; cleans up temp file on error."""
     d = os.path.dirname(os.path.abspath(path))
     if d:
         os.makedirs(d, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class _ImageBuf(object):
@@ -280,10 +469,20 @@ class ToneMapper:
     """Exposure-compensated log tone curve (256-entry uint8 LUT) with gain-scaled dark read-noise
     quadratic toe, optional mild post-LUT CLAHE (default 1.2, replacing OpenVINS's CLAHE(10.0)
     which amplified gain-248 dark shot noise into 4000+ FAST corners/frame in log85), and
-    compact specular glare soft-clamp (>= 248 DN, < 5% frame area so sunlit doorways stay crisp)."""
+    compact specular glare soft-clamp (>= 248 DN, < 5% frame area so sunlit doorways stay crisp).
+
+    glare_blob_max_frac / glare_blob_min_density (2026-12-19): after the 1/4-scale grow, a connected painted
+    region larger than glare_blob_max_frac of the frame whose pixels are less than glare_blob_min_density
+    saturated (full resolution) is left as it is. Scattered saturated pixels (far windows between people,
+    ceiling lamps) used to merge into one ~13 % flat grey patch that hid the tables and people in the middle
+    of the view (desk capture data_bench/depth_cap/depth_cap_desk.npz, identical in both cameras) and took
+    VIO's features with it. Solid lamp / floor-reflection spots (~35-45 % dense after the grow) are filled
+    exactly as before."""
 
     def __init__(self, black=16.5, c=8.0, headroom=16.0, noise_floor_dn=4.0, alpha=0.04, max_step=0.12,
-                 clahe_clip=1.2, glare_thr=248.0, glare_max_frac=0.05):
+                 clahe_clip=1.2, glare_thr=248.0, glare_max_frac=0.05, glare_blob_max_frac=0.04,
+                 glare_blob_min_density=0.2, use_gpu_accel="auto", adaptive_clahe=False, clahe_max=2.4,
+                 texture_shm_path=DEFAULT_IR_TEXTURE_SHM, texture_hz=10.0):
         self.black = float(black)
         self.c = float(c)
         self.headroom = float(headroom)
@@ -296,6 +495,17 @@ class ToneMapper:
         self.clahe_clip = float(clahe_clip)
         self.glare_thr = float(glare_thr)
         self.glare_max_frac = float(glare_max_frac)
+        self.glare_blob_max_frac = float(glare_blob_max_frac)
+        self.glare_blob_min_density = float(glare_blob_min_density)
+        self.use_gpu_accel = use_gpu_accel
+        self.adaptive_clahe = bool(adaptive_clahe)
+        self.clahe_max = max(self.clahe_clip, float(clahe_max))
+        self.last_texture = None
+        self.last_clip = self.clahe_clip
+        self.texture_shm_path = str(texture_shm_path) if texture_shm_path else ""
+        self.texture_hz = float(texture_hz) if (texture_hz is not None and float(texture_hz) > 0.0) else 0.0
+        self._tex_min_dt = (1.0 / self.texture_hz) if self.texture_hz > 0.0 else 0.0
+        self._tex_last_mono = -1e9
         for name, val in (("black", self.black), ("max_step", self.max_step),
                           ("clahe_clip", self.clahe_clip), ("glare_thr", self.glare_thr)):
             if not math.isfinite(val) or val < 0.0:
@@ -306,6 +516,9 @@ class ToneMapper:
             raise ValueError("ToneMapper alpha must be finite and in [0, 1] (got %r)" % (self.alpha,))
         self._clahe = cv2.createCLAHE(clipLimit=self.clahe_clip, tileGridSize=(8, 8)) if (
             cv2 is not None and self.clahe_clip > 0.0) else None
+        self._clahe_cache = {}
+        if self._clahe is not None:
+            self._clahe_cache[round(self.clahe_clip, 1)] = self._clahe
         self._glare_k = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
                          if cv2 is not None else np.ones((21, 21), np.uint8))
         self._glare_ring_k = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -379,18 +592,175 @@ class ToneMapper:
             return dst
         return out
 
-    def process(self, img_u8, lut, dst=None):
+    def _should_use_gpu_accel(self):
+        if _gpu_accel is None:
+            return False
+        mode = self.use_gpu_accel
+        if mode is False or mode == "off":
+            return False
+        b = _gpu_accel.get_backend()
+        if mode is True or mode == "force":
+            return b != "numpy"
+        # "auto": automatically engage Maxwell CUDA sm_53 on Jetson Nano; keep exact OpenCV on CPU
+        return b == "cuda_sm53"
+
+    def effective_clahe_clip(self, texture_score=None):
+        """Adaptive low-texture CLAHE boost (1.2 -> clahe_max only when scene texture < 28)."""
+        base = self.clahe_clip
+        if not self.adaptive_clahe or base <= 0.0 or texture_score is None or not math.isfinite(texture_score):
+            return base
+        if texture_score >= 28.0:
+            return base
+        return min(self.clahe_max, base + 0.045 * (28.0 - float(texture_score)))
+
+    def _clahe_for_clip(self, clip_val):
+        """Return cached cv2.CLAHE for clip_val (quantized to 0.1) or None if <= 0."""
+        if cv2 is None or clip_val <= 0.0:
+            return None
+        key = round(float(clip_val), 1)
+        obj = self._clahe_cache.get(key)
+        if obj is None:
+            obj = cv2.createCLAHE(clipLimit=float(key), tileGridSize=(8, 8))
+            self._clahe_cache[key] = obj
+        return obj
+
+    def _tex_due(self, now_mono=None):
+        """True if .ir_texture.json is enabled and the <= texture_hz rate gate allows a write."""
+        if not self.texture_shm_path:
+            return False
+        nm = time.monotonic() if now_mono is None else float(now_mono)
+        if self._tex_min_dt > 0.0 and 0.0 <= (nm - self._tex_last_mono) < self._tex_min_dt:
+            return False
+        return True
+
+    def _publish_texture_shm(self, met, clip_use, now_wall=None, now_mono=None):
+        """Atomically publish 4x5 visual-texture metrics to tmpfs at <= texture_hz (zero ROS overhead).
+
+        Fields: t, tex (texture_score), L (left_richness), C (center_richness), R (right_richness),
+        fast_n (fast_corner_est), grid_cov (fraction of 4x5 cells >= 18.0), clip (active CLAHE clip).
+        Gracefully swallows OSError if tmpfs directory cannot be created or written.
+        """
+        if not self.texture_shm_path or met is None:
+            return False
+        nm = time.monotonic() if now_mono is None else float(now_mono)
+        if self._tex_min_dt > 0.0 and 0.0 <= (nm - self._tex_last_mono) < self._tex_min_dt:
+            return False
+        grid = met.get("grid_richness") or ()
+        if len(grid) > 0:
+            grid_cov = float(sum(1 for g in grid if _finite_float(g, 0.0) >= 18.0)) / float(len(grid))
+        else:
+            grid_cov = 0.0
+        t_val = _finite_float(time.time() if now_wall is None else now_wall, time.time())
+        payload = {
+            "t": round(t_val, 4),
+            "tex": round(_finite_float(met.get("texture_score", 0.0)), 2),
+            "L": round(_finite_float(met.get("left_richness", 0.0)), 2),
+            "C": round(_finite_float(met.get("center_richness", 0.0)), 2),
+            "R": round(_finite_float(met.get("right_richness", 0.0)), 2),
+            "fast_n": int(round(_finite_float(met.get("fast_corner_est", 0), 0.0))),
+            "grid_cov": round(_finite_float(grid_cov, 0.0), 3),
+            "clip": round(_finite_float(clip_use, self.clahe_clip), 3),
+        }
+        self._tex_last_mono = nm
+        try:
+            _atomic_write_text(self.texture_shm_path, json.dumps(payload, allow_nan=False))
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _resolve_clip_with_metrics(self, img_u8, roi=None, compute_texture=False):
+        """Compute (effective_clahe_clip, metrics_or_None) with at most one roi_texture_metrics() call."""
+        need_tex = bool(compute_texture or (self.adaptive_clahe and self.clahe_clip > 0.0))
+        if not need_tex or img_u8.size == 0:
+            return self.clahe_clip, None
+        h, w = img_u8.shape[:2]
+        r_use = roi if roi is not None else (int(0.1 * w), int(0.25 * h), int(0.9 * w), int(0.875 * h))
+        met = roi_texture_metrics(img_u8, r_use)
+        if compute_texture:
+            self.last_texture = met
+        return self.effective_clahe_clip(met["texture_score"]), met
+
+    def _resolve_clip(self, img_u8, roi=None, compute_texture=False):
+        """Compute effective CLAHE clip (and optionally refresh self.last_texture)."""
+        clip_use, _ = self._resolve_clip_with_metrics(img_u8, roi=roi, compute_texture=compute_texture)
+        return clip_use
+
+    def process_pair(self, img1_u8, img2_u8, lut, dst1=None, dst2=None, roi=None, compute_texture=False):
+        """Process stereo IR pair (uses fused CUDA/C++ kernel when enabled, else process() per image).
+
+        Eliminates double roi_texture_metrics() computation between _resolve_clip() and
+        _gpu_accel.ir_process_pair(), and atomically publishes .ir_texture.json at <= 10 Hz.
+        """
+        now_m = time.monotonic()
+        want_pub = bool(self._tex_due(now_m) and img1_u8.size > 0)
+        want_tex = bool(compute_texture or want_pub)
+        need_clip_tex = bool(self.adaptive_clahe and self.clahe_clip > 0.0 and img1_u8.size > 0)
+        use_gpu = bool(self._should_use_gpu_accel() and img1_u8.size > 0)
+        met = None
+        if need_clip_tex or (want_tex and not use_gpu):
+            clip_use, met = self._resolve_clip_with_metrics(img1_u8, roi=roi, compute_texture=True)
+        else:
+            clip_use = self.clahe_clip
+        self.last_clip = float(clip_use)
+        if use_gpu:
+            g_thr = int(math.ceil(self.glare_thr)) if (0.0 < self.glare_thr <= 255.0) else 0
+            gpu_tex = bool(want_tex and met is None)
+            o1, o2, gpu_met = _gpu_accel.ir_process_pair(
+                img1_u8, img2_u8, lut,
+                clahe_clip=clip_use, tiles=(8, 8),
+                glare_thr=g_thr, glare_max_frac=self.glare_max_frac,
+                glare_blob_max_frac=self.glare_blob_max_frac,
+                glare_blob_min_density=self.glare_blob_min_density,
+                apply_glare_clamp=(g_thr > 0),
+                roi=roi, compute_texture=gpu_tex,
+                dst1=dst1, dst2=dst2,
+            )
+            if gpu_tex:
+                met = gpu_met
+            elif met is not None and gpu_met is not None:
+                met = dict(met)
+                met["glare_pixels"] = gpu_met.get("glare_pixels", 0)
+                met["glare_applied"] = gpu_met.get("glare_applied", False)
+            if want_tex and met is not None:
+                self.last_texture = met
+            if want_pub and met is not None:
+                self._publish_texture_shm(met, clip_use, now_mono=now_m)
+            return o1, o2
+        if want_tex and met is not None:
+            self.last_texture = met
+        o1 = self.process(img1_u8, lut, dst=dst1, _clip_override=clip_use)
+        o2 = self.process(img2_u8, lut, dst=dst2, _clip_override=clip_use) if img2_u8 is not None else None
+        if want_pub and met is not None:
+            self._publish_texture_shm(met, clip_use, now_mono=now_m)
+        return o1, o2
+
+    def process(self, img_u8, lut, dst=None, _clip_override=None):
         shape = img_u8.shape
         use_dst = (dst is not None and dst.shape == shape and dst.dtype == np.uint8)
         if img_u8.size == 0:
             return dst if use_dst else np.empty(shape, dtype=np.uint8)
+        clip_use = self._resolve_clip(img_u8) if _clip_override is None else float(_clip_override)
+        if self._should_use_gpu_accel():
+            g_thr = int(math.ceil(self.glare_thr)) if (0.0 < self.glare_thr <= 255.0) else 0
+            o1, _, _ = _gpu_accel.ir_process_pair(
+                img_u8, None, lut,
+                clahe_clip=clip_use, tiles=(8, 8),
+                glare_thr=g_thr, glare_max_frac=self.glare_max_frac,
+                glare_blob_max_frac=self.glare_blob_max_frac,
+                glare_blob_min_density=self.glare_blob_min_density,
+                apply_glare_clamp=(g_thr > 0),
+                compute_texture=False,
+                dst1=dst if use_dst else None,
+            )
+            return o1
         if cv2 is not None:
             out = dst if use_dst else np.empty(shape, dtype=np.uint8)
-            if self._clahe is not None:
+            clahe_obj = self._clahe if (clip_use == self.clahe_clip) else self._clahe_for_clip(clip_use)
+            if clahe_obj is not None:
                 if self._buf_lut is None or self._buf_lut.shape != shape:
                     self._buf_lut = np.empty(shape, dtype=np.uint8)
                 cv2.LUT(img_u8, lut, dst=self._buf_lut)
-                self._clahe.apply(self._buf_lut, dst=out)
+                clahe_obj.apply(self._buf_lut, dst=out)
             else:
                 cv2.LUT(img_u8, lut, dst=out)
             if 0.0 < self.glare_thr <= 255.0:
@@ -417,9 +787,19 @@ class ToneMapper:
                     if rh >= 16 and rw >= 16:
                         sh = max(4, (rh + 3) // 4)
                         sw = max(4, (rw + 3) // 4)
-                        g_sm = cv2.resize(gm_roi, (sw, sh), interpolation=cv2.INTER_AREA)
-                        _, g_sm = cv2.threshold(g_sm, 0, 255, cv2.THRESH_BINARY)
+                        g_area = cv2.resize(gm_roi, (sw, sh), interpolation=cv2.INTER_AREA)
+                        _, g_sm = cv2.threshold(g_area, 0, 255, cv2.THRESH_BINARY)
                         in_sm = cv2.dilate(g_sm, self._glare_k_q)
+                        if 0.0 < self.glare_blob_max_frac < 1.0:
+                            # leave large sparse merged regions alone (class docstring); area in 1/4-scale px,
+                            # density from the INTER_AREA block means (= full-resolution saturated fraction)
+                            n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(in_sm, connectivity=8)
+                            for k in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >
+                                                    self.glare_blob_max_frac * (h * w) / 16.0) + 1:
+                                comp = lab == k
+                                dens = float(g_area[comp].sum()) / (255.0 * float(stats[k, cv2.CC_STAT_AREA]))
+                                if dens < self.glare_blob_min_density:
+                                    in_sm[comp] = 0
                         out_sm = cv2.dilate(in_sm, self._glare_ring_k_q)
                         ring_sm = (out_sm > 0) & (in_sm == 0)
                         o_sm = cv2.resize(o_roi, (sw, sh), interpolation=cv2.INTER_NEAREST)
@@ -748,6 +1128,29 @@ class Camera:
         dev.hardware_reset()
         time.sleep(3)  # it drops off the bus; _find waits for it to come back
 
+    def _set_second_peak(self, dev, value):
+        """ASIC depth control deepSeaSecondPeakThreshold (librealsense Default preset 325, range 0-1023): a pixel
+        whose second-best stereo match scores within this of the best is dropped. 2026-12-19 sess257: facing
+        a sunlit doorway the camera returned 81 / 105 / 152 / 283 cm = disparity 23.7 / 18.3 / 12.6 / 6.8 px,
+        even ~5.6 px steps above the real 10 m (1.9 px): a repeating texture matched 1-4 periods off, the same
+        way every frame, so PX4 stopped the drone. Desk A/B the same evening (data_bench/depth_cap/sp_sweep):
+        fill 90.8 % at 325, 85.6 % at 645, 65.3 % at 1000 -> 645. RAM setting: lost on a camera reset, so it
+        is applied with the rest of the settings in _configure."""
+        try:
+            adv = rs.rs400_advanced_mode(dev)
+            if not adv.is_enabled():
+                print("WARNING: advanced mode off: depth second-peak threshold left at the camera's", flush=True)
+                return
+            dc = adv.get_depth_control()
+            old = dc.deepSeaSecondPeakThreshold
+            if old != int(value):
+                dc.deepSeaSecondPeakThreshold = int(value)
+                adv.set_depth_control(dc)
+                print("depth second-peak threshold %d -> %d" % (old, adv.get_depth_control().deepSeaSecondPeakThreshold),
+                      flush=True)
+        except (RuntimeError, AttributeError) as e:
+            print("could not set the depth second-peak threshold: %s" % e, flush=True)
+
     def _configure(self, dev):
         with self.lock:
             self._configure_locked(dev)
@@ -755,6 +1158,8 @@ class Camera:
     def _configure_locked(self, dev):
         a = self.a
         depth = dev.first_depth_sensor()
+        if a.depth and a.depth_second_peak > 0:
+            self._set_second_peak(dev, a.depth_second_peak)
         # alternate: projector enabled, emitter_on_off only once streaming (set_alternate)
         for opt, val in ((rs.option.emitter_on_off, 0), (rs.option.emitter_enabled, 1 if a.alternate else 0)):
             if depth.supports(opt):
@@ -970,6 +1375,19 @@ def main():
                     help="30 Hz passive IR trial, copy depth on alternate frames only (15 Hz on USB 3)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
                     help="IR pair only (default also publishes depth; implies --no-alternate)")
+    ap.add_argument("--depth-second-peak", type=int, default=645,
+                    help="D4xx ASIC second-peak threshold 0-1023 (0 = leave the camera's, Default preset 325): "
+                         "rejects repeating-texture aliasing, sess257 doorway phantoms; 645 costs ~5 %% fill")
+    ap.add_argument("--depth-sat-thr", type=int, default=250,
+                    help="zero depth where the clean left IR frame (or dense >=40%% 16x16 fallback if clean IR "
+                         "is unconfirmed/mismatched/stale > 0.08 s) is >= this grey (0 = off; --alternate only): "
+                         "sunlit-doorway phantoms without night laser-dot self-blinding (mask_saturated_depth)")
+    ap.add_argument("--depth-sat-grow", type=float, default=8.0,
+                    help="px the saturated-IR depth mask is grown by (the blooming rim mismatches too)")
+    ap.add_argument("--texture-file", default=DEFAULT_IR_TEXTURE_SHM,
+                    help="atomic tmpfs JSON path for 4x5 IR texture metrics at <= 10 Hz (empty = off)")
+    ap.add_argument("--no-texture-shm", action="store_true",
+                    help="disable publishing .ir_texture.json from ToneMapper")
     ap.add_argument("--stereo-sgbm", action="store_true",
                     help="opt-in passive SGBM depth (Half_3WAY_ZM15_g8_sp245) from raw pre-TM IR instead "
                          "of D430 ASIC depth; OFF by default (~45-65 ms/fr est Nano CPU, unbenchmarked on Nano)")
@@ -1001,8 +1419,15 @@ def main():
                     help="post-LUT CLAHE clip limit with --tone-map (0 = LUT only; OpenVINS uses histogram_method NONE)")
     ap.add_argument("--tm-glare-thr", type=float, default=248.0,
                     help="raw DN threshold (>= 248) for compact specular glare soft-clamp (0 = off)")
+    ap.add_argument("--tm-glare-blob-max-frac", type=float, default=0.04,
+                    help="largest connected glare fill region, fraction of the frame (0 = no limit): bigger "
+                         "merged regions keep their texture (desk haze, 2026-12-19)")
     ap.add_argument("--tm-glare-max-frac", type=float, default=0.05,
                     help="max bright-pixel fraction for glare soft-clamp (0.05: suppresses small lamp glares without blurring sunlit doorways)")
+    ap.add_argument("--gpu-accel", action="store_true",
+                    help="force fused C++/CUDA ToneMapper kernel (auto-enabled on Jetson Nano CUDA sm_53)")
+    ap.add_argument("--adaptive-clahe", action="store_true",
+                    help="opt-in low-texture adaptive CLAHE clip boost (1.2 -> 2.4 only when scene texture < 28)")
     ap.add_argument("--exposure", type=float, default=0,
                     help="us, fixed; 0 (default) = this script's controller (module docstring)")
     ap.add_argument("--gain", type=float, default=160, help="with a fixed --exposure")
@@ -1030,7 +1455,7 @@ def main():
                     help="OpenCV worker threads (default 1: avoids 4-core spin-wait oversubscription on Jetson Nano; "
                          "0 = OpenCV default)")
     a = ap.parse_args()
-    if cv2 is not None and a.cv_threads > 0:
+    if cv2 is not None and a.cv_threads > 0 and hasattr(cv2, "setNumThreads"):
         cv2.setNumThreads(a.cv_threads)
     if a.stereo_sgbm:
         if not a.depth:
@@ -1064,15 +1489,15 @@ def main():
 
     if rs is None or not len(rs.context().devices):
         sys.exit("no RealSense found (is the depth supervisor holding it? kill $(cat ~/.cache/ps4cam/startup.lock))")
-    # Cap OpenCV worker pool to 2 threads on 4-core Jetson Nano: faster CLAHE (7.1 vs 8.5 ms/img)
-    # and leaves 2 cores free for OpenVINS, lidar UART, and supervisor.
-    if cv2 is not None and hasattr(cv2, "setNumThreads"):
-        cv2.setNumThreads(2)
     cam = Camera(a)
     if a.exposure <= 0 and not cam.camera_ae():
         cam.ae = AutoExposure(a, cam.depth_sensor, cam.lock)
     tone = ToneMapper(c=a.tm_c, headroom=a.tm_headroom, clahe_clip=a.tm_clahe,
-                      glare_thr=a.tm_glare_thr, glare_max_frac=a.tm_glare_max_frac) if a.tone_map else None
+                      glare_thr=a.tm_glare_thr, glare_max_frac=a.tm_glare_max_frac,
+                      glare_blob_max_frac=a.tm_glare_blob_max_frac,
+                      use_gpu_accel=("force" if a.gpu_accel else "auto"),
+                      adaptive_clahe=a.adaptive_clahe,
+                      texture_shm_path=("" if a.no_texture_shm else a.texture_file)) if a.tone_map else None
     # Reset on start: after the depth supervisor (or a killed run) the D430 can open fine and then
     # never deliver a frame ("Frame didn't arrive"); a hardware reset clears it (2026-11-16).
     if not cam.open(reset=not a.no_reset) and not cam.recover(lambda: False):
@@ -1117,6 +1542,11 @@ def main():
     # health, reported every 5 s: drops = gaps in the camera's own frame counter (made by the
     # camera, lost on USB/in the driver), split = left/right from different exposures (skipped)
     n_pub = n_depth = drops = split = stalls = reopens = restarts = fixes = 0
+    d_sat_buf = np.empty((intr.height, intr.width), np.uint16)  # masked-depth copy (mask_saturated_depth)
+    last_clean_ir = np.empty((intr.height, intr.width), np.uint8)  # most recent clean left IR (0 laser dots)
+    last_clean_ir_t = -1e9  # monotonic stamp of last_clean_ir
+    last_clean_ir_eg = None  # (exp_us, gain) of last_clean_ir
+    dsat = {"sum": 0.0, "n": 0}  # mean masked depth fraction per 5 s log line
     t_check = time.monotonic()
     t_skip = None  # monotonic deadline: frames before this were exposed with lost settings
     last_fn = None
@@ -1128,7 +1558,7 @@ def main():
     exp_sum = gain_sum = mean_sum = 0.0
     # --alternate: depth fill (EMA, %) per raw metadata label, and whether the labels are flipped
     alt = {"fill": {0: None, 1: None}, "nfill": {0: 0, 1: 0}, "inv": False, "flips": 0, "nd": 0, "nc": 0,
-           "same": 0, "last_m": None, "parity": False, "ns": 0}
+           "same": 0, "last_m": None, "parity": False, "ns": 0, "phase_confirmed": False}
     last_clean_t = 0.0
     last_depth_fn = None
 
@@ -1146,6 +1576,9 @@ def main():
     ]
     ir_q = {"profile": [], "item": None, "stop": False, "overrun": 0,
             "n_pub": 0, "n_depth_w": 0, "exp_sum": 0.0, "gain_sum": 0.0, "mean_sum": 0.0, "last_t": 0.0}
+
+    if a.profile_ir:
+        print("IR backend: %s" % (_gpu_accel.get_backend() if _gpu_accel else "numpy"), flush=True)
 
     def ir_worker():
         last_err_t = 0.0
@@ -1167,8 +1600,7 @@ def main():
                     v1 = m_ir1.ensure(img1_c.shape[1], img1_c.shape[0])
                     v2 = m_ir2.ensure(img2_c.shape[1], img2_c.shape[0])
                     if tone is not None:
-                        tone.process(img1_c, lut_c, dst=v1)
-                        tone.process(img2_c, lut_c, dst=v2)
+                        tone.process_pair(img1_c, img2_c, lut_c, dst1=v1, dst2=v2, roi=cam.roi)
                     else:
                         ToneMapper.apply(img1_c, lut_c, dst=v1)
                         ToneMapper.apply(img2_c, lut_c, dst=v2)
@@ -1263,6 +1695,7 @@ def main():
                     print("alternate: frames labelled %s fill more (%.0f vs %.0f %%): labels %s" % (
                         "clean" if inv else "dotted", max(f0, f1_), min(f0, f1_), "flipped" if inv else "as reported"),
                         flush=True)
+                alt["phase_confirmed"] = True
         return bool(m) != alt["inv"]
 
     def exposure_of(fr):
@@ -1297,6 +1730,11 @@ def main():
                 last_fn = None
                 domain = None
                 last_clean_t = 0.0
+                last_clean_ir_t = -1e9
+                last_clean_ir_eg = None
+                alt["fill"] = {0: None, 1: None}
+                alt["nfill"] = {0: 0, 1: 0}
+                alt["phase_confirmed"] = False
                 alt["same"] = 0
                 alt["last_m"] = None
                 t_frame = time.monotonic()
@@ -1344,16 +1782,42 @@ def main():
             t = t_raw if (math.isfinite(t_raw) and t_raw >= 0.0) else time.time()
             if a.alternate:
                 fd = fs.get_depth_frame()
-                if dotted(f1, fd, in_write=in_write):
+                prev_flips = alt["flips"]
+                is_dot = dotted(f1, fd, in_write=in_write)
+                if alt["flips"] != prev_flips:
+                    last_clean_ir_t = -1e9
+                    last_clean_ir_eg = None
+                if is_dot:
                     if fd and rclpy.ok():
                         td_raw = fd.get_timestamp() * 1e-3 - half if gt else t
                         td_ok = td_raw if (math.isfinite(td_raw) and td_raw >= 0.0) else t
-                        pub_d.publish(m_d_alt.fill_from(fd.get_data(), td_ok, intr.width, intr.height))
+                        d_src = fd.get_data()
+                        if a.depth_sat_thr > 0:
+                            c_ir, c_age, c_eg = _clean_ir_if_confirmed(
+                                alt["phase_confirmed"], last_clean_ir, last_clean_ir_t, now, last_clean_ir_eg)
+                            d_src, f_sat = mask_saturated_depth(
+                                np.asanyarray(d_src), np.asanyarray(f1.get_data()), a.depth_sat_thr,
+                                a.depth_sat_grow, out=d_sat_buf,
+                                clean_ir_u8=c_ir,
+                                clean_age_s=c_age,
+                                use_dense_guard=True,
+                                clean_exp_gain=c_eg,
+                                curr_exp_gain=(exp_us, gain))
+                            dsat["sum"] += f_sat
+                            dsat["n"] += 1
+                        pub_d.publish(m_d_alt.fill_from(d_src, td_ok, intr.width, intr.height))
                         n_depth += 1
                     alt["nd"] += 1
                     continue
                 if in_write and 0.0 <= (t - last_clean_t) < 0.050:
-                    # emitter_enabled=0 gives 30 Hz clean frames during the write: pace to <= 15 Hz
+                    # emitter_enabled=0 gives 30 Hz clean frames during the write: pace to <= 15 Hz,
+                    # but still refresh last_clean_ir so the next dotted frame has a fresh dot-free mask.
+                    r1_p = np.asanyarray(f1.get_data())
+                    if last_clean_ir.shape != r1_p.shape:
+                        last_clean_ir = np.empty(r1_p.shape, dtype=r1_p.dtype)
+                    np.copyto(last_clean_ir, r1_p)
+                    last_clean_ir_t = now
+                    last_clean_ir_eg = (exp_us, gain)
                     alt["ns"] += 1
                     continue
                 alt["nc"] += 1
@@ -1366,6 +1830,12 @@ def main():
                 ]
             r1 = np.asanyarray(f1.get_data())
             r2 = np.asanyarray(f2.get_data())
+            if a.alternate:
+                if last_clean_ir.shape != r1.shape:
+                    last_clean_ir = np.empty(r1.shape, dtype=r1.dtype)
+                np.copyto(last_clean_ir, r1)
+                last_clean_ir_t = now
+                last_clean_ir_eg = (exp_us, gain)
             if slot[0].shape != r1.shape:
                 slot[0] = np.empty(r1.shape, dtype=r1.dtype)
             if slot[1].shape != r2.shape:
@@ -1431,6 +1901,9 @@ def main():
                         alt["nc"], alt["nd"], alt["ns"], "%.0f" % f0 if f0 is not None else "-",
                         "%.0f" % f1_ if f1_ is not None else "-", ", labels flipped" if alt["inv"] else "")
                     alt["nc"] = alt["nd"] = alt["ns"] = 0
+                    if dsat["n"]:
+                        ae += ", depth masked (IR >= %d) %.1f %%" % (a.depth_sat_thr, 100.0 * dsat["sum"] / dsat["n"])
+                        dsat["sum"], dsat["n"] = 0.0, 0
                 if profile:
                     med, p95 = np.percentile(np.asarray(profile) * 1000, (50, 95), axis=0)
                     print("IR worker wall ms p50/p95: " + ", ".join(

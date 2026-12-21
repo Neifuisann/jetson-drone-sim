@@ -37,7 +37,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Hand reading/drafting to Gemini (`scripts/gemini.sh`), GPU jobs on Colab | [gemini-colab.md](gemini-colab.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |
 | Whole project in Vietnamese (snapshot of 2026-12-07, FC lines updated 2026-12-13) | [HUONG_DAN_DU_AN_JETSON_DRONE.md](HUONG_DAN_DU_AN_JETSON_DRONE.md) |
-| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md) |
+| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md), [handoff-2026-12-19.md](handoff-2026-12-19.md), [R&D handoff](handoff-2026-12-20.md) |
 | Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
 | ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |
@@ -47,8 +47,14 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Kakute H7 PB04 BAMU / fw 1.1.6, BMI088, TEL1 DDS, in-flight checks (Dec 1-4) | [journal/2026-12_kakute-h7-px4.md](journal/2026-12_kakute-h7-px4.md) |
 | VIO -> PX4, D430 ToneMapper, Kakute IMU, real airborne lidar ICP & supervisor (Dec 2-5) | [journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) |
 | Return home + precision landing: belly take-off vs landing, nested pad, offline RTH regression (Dec 13) | [journal/2026-12_rth.md](journal/2026-12_rth.md) |
+| Flight #11: RTH from the SC switch, 2 of 3 landed; lidar map only covers the take-off area (Dec 19) | [journal/2026-12-19_flight-11-report.md](journal/2026-12-19_flight-11-report.md) |
+| Flight #12: 3 of 3 RTH landed (0.02-0.29 m), CUDA IR 15 Hz (1 overrun), AutoMap +630 cells; fixed 1,059.8 ms BnB EV stall (Dec 20) | [journal/2026-12-20_flight-12-report.md](journal/2026-12-20_flight-12-report.md) |
 | Jetson as Wi-Fi AP (DroneJetson5G), laptop dual Wi-Fi, latency causes (Dec 9) | [journal/2026-12_wifi-link.md](journal/2026-12_wifi-link.md) |
 | T810 plate measurement from photos, placement sweep, FEA, generated clamp on Kaggle, payload layout (Nov 26-27) | [journal/2026-11_t810-quad-frame.md](journal/2026-11_t810-quad-frame.md) |
+
+## Flight preparation on 2026-12-20
+
+See the [Jetson ground logs and flight blockers](journal/2026-12-20_long-horizon-rd.md) and the [previous offline report](journal/2026-12-19_rd-optimization-swarm.md).
 
 ## Writing docs here
 

@@ -1550,6 +1550,38 @@ class TestPreflightAndHeadlessQtConsoleAdversarial(unittest.TestCase):
                 % (bad_state, win.b["mis_go"].isEnabled(), win.b["rth_stop"].isEnabled()),
             )
 
+    def test_rth_live_switch_button_2026_12_19(self):
+        """Console live switch: shows DRY-RUN / LIVE from .offboard.json, is locked while a task runs, and posts
+        /live/set with the opposite of the current state (LIVE only after the confirm box)."""
+        win = self._make_win()
+        posts = []
+        win._post_jetson = lambda path, payload, timeout=None: posts.append((path, payload)) or {"ok": True}
+        win.run_bg = lambda name, fn, done=None: fn()
+        fl = self._healthy_flight()
+        fl["offboard"]["state"] = "IDLE"
+        fl["offboard"]["dry_run"] = True
+        win.fl = fl
+        win.update_buttons()
+        self.assertIn("DRY-RUN", win.b["rth_live"].text())
+        self.assertTrue(win.b["rth_live"].isEnabled())
+        win.confirm = lambda *a: False
+        win.do_live_toggle()
+        self.assertEqual(posts, [], "LIVE must need the confirm box")
+        win.confirm = lambda *a: True
+        win.do_live_toggle()
+        self.assertEqual(posts[-1], ("/live/set", {"live": True}))
+        fl["offboard"]["dry_run"] = False
+        win.update_buttons()
+        self.assertIn("LIVE", win.b["rth_live"].text())
+        self.assertIn("ff453a", win.b["rth_live"].styleSheet())
+        win.confirm = lambda *a: self.fail("going back to dry-run needs no confirm")
+        win.do_live_toggle()
+        self.assertEqual(posts[-1], ("/live/set", {"live": False}))
+        for st in ("ENTERING", "ACTIVE_RTH", "HOLDING", "LANDING"):
+            fl["offboard"]["state"] = st
+            win.update_buttons()
+            self.assertFalse(win.b["rth_live"].isEnabled(), st)
+
     def test_bug21a_console_map_paint_stopiteration_on_nan_inf_huge_span(self):
         """BUG-21a (flight_console.py:288-297): MapModel.paint() raises StopIteration crashing Qt
         paintEvent on NaN/Inf points, huge span (> 1000 m), or zero-sized rect."""

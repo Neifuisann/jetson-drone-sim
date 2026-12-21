@@ -1,0 +1,2528 @@
+{
+  "date": "2026-12-19",
+  "arch": "gru_v6 (81->128->GRU128->skip256->128->2, Asymmetric Critic 237->256->256->1, CBF-QP + CAPS + Flight11)",
+  "device": "cuda (Tesla T4)",
+  "wall_min": 20.03,
+  "start_steps": 216793088,
+  "total_steps": 245104640,
+  "numpy_parity_64step_max_err": 2.980232238769531e-07,
+  "caps": {
+    "lambda_t": 0.018,
+    "lambda_s": 0.01
+  },
+  "scores": {
+    "baseline_90m_mlp": 0.4996,
+    "rd_v4_400m_mlp": 0.5848,
+    "rd_v5_217m_gru": 0.6863,
+    "rd_v6_cbf_caps_gru": 0.6988
+  },
+  "fc": {
+    "kp": 2.2339,
+    "ki": 0.1738,
+    "tau": 0.1263,
+    "acc": 1.9077,
+    "jerk": 8.5,
+    "delay": 0.0395,
+    "tilt_deg": 15.0,
+    "c_drag": 0.2345,
+    "sysid_source": "/content/rl_work/src/sysid_kakute_h7_20261215.json"
+  },
+  "ab_compare": {
+    "baseline_90m_mlp": {
+      "v1_lidar": {
+        "n": 200,
+        "success": 0.8,
+        "crash": 0.065,
+        "lost": 0.0,
+        "timeout": 0.135,
+        "minclr_med_success": 0.5015,
+        "minclr_p10_success": 0.1843,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.8,
+            "crash": 0.175,
+            "timeout": 0.025
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.35,
+            "crash": 0.1,
+            "timeout": 0.55
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          }
+        },
+        "mean_abs_da": 0.03839,
+        "rms_da": 0.09052,
+        "mean_act_energy": 0.85428
+      },
+      "v1_drift": {
+        "n": 200,
+        "success": 0.815,
+        "crash": 0.035,
+        "lost": 0.0,
+        "timeout": 0.15,
+        "minclr_med_success": 0.5225,
+        "minclr_p10_success": 0.1597,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.25,
+            "crash": 0.075,
+            "timeout": 0.675
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.03741,
+        "rms_da": 0.08864,
+        "mean_act_energy": 0.82545
+      },
+      "v07_rth": {
+        "n": 200,
+        "success": 0.75,
+        "crash": 0.07,
+        "lost": 0.0,
+        "timeout": 0.18,
+        "minclr_med_success": 0.4592,
+        "minclr_p10_success": 0.121,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.125,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.075,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.025,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.2,
+            "crash": 0.025,
+            "timeout": 0.775
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.1,
+            "timeout": 0.05
+          }
+        },
+        "mean_abs_da": 0.03682,
+        "rms_da": 0.08744,
+        "mean_act_energy": 0.82205
+      },
+      "v1_depth": {
+        "n": 200,
+        "success": 0.335,
+        "crash": 0.405,
+        "lost": 0.0,
+        "timeout": 0.26,
+        "minclr_med_success": 0.436,
+        "minclr_p10_success": 0.0618,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.55,
+            "crash": 0.325,
+            "timeout": 0.125
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.475,
+            "crash": 0.275,
+            "timeout": 0.25
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.325,
+            "crash": 0.225,
+            "timeout": 0.45
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.025,
+            "crash": 0.8,
+            "timeout": 0.175
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.3,
+            "crash": 0.4,
+            "timeout": 0.3
+          }
+        },
+        "mean_abs_da": 0.03978,
+        "rms_da": 0.08325,
+        "mean_act_energy": 0.2778
+      },
+      "v1_lidar_cbf92": {
+        "n": 200,
+        "success": 0.795,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.205,
+        "minclr_med_success": 0.6728,
+        "minclr_p10_success": 0.4654,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.325,
+            "crash": 0.0,
+            "timeout": 0.675
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          }
+        },
+        "mean_abs_da": 0.04421,
+        "rms_da": 0.12278,
+        "mean_act_energy": 0.57264
+      },
+      "v1_drift_cbf92": {
+        "n": 200,
+        "success": 0.78,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.22,
+        "minclr_med_success": 0.6624,
+        "minclr_p10_success": 0.495,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.175,
+            "crash": 0.0,
+            "timeout": 0.825
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.04351,
+        "rms_da": 0.12143,
+        "mean_act_energy": 0.55302
+      },
+      "v07_rth_cbf92": {
+        "n": 200,
+        "success": 0.715,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.285,
+        "minclr_med_success": 0.5994,
+        "minclr_p10_success": 0.4334,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.125,
+            "crash": 0.0,
+            "timeout": 0.875
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          }
+        },
+        "mean_abs_da": 0.04353,
+        "rms_da": 0.12989,
+        "mean_act_energy": 0.54382
+      },
+      "v1_lidar_cbf80": {
+        "n": 200,
+        "success": 0.82,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.18,
+        "minclr_med_success": 0.6174,
+        "minclr_p10_success": 0.3972,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.375,
+            "crash": 0.0,
+            "timeout": 0.625
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          }
+        },
+        "mean_abs_da": 0.04356,
+        "rms_da": 0.11533,
+        "mean_act_energy": 0.61318
+      },
+      "v1_lidar_leg92": {
+        "n": 200,
+        "success": 0.69,
+        "crash": 0.005,
+        "lost": 0.0,
+        "timeout": 0.305,
+        "minclr_med_success": 0.611,
+        "minclr_p10_success": 0.4479,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.8,
+            "crash": 0.025,
+            "timeout": 0.175
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.05,
+            "crash": 0.0,
+            "timeout": 0.95
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          }
+        },
+        "mean_abs_da": 0.04774,
+        "rms_da": 0.14227,
+        "mean_act_energy": 0.42298
+      },
+      "narrow_cbf92": {
+        "n": 200,
+        "success": 0.87,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.13,
+        "minclr_med_success": 0.466,
+        "minclr_p10_success": 0.3039,
+        "by_family": {
+          "rth_return": {
+            "n": 6,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 194,
+            "success": 0.866,
+            "crash": 0.0,
+            "timeout": 0.134
+          }
+        },
+        "mean_abs_da": 0.02928,
+        "rms_da": 0.10034,
+        "mean_act_energy": 0.31673
+      },
+      "bystanders_cbf92": {
+        "n": 200,
+        "success": 0.605,
+        "crash": 0.2,
+        "lost": 0.0,
+        "timeout": 0.195,
+        "minclr_med_success": 0.551,
+        "minclr_p10_success": 0.1494,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8,
+            "crash": 0.1429,
+            "timeout": 0.0571
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6286,
+            "crash": 0.2857,
+            "timeout": 0.0857
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.9714,
+            "crash": 0.0,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.2571,
+            "crash": 0.1429,
+            "timeout": 0.6
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.7273,
+            "crash": 0.0909,
+            "timeout": 0.1818
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.1481,
+            "crash": 0.6296,
+            "timeout": 0.2222
+          }
+        },
+        "mean_abs_da": 0.04072,
+        "rms_da": 0.12349,
+        "mean_act_energy": 0.55027
+      },
+      "low_tables_cbf92": {
+        "n": 200,
+        "success": 0.705,
+        "crash": 0.14,
+        "lost": 0.0,
+        "timeout": 0.155,
+        "minclr_med_success": 0.6013,
+        "minclr_p10_success": 0.4166,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8286,
+            "crash": 0.1143,
+            "timeout": 0.0571
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6,
+            "crash": 0.2857,
+            "timeout": 0.1143
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.8857,
+            "crash": 0.0286,
+            "timeout": 0.0857
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.2286,
+            "crash": 0.2571,
+            "timeout": 0.5143
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.7879,
+            "crash": 0.1212,
+            "timeout": 0.0909
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.963,
+            "crash": 0.0,
+            "timeout": 0.037
+          }
+        },
+        "mean_abs_da": 0.03865,
+        "rms_da": 0.12434,
+        "mean_act_energy": 0.58564
+      },
+      "flight11_sparse_sag": {
+        "n": 200,
+        "success": 0.24,
+        "crash": 0.72,
+        "lost": 0.0,
+        "timeout": 0.04,
+        "minclr_med_success": 0.2455,
+        "minclr_p10_success": 0.0334,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.2857,
+            "crash": 0.7143,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.4571,
+            "crash": 0.5429,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.2286,
+            "crash": 0.7429,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.0,
+            "crash": 0.8571,
+            "timeout": 0.1429
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.2727,
+            "crash": 0.6667,
+            "timeout": 0.0606
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.1852,
+            "crash": 0.8148,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.09621,
+        "rms_da": 0.19373,
+        "mean_act_energy": 0.7681
+      },
+      "flight11_sparse_sag_cbf92": {
+        "n": 200,
+        "success": 0.415,
+        "crash": 0.51,
+        "lost": 0.0,
+        "timeout": 0.075,
+        "minclr_med_success": 0.3554,
+        "minclr_p10_success": 0.0801,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.5714,
+            "crash": 0.4286,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6571,
+            "crash": 0.3143,
+            "timeout": 0.0286
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.4286,
+            "crash": 0.5143,
+            "timeout": 0.0571
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.1143,
+            "crash": 0.6,
+            "timeout": 0.2857
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.3939,
+            "crash": 0.5455,
+            "timeout": 0.0606
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.2963,
+            "crash": 0.7037,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.10991,
+        "rms_da": 0.23218,
+        "mean_act_energy": 0.51142
+      }
+    },
+    "rd_v4_400m_mlp": {
+      "v1_lidar": {
+        "n": 200,
+        "success": 0.885,
+        "crash": 0.025,
+        "lost": 0.0,
+        "timeout": 0.09,
+        "minclr_med_success": 0.527,
+        "minclr_p10_success": 0.2455,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.05,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.025,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.65,
+            "crash": 0.0,
+            "timeout": 0.35
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.025,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.03618,
+        "rms_da": 0.0934,
+        "mean_act_energy": 1.04211
+      },
+      "v1_drift": {
+        "n": 200,
+        "success": 0.825,
+        "crash": 0.055,
+        "lost": 0.0,
+        "timeout": 0.12,
+        "minclr_med_success": 0.5151,
+        "minclr_p10_success": 0.2002,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.1,
+            "timeout": 0.025
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.075,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.025,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.55,
+            "crash": 0.05,
+            "timeout": 0.4
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.025,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.03775,
+        "rms_da": 0.09561,
+        "mean_act_energy": 0.96807
+      },
+      "v07_rth": {
+        "n": 200,
+        "success": 0.855,
+        "crash": 0.035,
+        "lost": 0.0,
+        "timeout": 0.11,
+        "minclr_med_success": 0.486,
+        "minclr_p10_success": 0.2055,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.075,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.6,
+            "crash": 0.0,
+            "timeout": 0.4
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.1,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.03335,
+        "rms_da": 0.08743,
+        "mean_act_energy": 1.08661
+      },
+      "v1_depth": {
+        "n": 200,
+        "success": 0.38,
+        "crash": 0.375,
+        "lost": 0.0,
+        "timeout": 0.245,
+        "minclr_med_success": 0.4843,
+        "minclr_p10_success": 0.1024,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.4,
+            "crash": 0.35,
+            "timeout": 0.25
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.4,
+            "crash": 0.525,
+            "timeout": 0.075
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.475,
+            "crash": 0.225,
+            "timeout": 0.3
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.15,
+            "crash": 0.5,
+            "timeout": 0.35
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.475,
+            "crash": 0.275,
+            "timeout": 0.25
+          }
+        },
+        "mean_abs_da": 0.0452,
+        "rms_da": 0.0951,
+        "mean_act_energy": 0.40271
+      },
+      "v1_lidar_cbf92": {
+        "n": 200,
+        "success": 0.875,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.125,
+        "minclr_med_success": 0.6802,
+        "minclr_p10_success": 0.5099,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.625,
+            "crash": 0.0,
+            "timeout": 0.375
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          }
+        },
+        "mean_abs_da": 0.04397,
+        "rms_da": 0.12704,
+        "mean_act_energy": 0.68005
+      },
+      "v1_drift_cbf92": {
+        "n": 200,
+        "success": 0.8,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.2,
+        "minclr_med_success": 0.6788,
+        "minclr_p10_success": 0.4931,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.475,
+            "crash": 0.0,
+            "timeout": 0.525
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          }
+        },
+        "mean_abs_da": 0.04624,
+        "rms_da": 0.13371,
+        "mean_act_energy": 0.62331
+      },
+      "v07_rth_cbf92": {
+        "n": 200,
+        "success": 0.835,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.165,
+        "minclr_med_success": 0.6342,
+        "minclr_p10_success": 0.464,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.5,
+            "crash": 0.0,
+            "timeout": 0.5
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          }
+        },
+        "mean_abs_da": 0.04365,
+        "rms_da": 0.13712,
+        "mean_act_energy": 0.70687
+      },
+      "v1_lidar_cbf80": {
+        "n": 200,
+        "success": 0.88,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.12,
+        "minclr_med_success": 0.6177,
+        "minclr_p10_success": 0.4836,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.625,
+            "crash": 0.0,
+            "timeout": 0.375
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          }
+        },
+        "mean_abs_da": 0.04395,
+        "rms_da": 0.12116,
+        "mean_act_energy": 0.72736
+      },
+      "v1_lidar_leg92": {
+        "n": 200,
+        "success": 0.815,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.185,
+        "minclr_med_success": 0.5905,
+        "minclr_p10_success": 0.4618,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.55,
+            "crash": 0.0,
+            "timeout": 0.45
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          }
+        },
+        "mean_abs_da": 0.05073,
+        "rms_da": 0.1535,
+        "mean_act_energy": 0.56146
+      },
+      "narrow_cbf92": {
+        "n": 200,
+        "success": 0.84,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.16,
+        "minclr_med_success": 0.4793,
+        "minclr_p10_success": 0.3517,
+        "by_family": {
+          "rth_return": {
+            "n": 6,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 194,
+            "success": 0.8351,
+            "crash": 0.0,
+            "timeout": 0.1649
+          }
+        },
+        "mean_abs_da": 0.03166,
+        "rms_da": 0.10518,
+        "mean_act_energy": 0.33297
+      },
+      "bystanders_cbf92": {
+        "n": 200,
+        "success": 0.64,
+        "crash": 0.17,
+        "lost": 0.0,
+        "timeout": 0.19,
+        "minclr_med_success": 0.5867,
+        "minclr_p10_success": 0.2564,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8,
+            "crash": 0.0286,
+            "timeout": 0.1714
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6857,
+            "crash": 0.2286,
+            "timeout": 0.0857
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.9714,
+            "crash": 0.0,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.3714,
+            "crash": 0.1714,
+            "timeout": 0.4571
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.7879,
+            "crash": 0.1212,
+            "timeout": 0.0909
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.1111,
+            "crash": 0.5556,
+            "timeout": 0.3333
+          }
+        },
+        "mean_abs_da": 0.04541,
+        "rms_da": 0.13318,
+        "mean_act_energy": 0.57369
+      },
+      "low_tables_cbf92": {
+        "n": 200,
+        "success": 0.78,
+        "crash": 0.09,
+        "lost": 0.0,
+        "timeout": 0.13,
+        "minclr_med_success": 0.6372,
+        "minclr_p10_success": 0.4473,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.7429,
+            "crash": 0.0857,
+            "timeout": 0.1714
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.7714,
+            "crash": 0.1714,
+            "timeout": 0.0571
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.8857,
+            "crash": 0.0286,
+            "timeout": 0.0857
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.5714,
+            "crash": 0.1714,
+            "timeout": 0.2571
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.8182,
+            "crash": 0.0606,
+            "timeout": 0.1212
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.9259,
+            "crash": 0.0,
+            "timeout": 0.0741
+          }
+        },
+        "mean_abs_da": 0.04173,
+        "rms_da": 0.1365,
+        "mean_act_energy": 0.63238
+      },
+      "flight11_sparse_sag": {
+        "n": 200,
+        "success": 0.22,
+        "crash": 0.76,
+        "lost": 0.0,
+        "timeout": 0.02,
+        "minclr_med_success": 0.2341,
+        "minclr_p10_success": 0.076,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.2857,
+            "crash": 0.7143,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.2,
+            "crash": 0.7714,
+            "timeout": 0.0286
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.2,
+            "crash": 0.7429,
+            "timeout": 0.0571
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.0286,
+            "crash": 0.9429,
+            "timeout": 0.0286
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.303,
+            "crash": 0.697,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.3333,
+            "crash": 0.6667,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.10358,
+        "rms_da": 0.21576,
+        "mean_act_energy": 0.96251
+      },
+      "flight11_sparse_sag_cbf92": {
+        "n": 200,
+        "success": 0.495,
+        "crash": 0.44,
+        "lost": 0.0,
+        "timeout": 0.065,
+        "minclr_med_success": 0.3127,
+        "minclr_p10_success": 0.0468,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.6571,
+            "crash": 0.3429,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.4857,
+            "crash": 0.4571,
+            "timeout": 0.0571
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.4,
+            "crash": 0.4857,
+            "timeout": 0.1143
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.2,
+            "crash": 0.6286,
+            "timeout": 0.1714
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.5152,
+            "crash": 0.4545,
+            "timeout": 0.0303
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.7778,
+            "crash": 0.2222,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.11199,
+        "rms_da": 0.23428,
+        "mean_act_energy": 0.56507
+      }
+    },
+    "rd_v5_217m_gru": {
+      "v1_lidar": {
+        "n": 200,
+        "success": 0.96,
+        "crash": 0.02,
+        "lost": 0.0,
+        "timeout": 0.02,
+        "minclr_med_success": 0.4974,
+        "minclr_p10_success": 0.2693,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.05,
+            "timeout": 0.025
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.05,
+            "timeout": 0.025
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.03425,
+        "rms_da": 0.09221,
+        "mean_act_energy": 1.1383
+      },
+      "v1_drift": {
+        "n": 200,
+        "success": 0.865,
+        "crash": 0.04,
+        "lost": 0.0,
+        "timeout": 0.095,
+        "minclr_med_success": 0.5256,
+        "minclr_p10_success": 0.2648,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.725,
+            "crash": 0.1,
+            "timeout": 0.175
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.05,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.725,
+            "crash": 0.025,
+            "timeout": 0.25
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.03693,
+        "rms_da": 0.09435,
+        "mean_act_energy": 0.96926
+      },
+      "v07_rth": {
+        "n": 200,
+        "success": 0.925,
+        "crash": 0.015,
+        "lost": 0.0,
+        "timeout": 0.06,
+        "minclr_med_success": 0.4691,
+        "minclr_p10_success": 0.2089,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.05,
+            "timeout": 0.05
+          }
+        },
+        "mean_abs_da": 0.03214,
+        "rms_da": 0.08577,
+        "mean_act_energy": 1.10808
+      },
+      "v1_depth": {
+        "n": 200,
+        "success": 0.52,
+        "crash": 0.19,
+        "lost": 0.0,
+        "timeout": 0.29,
+        "minclr_med_success": 0.5432,
+        "minclr_p10_success": 0.1844,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.575,
+            "crash": 0.275,
+            "timeout": 0.15
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.5,
+            "crash": 0.225,
+            "timeout": 0.275
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.65,
+            "crash": 0.125,
+            "timeout": 0.225
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.325,
+            "crash": 0.025,
+            "timeout": 0.65
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.55,
+            "crash": 0.3,
+            "timeout": 0.15
+          }
+        },
+        "mean_abs_da": 0.06083,
+        "rms_da": 0.12921,
+        "mean_act_energy": 0.41931
+      },
+      "v1_lidar_cbf92": {
+        "n": 200,
+        "success": 0.94,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.06,
+        "minclr_med_success": 0.6615,
+        "minclr_p10_success": 0.5142,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          }
+        },
+        "mean_abs_da": 0.04485,
+        "rms_da": 0.13646,
+        "mean_act_energy": 0.74277
+      },
+      "v1_drift_cbf92": {
+        "n": 200,
+        "success": 0.86,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.14,
+        "minclr_med_success": 0.6519,
+        "minclr_p10_success": 0.5018,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.75,
+            "crash": 0.0,
+            "timeout": 0.25
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.675,
+            "crash": 0.0,
+            "timeout": 0.325
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.04613,
+        "rms_da": 0.1389,
+        "mean_act_energy": 0.65378
+      },
+      "v07_rth_cbf92": {
+        "n": 200,
+        "success": 0.895,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.105,
+        "minclr_med_success": 0.5998,
+        "minclr_p10_success": 0.4744,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.775,
+            "crash": 0.0,
+            "timeout": 0.225
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          }
+        },
+        "mean_abs_da": 0.0435,
+        "rms_da": 0.14332,
+        "mean_act_energy": 0.76559
+      },
+      "v1_lidar_cbf80": {
+        "n": 200,
+        "success": 0.97,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.03,
+        "minclr_med_success": 0.6091,
+        "minclr_p10_success": 0.4774,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.04397,
+        "rms_da": 0.12954,
+        "mean_act_energy": 0.81293
+      },
+      "v1_lidar_leg92": {
+        "n": 200,
+        "success": 0.905,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.095,
+        "minclr_med_success": 0.5789,
+        "minclr_p10_success": 0.44,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.8,
+            "crash": 0.0,
+            "timeout": 0.2
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.05709,
+        "rms_da": 0.1782,
+        "mean_act_energy": 0.63776
+      },
+      "narrow_cbf92": {
+        "n": 200,
+        "success": 0.79,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.21,
+        "minclr_med_success": 0.4956,
+        "minclr_p10_success": 0.3468,
+        "by_family": {
+          "rth_return": {
+            "n": 6,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 194,
+            "success": 0.7835,
+            "crash": 0.0,
+            "timeout": 0.2165
+          }
+        },
+        "mean_abs_da": 0.0331,
+        "rms_da": 0.11039,
+        "mean_act_energy": 0.31393
+      },
+      "bystanders_cbf92": {
+        "n": 200,
+        "success": 0.695,
+        "crash": 0.15,
+        "lost": 0.0,
+        "timeout": 0.155,
+        "minclr_med_success": 0.5639,
+        "minclr_p10_success": 0.1733,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.7714,
+            "crash": 0.1429,
+            "timeout": 0.0857
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.7143,
+            "crash": 0.2286,
+            "timeout": 0.0571
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.9429,
+            "crash": 0.0286,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.6,
+            "crash": 0.1714,
+            "timeout": 0.2286
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.8485,
+            "crash": 0.0303,
+            "timeout": 0.1212
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.1852,
+            "crash": 0.3333,
+            "timeout": 0.4815
+          }
+        },
+        "mean_abs_da": 0.04671,
+        "rms_da": 0.14256,
+        "mean_act_energy": 0.59245
+      },
+      "low_tables_cbf92": {
+        "n": 200,
+        "success": 0.79,
+        "crash": 0.13,
+        "lost": 0.0,
+        "timeout": 0.08,
+        "minclr_med_success": 0.6204,
+        "minclr_p10_success": 0.4219,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8286,
+            "crash": 0.1143,
+            "timeout": 0.0571
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6857,
+            "crash": 0.2571,
+            "timeout": 0.0571
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.8571,
+            "crash": 0.0571,
+            "timeout": 0.0857
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.6286,
+            "crash": 0.2571,
+            "timeout": 0.1143
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.9091,
+            "crash": 0.0606,
+            "timeout": 0.0303
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.8519,
+            "crash": 0.0,
+            "timeout": 0.1481
+          }
+        },
+        "mean_abs_da": 0.04001,
+        "rms_da": 0.13497,
+        "mean_act_energy": 0.65692
+      },
+      "flight11_sparse_sag": {
+        "n": 200,
+        "success": 0.47,
+        "crash": 0.53,
+        "lost": 0.0,
+        "timeout": 0.0,
+        "minclr_med_success": 0.3991,
+        "minclr_p10_success": 0.0609,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.4857,
+            "crash": 0.5143,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.4286,
+            "crash": 0.5714,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.7143,
+            "crash": 0.2857,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.3429,
+            "crash": 0.6571,
+            "timeout": 0.0
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.4848,
+            "crash": 0.5152,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.3333,
+            "crash": 0.6667,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.05948,
+        "rms_da": 0.14428,
+        "mean_act_energy": 1.13842
+      },
+      "flight11_sparse_sag_cbf92": {
+        "n": 200,
+        "success": 0.685,
+        "crash": 0.29,
+        "lost": 0.0,
+        "timeout": 0.025,
+        "minclr_med_success": 0.4126,
+        "minclr_p10_success": 0.1519,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.6857,
+            "crash": 0.3143,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6571,
+            "crash": 0.3143,
+            "timeout": 0.0286
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.8286,
+            "crash": 0.1714,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.4857,
+            "crash": 0.4,
+            "timeout": 0.1143
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.7576,
+            "crash": 0.2424,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.7037,
+            "crash": 0.2963,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.09267,
+        "rms_da": 0.22222,
+        "mean_act_energy": 0.70813
+      }
+    },
+    "rd_v6_cbf_caps_gru": {
+      "v1_lidar": {
+        "n": 200,
+        "success": 0.94,
+        "crash": 0.025,
+        "lost": 0.0,
+        "timeout": 0.035,
+        "minclr_med_success": 0.5233,
+        "minclr_p10_success": 0.2825,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.075,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.05,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.03702,
+        "rms_da": 0.09552,
+        "mean_act_energy": 1.06097
+      },
+      "v1_drift": {
+        "n": 200,
+        "success": 0.91,
+        "crash": 0.02,
+        "lost": 0.0,
+        "timeout": 0.07,
+        "minclr_med_success": 0.503,
+        "minclr_p10_success": 0.2512,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.05,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.75,
+            "crash": 0.025,
+            "timeout": 0.225
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.03733,
+        "rms_da": 0.09541,
+        "mean_act_energy": 0.99426
+      },
+      "v07_rth": {
+        "n": 200,
+        "success": 0.875,
+        "crash": 0.02,
+        "lost": 0.0,
+        "timeout": 0.105,
+        "minclr_med_success": 0.4719,
+        "minclr_p10_success": 0.2291,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.05,
+            "timeout": 0.075
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.025,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.625,
+            "crash": 0.025,
+            "timeout": 0.35
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.03502,
+        "rms_da": 0.08877,
+        "mean_act_energy": 0.98493
+      },
+      "v1_depth": {
+        "n": 200,
+        "success": 0.45,
+        "crash": 0.135,
+        "lost": 0.0,
+        "timeout": 0.415,
+        "minclr_med_success": 0.5132,
+        "minclr_p10_success": 0.2117,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.4,
+            "crash": 0.225,
+            "timeout": 0.375
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.3,
+            "crash": 0.125,
+            "timeout": 0.575
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.575,
+            "crash": 0.1,
+            "timeout": 0.325
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.325,
+            "crash": 0.025,
+            "timeout": 0.65
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.65,
+            "crash": 0.2,
+            "timeout": 0.15
+          }
+        },
+        "mean_abs_da": 0.05999,
+        "rms_da": 0.1255,
+        "mean_act_energy": 0.31468
+      },
+      "v1_lidar_cbf92": {
+        "n": 200,
+        "success": 0.91,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.09,
+        "minclr_med_success": 0.6932,
+        "minclr_p10_success": 0.5254,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.8,
+            "crash": 0.0,
+            "timeout": 0.2
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          }
+        },
+        "mean_abs_da": 0.04625,
+        "rms_da": 0.13802,
+        "mean_act_energy": 0.7204
+      },
+      "v1_drift_cbf92": {
+        "n": 200,
+        "success": 0.9,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.1,
+        "minclr_med_success": 0.6673,
+        "minclr_p10_success": 0.499,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.75,
+            "crash": 0.0,
+            "timeout": 0.25
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.975,
+            "crash": 0.0,
+            "timeout": 0.025
+          }
+        },
+        "mean_abs_da": 0.04705,
+        "rms_da": 0.13953,
+        "mean_act_energy": 0.68615
+      },
+      "v07_rth_cbf92": {
+        "n": 200,
+        "success": 0.85,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.15,
+        "minclr_med_success": 0.627,
+        "minclr_p10_success": 0.4636,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.6,
+            "crash": 0.0,
+            "timeout": 0.4
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.04751,
+        "rms_da": 0.15196,
+        "mean_act_energy": 0.70526
+      },
+      "v1_lidar_cbf80": {
+        "n": 200,
+        "success": 0.945,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.055,
+        "minclr_med_success": 0.6353,
+        "minclr_p10_success": 0.4585,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.95,
+            "crash": 0.0,
+            "timeout": 0.05
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.85,
+            "crash": 0.0,
+            "timeout": 0.15
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          }
+        },
+        "mean_abs_da": 0.04562,
+        "rms_da": 0.13136,
+        "mean_act_energy": 0.78841
+      },
+      "v1_lidar_leg92": {
+        "n": 200,
+        "success": 0.845,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.155,
+        "minclr_med_success": 0.5997,
+        "minclr_p10_success": 0.4729,
+        "by_family": {
+          "room_clutter": {
+            "n": 40,
+            "success": 0.875,
+            "crash": 0.0,
+            "timeout": 0.125
+          },
+          "multi_room": {
+            "n": 40,
+            "success": 0.9,
+            "crash": 0.0,
+            "timeout": 0.1
+          },
+          "u_trap_detour": {
+            "n": 40,
+            "success": 0.925,
+            "crash": 0.0,
+            "timeout": 0.075
+          },
+          "corridor_bend": {
+            "n": 40,
+            "success": 0.7,
+            "crash": 0.0,
+            "timeout": 0.3
+          },
+          "rth_return": {
+            "n": 40,
+            "success": 0.825,
+            "crash": 0.0,
+            "timeout": 0.175
+          }
+        },
+        "mean_abs_da": 0.05733,
+        "rms_da": 0.17484,
+        "mean_act_energy": 0.6315
+      },
+      "narrow_cbf92": {
+        "n": 200,
+        "success": 0.655,
+        "crash": 0.0,
+        "lost": 0.0,
+        "timeout": 0.345,
+        "minclr_med_success": 0.4945,
+        "minclr_p10_success": 0.3594,
+        "by_family": {
+          "rth_return": {
+            "n": 6,
+            "success": 1.0,
+            "crash": 0.0,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 194,
+            "success": 0.6443,
+            "crash": 0.0,
+            "timeout": 0.3557
+          }
+        },
+        "mean_abs_da": 0.03203,
+        "rms_da": 0.09918,
+        "mean_act_energy": 0.23793
+      },
+      "bystanders_cbf92": {
+        "n": 200,
+        "success": 0.66,
+        "crash": 0.115,
+        "lost": 0.0,
+        "timeout": 0.225,
+        "minclr_med_success": 0.5469,
+        "minclr_p10_success": 0.2954,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8,
+            "crash": 0.1429,
+            "timeout": 0.0571
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6571,
+            "crash": 0.1714,
+            "timeout": 0.1714
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.9714,
+            "crash": 0.0,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.5143,
+            "crash": 0.2286,
+            "timeout": 0.2571
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.8788,
+            "crash": 0.0303,
+            "timeout": 0.0909
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.0,
+            "crash": 0.1111,
+            "timeout": 0.8889
+          }
+        },
+        "mean_abs_da": 0.04637,
+        "rms_da": 0.13924,
+        "mean_act_energy": 0.53533
+      },
+      "low_tables_cbf92": {
+        "n": 200,
+        "success": 0.79,
+        "crash": 0.12,
+        "lost": 0.0,
+        "timeout": 0.09,
+        "minclr_med_success": 0.6575,
+        "minclr_p10_success": 0.4584,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.8,
+            "crash": 0.1429,
+            "timeout": 0.0571
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.7143,
+            "crash": 0.2571,
+            "timeout": 0.0286
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.9429,
+            "crash": 0.0286,
+            "timeout": 0.0286
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.7714,
+            "crash": 0.1429,
+            "timeout": 0.0857
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.8182,
+            "crash": 0.1212,
+            "timeout": 0.0606
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.6667,
+            "crash": 0.0,
+            "timeout": 0.3333
+          }
+        },
+        "mean_abs_da": 0.04278,
+        "rms_da": 0.14542,
+        "mean_act_energy": 0.66041
+      },
+      "flight11_sparse_sag": {
+        "n": 200,
+        "success": 0.555,
+        "crash": 0.445,
+        "lost": 0.0,
+        "timeout": 0.0,
+        "minclr_med_success": 0.4183,
+        "minclr_p10_success": 0.1196,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.5429,
+            "crash": 0.4571,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.5714,
+            "crash": 0.4286,
+            "timeout": 0.0
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.7429,
+            "crash": 0.2571,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.2857,
+            "crash": 0.7143,
+            "timeout": 0.0
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.6364,
+            "crash": 0.3636,
+            "timeout": 0.0
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.5556,
+            "crash": 0.4444,
+            "timeout": 0.0
+          }
+        },
+        "mean_abs_da": 0.06125,
+        "rms_da": 0.14791,
+        "mean_act_energy": 1.12413
+      },
+      "flight11_sparse_sag_cbf92": {
+        "n": 200,
+        "success": 0.735,
+        "crash": 0.22,
+        "lost": 0.0,
+        "timeout": 0.045,
+        "minclr_med_success": 0.45,
+        "minclr_p10_success": 0.1416,
+        "by_family": {
+          "room_clutter": {
+            "n": 35,
+            "success": 0.6857,
+            "crash": 0.3143,
+            "timeout": 0.0
+          },
+          "multi_room": {
+            "n": 35,
+            "success": 0.6571,
+            "crash": 0.2286,
+            "timeout": 0.1143
+          },
+          "u_trap_detour": {
+            "n": 35,
+            "success": 0.8857,
+            "crash": 0.1143,
+            "timeout": 0.0
+          },
+          "corridor_bend": {
+            "n": 35,
+            "success": 0.6286,
+            "crash": 0.3143,
+            "timeout": 0.0571
+          },
+          "rth_return": {
+            "n": 33,
+            "success": 0.8182,
+            "crash": 0.1515,
+            "timeout": 0.0303
+          },
+          "narrow_pillar_corridor": {
+            "n": 27,
+            "success": 0.7407,
+            "crash": 0.1852,
+            "timeout": 0.0741
+          }
+        },
+        "mean_abs_da": 0.09025,
+        "rms_da": 0.21334,
+        "mean_act_energy": 0.71018
+      }
+    }
+  }
+}

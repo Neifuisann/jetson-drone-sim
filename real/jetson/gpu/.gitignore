@@ -1,0 +1,4 @@
+# Compiled shared libraries (arch-specific x86_64 vs aarch64) and CMake build dirs
+*.so
+build/
+__pycache__/

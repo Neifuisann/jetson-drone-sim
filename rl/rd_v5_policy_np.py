@@ -45,8 +45,8 @@ class RecurrentPolicyNP(object):
     def __init__(self, path):
         with np.load(path) as d:
             arch = str(d["arch"].item()) if "arch" in d else "mlp"
-            if arch != "gru_v5":
-                raise ValueError("Expected arch='gru_v5', got %r in %s" % (arch, path))
+            if arch not in ("gru_v5", "gru_v6"):
+                raise ValueError("Expected arch in ('gru_v5', 'gru_v6'), got %r in %s" % (arch, path))
             self.arch = arch
             self.mean = np.asarray(d["obs_mean"], dtype=np.float32)
             self.std = np.maximum(np.asarray(d["obs_std"], dtype=np.float32), 0.25)
@@ -103,7 +103,7 @@ def load_any_policy_np(path):
     """Auto-load either a v1..v4 feedforward `.npz` (`rl_policy_np.Policy`) or v5 `RecurrentPolicyNP`."""
     with np.load(path) as d:
         arch = str(d["arch"].item()) if "arch" in d else "mlp"
-    if arch == "gru_v5":
+    if arch in ("gru_v5", "gru_v6"):
         return RecurrentPolicyNP(path)
     here = os.path.dirname(os.path.abspath(__file__))
     jetson_dir = os.path.abspath(os.path.join(here, "..", "real", "jetson"))

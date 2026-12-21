@@ -138,6 +138,26 @@ Why each default is what it is:
                          lxy0 >= 1.5*thr, gentle pos_std 0.28 m; relock stays strict) + out-of-map bbox overlap
                          check + consecutive-unusable search backoff + skip impossible wide_search when
                          n_raw < relock_min_pts (cuts log31 did_search Nano CPU burn without missing relocks).
+  Flight #11 (2026-12-19, > 6 m sparse lidar & RTH 2 blackout bridging):
+                     (1) Adaptive multi-scan super-scan (--lidar-window 5, KISS-ICP 6 cm voxel downsampling,
+                         Vizzo et al. RA-L 2023): zero-overhead pass-through when n_raw >= 36, accumulates 3-5
+                         deskewed scans when n_raw < 36 so 10-18 pt 4-12 m S2 Pro scans become 45-70 voxel
+                         super-scans instead of being dropped pre-ICP at n_raw < 16.
+                     (2) Safe VIO-anchored AutoMap frontier extension (AutoMap.record_frontier_scan): breaks the
+                         rank-3 deadlock when flying past a takeoff-only map while F=ma-verified VIO (q >= 80,
+                         n_feat >= 8, <= 12 s / 6 m since rank-3) and existing-wall residual (<= 6 cm) agree;
+                         retains >= 3-hit repeatable-cell gating and anti-smear speed/tilt/gyro bounds.
+                     (3) Local-submap lidar odometry + belly_vel blackout bridge (source="lidar_odom",
+                         --odom-bridge-max-s 45.0, --odom-bridge-max-std 1.10): anchored silently to the last
+                         trusted lidar/VIO pose via scan_loc.LocalSubmapOdom (0 ms ICP while locked), bridges
+                         extended out-of-map VIO blackouts (matching RTH 2's 49.6 s blackout) with rank-3 +
+                         rank-2 corridor support, monotonic pos_std growth (0.38..1.10 m), belly_vel agreement
+                         recovery (<= 0.30 m/s), and periodic dense submap-to-global relock (~2 s).
+                     (4) Optional D430 virtual 2D lidar slice fusion (--depth-vlidar, scan_loc.merge_virtual_lidar),
+                         opt-in 5-state Student-t/Huber FusionEKF (--fusion-ekf) + XFeat visual reloc UDP
+                         (--visual-reloc-udp), opt-in causal belly calibration (--online-cal), and additive
+                         .vio_px4.json telemetry (vio_n_feat, lidar_n_raw, lidar_superscan_n, lidar_odom_age_s,
+                         fusion_s_belly, fusion_theta_belly_deg, visual_reloc_age_s, visual_reloc_n, submap_relock_n).
   ESC telemetry      Subscribes gracefully to /fmu/out/esc_status (when published by PX4 dds_topics.yaml) and
                      exposes fc.esc + top-level esc_max_c / esc_temps_c in .vio_px4.json (ignores AM32 EDT
                      esc_voltage which drifted 16.5 -> 21.8 V with heat in log13).
@@ -170,6 +190,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "loopclose"))
 
 from vio_mavlink import mat_from_quat, matmul, matvec, ov_to_frd, rot_z, wrap_pi, yaw_of  # noqa: E402
+from xy_fusion import FusionEKF  # noqa: E402
 
 NAN = float("nan")
 # EV velocity std sent while the drone sits on the floor after a flight (land_state "zero velocity", log146)
@@ -1776,6 +1797,116 @@ class AutoMap(object):
         )
         return bool((due_time and self._ext_scans >= self.extend_min_scans and enough_novel) or fast_frontier)
 
+    def record_frontier_scan(self, t, L, pose_map, speed, tilt_deg, yaw_rate_rads, gmap,
+                             vio_q=0, vio_n_feat=0, vio_phys_err=None, ekf_suspect=False,
+                             dt_since_r3=999.0, dist_since_r3=999.0):
+        """Safe VIO-anchored online frontier extension when flying past a takeoff-only map boundary.
+
+        Solves Flight #11's AutoMap deadlock (record_fix required rank==3, rejecting 100% of 2-12 m
+        corridor/out-of-map scans so only +10 cells were added). Strict anti-smear invariants:
+          - Healthy F=ma-verified VIO (q >= 80, n_feat >= 8, vio_phys_err <= 0.22 m/s, not ekf_suspect)
+          - Tight drift budget since last rank-3 global lock (<= 12 s and <= 6.0 m traveled)
+          - Low dynamics (speed <= 0.90 m/s, tilt <= 10 deg, |wz| <= 15 deg/s)
+          - Existing-wall consistency check: if >= 6 beams overlap gmap (< 0.50 m), median residual <= 0.06 m
+          - Novel-only buffering requiring >= extend_min_hits (3) distinct scans per 5 cm cell.
+        Returns True when an off-GIL map update should be triggered."""
+        if self.mode != "auto" or self.status not in ("matched", "ready") or self.updating_bg:
+            return False
+        if gmap is None or not self.active_map_path or bool(ekf_suspect):
+            return False
+        if self.max_occ > 0 and int(gmap.occ.sum()) >= self.max_occ:
+            return False
+        try:
+            t_f = float(t)
+            mx, my, myaw = float(pose_map[0]), float(pose_map[1]), float(pose_map[2])
+            spd = float(speed)
+            tld = float(tilt_deg)
+            wzr = float(yaw_rate_rads)
+            dt_r3 = float(dt_since_r3)
+            dist_r3 = float(dist_since_r3)
+            vq = int(vio_q)
+            vnf = int(vio_n_feat)
+        except (TypeError, ValueError, IndexError):
+            return False
+        if not (math.isfinite(t_f) and math.isfinite(mx) and math.isfinite(my) and math.isfinite(myaw)
+                and math.isfinite(spd) and math.isfinite(tld) and math.isfinite(wzr)
+                and math.isfinite(dt_r3) and math.isfinite(dist_r3)):
+            return False
+        if vq < 80 or vnf < 8:
+            return False
+        if vio_phys_err is not None:
+            try:
+                vpe = float(vio_phys_err)
+                if not math.isfinite(vpe) or vpe > 0.22:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        if not (0.0 <= dt_r3 <= 12.0 and 0.0 <= dist_r3 <= 6.0):
+            return False
+        if spd > 0.90 or tld > 10.0 or abs(wzr) > math.radians(15.0):
+            return False
+        L_arr = np.asarray(L, dtype=np.float32)
+        if L_arr.ndim != 2 or L_arr.shape[1] < 2 or len(L_arr) < 10:
+            return False
+        fin_l = np.isfinite(L_arr[:, 0]) & np.isfinite(L_arr[:, 1])
+        L_arr = L_arr[fin_l, :2]
+        if len(L_arr) < 10:
+            return False
+        c, s = math.cos(myaw), math.sin(myaw)
+        W = np.empty((len(L_arr), 2), dtype=np.float32)
+        W[:, 0] = c * L_arr[:, 0] - s * L_arr[:, 1] + mx
+        W[:, 1] = s * L_arr[:, 0] + c * L_arr[:, 1] + my
+        ok, d, _, _, _ = gmap.lookup(W.astype(np.float64))
+        # Anti-smear consistency gate: any beams that DO overlap existing mapped walls must match within <= 6 cm
+        overlap = ok & np.isfinite(d) & (d < 0.50)
+        if int(np.sum(overlap)) >= 6 and float(np.median(d[overlap])) > 0.06:
+            return False
+        novel_mask = (~ok) | (d > 0.15)
+        novel = int(np.sum(novel_mask))
+        if novel < 4:
+            return False
+        if self._last_extend_t is not None and t_f < self._last_extend_t - 0.5:
+            self._clear_ext_buf()
+            self._ext_err_hist.clear()
+            self._last_extend_t = t_f
+        W_nov = W[novel_mask]
+        res_g = float(gmap.res) if gmap.res > 0 else 0.05
+        ox_g, oy_g = float(gmap.origin[0]), float(gmap.origin[1])
+        ix_k = np.floor((W_nov[:, 0] - ox_g) / res_g).astype(np.int32)
+        iy_k = np.floor((W_nov[:, 1] - oy_g) / res_g).astype(np.int32)
+        scan_cells = set(zip(ix_k.tolist(), iy_k.tolist()))
+        self._ext_pts.append(W_nov)
+        self._ext_poses.append((t_f, mx, my, myaw))
+        self._ext_novel_counts.append(novel)
+        self._ext_cell_sets.append(scan_cells)
+        self._ext_novel_pts += novel
+        min_h = self.extend_min_hits
+        for cell in scan_cells:
+            c_new = self._ext_cell_hits.get(cell, 0) + 1
+            self._ext_cell_hits[cell] = c_new
+            if c_new == min_h:
+                self._ext_ready_cells += 1
+        max_age_s = max(2.0 * self.extend_period_s, 30.0)
+        while self._ext_poses and (t_f - self._ext_poses[0][0]) > max_age_s:
+            self._evict_oldest_ext()
+        while len(self._ext_pts) > self.max_ext_scans:
+            self._evict_oldest_ext()
+        self._ext_scans = len(self._ext_pts)
+        if self._last_extend_t is None:
+            self._last_extend_t = t_f
+        due_time = (t_f - self._last_extend_t) >= self.extend_period_s
+        enough_novel = (
+            self._ext_novel_pts >= self.extend_min_novel_pts
+            and self._ext_ready_cells >= self.extend_min_new_cells
+        )
+        fast_frontier = (
+            self._ext_novel_pts >= max(self.extend_min_novel_pts, 40)
+            and self._ext_ready_cells >= max(self.extend_min_new_cells, 10)
+            and self._ext_scans >= min(self.extend_min_scans, 5)
+            and (t_f - self._last_extend_t) >= min(self.extend_period_s, 3.0)
+        )
+        return bool((due_time and self._ext_scans >= self.extend_min_scans and enough_novel) or fast_frontier)
+
     def _clear_ext_buf(self):
         self._ext_pts, self._ext_poses, self._ext_novel_counts = [], [], []
         self._ext_cell_sets = []
@@ -1817,7 +1948,7 @@ class AutoMap(object):
         self.status = "updating"
         old_pts = _extract_grid_occ_points(gmap)
         new_pts = np.concatenate(valid_ext, axis=0)
-        old_poses = (gmap.extra or {}).get("poses")
+        old_poses = (getattr(gmap, "extra", None) or {}).get("poses")
         new_poses = np.asarray(self._ext_poses, dtype=np.float64)
         if old_poses is not None and len(old_poses) > 0:
             op = np.asarray(old_poses, dtype=np.float64)
@@ -2168,6 +2299,14 @@ class PositionSupervisor(object):
         ekf_phys_err_thr=0.38,
         ekf_suspect_hold_s=6.0,
         drag_cd=0.15,
+        odom_bridge_max_s=45.0,
+        odom_bridge_max_dist=18.0,
+        odom_bridge_max_std=1.10,
+        odom_bridge_min_inl=0.45,
+        odom_bridge_vel_gate=0.35,
+        lidar_window_scans=5,
+        use_fusion_ekf=False,
+        visual_stale_s=2.0,
     ):
         self.rate_hz = float(rate_hz)
         self.v_nudge = float(v_nudge)
@@ -2248,6 +2387,14 @@ class PositionSupervisor(object):
         self.ekf_phys_err_thr = float(ekf_phys_err_thr)
         self.ekf_suspect_hold_s = float(ekf_suspect_hold_s)
         self.drag_cd = max(0.0, float(drag_cd))
+        self.odom_bridge_max_s = max(0.0, float(odom_bridge_max_s))
+        self.odom_bridge_max_dist = max(0.0, float(odom_bridge_max_dist))
+        self.odom_bridge_max_std = max(0.38, float(odom_bridge_max_std))
+        self.odom_bridge_min_inl = max(0.25, float(odom_bridge_min_inl))
+        self.odom_bridge_vel_gate = max(0.05, float(odom_bridge_vel_gate))
+        self.lidar_window_scans = max(1, int(lidar_window_scans))
+        self.use_fusion_ekf = bool(use_fusion_ekf)
+        self.visual_stale_s = max(0.5, float(visual_stale_s))
         self.allow_vio = bool(allow_vio)
         self.allow_lidar = bool(allow_lidar)
         self.log = log
@@ -2302,11 +2449,33 @@ class PositionSupervisor(object):
         self._lidar_err_hist = collections.deque(maxlen=40)  # [(t, ex_err, ey_err, lx, ly, ex, ey)]
         self._lidar_slide_rej = 0
         self._last_belly_vel = None  # (t, vf, vr, ed, sd_f, sd_r, ekf_yaw) for yaw-turn blink bridge & spike guard
+        self._last_belly_ned = None  # (t, vx_n, vy_e) latest valid body->NED belly velocity for odom vel-gate
+        self.lidar_odom_fix = None   # LocalSubmapOdom fallback fix during VIO+map blackouts
+        self.lidar_last_r3_t = None
+        self.lidar_last_r3_xy = None
+        self.lidar_n_raw = None
+        self.lidar_superscan_n = None
+        self._lidar_odom_prev = None
+        self._odom_ever_anchored = False
+        self._lo_bad_consec = 0
+        self._lo_vel_bad_consec = 0
+        self._lo_ok_consec = 0
+        self._lo_bounds_expired = False
+        self._lo_none_since = -1e18
+        self._lo_prev_pos_std = None
+        self._lo_max_sig = 0.0
+        self._lo_last_age_s = None
+        self.submap_relock_n = 0
+        self.fusion_ekf = FusionEKF()
+        self.visual_reloc_n = 0
+        self.visual_reloc_last_t = None
+        self.visual_reloc_fix = None
         self.lidar_stats = {"ok": 0, "rej": 0, "low_rank": 0, "relocks": 0}
 
         # VIO state
         self.feats = {}              # "msckf"/"slam" -> (t, count)
         self.vio_sessions = 0
+        self._vio_align_epoch = 0
         self.vio_last_stamp = None
         self.vio_prev_pL = None
         self.vio_prev_yaw_L = None
@@ -2370,6 +2539,7 @@ class PositionSupervisor(object):
         # Supervisor publishing state
         self.active_source = "none"
         self._r2_using_vio = False
+        self._lo_prev_rank = 3
         self._last_r2_uned = [1.0, 0.0]
         self._last_none_log_t = None
         self.corr_xy = [0.0, 0.0]    # p_ref - p_pub (unpaid offset in NED)
@@ -2469,6 +2639,22 @@ class PositionSupervisor(object):
         self._lidar_slide_rej = 0
         self._lidar_prior_allow = (0.0, self.lidar_prior_err_cap)
         self._last_belly_vel = None
+        self._last_belly_ned = None
+        self.lidar_odom_fix = None
+        self.lidar_last_r3_t = None
+        self.lidar_last_r3_xy = None
+        self._lidar_odom_prev = None
+        self._odom_ever_anchored = False
+        self._lo_bad_consec = 0
+        self._lo_vel_bad_consec = 0
+        self._lo_ok_consec = 0
+        self._lo_bounds_expired = False
+        self._lo_none_since = -1e18
+        self._lo_prev_pos_std = None
+        self._lo_max_sig = 0.0
+        self._lo_last_age_s = None
+        self.visual_reloc_fix = None
+        self.fusion_ekf.reset(keep_belly_cal=True)
         self.last_pub_stamp = -1e18
         self.last_pub_t = None
         self.last_good_source_t = None
@@ -2610,10 +2796,21 @@ class PositionSupervisor(object):
                 self.last_xy_rst_t = t
                 # Pre-reset EKF coordinates in vio_xwin are no longer comparable to post-reset EKF
                 self.vio_xwin.clear()
+                self._odom_ever_anchored = False
+                self.lidar_odom_fix = None
+                self._lo_bad_consec = 0
+                self._lo_vel_bad_consec = 0
+                self._lo_ok_consec = 0
+                self._lo_bounds_expired = False
+                self._lo_prev_pos_std = None
+                self._lo_max_sig = 0.0
+                self._lo_last_age_s = None
+                self.fusion_ekf.reset(keep_belly_cal=True)
             if vxy_rst != self.ekf_rst_prev[1]:
                 self.ekf_rst_counts["vxy"] += (vxy_rst - self.ekf_rst_prev[1]) & 0xFF
             if hdg_rst != self.ekf_rst_prev[2]:
                 self.ekf_rst_counts["hdg"] += (hdg_rst - self.ekf_rst_prev[2]) & 0xFF
+                self.fusion_ekf.reset(keep_belly_cal=True)
         self.ekf_rst_prev = (xy_rst, vxy_rst, hdg_rst)
         self.ekf_lpos_t = t
         self.ekf_pos = [float(x), float(y), float(z) if math.isfinite(z) else 0.0]
@@ -2635,6 +2832,9 @@ class PositionSupervisor(object):
             self._ekf_ts_idx.pop(0)
         self._tilt_pt.append(t, self.ekf_vel[0], self.ekf_vel[1],
                              self.ekf_roll, self.ekf_pitch, yaw, self.ekf_hagl)
+        if self.ekf_yaw is not None:
+            self.fusion_ekf.predict_fc(t, self.ekf_vel[0], self.ekf_vel[1], yaw,
+                                       pos_ned=(self.ekf_pos[0], self.ekf_pos[1]))
 
     def _sync_ekf_index(self):
         """Rebuild timestamp/prefix-sum index only if a caller mutated ekf_buf directly."""
@@ -2755,8 +2955,33 @@ class PositionSupervisor(object):
         nx, ny = rot2_xy(dyaw, float(pose_map[0]), -float(pose_map[1]))
         return nx + tx, ny + ty, wrap_pi(-float(pose_map[2]) + dyaw)
 
-    def on_lidar_fix(self, t_scan, pose_map, rank, inl, n_pts, now=None, u_perp=None, lxy=None, thr=None):
-        """Process a scan-to-map ICP result (rank 3 full, or rank 2 corridor normal u_perp). Returns status."""
+    def _ned_pose_to_map(self, pose_ned):
+        tx, ty, dyaw = self.map_to_ekf
+        rx, ry = rot2_xy(-dyaw, float(pose_ned[0]) - tx, float(pose_ned[1]) - ty)
+        return np.array([rx, -ry, wrap_pi(-(float(pose_ned[2]) - dyaw))], dtype=float)
+
+    def _clear_odom_bridge_state(self):
+        self.lidar_odom_fix = None
+        self._lidar_odom_prev = None
+        self._lo_bad_consec = 0
+        self._lo_vel_bad_consec = 0
+        self._lo_ok_consec = 0
+        self._lo_bounds_expired = False
+        self._lo_prev_pos_std = None
+        self._lo_max_sig = 0.0
+        self._lo_last_age_s = None
+
+    def on_lidar_fix(self, t_scan, pose_map, rank, inl, n_pts, now=None, u_perp=None, lxy=None, thr=None,
+                     verified_partial_ok=False, verified_submap=False,
+                     n_d10=None, inl_vis=None, pierce=None, med_res=None):
+        """Process a scan-to-map ICP result (rank 3 full, or rank 2 corridor normal u_perp). Returns status.
+
+        When verified_partial_ok=True (from _try_multihyp_icp after accept_partial_overlap), allows
+        inl < lidar_min_inl provided rank == 3, n_d10 >= 14, inl_vis >= 0.65, pierce <= 0.20, med_res <= 0.075.
+        When verified_submap=True (from on_submap_relock after relocalize_submap_to_global), promotes
+        directly at t_scan without requiring inl >= 0.65 or a synthetic 2nd future-timestamp call
+        (while still enforcing rank == 3, dxy <= 4.0 m, |err_yaw| <= relock_max_yaw, and lxy0 conditioning).
+        """
         if not self.allow_lidar:
             return "disabled"
         if not math.isfinite(float(t_scan)):
@@ -2773,6 +2998,26 @@ class PositionSupervisor(object):
                 pose_ok = False
         inl_f = float(inl) if inl is not None else NAN
         inl_ok = math.isfinite(inl_f) and inl_f >= self.lidar_min_inl
+        allow_partial_r3 = False
+        if verified_partial_ok and self.map_to_ekf is not None and pose_ok and rank == 3:
+            try:
+                nd10_f = float(n_d10) if n_d10 is not None else NAN
+                iv_f = float(inl_vis) if inl_vis is not None else NAN
+                pr_f = float(pierce) if pierce is not None else NAN
+                mr_f = float(med_res) if med_res is not None else NAN
+            except (TypeError, ValueError):
+                nd10_f = iv_f = pr_f = mr_f = NAN
+            allow_partial_r3 = (
+                math.isfinite(inl_f) and inl_f > 0.0 and n_pts >= 14
+                and math.isfinite(nd10_f) and nd10_f >= 14.0
+                and math.isfinite(iv_f) and iv_f >= 0.65
+                and math.isfinite(pr_f) and 0.0 <= pr_f <= 0.20
+                and math.isfinite(mr_f) and 0.0 <= mr_f <= 0.075
+            )
+        allow_verified_submap = bool(
+            verified_submap and self.map_to_ekf is not None and pose_ok and rank == 3
+            and math.isfinite(inl_f) and 0.15 <= inl_f <= 1.0 and n_pts >= 24
+        )
         u_perp_ok = False
         if u_perp is not None:
             try:
@@ -2822,8 +3067,18 @@ class PositionSupervisor(object):
             and n_pts >= sparse_r3_min_pts
             and sparse_r3_cond_ok
         )
-        req_pts = r2_min_pts if allow_r2 else (sparse_r3_min_pts if allow_sparse_r3 else self.lidar_min_pts)
-        if not pose_ok or (rank < 3 and not allow_r2) or not inl_ok or n_pts < req_pts:
+        inl_ok_eff = bool(inl_ok or allow_partial_r3 or allow_verified_submap)
+        if allow_r2:
+            req_pts = r2_min_pts
+        elif allow_partial_r3:
+            req_pts = min(self.lidar_min_pts, 14)
+        elif allow_verified_submap:
+            req_pts = min(self.lidar_min_pts, 24)
+        elif allow_sparse_r3:
+            req_pts = sparse_r3_min_pts
+        else:
+            req_pts = self.lidar_min_pts
+        if not pose_ok or (rank < 3 and not allow_r2) or not inl_ok_eff or n_pts < req_pts:
             if pose_ok and rank < 3:
                 self.lidar_stats["low_rank"] += 1
             else:
@@ -2878,6 +3133,12 @@ class PositionSupervisor(object):
                     self._lidar_prior_allow = (t_scan, max(self.lidar_prior_err_cap,
                                                            math.hypot(lx - ex, ly - ey) + 0.15))
                     self._lidar_err_hist.append((t_scan, lx - ex, ly - ey, lx, ly, ex, ey))
+                    self.lidar_last_r3_t = t_scan
+                    self.lidar_last_r3_xy = (lx, ly)
+                    self._clear_odom_bridge_state()
+                    self._odom_ever_anchored = True
+                    self.fusion_ekf.on_lidar_r3(t_scan, (lx, ly), lyaw, self.pos_std_lidar,
+                                                self.yaw_std_lidar, ekf_xy=(ex, ey), ekf_yaw=eyaw)
                     self.lidar_stats["ok"] += 1
                     return "init"
             self.lidar_cand_init = cand
@@ -2901,6 +3162,7 @@ class PositionSupervisor(object):
                     err_y = prev_ey + u_ned[1] * (c_raw - c_prev)
 
         # Relocking after a loss or long gap: require 2 consecutive consistent rank-3 fixes,
+        # OR verified dense submap relock (promotes directly at t_scan with rank=3/lxy0/dxy/yaw gates),
         # OR bounded 2-fix lateral-only rank-2 aid (never aliases along corridor; keeps lidar_lost=True
         # until a full rank-3 relock restores 2D lock).
         is_gap = (self.lidar_last_good_err is not None
@@ -2933,7 +3195,8 @@ class PositionSupervisor(object):
             if rank < 3:
                 self.lidar_stats["low_rank"] += 1
                 return "low_rank"
-            if n_pts < self.lidar_relock_min_pts or inl < max(self.lidar_min_inl, self.lidar_relock_min_inl):
+            if (not allow_verified_submap and not allow_partial_r3
+                    and (n_pts < self.lidar_relock_min_pts or inl < max(self.lidar_min_inl, self.lidar_relock_min_inl))):
                 self.lidar_stats["rej"] += 1
                 return "relock_sparse"
             if (lxy is not None and thr is not None
@@ -2947,39 +3210,50 @@ class PositionSupervisor(object):
             if abs(err_yaw) > math.radians(self.lidar_relock_max_yaw_deg):
                 self.lidar_stats["rej"] += 1
                 return "relock_yaw"
-            if self.lidar_cand_relock is not None and 0.0 < t_scan - self.lidar_cand_relock[0] < 1.5:
+            promote_relock = allow_verified_submap
+            if not promote_relock and self.lidar_cand_relock is not None and 0.0 < t_scan - self.lidar_cand_relock[0] < 1.5:
                 dxy = math.hypot(err_x - self.lidar_cand_relock[1], err_y - self.lidar_cand_relock[2])
                 da = abs(wrap_pi(err_yaw - self.lidar_cand_relock[3]))
                 if dxy < self.lidar_relock_max_dxy and da < self.lidar_relock_max_da:
-                    self.lidar_lost = False
-                    self.lidar_rej = 0
-                    self.lidar_cand_relock = None
-                    self.lidar_cand_r2 = None
-                    self.lidar_search_next = False
-                    self._lidar_err_hist.clear()
-                    self._lidar_slide_rej = 0
-                    self.lidar_fix = {
-                        "t": t_scan, "x": lx, "y": ly, "yaw": lyaw,
-                        "rank": int(rank), "inl": float(inl), "n": int(n_pts),
-                        "ekf_x": ex, "ekf_y": ey, "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": eyaw,
-                        "gyaw": self.gyro_yaw_at(t_scan), "xy_rst": self.ekf_rst_counts["xy"],
-                        "u_ned": None,
-                    }
-                    self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
-                    l0_strong = (max(15.0, 3.0 * float(thr))
-                                 if (thr is not None and math.isfinite(float(thr)) and float(thr) > 0.0)
-                                 else 15.0)
-                    strong_relock = (
-                        inl >= 0.85 and n_pts >= 36 and lxy is not None
-                        and math.isfinite(float(lxy[0])) and float(lxy[0]) >= l0_strong
-                    )
-                    allow_r = (max(self.lidar_prior_err_cap, math.hypot(err_x, err_y) + 0.15)
-                               if strong_relock else self.lidar_prior_err_cap)
-                    self._lidar_prior_allow = (t_scan, allow_r)
-                    self._lidar_err_hist.append((t_scan, err_x, err_y, lx, ly, ex, ey))
-                    self.lidar_stats["ok"] += 1
-                    self.lidar_stats["relocks"] += 1
-                    return "relock"
+                    promote_relock = True
+            if promote_relock:
+                self.lidar_lost = False
+                self.lidar_rej = 0
+                self.lidar_cand_relock = None
+                self.lidar_cand_r2 = None
+                self.lidar_search_next = False
+                self._lidar_err_hist.clear()
+                self._lidar_slide_rej = 0
+                self.lidar_fix = {
+                    "t": t_scan, "x": lx, "y": ly, "yaw": lyaw,
+                    "rank": int(rank), "inl": float(inl), "n": int(n_pts),
+                    "ekf_x": ex, "ekf_y": ey, "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": eyaw,
+                    "gyaw": self.gyro_yaw_at(t_scan), "xy_rst": self.ekf_rst_counts["xy"],
+                    "u_ned": None,
+                    "partial_overlap": bool(allow_partial_r3 and inl < self.lidar_min_inl),
+                }
+                self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
+                l0_strong = (max(15.0, 3.0 * float(thr))
+                             if (thr is not None and math.isfinite(float(thr)) and float(thr) > 0.0)
+                             else 15.0)
+                strong_relock = (
+                    (inl >= 0.85 and n_pts >= 36 or allow_verified_submap)
+                    and lxy is not None
+                    and math.isfinite(float(lxy[0])) and float(lxy[0]) >= l0_strong
+                )
+                allow_r = (max(self.lidar_prior_err_cap, math.hypot(err_x, err_y) + 0.15)
+                           if strong_relock else self.lidar_prior_err_cap)
+                self._lidar_prior_allow = (t_scan, allow_r)
+                self._lidar_err_hist.append((t_scan, err_x, err_y, lx, ly, ex, ey))
+                self.lidar_last_r3_t = t_scan
+                self.lidar_last_r3_xy = (lx, ly)
+                self._clear_odom_bridge_state()
+                self._odom_ever_anchored = True
+                self.fusion_ekf.on_lidar_r3(t_scan, (lx, ly), lyaw, self.pos_std_lidar,
+                                            self.yaw_std_lidar, ekf_xy=(ex, ey), ekf_yaw=eyaw)
+                self.lidar_stats["ok"] += 1
+                self.lidar_stats["relocks"] += 1
+                return "relock"
             self.lidar_cand_relock = (t_scan, err_x, err_y, err_yaw)
             return "relock_wait"
 
@@ -3065,6 +3339,7 @@ class PositionSupervisor(object):
             "gyaw": self.gyro_yaw_at(t_scan), "xy_rst": self.ekf_rst_counts["xy"],
             "u_ned": u_ned,
             "sparse_r3": bool(allow_sparse_r3 and n_pts < self.lidar_min_pts),
+            "partial_overlap": bool(allow_partial_r3 and inl < self.lidar_min_inl),
         }
         self.lidar_last_good_err = (t_scan, err_x, err_y, err_yaw)
         if rank == 3:
@@ -3080,8 +3355,267 @@ class PositionSupervisor(object):
             self._lidar_err_hist.append((t_scan, err_x, err_y, lx, ly, ex, ey))
             while self._lidar_err_hist and (t_scan - self._lidar_err_hist[0][0]) > 4.0:
                 self._lidar_err_hist.popleft()
+            self.lidar_last_r3_t = t_scan
+            self.lidar_last_r3_xy = (lx, ly)
+            self._clear_odom_bridge_state()
+            self._odom_ever_anchored = True
+            self.fusion_ekf.on_lidar_r3(t_scan, (lx, ly), lyaw, self.pos_std_lidar,
+                                        self.yaw_std_lidar, ekf_xy=(ex, ey), ekf_yaw=eyaw)
+        elif rank == 2 and u_ned is not None:
+            self.fusion_ekf.on_lidar_r2(t_scan, (lx, ly), lyaw, u_ned, self.pos_std_lidar,
+                                        self.yaw_std_lidar, ekf_xy=(ex, ey), ekf_yaw=eyaw)
         self.lidar_stats["ok"] += 1
         return "ok"
+
+    def on_submap_relock(self, t_scan, pose_map, rank, inl, n_pts, now=None, lxy=None, thr=None):
+        """Apply a verified dense local-submap-to-global relocalization fix directly at t_scan."""
+        if not self.allow_lidar or self.map_to_ekf is None or pose_map is None or int(rank) < 3:
+            return "bad_fix"
+        st = self.on_lidar_fix(
+            t_scan, pose_map, int(rank), float(inl), int(n_pts),
+            now=now, lxy=lxy, thr=thr, verified_submap=True,
+        )
+        if st in ("relock", "ok", "init"):
+            self.submap_relock_n += 1
+        return st
+
+    def on_lidar_odom(self, t_scan, x_ned, y_ned, yaw_ned, sigma_xy, inl, n_pts, rank, age_s, dist_m,
+                      now=None, u_perp=None):
+        """Process a LocalSubmapOdom scan-to-local-submap odometry fix (NED) for VIO+map blackout bridging.
+
+        Supports rank-3 full 2D matches AND rank-2 corridor matches (when a valid NED wall-normal u_perp
+        is provided; preserves perpendicular constraint while belly_vel constrains along-track). Strictly
+        gated against EKF-suspect, low inliers, age/distance/std bounds, and cross-checked against belly_vel
+        (or EKF velocity when belly is absent) so corridor slides never poison EV_pos.
+        Transient 1-2 low_rank scans (or a single marginal vel_gate glitch <= 1.5x threshold) preserve the
+        prior lidar_odom_fix so lidar_stale_s bridges them without lidar_odom <-> none thrashing (cleared
+        after >= 3 consecutive low_rank, >= 2 consecutive vel_gate, severe vel_gate > 1.5x, or bounds).
+        Once bounds expires (age/dist/sigma/offset), the bridge is latched terminal (_lo_bounds_expired)
+        until global lidar, healthy VIO, or an EKF XY reset clears the bridge state.
+        """
+        if not self.allow_lidar or self.odom_bridge_max_s <= 0.0:
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "disabled"
+        try:
+            ts = float(t_scan)
+            xn, yn, yawn = float(x_ned), float(y_ned), float(yaw_ned)
+            sig = float(sigma_xy)
+            inl_f = float(inl)
+            n_i = int(n_pts)
+            rk = int(rank)
+            age = float(age_s)
+            dist = float(dist_m)
+            now_eff = ts if now is None else float(now)
+        except (TypeError, ValueError):
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "bad_fix"
+        if not (math.isfinite(ts) and math.isfinite(xn) and math.isfinite(yn) and math.isfinite(yawn)
+                and math.isfinite(sig) and math.isfinite(inl_f) and math.isfinite(age)
+                and math.isfinite(dist) and math.isfinite(now_eff)):
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "bad_fix"
+        ek = self.ekf_at(ts)
+        if ek is None:
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "no_ekf"
+        if now_eff < self.ekf_vel_suspect_until:
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "ekf_suspect"
+
+        # Enforce hard age/dist/std/offset bounds FIRST and latch terminal so expired bridges never resurrect
+        if self._lo_bounds_expired:
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "bounds"
+        if not (0.0 <= age <= self.odom_bridge_max_s
+                and 0.0 <= dist <= self.odom_bridge_max_dist
+                and 0.0 < sig <= self.odom_bridge_max_std):
+            self._lo_bounds_expired = True
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "bounds"
+        if math.hypot(xn - ek[0], yn - ek[1]) > 8.0:
+            self._lo_bounds_expired = True
+            self.lidar_odom_fix = None
+            self._lo_bad_consec = 0
+            self._lo_vel_bad_consec = 0
+            self._lo_ok_consec = 0
+            return "bounds"
+
+        u_ned = None
+        low_rank_hit = False
+        if rk == 2:
+            if u_perp is not None:
+                try:
+                    ux, uy = float(u_perp[0]), float(u_perp[1])
+                    un = math.hypot(ux, uy)
+                    if math.isfinite(un) and un > 1e-6:
+                        u_ned = (ux / un, uy / un)
+                except (TypeError, ValueError, IndexError):
+                    u_ned = None
+            if u_ned is None or inl_f < max(self.odom_bridge_min_inl, 0.55) or n_i < 16:
+                low_rank_hit = True
+        elif rk < 3 or inl_f < self.odom_bridge_min_inl or n_i < 16:
+            low_rank_hit = True
+
+        if low_rank_hit:
+            self._lo_bad_consec += 1
+            self._lo_ok_consec = 0
+            if self._lo_bad_consec >= 3:
+                self.lidar_odom_fix = None
+            return "low_rank"
+
+        # Cross-sensor velocity consistency check (belly_vel primary if fresh <= 0.5 s, else EKF vel)
+        belly_fresh = (self._last_belly_ned is not None and -0.1 <= (ts - self._last_belly_ned[0]) <= 0.5)
+        belly_ok = False
+        if self._lidar_odom_prev is not None:
+            pt, px, py = self._lidar_odom_prev
+            dt = ts - pt
+            if 0.05 <= dt <= 1.5:
+                vx_o = (xn - px) / dt
+                vy_o = (yn - py) / dt
+                if belly_fresh:
+                    rvx, rvy = self._last_belly_ned[1], self._last_belly_ned[2]
+                    base_g = max(self.odom_bridge_vel_gate, 0.30 + 0.25 * math.hypot(rvx, rvy))
+                else:
+                    rvx, rvy = ek[3], ek[4]
+                    base_g = max(self.odom_bridge_vel_gate, 0.45 + 0.35 * math.hypot(rvx, rvy))
+                if rk == 2 and u_ned is not None:
+                    dv = abs(u_ned[0] * (vx_o - rvx) + u_ned[1] * (vy_o - rvy))
+                else:
+                    dv = math.hypot(vx_o - rvx, vy_o - rvy)
+                # Allow <= 8 cm single-scan ICP jitter without false-rejecting at 6 Hz, while catching slides.
+                # A single marginal glitch (<= 1.5x gate) is rejected without tearing down the bridge so
+                # lidar_stale_s rides over 1-frame jitter; >= 2 consecutive or severe (> 1.5x) drops immediately.
+                vel_thr = base_g + 0.08 / dt
+                if dv > vel_thr:
+                    self._lo_vel_bad_consec += 1
+                    self._lo_ok_consec = 0
+                    if self._lo_vel_bad_consec >= 2 or dv > 1.5 * vel_thr:
+                        self.lidar_odom_fix = None
+                        self._lo_bad_consec = 0
+                    return "vel_gate"
+                if belly_fresh and dv <= (0.30 + 0.08 / dt):
+                    belly_ok = True
+            elif dt < -0.10:
+                self._lidar_odom_prev = None
+        elif belly_fresh:
+            belly_ok = True
+
+        self._lo_bad_consec = 0
+        self._lo_vel_bad_consec = 0
+        self._lo_ok_consec += 1
+        if self._lo_last_age_s is not None and age < self._lo_last_age_s - 0.5:
+            self._lo_max_sig = 0.0
+            self._lo_prev_pos_std = None
+        self._lo_last_age_s = age
+        sig_mono = min(self.odom_bridge_max_std, max(sig, self._lo_max_sig))
+        self._lo_max_sig = sig_mono
+
+        self._lidar_odom_prev = (ts, xn, yn)
+        self.lidar_odom_fix = {
+            "t": ts, "x": xn, "y": yn, "yaw": wrap_pi(yawn),
+            "sigma_xy": sig_mono, "inl": inl_f, "n": n_i, "rank": rk,
+            "u_ned": u_ned, "belly_ok": bool(belly_ok),
+            "age_s": age, "dist_m": dist,
+            "ekf_x": ek[0], "ekf_y": ek[1], "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": ek[8],
+            "gyaw": self.gyro_yaw_at(ts), "xy_rst": self.ekf_rst_counts["xy"],
+        }
+        if rk == 3:
+            self.fusion_ekf.on_lidar_odom(ts, (xn, yn), wrap_pi(yawn), sig_mono, 0.22, age,
+                                          ekf_xy=(ek[0], ek[1]), ekf_yaw=ek[8])
+        elif rk == 2 and u_ned is not None:
+            self.fusion_ekf.on_lidar_r2(ts, (xn, yn), wrap_pi(yawn), u_ned, max(0.45, sig_mono * 1.25), 0.25,
+                                        ekf_xy=(ek[0], ek[1]), ekf_yaw=ek[8])
+        return "ok"
+
+    def on_visual_reloc(self, t, x_map, y_map, yaw_map, std_xy=0.15, std_yaw=0.06,
+                        n_inliers=30, source="xfeat_ir", now=None, frame="ned"):
+        """Process a verified XFeat visual relocalization fix (forward IR or belly breadcrumb).
+
+        Enforces staleness 0.0 <= now - t <= visual_stale_s (2.0 s), finite bounded coordinates,
+        and NED frame check/conversion (frame='ned'|'map'|'map_flu'|'flu').
+        Feeds FusionEKF (Student-t/Huber + SE(2) PCM-Reset). When --fusion-ekf is active, smoothly
+        corrects EV_pos via corr_xy/corr_yaw respecting v_nudge <= 0.05 m/s, max_lead <= 0.25 m, reset_counter=0.
+        """
+        try:
+            ts = float(t)
+            xm, ym, ym_yaw_raw = float(x_map), float(y_map), float(yaw_map)
+            sxy = float(std_xy)
+            syaw = float(std_yaw)
+            n_inl = int(n_inliers)
+        except (TypeError, ValueError):
+            return "bad_fix"
+        if not (math.isfinite(ts) and math.isfinite(xm) and math.isfinite(ym) and math.isfinite(ym_yaw_raw)
+                and math.isfinite(sxy) and math.isfinite(syaw)
+                and abs(xm) <= 1e4 and abs(ym) <= 1e4 and abs(ym_yaw_raw) <= 1e6
+                and 1e-4 < sxy <= 10.0 and 1e-4 < syaw <= 1.5 and n_inl >= 15):
+            return "bad_fix"
+        ym_yaw = wrap_pi(ym_yaw_raw)
+        if now is not None:
+            try:
+                now_f = float(now)
+            except (TypeError, ValueError):
+                return "bad_fix"
+            if not math.isfinite(now_f) or not (0.0 <= (now_f - ts) <= self.visual_stale_s):
+                return "stale"
+        fr = str(frame).lower()
+        if fr == "ned":
+            xn, yn, yawn = xm, ym, ym_yaw
+        elif fr in ("map", "map_flu"):
+            if self.map_to_ekf is None:
+                return "no_map"
+            xn, yn, yawn = self._map_pose_to_ned((xm, ym, ym_yaw))
+        elif fr == "flu":
+            xn, yn, yawn = xm, -ym, wrap_pi(-ym_yaw)
+        else:
+            return "bad_frame"
+        if not (math.isfinite(xn) and math.isfinite(yn) and math.isfinite(yawn)):
+            return "bad_fix"
+        ek = self.ekf_at(ts)
+        if ek is None:
+            if (self.ekf_pos is not None and self.ekf_yaw is not None
+                    and self.ekf_lpos_t is not None and abs(ts - self.ekf_lpos_t) <= 0.5):
+                ek = (self.ekf_pos[0], self.ekf_pos[1], self.ekf_pos[2],
+                      self.ekf_vel[0], self.ekf_vel[1], self.ekf_vel[2],
+                      self.ekf_roll, self.ekf_pitch, self.ekf_yaw, self.ekf_hagl)
+            else:
+                return "no_ekf"
+        res = self.fusion_ekf.on_visual_reloc(
+            ts, (xn, yn), yawn, sxy, syaw, n_inl, source=str(source),
+            ekf_xy=(ek[0], ek[1]), ekf_yaw=ek[8],
+        )
+        if not (res["accepted"] or res["pcm_reset"]):
+            return "outlier"
+        self.visual_reloc_n += 1
+        self.visual_reloc_last_t = ts
+        self._odom_ever_anchored = True
+        self.visual_reloc_fix = {
+            "t": ts, "x": xn, "y": yn, "yaw": yawn,
+            "std_xy": sxy, "std_yaw": syaw, "n_inliers": n_inl, "source": str(source),
+            "ekf_x": ek[0], "ekf_y": ek[1], "ekf_vx": ek[3], "ekf_vy": ek[4], "ekf_yaw": ek[8],
+            "gyaw": self.gyro_yaw_at(ts), "xy_rst": self.ekf_rst_counts["xy"],
+        }
+        return "pcm_reset" if res["pcm_reset"] else "ok"
 
     # ---- VIO input ----
 
@@ -3094,6 +3628,17 @@ class PositionSupervisor(object):
         if not (math.isfinite(nf) and math.isfinite(cf)):
             return
         self.feats[kind] = (nf, max(0, int(cf)))
+
+    def vio_n_feat(self, now):
+        """Return fresh OpenVINS total feature count (msckf + slam) within 1.0 s of now, or None."""
+        try:
+            nf = float(now)
+        except (TypeError, ValueError):
+            return None
+        if not self.feats or not math.isfinite(nf):
+            return None
+        fresh = [c for (t, c) in self.feats.values() if -0.5 <= (nf - t) < 1.0]
+        return int(sum(fresh)) if fresh else 0
 
     def _align_vio(self, p_L, R_BL, stamp, now, target_xy=None, target_yaw=None, clear_xwin=True, clear_vel=True):
         ek = self.ekf_at(stamp)
@@ -3112,6 +3657,8 @@ class PositionSupervisor(object):
         old_al_yaw = yaw_of(self.vio_R_al) if self.vio_R_al is not None else None
         new_al_yaw = wrap_pi(eyaw - yaw_of(R_BL))
         self.vio_R_al = rot_z(new_al_yaw)
+        if old_al_yaw is None or abs(wrap_pi(new_al_yaw - old_al_yaw)) > 1e-6:
+            self._vio_align_epoch += 1
         rp = matvec(self.vio_R_al, p_L)
         self.vio_off = [ex - rp[0], ey - rp[1], ez - rp[2]]
         self.vio_ywin.clear()
@@ -3676,7 +4223,7 @@ class PositionSupervisor(object):
         self.vio_vel_sent += 1
         return ([vf, vr, ed], [sd * sd, sd * sd, 100.0])
 
-    def filter_belly_vel(self, now, bv):
+    def filter_belly_vel(self, now, bv, skip_fusion_cal=False):
         """Guard belly EV_vel against non-finite values and unphysical single-tick spikes.
         Yaw-turn blink holdover (<= 0.35 s, white-floor/disagree/height/flag gated) lives strictly in
         BellyVel.velocity() so there is never double-hold chaining or safety-gate bypass (MC-BUG-2, RT-01/02)."""
@@ -3706,6 +4253,30 @@ class PositionSupervisor(object):
                 if math.hypot(vf - pf, vr - pr) > max(1.1, 6.0 * dt_b):
                     return None
         self._last_belly_vel = (now, vf, vr, ed, math.sqrt(var_f), math.sqrt(var_r), self.ekf_yaw)
+        if self.ekf_yaw is not None and math.isfinite(self.ekf_yaw):
+            qw, qx, qy, qz = quat_from_rpy_wxyz(self.ekf_roll, self.ekf_pitch, self.ekf_yaw)
+            R_nb = mat_from_quat(qx, qy, qz, qw)
+            vn = R_nb[0][0] * vf + R_nb[0][1] * vr + R_nb[0][2] * ed
+            ve = R_nb[1][0] * vf + R_nb[1][1] * vr + R_nb[1][2] * ed
+            if math.isfinite(vn) and math.isfinite(ve):
+                self._last_belly_ned = (now, vn, ve)
+            if self.ekf_vel is not None and self.ekf_yaw is not None and now >= self.ekf_vel_suspect_until:
+                # Exact 3D R_nb.T @ ekf_vel (matches belly_vel.py body-FRD projection under pitch/roll)
+                ev0, ev1, ev2 = self.ekf_vel[0], self.ekf_vel[1], self.ekf_vel[2]
+                ef_b = R_nb[0][0] * ev0 + R_nb[1][0] * ev1 + R_nb[2][0] * ev2
+                er_b = R_nb[0][1] * ev0 + R_nb[1][1] * ev1 + R_nb[2][1] * ev2
+                in_outage = (
+                    self.active_source in ("lidar_odom", "holdover")
+                    or (self.active_source == "none" and self._odom_ever_anchored)
+                )
+                if in_outage:
+                    self.fusion_ekf.on_belly_vel(
+                        now, (vf, vr), (ef_b, er_b), self.ekf_yaw, 90, outage=True,
+                    )
+                elif not skip_fusion_cal and not self.land_hold:
+                    self.fusion_ekf.on_belly_vel(
+                        now, (vf, vr), (ef_b, er_b), self.ekf_yaw, 90, outage=False,
+                    )
         return ([vf, vr, ed], [var_f, var_r, var_d])
 
     def _vio_quality(self, speed_xy, acc_xy, cov, stamp, now, ext_quality):
@@ -4123,6 +4694,14 @@ class PositionSupervisor(object):
             "q": q, "why": why, "usable": usable,
             "p_L": list(p_L), "R_BL": R_BL,
         }
+        if usable and self.vio_R_al is not None:
+            self.fusion_ekf.on_vio(
+                stamp, (p_L[0], p_L[1]), yaw_of(R_BL), q,
+                rotation=self.vio_R_al,
+                session=(self.vio_sessions, self._vio_align_epoch),
+            )
+        else:
+            self.fusion_ekf._prev_vio = None
 
     # ---- Periodic supervisor step ----
 
@@ -4332,7 +4911,92 @@ class PositionSupervisor(object):
                 lim_g = math.radians(0.8)
                 if abs(dy_g) > lim_g:
                     ref_yaw = wrap_pi(pred_yaw + math.copysign(lim_g, dy_g))
+            self._lo_bounds_expired = False
             cand_source = "vio"
+        elif (
+            self.use_fusion_ekf
+            and self.visual_reloc_fix is not None
+            and -0.10 <= (now - self.visual_reloc_fix["t"]) <= self.visual_stale_s
+        ):
+            vf_s = self.visual_reloc_fix
+            no_vr_rst = (
+                (self.last_xy_rst_t is None or self.last_xy_rst_t <= vf_s["t"])
+                and self.ekf_rst_counts["xy"] == vf_s.get("xy_rst", self.ekf_rst_counts["xy"])
+            )
+            if no_vr_rst:
+                p_ekf_xy = [self.ekf_pos[0], self.ekf_pos[1]]
+                gy_now = self.gyro_yaw_at(now)
+                gy_att = self.gyro_yaw_at(self.ekf_att_t) if self.ekf_att_t is not None else None
+                if gy_now is not None and gy_att is not None:
+                    ekf_yaw_ref = wrap_pi(self.ekf_yaw + (gy_now - gy_att))
+                else:
+                    ekf_yaw_ref = self.ekf_yaw
+                snap_f = self.fusion_ekf.snapshot()
+                ref_xy = [p_ekf_xy[0] + snap_f["dx"], p_ekf_xy[1] + snap_f["dy"]]
+                ref_yaw = wrap_pi(ekf_yaw_ref + snap_f["dyaw"])
+                min_step_v = min(0.05, 0.5 / max(self.rate_hz, 1.0))
+                t_sample = max(now, self.last_pub_stamp + min_step_v)
+                cand_source = "visual"
+        elif (
+            self.allow_lidar
+            and self.odom_bridge_max_s > 0.0
+            and not self._lo_bounds_expired
+            and (
+                self.active_source != "none"
+                or (
+                    self._odom_ever_anchored
+                    and self.lidar_odom_fix is not None
+                    and self.lidar_odom_fix.get("belly_ok", False)
+                    and self._lo_ok_consec >= 2
+                    and (now - self._lo_none_since) >= 1.0
+                )
+            )
+            and now >= self.ekf_vel_suspect_until
+            and self.lidar_odom_fix is not None
+        ):
+            lo_f = self.lidar_odom_fix
+            lo_age = now - lo_f["t"]
+            eff_age_s = lo_f["age_s"] + max(0.0, lo_age)
+            no_lo_rst = (
+                (self.last_xy_rst_t is None or self.last_xy_rst_t <= lo_f["t"])
+                and self.ekf_rst_counts["xy"] == lo_f.get("xy_rst", self.ekf_rst_counts["xy"])
+            )
+            if (no_lo_rst
+                    and -0.10 <= lo_age <= self.lidar_stale_s
+                    and 0.0 <= eff_age_s <= self.odom_bridge_max_s
+                    and 0.0 <= lo_f["dist_m"] <= self.odom_bridge_max_dist
+                    and 0.0 < lo_f["sigma_xy"] <= self.odom_bridge_max_std):
+                dt_prop = max(0.0, min(lo_age, self.lidar_stale_s))
+                d_ex = self.ekf_pos[0] - lo_f["ekf_x"]
+                d_ey = self.ekf_pos[1] - lo_f["ekf_y"]
+                max_d_ekf = max(0.8, 2.5 * dt_prop + 0.3)
+                if math.hypot(d_ex, d_ey) <= max_d_ekf:
+                    lx_p = lo_f["x"] + d_ex
+                    ly_p = lo_f["y"] + d_ey
+                else:
+                    lx_p = lo_f["x"] + lo_f["ekf_vx"] * dt_prop
+                    ly_p = lo_f["y"] + lo_f["ekf_vy"] * dt_prop
+                p_ekf_xy = [self.ekf_pos[0], self.ekf_pos[1]]
+                gy_now = self.gyro_yaw_at(now)
+                gy_att = self.gyro_yaw_at(self.ekf_att_t) if self.ekf_att_t is not None else None
+                if gy_now is not None and gy_att is not None:
+                    ekf_yaw_ref = wrap_pi(self.ekf_yaw + (gy_now - gy_att))
+                else:
+                    ekf_yaw_ref = self.ekf_yaw
+                if gy_now is not None and lo_f.get("gyaw") is not None:
+                    ref_yaw = wrap_pi(lo_f["yaw"] + (gy_now - lo_f["gyaw"]))
+                else:
+                    ref_yaw = wrap_pi(lo_f["yaw"] + wrap_pi(ekf_yaw_ref - lo_f["ekf_yaw"]))
+                if lo_f.get("rank", 3) == 2 and lo_f.get("u_ned") is not None:
+                    # Rank-2 local corridor: constrain cross-track along u_ned, anchor along-track to belly/EKF
+                    unx, uny = lo_f["u_ned"]
+                    cross = unx * (lx_p - p_ekf_xy[0]) + uny * (ly_p - p_ekf_xy[1])
+                    ref_xy = [p_ekf_xy[0] + unx * cross, p_ekf_xy[1] + uny * cross]
+                else:
+                    ref_xy = [lx_p, ly_p]
+                min_step_lo = min(0.05, 0.5 / max(self.rate_hz, 1.0))
+                t_sample = max(now, self.last_pub_stamp + min_step_lo)
+                cand_source = "lidar_odom"
 
         min_step = min(0.05, 0.5 / max(self.rate_hz, 1.0))
         if self.land_hold:
@@ -4354,9 +5018,14 @@ class PositionSupervisor(object):
             self._last_vel_aid_t = now
         vel_aid_recent = bool(vel_aiding_ok or (0.0 <= (now - self._last_vel_aid_t) <= 1.0))
         eff_holdover_s = self.holdover_vel_s if (vel_aid_recent and self.holdover_s > 0.0) else self.holdover_s
-        if cand_source != "none":
+        if cand_source in ("lidar", "lidar_r2", "vio", "visual", "land"):
             self.last_good_source_t = now
-        elif (
+            if cand_source != "land":
+                self._odom_ever_anchored = True
+                self._lo_prev_pos_std = None
+                self._lo_max_sig = 0.0
+                self._lo_last_age_s = None
+        elif cand_source == "none" and (
             self.active_source != "none"
             and eff_holdover_s > 0.0
             and self.last_good_source_t is not None
@@ -4382,6 +5051,9 @@ class PositionSupervisor(object):
             cand_source = "holdover"
 
         if cand_source == "none":
+            if self.active_source != "none":
+                self._lo_none_since = now
+                self._lo_ok_consec = 0
             self.active_source = "none"
             self.last_good_source_t = None
             self._r2_using_vio = False
@@ -4394,7 +5066,7 @@ class PositionSupervisor(object):
 
         # Ensure strictly increasing timestamp_sample (PX4 drops samples < _min_obs_interval_us apart)
         if t_sample <= self.last_pub_stamp + 0.8 * min_step:
-            if cand_source in ("lidar", "lidar_r2", "holdover", "land"):
+            if cand_source in ("lidar", "lidar_r2", "lidar_odom", "visual", "holdover", "land"):
                 t_sample = max(now, self.last_pub_stamp + min_step)
             else:
                 return None
@@ -4403,6 +5075,9 @@ class PositionSupervisor(object):
         gap = (self.last_pub_t is None) or (now - self.last_pub_t > 0.35)
         r2_vio_toggle = (cand_source == "lidar_r2" and self.active_source == "lidar_r2"
                          and self._r2_using_vio != bool(vio_r2_fresh))
+        lo_cur_rank = int(self.lidar_odom_fix.get("rank", 3)) if self.lidar_odom_fix is not None else 3
+        lo_rank_toggle = (cand_source == "lidar_odom" and self.active_source == "lidar_odom"
+                          and self._lo_prev_rank != lo_cur_rank)
         c_norm = math.hypot(self.corr_xy[0], self.corr_xy[1])
         speed_xy_now = math.hypot(self.ekf_vel[0], self.ekf_vel[1])
         # Hands-off XY hover (manual/hold modes only, not OFFBOARD/MISSION/RTL):
@@ -4424,6 +5099,9 @@ class PositionSupervisor(object):
         )
         if cand_source in ("lidar", "lidar_r2"):
             v_eff = min(self.v_nudge_max, self.v_nudge + self.v_nudge_gain * c_norm)
+        elif cand_source == "visual":
+            # Opt-in FusionEKF visual relocalization: strictly <= 0.05 m/s gentle pull
+            v_eff = min(self.v_nudge, 0.05)
         elif cand_source == "land":
             v_eff = self.land_v
         elif cand_source == "vio":
@@ -4437,7 +5115,7 @@ class PositionSupervisor(object):
         else:
             v_eff = self.v_nudge
         v_corr = (min(v_eff, self.v_corr_hover)
-                  if (hover_calm and not vio_of_guard and cand_source in ("lidar", "lidar_r2", "vio"))
+                  if (hover_calm and not vio_of_guard and cand_source in ("lidar", "lidar_r2", "vio", "lidar_odom", "visual"))
                   else v_eff)
         hover_calm_entered = False
         if cand_source == "holdover":
@@ -4447,7 +5125,7 @@ class PositionSupervisor(object):
             self._r2_using_vio = False
             self._prev_hover_calm = False
             dt = 0.0
-        elif cand_source != self.active_source or gap or r2_vio_toggle:
+        elif cand_source != self.active_source or gap or r2_vio_toggle or lo_rank_toggle:
             # Continuity anchor: match EKF after a gap, or last published pose on live handoff
             if not gap and self.last_pub_xy is not None:
                 # Propagate last_pub_xy by EKF motion since last tick so handoff is seamless
@@ -4543,6 +5221,7 @@ class PositionSupervisor(object):
                 self.corr_yaw -= math.copysign(ys, self.corr_yaw)
 
         self._prev_hover_calm = bool(hover_calm)
+        self._lo_prev_rank = lo_cur_rank if cand_source == "lidar_odom" else 3
         pub_xy = [ref_xy[0] - self.corr_xy[0], ref_xy[1] - self.corr_xy[1]]
         pub_yaw = wrap_pi(ref_yaw - self.corr_yaw)
 
@@ -4560,7 +5239,7 @@ class PositionSupervisor(object):
                 # 2D lidar slice) into corr_xy at v_corr instead of yanking the drone sideways; normal hover drift
                 # (<= 0.12 m/tick) uses strict dt-scaled v_eff * dt so innovation rate never exceeds v_eff even under
                 # hover jitter or high tick rates, while still crossing zero smoothly out of any wrong-sign innovation.
-                hover_jump = bool(hover_calm and cand_source in ("lidar", "lidar_r2", "vio") and pub_step > 0.12)
+                hover_jump = bool(hover_calm and cand_source in ("lidar", "lidar_r2", "vio", "lidar_odom", "visual") and pub_step > 0.12)
                 max_step = (v_corr * dt) if hover_jump else (v_eff * dt)
                 if de_norm > max_step:
                     # Allow innovation to shrink when EKF converges toward a steady pub_xy
@@ -4592,7 +5271,9 @@ class PositionSupervisor(object):
 
         # Prevent large folded corr_xy + ref jitter from flipping innovation onto the wrong side of EKF
         # (log26 Seg 6: 57 wrong-sign ticks when corr_y=-0.556 overshot ref_y-ekf_y=-0.40 -> pub_y=+0.10).
-        if cand_source in ("lidar", "lidar_r2", "vio") and math.hypot(self.corr_xy[0], self.corr_xy[1]) > 0.02:
+        if (cand_source in ("lidar", "lidar_r2", "vio", "lidar_odom", "visual")
+                and not (cand_source == "lidar_odom" and lo_cur_rank == 2)
+                and math.hypot(self.corr_xy[0], self.corr_xy[1]) > 0.02):
             rx_e = ref_xy[0] - p_ekf_xy[0]
             ry_e = ref_xy[1] - p_ekf_xy[1]
             r2_e = rx_e * rx_e + ry_e * ry_e
@@ -4615,6 +5296,8 @@ class PositionSupervisor(object):
             prev_lead = math.hypot(self.last_pub_xy[0] - self.last_ekf_xy[0],
                                    self.last_pub_xy[1] - self.last_ekf_xy[1])
             max_lead = max(self.max_lead, min(self.land_max_lead, prev_lead))
+        elif cand_source == "visual":
+            max_lead = min(self.max_lead, 0.25)
         else:
             max_lead = self.max_lead
         if e_norm > max_lead:
@@ -4682,7 +5365,7 @@ class PositionSupervisor(object):
                     pos_std = min(self.pos_std_lidar, 0.18)
                 elif lf is not None and lf["inl"] >= 0.75 and lf["n"] >= 36:
                     pos_std = min(self.pos_std_lidar, 0.20)
-                elif lf is not None and lf.get("sparse_r3", False):
+                elif lf is not None and (lf.get("sparse_r3", False) or lf.get("partial_overlap", False)):
                     pos_std = max(self.pos_std_lidar, 0.28)
                 else:
                     pos_std = self.pos_std_lidar
@@ -4699,6 +5382,40 @@ class PositionSupervisor(object):
                               (uny * std_c) ** 2 + (unx * std_u) ** 2]
                 pos_std = math.sqrt(0.5 * (pos_var_xy[0] + pos_var_xy[1]))
                 yaw_std = self.yaw_std_lidar
+        elif self.active_source == "visual":
+            self._prev_yaw_inplace = False
+            vf_s = self.visual_reloc_fix
+            snap_f = self.fusion_ekf.snapshot()
+            sig_v = max(float(vf_s["std_xy"]) if vf_s is not None else 0.25, float(snap_f["std_xy"]), 0.20)
+            pos_std = min(0.55, sig_v)
+            yaw_std = max(0.08, min(0.30, float(snap_f["std_yaw"])))
+            pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
+        elif self.active_source == "lidar_odom":
+            self._prev_yaw_inplace = False
+            lo_f = self.lidar_odom_fix
+            sig_lo = float(lo_f["sigma_xy"]) if (lo_f is not None and math.isfinite(float(lo_f["sigma_xy"]))) else 0.55
+            if lo_f is not None and lo_f.get("rank", 3) == 2 and lo_f.get("u_ned") is not None:
+                # Rank-2 local corridor: higher pos_std than rank-3, strictly capped <= odom_bridge_max_std
+                std_c = max(0.45, min(self.odom_bridge_max_std, sig_lo * 1.15))
+                std_u = (max(0.70, min(self.odom_bridge_max_std, sig_lo * 1.40))
+                         if vel_aid_recent else self.odom_bridge_max_std)
+                unx, uny = lo_f["u_ned"]
+                pos_var_xy = [(unx * std_c) ** 2 + (uny * std_u) ** 2,
+                              (uny * std_c) ** 2 + (unx * std_u) ** 2]
+                pos_std = min(self.odom_bridge_max_std, math.sqrt(0.5 * (pos_var_xy[0] + pos_var_xy[1])))
+                yaw_std = 0.25
+            else:
+                pos_std = max(0.38, min(self.odom_bridge_max_std, sig_lo))
+                yaw_std = 0.22
+                pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
+            # Keep lidar_odom pos_std monotonically non-decreasing across a bridge session
+            if self._lo_prev_pos_std is not None and pos_std < self._lo_prev_pos_std:
+                target_std = min(self.odom_bridge_max_std, self._lo_prev_pos_std)
+                scale_v = (target_std / max(pos_std, 1e-6)) ** 2
+                max_v = self.odom_bridge_max_std ** 2
+                pos_var_xy = [min(max_v, pos_var_xy[0] * scale_v), min(max_v, pos_var_xy[1] * scale_v)]
+                pos_std = target_std
+            self._lo_prev_pos_std = pos_std
         elif self.active_source == "holdover":
             self._prev_yaw_inplace = False
             pos_std, yaw_std = self.pos_std_holdover, self.yaw_std_holdover
@@ -4722,7 +5439,14 @@ class PositionSupervisor(object):
                 # Dim-room low-feature VIO (n=5..6 -> q=50..66): keep continuous EV_pos with gentler weight.
                 pos_std = max(pos_std, 0.45)
             pos_var_xy = [pos_std * pos_std, pos_std * pos_std]
-        qual = 55 if self.active_source == "holdover" else 100
+        if self.active_source == "holdover":
+            qual = 55
+        elif self.active_source == "lidar_odom":
+            span_s = max(self.odom_bridge_max_std - 0.38, 1e-3)
+            frac_s = max(0.0, min(1.0, (pos_std - 0.38) / span_s))
+            qual = int(round(75.0 - 20.0 * frac_s))
+        else:
+            qual = 100
 
         # 6. Save state and build payload (reset_counter ALWAYS 0; height = EKF z, var 100)
         self.last_pub_t = now
@@ -4917,6 +5641,163 @@ def _accept_search_fix(need_search, fix, fix_s, prior_ekf, min_inl, min_pts=24):
     return (srch_ok_n, fix_s.get("rank", 0), inl_s) > (fix_ok_n, fix.get("rank", 0), float(fix.get("inl", 0.0)))
 
 
+def _extract_fix_pierce(fix):
+    """Extract scalar polar pierce fraction from a scan_loc fix dict, or None if absent/invalid."""
+    if not isinstance(fix, dict):
+        return None
+    pol = fix.get("polar")
+    if not isinstance(pol, dict):
+        return None
+    raw = pol.get("pierce", pol.get("polar_pierce"))
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _try_multihyp_icp(scan_loc_mod, gmap, L, prior_ekf, fix, min_inl=0.50, min_pts=24, need_search=False):
+    """Safely invoke scan_loc.icp_multihyp + scan_loc.accept_partial_overlap via getattr when available.
+
+    Skips whenever standard local ICP already holds a valid lock (rank-3, sparse rank-3, OR rank-2
+    corridor lock via _should_lidar_search). Enforces dxy <= 1.15 m, da <= 18 deg, pierce <= 0.20,
+    rank == 3, and tags verified partial-overlap results with verified_partial_ok=True for on_lidar_fix().
+    Gracefully no-ops if scan_loc does not yet expose the Worker 2A helpers.
+    """
+    if scan_loc_mod is None or gmap is None or L is None or len(L) < 14 or prior_ekf is None:
+        return fix
+    # Skip if standard ICP already holds a valid rank-3, sparse rank-3, or rank-2 corridor lock
+    if not _should_lidar_search(bool(need_search), fix, False, min_inl, min_pts):
+        return fix
+    try:
+        prx, pry, pryaw = float(prior_ekf[0]), float(prior_ekf[1]), float(prior_ekf[2])
+    except (TypeError, ValueError, IndexError):
+        return fix
+    if not (math.isfinite(prx) and math.isfinite(pry) and math.isfinite(pryaw)):
+        return fix
+    mh_fn = getattr(scan_loc_mod, "icp_multihyp", None)
+    if mh_fn is None:
+        return fix
+    try:
+        res = mh_fn(L, gmap, prior_ekf, gates=(0.90, 0.45, 0.20), kernel="gm",
+                    l_char=2.0, compute_polar=True, lam_pierce=0.45)
+    except Exception:  # noqa: BLE001
+        return fix
+    if res is None or res.get("pose") is None or int(res.get("rank", 0)) < 3:
+        return fix
+    try:
+        rp = res["pose"]
+        rx, ry, ryaw = float(rp[0]), float(rp[1]), float(rp[2])
+    except (TypeError, ValueError, IndexError):
+        return fix
+    if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(ryaw)):
+        return fix
+    dxy = math.hypot(rx - prx, ry - pry)
+    da = abs(wrap_pi(ryaw - pryaw))
+    if dxy > 1.15 or da > math.radians(18.0):
+        return fix
+    pierce = _extract_fix_pierce(res)
+    if res.get("polar") is not None and (pierce is None or pierce > 0.20):
+        return fix
+    accept_fn = getattr(scan_loc_mod, "accept_partial_overlap", None)
+    if accept_fn is not None:
+        try:
+            ok_po = bool(accept_fn(res, polar=res.get("polar"), min_inl=min_inl))
+        except TypeError:
+            ok_po = bool(accept_fn(res))
+        except Exception:  # noqa: BLE001
+            ok_po = False
+        if not ok_po:
+            return fix
+    else:
+        if float(res.get("inl", 0.0)) < min_inl or int(res.get("n", 0)) < min(min_pts, 14):
+            return fix
+    # For partial-overlap matches (inl < min_inl), strictly verify all 5 metrics before tagging verified_partial_ok
+    inl_r = float(res.get("inl", 0.0))
+    if inl_r < float(min_inl):
+        try:
+            nd10 = float(res.get("n_d10", 0))
+            iv = float(res.get("inl_vis", 0.0))
+            mr = float(res.get("med_res", 1e9))
+        except (TypeError, ValueError):
+            return fix
+        if (pierce is None or pierce > 0.20
+                or not (math.isfinite(nd10) and nd10 >= 14.0)
+                or not (math.isfinite(iv) and iv >= 0.65)
+                or not (math.isfinite(mr) and 0.0 <= mr <= 0.075)):
+            return fix
+    res_out = dict(res)
+    res_out["verified_partial_ok"] = True
+    if fix is None:
+        return res_out
+    new_key = (1, int(res_out.get("rank", 0)), float(res_out.get("inl", 0.0)))
+    old_key = (int(bool(fix.get("verified_partial_ok", False))), int(fix.get("rank", 0)), float(fix.get("inl", 0.0)))
+    if new_key > old_key:
+        return res_out
+    return fix
+
+
+def _try_submap_global_relock(scan_loc_mod, local_odom, gmap, prior_map, min_inl=0.50,
+                              xy_win=2.4, yaw_win_deg=30.0, min_kfs=4, map_to_ekf=None):
+    """Export dense rigid local submap (~360 pts) and relocalize against global GridMap via getattr.
+
+    Requires len(local_odom.kfs) >= min_kfs (4) when kfs is exposed. When map_to_ekf is supplied and
+    local_odom.cur_pose is finite, uses local_odom's map-FLU pose as the search prior instead of
+    drifted EKF pose (Minor 5). Gracefully returns None if Worker 2A helpers are unavailable.
+    """
+    if scan_loc_mod is None or local_odom is None or gmap is None:
+        return None
+    kfs = getattr(local_odom, "kfs", None)
+    if kfs is not None and len(kfs) < int(min_kfs):
+        return None
+    export_fn = getattr(local_odom, "export_rigid_submap", None)
+    reloc_fn = getattr(scan_loc_mod, "relocalize_submap_to_global", None)
+    if export_fn is None or reloc_fn is None:
+        return None
+    prior_use = prior_map
+    cur_lo = getattr(local_odom, "cur_pose", None)
+    if map_to_ekf is not None and cur_lo is not None:
+        try:
+            # local_odom.cur_pose is in EKF-FLU -> convert to EKF-NED -> convert to map-FLU
+            lo_ned = (float(cur_lo[0]), -float(cur_lo[1]), wrap_pi(-float(cur_lo[2])))
+            tx, ty, dyaw = float(map_to_ekf[0]), float(map_to_ekf[1]), float(map_to_ekf[2])
+            rx, ry = rot2_xy(-dyaw, lo_ned[0] - tx, lo_ned[1] - ty)
+            cand_p = np.array([rx, -ry, wrap_pi(-(lo_ned[2] - dyaw))], dtype=float)
+            if np.all(np.isfinite(cand_p)):
+                prior_use = cand_p
+        except (TypeError, ValueError, IndexError):
+            pass
+    if prior_use is None:
+        return None
+    try:
+        submap_pts = export_fn(pose_now=cur_lo, max_pts=360, voxel_m=0.06)
+    except Exception:  # noqa: BLE001
+        return None
+    if submap_pts is None or len(submap_pts) < 24:
+        return None
+    try:
+        res = reloc_fn(submap_pts, gmap, prior_use, xy_win=float(xy_win), yaw_win_deg=float(yaw_win_deg))
+    except Exception:  # noqa: BLE001
+        return None
+    if res is None or res.get("pose") is None or int(res.get("rank", 0)) < 3:
+        return None
+    accept_fn = getattr(scan_loc_mod, "accept_partial_overlap", None)
+    if accept_fn is not None:
+        try:
+            ok_po = bool(accept_fn(res, polar=res.get("polar"), min_inl=min_inl))
+        except TypeError:
+            ok_po = bool(accept_fn(res))
+        except Exception:  # noqa: BLE001
+            ok_po = False
+        if not ok_po:
+            return None
+    elif float(res.get("inl", 0.0)) < max(float(min_inl), 0.55) or int(res.get("n", 0)) < 24:
+        return None
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lidar-map", default=None,
@@ -4941,7 +5822,21 @@ def main():
     ap.add_argument("--lidar-max-dyaw-rate", type=float, default=4.0, help="deg/s, max lidar yaw slip rate vs gyro")
     ap.add_argument("--search-xy", type=float, default=0.6)
     ap.add_argument("--search-yaw", type=float, default=6.0)
+    ap.add_argument("--lidar-window", type=int, default=5,
+                    help="adaptive multi-scan super-scan window when raw scan < 36 pts (1 disables)")
+    ap.add_argument("--odom-bridge-max-s", type=float, default=45.0,
+                    help="s, max duration of LocalSubmapOdom bridging during VIO+map blackouts (0 disables)")
+    ap.add_argument("--odom-bridge-max-std", type=float, default=1.10,
+                    help="m, max pos_std ceiling during extended LocalSubmapOdom blackout bridging")
+    ap.add_argument("--depth-vlidar", action="store_true",
+                    help="opt-in: fuse D430 virtual 2D lidar slice when S2 Pro has < 20 raw hits (uses gpu.accel)")
+    ap.add_argument("--depth-topic", default="/camera/depth/image_rect_raw",
+                    help="D430 uint16 depth image topic for --depth-vlidar")
     ap.add_argument("--no-lidar", action="store_true")
+    ap.add_argument("--no-home-anchor", action="store_true",
+                    help="off: lidar home snapshot (home_anchor.py). On by default since flight #12 RTH 3 landed "
+                         "~1.2 m off the take-off spot with the EKF 1.2 m off; it gives RTH the EKF error at home "
+                         "in .vio_px4.json home_anchor.")
     ap.add_argument("--self-map", type=float, default=20.0,
                     help="s: with no --lidar-map, build the lidar map in flight from this much steady hover "
                          "(0 = off, VIO only as before). See SelfMap.")
@@ -5037,6 +5932,12 @@ def main():
     ap.add_argument("--belly-gate", type=float, default=0.4, help="m/s, max |belly - EKF| velocity sent")
     ap.add_argument("--belly-ground-gate", type=float, default=1.0,
                     help="m/s, the same gate while landing below 0.35 m (log145: there the EKF drifts, not the camera)")
+    ap.add_argument("--online-cal", "--belly-online-cal", dest="online_cal", action="store_true",
+                    help="opt-in: enable causal BellyOnlineCalibrator scale+yaw RLS (default OFF)")
+    ap.add_argument("--fusion-ekf", action="store_true",
+                    help="opt-in: enable 5-state Student-t/Huber FusionEKF + visual reloc correction (default OFF)")
+    ap.add_argument("--visual-reloc-udp", type=int, default=0,
+                    help="opt-in UDP port receiving JSON visual reloc fixes (0 = disabled, e.g. 14675)")
     ap.add_argument("--fusion-shadow", action="store_true", help="log experimental XY fusion without sending it to PX4")
     a = ap.parse_args()
     if a.fusion_shadow and not a.log:
@@ -5138,8 +6039,19 @@ def main():
         auto_map.info = "lidar disabled"
     map_init = (0.0, 0.0, 0.0)
     r_max_scan = 11.5
+    _scan_loc_mod = None
     if not a.no_lidar and (manual_map_path or auto_mode == "auto" or a.self_map > 0):
-        from scan_loc import GridMap, icp, level_scan, map_rmax, search
+        import scan_loc as _scan_loc_mod
+        from scan_loc import (
+            GridMap,
+            LocalSubmapOdom,
+            ScanWindowBuffer,
+            icp,
+            level_scan,
+            map_rmax,
+            merge_virtual_lidar,
+            search,
+        )
     if collecting_map:
         if a.warm_map_backend:
             start = time.monotonic()
@@ -5179,7 +6091,7 @@ def main():
             timing.open(os.path.join(a.log, "pos_timing_%s.csv" % ts_tag))
         if a.fusion_shadow:
             from xy_fusion import ShadowXY
-            shadow = ShadowXY(a.stale_s, a.lidar_stale_s, a.holdover_s)
+            shadow = ShadowXY(a.stale_s, a.lidar_stale_s, a.holdover_s, bridge_odom=a.odom_bridge_max_s)
             shadow_log = AsyncLogWriter(os.path.join(a.log, "xy_shadow_%s.csv" % ts_tag), shadow.HEADER)
         print("pos_supervisor: logging %s (async)" % lpath, flush=True)
         if lidar_enabled:
@@ -5236,6 +6148,10 @@ def main():
         vio_vel_std=a.vio_vel_std,
         vio_vel_max_lead=a.vio_vel_max_lead,
         ekf_phys_err_thr=a.ekf_phys_err,
+        odom_bridge_max_s=a.odom_bridge_max_s,
+        odom_bridge_max_std=a.odom_bridge_max_std,
+        lidar_window_scans=a.lidar_window,
+        use_fusion_ekf=a.fusion_ekf,
         allow_vio=not a.no_vio,
         allow_lidar=lidar_enabled,
         log=log_f,
@@ -5266,7 +6182,7 @@ def main():
         if a.log:
             blog = os.path.join(a.log, "belly_vel_%s.csv" % time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
         belly = BellyVel(a.belly_calib, flag_path=a.belly_flag, lat_s=a.belly_lat, gate=a.belly_gate,
-                         ground_gate=a.belly_ground_gate, log_path=blog)
+                         ground_gate=a.belly_ground_gate, log_path=blog, online_cal=a.online_cal)
         print("pos_supervisor: belly-camera velocity from udp %d (%s, flag %s)" % (a.belly_port, a.belly_calib,
                                                                                     a.belly_flag), flush=True)
     elif a.belly_port:
@@ -5280,6 +6196,7 @@ def main():
 
     lock = threading.Lock()
     newest_scan = {"data": None}
+    newest_depth = {"data": None}
     scan_wake = threading.Event()
     st = {
         "off_us": 0.0 if not a.sim else None,
@@ -5305,6 +6222,7 @@ def main():
     }
     st_gyro = {"prev_tss": None, "dpsi": 0.0, "has_dpsi": False, "last_flush": -1e9}
     fcs = {}
+    ha_snap = [None]  # (arm epoch, monotonic, t_scan, HomeScanAnchor.status()) from the lidar worker
 
     def now_s():
         if poll is not None:
@@ -5543,12 +6461,22 @@ def main():
 
     mapst = {"gmap": gmap, "rmax": r_max_scan, "self_map_active": (self_map is not None)}
 
+    def _prewarm_map_search(g):
+        # Pre-build thick-wall tables and uint8 BnB pyramid on the background thread
+        # so the first airborne init_wait / wide search never stalls EV publication.
+        if getattr(g, "_thick_tables", None) is None:
+            _thick_wall_tables_of(g)
+        try:
+            if _scan_loc_mod is not None and hasattr(_scan_loc_mod, "bnb_pyramid_u8"):
+                _scan_loc_mod.bnb_pyramid_u8(g, sigma=0.20, max_depth=4)
+        except Exception:  # noqa: BLE001
+            pass
+
     def match_auto_map():
         try:
             matched, g, _res = auto_map.run_match(worker=self_map_worker)
             if matched and g is not None:
-                if getattr(g, "_thick_tables", None) is None:
-                    _thick_wall_tables_of(g)
+                _prewarm_map_search(g)
                 with lock:
                     mapst["gmap"] = g
                     mapst["rmax"] = float(a.lidar_rmax) if a.lidar_rmax is not None else auto_map._rmax
@@ -5561,8 +6489,7 @@ def main():
         try:
             ok_e, g_new, msg_e = auto_map.run_extend(t, g_cur, worker=self_map_worker)
             if ok_e and g_new is not None:
-                if getattr(g_new, "_thick_tables", None) is None:
-                    _thick_wall_tables_of(g_new)
+                _prewarm_map_search(g_new)
                 with lock:
                     mapst["gmap"] = g_new
             print("pos_supervisor: auto-map extend: %s" % msg_e, flush=True)
@@ -5610,11 +6537,51 @@ def main():
     def lidar_worker():
         yaw_off = math.radians(a.lidar_yaw)
         rmin_scan = 0.15 if a.sim else 0.35
+        home_anchor = None
+        if not a.no_home_anchor:
+            try:
+                from home_anchor import HomeScanAnchor
+                home_anchor = HomeScanAnchor()
+            except Exception as e:  # noqa: BLE001 - never stop the lidar thread for the RTH helper
+                print("pos_supervisor: home anchor off (%s)" % e, flush=True)
+        ha_err_n = [0]
+        ha_epoch = None
+
+        def update_home_anchor(t_scan, points, ek):
+            nonlocal ha_epoch
+            status = fcs.get("status")
+            now_m = time.monotonic()
+            if (home_anchor is None or not len(points) or not status or status.get("arming_state") != 2
+                    or now_m - status["_m"] >= 2.0):
+                return
+            try:
+                epoch = status["_arm_epoch"]
+                if epoch != ha_epoch:
+                    home_anchor.reset()
+                    ha_epoch = epoch
+                home_anchor.on_scan(t_scan, points, (ek[0], ek[1]), ek[8], ek[9], math.hypot(ek[3], ek[4]), True)
+                ha_snap[0] = (epoch, time.monotonic(), t_scan, home_anchor.status())
+            except Exception as e:  # noqa: BLE001 - keep the lidar worker running
+                ha_err_n[0] += 1
+                if ha_err_n[0] in (1, 100, 1000):
+                    print("pos_supervisor: home anchor error %d: %s" % (ha_err_n[0], e), flush=True)
+
         last_snap_t = -1e18
         last_err_snap = {}
         last_search_w = -1e18
         last_wide_w = -1e18
+        last_submap_relock_w = -1e18
         consec_empty = 0
+        win_buf = ScanWindowBuffer(max_scans=max(1, int(a.lidar_window)))
+        local_odom = LocalSubmapOdom(win_scans=max(1, int(a.lidar_window))) if a.odom_bridge_max_s > 0.0 else None
+        depth_acc = None
+        if a.depth_vlidar:
+            try:
+                from gpu import accel as _dacc
+                if hasattr(_dacc, "depth_virtual_lidar"):
+                    depth_acc = _dacc
+            except Exception:  # noqa: BLE001
+                depth_acc = None
         # Relock hint (2026-12-12, log147/148): a relock needs two consistent candidates < 1.5 s apart, but the wide
         # search that finds a far-off one runs at most every 1.5 s, so its candidates never paired (flights 2-3:
         # 0.83-0.95 inlier candidates 1.5-3.3 s apart, all dropped). The scan after a "relock_wait" is also matched
@@ -5646,6 +6613,7 @@ def main():
                                        rmin=rmin_scan, rmax=r_max_cur, height=ek[9])
                 if deskew_dt > 0.0 and len(L):
                     L = deskew_scan_yaw(L, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
+                update_home_anchor(t_scan, L, ek)
                 if auto_map.mode == "auto" and auto_map.status == "searching" and not auto_map.searching_bg:
                     auto_map.add_probe(t_scan, L, ek)
                     if auto_map.probe_ready(t_scan):
@@ -5678,6 +6646,8 @@ def main():
                 relock_min_pts = sup.lidar_relock_min_pts
                 relock_min_inl = sup.lidar_relock_min_inl
                 wz_scan = sup.scan_yaw_rate_ned(t_start, deskew_dt) if deskew_dt > 0.0 else 0.0
+                ekf_epoch = (sup.ekf_rst_counts["xy"], sup.ekf_rst_counts["hdg"])
+                depth_snap = newest_depth["data"] if depth_acc is not None else None
             if ek is None or prior is None:
                 continue
             hagl = ek[9]
@@ -5686,19 +6656,38 @@ def main():
             c0 = time.time()
             w_now = time.monotonic()
             # FRD roll/pitch -> FLU levelling: roll same sign, pitch negated
-            L, beam_a = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
-                                   rmin=rmin_scan, rmax=r_max_cur, height=hagl)
-            if deskew_dt > 0.0 and len(L):
-                L = deskew_scan_yaw(L, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
-            n_raw = len(L)
+            L_raw, beam_a = level_scan(ranges, angle_min + yaw_off, angle_inc, ek[6], -ek[7], a.lidar_mount,
+                                       rmin=rmin_scan, rmax=r_max_cur, height=hagl)
+            if deskew_dt > 0.0 and len(L_raw):
+                L_raw = deskew_scan_yaw(L_raw, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
+            update_home_anchor(t_scan, L_raw, ek)
+            n_raw = len(L_raw)
+            L_aug = L_raw
+            if depth_acc is not None and n_raw < 20 and depth_snap is not None:
+                t_d, d_u16 = depth_snap
+                if abs(t_scan - t_d) <= 0.35:
+                    try:
+                        # depth_virtual_lidar uses PX4 FRD roll/pitch directly and returns yaw-only body FLU
+                        pts_v, _, _ = depth_acc.depth_virtual_lidar(
+                            d_u16, roll=ek[6], pitch=ek[7], hagl=hagl, lidar_z=float(a.lidar_mount[2]),
+                        )
+                        L_aug, _ = merge_virtual_lidar(L_raw, pts_v)
+                    except Exception:  # noqa: BLE001
+                        L_aug = L_raw
+            odom_flu = (ek[0], -ek[1], -ek[8])
+            L, _wmeta = win_buf.push_and_build(t_scan, L_aug, odom_flu, epoch=ekf_epoch)
+            n_sup = len(L)
+            with lock:
+                sup.lidar_n_raw = int(n_raw)
+                sup.lidar_superscan_n = int(n_sup)
             prior_ekf = prior.copy()
             prior_icp = prior.copy()
             did_search = 0
             escape_to_raw = False
-            if n_raw < 16:
+            if n_sup < 16:
                 dt_ms = (time.time() - c0) * 1e3
                 with lock:
-                    status = sup.on_lidar_fix(t_scan, None, 0, 0.0, n_raw, now=now_s())
+                    status = sup.on_lidar_fix(t_scan, None, 0, 0.0, n_sup, now=now_s())
                     m2e = sup.map_to_ekf
                 if lidar_log is not None:
                     tx, ty, tdy = m2e if m2e is not None else (NAN, NAN, NAN)
@@ -5731,6 +6720,10 @@ def main():
                 # locked 6 Hz tracking uses annealed Geman-McClure (k=0.085 m) for -78.6% bystander pull
                 # and -14% CPU; wide relock / need_search keeps Cauchy's wider capture basin.
                 fix = icp(gmap, L, prior_ekf, kernel=("cauchy" if need_search else "gm"))
+                # On sparse / prior-drift misses, optionally try Worker 2A multi-hypothesis ICP + partial-overlap gate
+                fix = _try_multihyp_icp(_scan_loc_mod, gmap, L, prior_ekf, fix,
+                                        min_inl=a.lidar_min_inl, min_pts=a.lidar_min_pts,
+                                        need_search=need_search)
                 # Dual-prior escape check (log27 bystander/corridor slide): if lidar_last_good_err pulled
                 # prior_ekf > 0.35 m away from raw EKF, test one cheap (~1 ms) local ICP from raw_ekf_map.
                 # If raw_ekf_map locks strongly onto static walls with significantly higher inliers, escape!
@@ -5787,7 +6780,7 @@ def main():
                         if (fix.get("rank", 0) >= 2 and fix.get("inl", 0.0) >= a.lidar_min_inl
                                 and fix.get("n", 0) >= min(a.lidar_min_pts, 16)):
                             consec_empty = 0
-                if (need_search and n_raw >= relock_min_pts
+                if (need_search and n_sup >= relock_min_pts
                         and (fix is None or fix["rank"] < 3
                              or fix["inl"] < max(a.lidar_min_inl, relock_min_inl)
                              or fix["n"] < relock_min_pts)
@@ -5813,31 +6806,125 @@ def main():
                     sup.lidar_lost = True
                     sup.lidar_cand_relock = None
                     sup._lidar_err_hist.clear()
+                n_now_l = now_s()
                 if fix is not None:
-                    status = sup.on_lidar_fix(t_scan, fix["pose"], fix["rank"], fix["inl"], fix["n"],
-                                              now=now_s(), u_perp=fix.get("u_perp"),
-                                              lxy=fix.get("lxy"), thr=fix.get("thr"))
+                    status = sup.on_lidar_fix(
+                        t_scan, fix["pose"], fix["rank"], fix["inl"], fix["n"],
+                        now=n_now_l, u_perp=fix.get("u_perp"),
+                        lxy=fix.get("lxy"), thr=fix.get("thr"),
+                        verified_partial_ok=bool(fix.get("verified_partial_ok", False)),
+                        n_d10=fix.get("n_d10"),
+                        inl_vis=fix.get("inl_vis"),
+                        pierce=_extract_fix_pierce(fix),
+                        med_res=fix.get("med_res"),
+                    )
                 else:
-                    status = sup.on_lidar_fix(t_scan, None, 0, 0.0, 0, now=now_s())
+                    status = sup.on_lidar_fix(t_scan, None, 0, 0.0, 0, now=n_now_l)
                 m2e = sup.map_to_ekf
+                sup_lidar_lost = bool(sup.lidar_lost)
+                lf_snap = dict(sup.lidar_fix) if sup.lidar_fix is not None else None
+                vs_snap = dict(sup.vio_state) if sup.vio_state is not None else None
+                vio_n_f = sup.vio_n_feat(n_now_l)
+                vio_pe = sup.last_vio_phys_err
+                ekf_susp = bool(n_now_l < sup.ekf_vel_suspect_until)
+                active_src = sup.active_source
+                sup_odom_anchored = bool(sup._odom_ever_anchored)
+                last_r3_t = sup.lidar_last_r3_t
+                last_r3_xy = sup.lidar_last_r3_xy
+                ek_vs = sup.ekf_at(vs_snap["stamp"]) if (vs_snap is not None and vs_snap.get("usable")) else None
+                wz_cur = float(sup.ekf_yaw_rate) if math.isfinite(sup.ekf_yaw_rate) else 0.0
                 if shadow is not None and status in ("init", "ok", "relock"):
-                    shadow.lidar(now_s(), sup.lidar_fix)
+                    shadow.lidar(n_now_l, sup.lidar_fix)
                 st["icp_ms"].append(dt_ms)
+            # LocalSubmapOdom: anchor silently on global rank-3 lidar or healthy VIO (0 ms ICP);
+            # step only when BOTH global lidar and VIO are unavailable to bridge out-of-map blackouts.
+            vio_ok_for_anchor = (
+                vs_snap is not None and vs_snap.get("usable") and int(vs_snap.get("q", 0)) >= 65
+                and math.isfinite(float(vs_snap["x"])) and math.isfinite(float(vs_snap["y"]))
+                and math.isfinite(float(vs_snap["yaw"])) and abs(t_scan - float(vs_snap["stamp"])) <= 0.5
+            )
+            vio_ned_at_scan = None
+            if vio_ok_for_anchor:
+                vx_s, vy_s, vyaw_s = float(vs_snap["x"]), float(vs_snap["y"]), float(vs_snap["yaw"])
+                if ek_vs is not None:
+                    dex_v, dey_v = ek[0] - ek_vs[0], ek[1] - ek_vs[1]
+                    if math.hypot(dex_v, dey_v) <= 0.50:
+                        vx_s += dex_v
+                        vy_s += dey_v
+                        vyaw_s = wrap_pi(vyaw_s + wrap_pi(ek[8] - ek_vs[8]))
+                vio_ned_at_scan = (vx_s, vy_s, vyaw_s)
+            if local_odom is not None:
+                if status in ("init", "ok", "relock") and fix is not None and fix["rank"] == 3 and lf_snap is not None:
+                    local_odom.anchor(t_scan, (lf_snap["x"], -lf_snap["y"], -lf_snap["yaw"]),
+                                      odom_flu, L_body=L_aug, epoch=ekf_epoch)
+                elif vio_ned_at_scan is not None and not ekf_susp:
+                    local_odom.anchor(t_scan, (vio_ned_at_scan[0], -vio_ned_at_scan[1], -vio_ned_at_scan[2]),
+                                      odom_flu, L_body=L_aug, epoch=ekf_epoch)
+                elif (active_src != "none" or sup_odom_anchored) and not ekf_susp and status not in ("init", "ok", "relock"):
+                    res_lo = local_odom.step(t_scan, L_aug, odom_flu, epoch=ekf_epoch)
+                    if res_lo is not None and res_lo["rank"] in (2, 3):
+                        p_lo = res_lo["pose"]
+                        up_lo = res_lo.get("u_perp")
+                        up_ned = ((float(up_lo[0]), -float(up_lo[1]))
+                                  if (up_lo is not None and len(up_lo) >= 2) else None)
+                        with lock:
+                            lo_st = sup.on_lidar_odom(
+                                t_scan, float(p_lo[0]), -float(p_lo[1]), wrap_pi(-float(p_lo[2])),
+                                res_lo["sigma_xy"], res_lo["inl"], res_lo["n"], res_lo["rank"],
+                                res_lo["age_s"], res_lo["dist_m"], now=now_s(), u_perp=up_ned,
+                            )
+                            if shadow is not None and lo_st == "ok" and sup.lidar_odom_fix is not None:
+                                shadow.lidar_odom(now_s(), sup.lidar_odom_fix)
+                    # Periodically (~2.0 s) attempt dense local-submap-to-global relock back onto gmap
+                    if (has_map and sup_lidar_lost and len(getattr(local_odom, "kfs", ())) >= 4
+                            and (w_now - last_submap_relock_w) >= 2.0):
+                        last_submap_relock_w = w_now
+                        res_sr = _try_submap_global_relock(
+                            _scan_loc_mod, local_odom, gmap, prior_ekf,
+                            min_inl=a.lidar_min_inl, map_to_ekf=m2e,
+                        )
+                        if res_sr is not None:
+                            with lock:
+                                sr_st = sup.on_submap_relock(
+                                    t_scan, res_sr["pose"], res_sr["rank"], res_sr["inl"], res_sr["n"],
+                                    now=now_s(), lxy=res_sr.get("lxy"), thr=res_sr.get("thr"),
+                                )
+                                if sr_st in ("relock", "ok", "init") and shadow is not None and sup.lidar_fix is not None:
+                                    shadow.lidar(now_s(), sup.lidar_fix)
             if status == "relock_wait" and fix is not None:
                 relock_hint = (np.array(fix["pose"], dtype=float), np.array(prior_ekf, dtype=float), w_now)
             elif status in ("relock", "ok", "init"):
                 relock_hint = None
-            if (auto_map.mode == "auto" and fix is not None and auto_map.active_map_path
-                    and not auto_map.updating_bg):
+            if auto_map.mode == "auto" and auto_map.active_map_path and not auto_map.updating_bg:
                 spd_xy = math.hypot(ek[3], ek[4])
                 tilt_d = math.degrees(math.hypot(ek[6], ek[7]))
-                if auto_map.record_fix(t_scan, L, fix["pose"], prior_ekf, status, fix["rank"], fix["inl"],
-                                       spd_xy, tilt_d, gmap, lxy=fix.get("lxy"), raw_ekf=raw_ekf_map):
+                ext_trig = False
+                if fix is not None:
+                    ext_trig = auto_map.record_fix(
+                        t_scan, L_raw, fix["pose"], prior_ekf, status, fix["rank"], fix["inl"],
+                        spd_xy, tilt_d, gmap, lxy=fix.get("lxy"), raw_ekf=raw_ekf_map,
+                    )
+                if (not ext_trig and m2e is not None and vio_ned_at_scan is not None
+                        and (fix is None or fix["rank"] != 3 or status not in ("init", "ok", "relock"))
+                        and last_r3_t is not None and last_r3_xy is not None):
+                    tx_m, ty_m, dyaw_m = m2e
+                    rx_v, ry_v = rot2_xy(-dyaw_m, vio_ned_at_scan[0] - tx_m, vio_ned_at_scan[1] - ty_m)
+                    pose_map_vio = (rx_v, -ry_v, wrap_pi(-(vio_ned_at_scan[2] - dyaw_m)))
+                    ext_trig = auto_map.record_frontier_scan(
+                        t_scan, L_raw, pose_map_vio, spd_xy, tilt_d, wz_cur, gmap,
+                        vio_q=int(vs_snap.get("q", 0)),
+                        vio_n_feat=(int(vio_n_f) if vio_n_f is not None else 0),
+                        vio_phys_err=vio_pe, ekf_suspect=ekf_susp,
+                        dt_since_r3=(t_scan - last_r3_t),
+                        dist_since_r3=math.hypot(vio_ned_at_scan[0] - last_r3_xy[0],
+                                                 vio_ned_at_scan[1] - last_r3_xy[1]),
+                    )
+                if ext_trig:
                     auto_map.updating_bg = True
                     threading.Thread(target=extend_auto_map, args=(t_scan, gmap), daemon=True).start()
             elif (auto_map.mode != "auto" and self_map is not None and sm_active and fix is not None
                     and not mapst.get("rebuilding")
-                    and self_map.grow(t_scan, L, fix["pose"], status, fix["rank"], fix["inl"])):
+                    and self_map.grow(t_scan, L_raw, fix["pose"], status, fix["rank"], fix["inl"])):
                 mapst["rebuilding"] = True
                 threading.Thread(target=rebuild_self_map, args=(t_scan,), daemon=True).start()
 
@@ -5939,12 +7026,23 @@ def main():
             sup.auto_nav = stt_ok and (stt.get("nav_state") in (3, 5, 14))
             if belly is not None:
                 belly.ground = hold and low_h
-            bv_raw = belly.velocity(n) if belly is not None else None
-            bv = sup.filter_belly_vel(n, bv_raw) if belly is not None else None
+            cal_ok = (not hold) and (n >= sup.ekf_vel_suspect_until)
+            bv_raw = belly.velocity(n, cal_ok=cal_ok) if belly is not None else None
+            belly_cal_active = bool(belly is not None and getattr(belly, "online_cal", False))
+            bv = sup.filter_belly_vel(n, bv_raw, skip_fusion_cal=belly_cal_active) if belly is not None else None
             out = sup.step(n, vel_aiding_ok=(bv is not None))
             if shadow is not None:
                 if hold:
                     shadow.reset()
+                elif bv is not None and sup.ekf_yaw is not None and shadow.fc:
+                    fc_last = shadow.fc[-1][0]
+                    if -0.025 <= (n - fc_last) <= 0.15:
+                        t_bv = min(fc_last, max(shadow.fc[0][0], n - float(a.belly_lat)))
+                        if t_bv > shadow.tb:
+                            shadow.belly_vel(
+                                n, t_bv, bv[0][0], bv[0][1], sup.ekf_yaw,
+                                std_v=math.sqrt(max(float(bv[1][0]), float(bv[1][1]), 0.01)),
+                            )
                 shadow_log.write(shadow.row(n))
             vel_src = "belly" if bv is not None else "none"
             if zero_v and out is not None:
@@ -6049,7 +7147,12 @@ def main():
                     d[f] = int(v)
                 else:
                     d[f] = v
-            if key == "battery":
+            if key == "status":
+                prev = fcs.get("status", {})
+                new_arm = d.get("arming_state") == 2 and (
+                    prev.get("arming_state") != 2 or prev.get("armed_time") != d.get("armed_time"))
+                d["_arm_epoch"] = prev.get("_arm_epoch", 0) + int(new_arm)
+            elif key == "battery":
                 dt_b = (w_now - bat_i_state[1]) if bat_i_state[1] is not None else None
                 bat_i_state[1] = w_now
                 filt = smooth_battery_current(bat_i_state[0], d.get("current_a"), dt_b, tau=1.0)
@@ -6061,7 +7164,7 @@ def main():
 
     for key, typ, names, fields, tb in (
             ("status", "VehicleStatus", ("vehicle_status", "vehicle_status_v1"),
-             ("arming_state", "nav_state", "pre_flight_checks_pass", "failsafe", "usb_connected"), False),
+             ("arming_state", "armed_time", "nav_state", "pre_flight_checks_pass", "failsafe", "usb_connected"), False),
             ("battery", "BatteryStatus", ("battery_status", "battery_status_v1"),
              ("connected", "voltage_v", "current_a", "current_average_a", "remaining", "cell_count", "warning"), False),
             ("ekf", "EstimatorStatusFlags", ("estimator_status_flags",),
@@ -6125,6 +7228,28 @@ def main():
 
     if lidar_enabled:
         node.create_subscription(LaserScan, a.scan_topic, on_scan, qos_profile_sensor_data)
+        if a.depth_vlidar and a.depth_topic:
+            from sensor_msgs.msg import Image as _RosImage
+            depth_last_w = [0.0]
+
+            def on_depth(m):
+                w_d = time.monotonic()
+                if w_d - depth_last_w[0] < 0.14:
+                    return
+                depth_last_w[0] = w_d
+                if getattr(m, "encoding", "") not in ("16UC1", "mono16"):
+                    return
+                h_d, w_d_img = int(m.height), int(m.width)
+                if h_d <= 0 or w_d_img <= 0:
+                    return
+                arr = np.frombuffer(m.data, dtype=np.uint16)
+                if arr.size < h_d * w_d_img:
+                    return
+                t_d = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+                with lock:
+                    newest_depth["data"] = (t_d, arr[:h_d * w_d_img].reshape((h_d, w_d_img)).copy())
+
+            node.create_subscription(_RosImage, a.depth_topic, on_depth, qos_profile_sensor_data)
         threading.Thread(target=lidar_worker, daemon=True).start()
 
     def report():
@@ -6187,6 +7312,15 @@ def main():
             hh = sup.hover_hold
             reanc = sup.reanchors
             sess = sup.vio_sessions
+            now_ros_s = now_s()
+            vio_nf_s = sup.vio_n_feat(now_ros_s)
+            lid_n_raw_s = sup.lidar_n_raw
+            lid_n_sup_s = sup.lidar_superscan_n
+            lo_fix_s = dict(sup.lidar_odom_fix) if sup.lidar_odom_fix is not None else None
+            fusion_snap = sup.fusion_ekf.snapshot()
+            vr_last_t = sup.visual_reloc_last_t
+            vr_n = int(sup.visual_reloc_n)
+            sr_n = int(sup.submap_relock_n)
         o = {
             "t": now_w,
             "rate_hz": rate_hz,
@@ -6195,9 +7329,20 @@ def main():
             "waiting_fc": not st["ts_ok"],
             "source": src,
             "vel_src": st.get("vel_src", "none"),
-            "ekf_vel_suspect": bool(now_s() < sup.ekf_vel_suspect_until),
+            "ekf_vel_suspect": bool(now_ros_s < sup.ekf_vel_suspect_until),
             "hover_hold": hh,
             "reanchors": reanc,
+            "vio_n_feat": vio_nf_s,
+            "lidar_n_raw": lid_n_raw_s,
+            "lidar_superscan_n": lid_n_sup_s,
+            "lidar_odom_age_s": (round(float(lo_fix_s["age_s"]), 2)
+                                 if (src == "lidar_odom" and lo_fix_s is not None) else 0.0),
+            "fusion_s_belly": round(float(fusion_snap["s_belly"]), 4),
+            "fusion_theta_belly_deg": round(float(fusion_snap["theta_belly_deg"]), 2),
+            "visual_reloc_age_s": (round(max(0.0, float(now_ros_s) - float(vr_last_t)), 2)
+                                   if (vr_last_t is not None and math.isfinite(float(now_ros_s))) else None),
+            "visual_reloc_n": vr_n,
+            "submap_relock_n": sr_n,
         }
         if self_map is not None:
             o["self_map"] = self_map.status()
@@ -6239,7 +7384,8 @@ def main():
             with lock:
                 o["belly"] = dict(belly.last)
         fcs_snap = dict(fcs)
-        o["fc"] = {k: dict((f, v) for f, v in d.items() if f not in ("_t", "_m")) for k, d in fcs_snap.items()}
+        o["fc"] = {k: dict((f, v) for f, v in d.items() if f not in ("_t", "_m", "_arm_epoch"))
+                   for k, d in fcs_snap.items()}
         for k, d in fcs_snap.items():
             age_s = (now_m - d["_m"]) if "_m" in d else (now_w - d["_t"])
             o["fc"][k]["age"] = round(age_s, 2)
@@ -6252,6 +7398,20 @@ def main():
             o["esc_max_c"] = None
             o["esc_temps_c"] = None
             o["esc_edt_suspect"] = False
+        hs = ha_snap[0]
+        fc_status = fcs_snap.get("status", {})
+        if (hs is not None and hs[0] == fc_status.get("_arm_epoch") and fc_status.get("arming_state") == 2
+                and now_m - fc_status["_m"] < 2.0):
+            _, m_snap, t_snap, ha = hs
+            age_snap = max(0.0, time.monotonic() - m_snap)
+            t_err = ha.get("t_err")
+            o["home_anchor"] = {
+                "ok": bool(ha.get("ok")), "ready": bool(ha.get("ready")), "inside": bool(ha.get("inside")),
+                "err_n": ha.get("err_n"), "err_e": ha.get("err_e"),
+                "lock_age_s": (round(age_snap + max(0.0, t_snap - t_err), 2) if t_err is not None else None),
+                "snap_age_s": round(age_snap, 2), "n_cap": ha.get("n_cap"),
+                "last": ha.get("last"), "stats": ha.get("stats"),
+            }
         try:
             d_sf = os.path.dirname(a.state_file)
             if d_sf:
@@ -6292,6 +7452,54 @@ def main():
                 except Exception:
                     continue
         threading.Thread(target=belly_rx, daemon=True).start()
+
+    if a.visual_reloc_udp > 0:
+        def visual_reloc_rx():
+            import socket as _socket
+            sk = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            try:
+                sk.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            except OSError:
+                pass
+            n_try = 0
+            while True:
+                try:
+                    sk.bind(("127.0.0.1", int(a.visual_reloc_udp)))
+                    break
+                except OSError as e:
+                    n_try += 1
+                    if n_try in (1, 30, 300):
+                        print("pos_supervisor: visual_reloc udp %d: %s, retrying every 1 s" % (
+                            a.visual_reloc_udp, e), flush=True)
+                    time.sleep(1.0)
+            if n_try:
+                print("pos_supervisor: visual_reloc udp %d bound after %d s" % (
+                    a.visual_reloc_udp, n_try), flush=True)
+            print("pos_supervisor: visual reloc UDP listening on 127.0.0.1:%d (fusion_ekf=%s)" % (
+                a.visual_reloc_udp, bool(a.fusion_ekf)), flush=True)
+            while True:
+                try:
+                    pkt = json.loads(sk.recv(2048).decode())
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(pkt, dict):
+                    continue
+                try:
+                    t_v = float(pkt.get("t", now_s()))
+                    xv = float(pkt["x"])
+                    yv = float(pkt["y"])
+                    yawv = float(pkt["yaw"])
+                    sxy = float(pkt.get("std_xy", 0.15))
+                    syaw = float(pkt.get("std_yaw", 0.06))
+                    ninl = int(pkt.get("n_inliers", 30))
+                    src_v = str(pkt.get("source", "xfeat_ir"))
+                    frame_v = str(pkt.get("frame", "ned"))
+                    with lock:
+                        sup.on_visual_reloc(t_v, xv, yv, yawv, std_xy=sxy, std_yaw=syaw,
+                                            n_inliers=ninl, source=src_v, now=now_s(), frame=frame_v)
+                except (KeyError, TypeError, ValueError):
+                    continue
+        threading.Thread(target=visual_reloc_rx, daemon=True).start()
 
     node.create_timer(1.0 / a.rate, tick)
     if poll is not None:

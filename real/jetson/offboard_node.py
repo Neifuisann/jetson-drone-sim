@@ -19,12 +19,23 @@ PX4 v1.18 compatibility:
   - Uses px4_cdr.PolledSubs (--poll-hz 25) on the Jetson Nano so high-rate DDS topics do not wake
     rclpy's Python executor on every message (docs/gotchas.md).
 
+Started by vio_bench.sh --px4 (dry-run, --shadow-follow) since 2026-12-19; --no-offboard leaves it out.
+  - RTH A* runs on a worker thread (rth.py async_plan; --sync-plan for the old in-tick planning). Nano,
+    load 8.6, dense-clutter replay: worst 20 Hz step 778 ms -> 54 ms; real sess257 stream 570 -> 42 ms.
+  - Idle (no task) the full tick runs at 5 Hz and DDS is drained only from the tick: 9 % of a Nano core
+    (23 % at 20 Hz with a separate 25 Hz drain timer). .offboard.json "node" gives tick p50/p95/max ms.
+  - --log DIR writes offboard_<t>.jsonl, one line per tick while a task is active (state, RTH phase,
+    command, pose, nearest obstacle, tick ms), for comparing a shadow RTH with the flight.
+  - --shadow-follow (dry-run only): sticks do not cancel the shadow task; mode changes still do.
+
 Python 3.6-safe; rclpy and px4_msgs are imported only inside main() / Ros2DdsTransport.
 """
 import argparse
+import collections
 import json
 import math
 import os
+import re
 import struct
 import sys
 import threading
@@ -99,17 +110,42 @@ def _read_json_safe(path):
         return None
 
 
-def ingest_vio_json(executive, vj, t_sample):
-    """Ingest pos_supervisor.py / vio_px4.py .vio_px4.json snapshot (source/q/lag/att_deg + ESC fields).
+_FEAT_WHY_RE = re.compile(r"\bfeat\s+(\d+)\b")
 
-    Compatible with pos_supervisor.py (source + fc.esc.{age,max_c,temps_c,edt_suspect} + top-level
-    esc_max_c/esc_temps_c/esc_edt_suspect + att_deg), legacy vio_px4.py (no 'source' key), and older
+
+def _extract_vio_n_feat(vj):
+    """Extract fresh OpenVINS feature count from .vio_px4.json (`vio_n_feat` / `n_feat` / `vio_why`)."""
+    for key in ("vio_n_feat", "n_feat"):
+        val = vj.get(key)
+        if val is not None and not isinstance(val, bool):
+            try:
+                f = float(val)
+                if math.isfinite(f) and f >= 0.0:
+                    return int(round(f))
+            except (TypeError, ValueError):
+                pass
+    for key in ("vio_why", "why"):
+        txt = vj.get(key)
+        if isinstance(txt, str) and "feat" in txt:
+            m = _FEAT_WHY_RE.search(txt)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def ingest_vio_json(executive, vj, t_sample):
+    """Ingest pos_supervisor.py / vio_px4.py .vio_px4.json snapshot (source/q/vio_q/vio_n_feat/lag/att_deg + ESC).
+
+    Compatible with pos_supervisor.py (source + vio_q + vio_n_feat + fc.esc.{age,max_c,temps_c,edt_suspect} +
+    top-level esc_max_c/esc_temps_c/esc_edt_suspect + att_deg), legacy vio_px4.py (no 'source' key), and older
     schemas (fc.esc.esc_max_c).
     """
     if not isinstance(vj, dict):
         return False
     raw_q = vj.get("q", 0)
     raw_lag = vj.get("lag_ms", 0.0)
+    raw_vq = vj.get("vio_q")
+    n_feat = _extract_vio_n_feat(vj)
     if "source" in vj:
         src = vj.get("source") or "none"
     else:
@@ -125,7 +161,11 @@ def ingest_vio_json(executive, vj, t_sample):
         lag_ms=raw_lag if raw_lag is not None else 0.0,
         source=src,
         ekf_vel_suspect=bool(vj.get("ekf_vel_suspect")),
+        vio_q=raw_vq,
+        n_feat=n_feat,
     )
+    if hasattr(executive, "update_home_anchor"):
+        executive.update_home_anchor(t_sample, vj.get("home_anchor"))
     att_deg = vj.get("att_deg")
     if isinstance(att_deg, (list, tuple)) and len(att_deg) >= 2 and hasattr(executive, "update_attitude"):
         try:
@@ -158,6 +198,7 @@ def ingest_vio_json(executive, vj, t_sample):
         esc_age_s = 0.0
     edt_suspect = bool(fc_esc.get("edt_suspect") or vj.get("esc_edt_suspect"))
     temps = fc_esc.get("temps_c") or fc_esc.get("esc_temps_c") or vj.get("esc_temps_c")
+    rpms = fc_esc.get("rpms")
     max_c = fc_esc.get("max_c")
     if max_c is None:
         max_c = fc_esc.get("esc_max_c")
@@ -165,17 +206,34 @@ def ingest_vio_json(executive, vj, t_sample):
         max_c = vj.get("esc_max_c")
     t_esc = float(t_sample) - esc_age_s
     if isinstance(temps, (list, tuple)) and temps:
-        executive.update_esc(t_esc, temps, edt_suspect=edt_suspect)
+        executive.update_esc(t_esc, temps, edt_suspect=edt_suspect, rpms=rpms)
     elif max_c is not None:
-        executive.update_esc(t_esc, [max_c], edt_suspect=edt_suspect)
+        executive.update_esc(t_esc, [max_c], edt_suspect=edt_suspect, rpms=rpms)
     return True
 
 
-def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=None, read_obs=True):
-    """Read pos_supervisor (.vio_px4.json) and obstacle_px4 (.obstacles.json) snapshots from tmpfs.
+def ingest_pad_json(executive, pj, t_sample):
+    """Ingest optional belly precision-pad detector snapshot (.pad_fix.json -> update_pad_fix)."""
+    if not isinstance(pj, dict) or not hasattr(executive, "update_pad_fix"):
+        return False
+    fix = pj.get("fix") if "fix" in pj else pj
+    if fix is None:
+        executive.update_pad_fix(t_sample, None)
+        return True
+    if not isinstance(fix, dict):
+        return False
+    executive.update_pad_fix(t_sample, fix)
+    return True
 
-    Guards against stale snapshots (>= 5.0 s), corrupt future timestamps (> now_wall + 2.0 s),
-    and backward wall-clock jumps (< prev - 2.0 s). Returns (vio_ingested, obs_ingested).
+
+def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=None, read_obs=True,
+                     pad_path=None, ir_tex_path=None):
+    """Read pos_supervisor (.vio_px4.json), obstacle_px4 (.obstacles.json), optional .pad_fix.json,
+    and optional rs_ir_pub (.ir_texture.json) from tmpfs.
+
+    Guards against stale snapshots (>= 5.0 s; > 1.0 s for .ir_texture.json), corrupt future
+    timestamps (> now_wall + 2.0 s), and backward wall-clock jumps (< prev - 2.0 s).
+    Returns (vio_ingested, obs_ingested).
     """
     if now_wall is None:
         now_wall = time.time()
@@ -213,6 +271,36 @@ def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=No
                         last_shm["obs_t"] = ot
                         executive.update_obstacles(t_now - age_w, bins)
                         obs_ok = True
+    if pad_path and getattr(executive.cfg, "pad_guidance_enabled", False):
+        pj = _read_json_safe(pad_path)
+        if isinstance(pj, dict):
+            try:
+                pt = float(pj.get("t"))
+            except (TypeError, ValueError):
+                pt = float("nan")
+            if math.isfinite(pt) and (pt - now_wall) <= 2.0:
+                if pt < last_shm.get("pad_t", 0.0) - 2.0:
+                    last_shm["pad_t"] = 0.0
+                if pt > last_shm.get("pad_t", 0.0):
+                    age_w = max(0.0, now_wall - pt)
+                    if age_w < 2.0:
+                        last_shm["pad_t"] = pt
+                        ingest_pad_json(executive, pj, t_now - age_w)
+    if ir_tex_path and hasattr(executive, "update_ir_texture"):
+        tj = _read_json_safe(ir_tex_path)
+        if isinstance(tj, dict):
+            try:
+                it = float(tj.get("t"))
+            except (TypeError, ValueError):
+                it = float("nan")
+            if math.isfinite(it) and (it - now_wall) <= 2.0:
+                if it < last_shm.get("ir_tex_t", 0.0) - 2.0:
+                    last_shm["ir_tex_t"] = 0.0
+                if it > last_shm.get("ir_tex_t", 0.0):
+                    age_w = max(0.0, now_wall - it)
+                    if age_w <= 1.0:
+                        if executive.update_ir_texture(t_now - age_w, tj):
+                            last_shm["ir_tex_t"] = it
     return vio_ok, obs_ok
 
 
@@ -408,7 +496,7 @@ class CommandBridge(object):
                 return 200, {"ok": ok, "msg": msg, "state": self.exec.state}
 
             if path == "/rth/start":
-                raw_h = req.get("height_m", 1.05)
+                raw_h = req.get("height_m", 1.5)  # console sends 1.5 m since 2026-12-19
                 try:
                     height_m = float(raw_h)
                 except (TypeError, ValueError):
@@ -431,6 +519,22 @@ class CommandBridge(object):
                     code = 400 if "invalid RTH height_m" in msg else 409
                     return code, {"ok": False, "msg": msg, "state": self.exec.state}
                 return 200, {"ok": True, "msg": msg, "state": self.exec.state}
+
+            if path == "/live/set":
+                live = req.get("live")
+                if not isinstance(live, bool):
+                    return 400, {"ok": False, "msg": "live must be true or false", "state": self.exec.state}
+                ok, msg = self.exec.set_live(t, live)
+                return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state,
+                                              "dry_run": bool(self.exec.cfg.dry_run)}
+
+            if path == "/pad/set":
+                enabled = req.get("enabled")
+                if not isinstance(enabled, bool):
+                    return 400, {"ok": False, "msg": "enabled must be true or false", "state": self.exec.state}
+                ok, msg = self.exec.set_pad_guidance(t, enabled)
+                return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state,
+                                              "pad_guidance_enabled": bool(self.exec.cfg.pad_guidance_enabled)}
 
             if path == "/home/set":
                 ok, msg = self.exec.set_home(
@@ -514,6 +618,12 @@ def main():
                     help="pos_supervisor.py state JSON (source/quality/lag/ESC temps)")
     ap.add_argument("--obs-state", default="/dev/shm/drone_vio/.obstacles.json",
                     help="obstacle_px4.py state JSON (72-bin obstacle array)")
+    ap.add_argument("--pad-state", default="/dev/shm/drone_vio/.pad_fix.json",
+                    help="optional belly precision-pad detector JSON (used only when --enable-pad-guidance is set)")
+    ap.add_argument("--ir-tex-state", default="/dev/shm/drone_vio/.ir_texture.json",
+                    help="rs_ir_pub.py IR visual texture JSON for active perception yaw")
+    ap.add_argument("--enable-pad-guidance", action="store_true",
+                    help="opt-in gated A3 belly precision-pad terminal guidance (auto-fallback if no pad seen)")
     ap.add_argument("--obs-topic", action="store_true",
                     help="Also subscribe directly to /fmu/in/obstacle_distance (useful in SITL)")
     ap.add_argument("--no-vio-req", action="store_true", help="Allow running without VIO supervisor (flow-only SITL)")
@@ -522,7 +632,21 @@ def main():
     ap.add_argument("--mission", default="", help="Optional mission JSON/YAML to pre-stage (does NOT auto-start)")
     ap.add_argument("--geofence-r", type=float, default=15.0, help="Geofence cylinder radius from home, m")
     ap.add_argument("--max-agl", type=float, default=3.0, help="Maximum AGL ceiling, m")
+    ap.add_argument("--shadow-follow", action="store_true",
+                    help="dry-run only: sticks do not cancel the shadow RTH/mission, so a hand-flown return can be "
+                         "compared with what the controller would command (mode changes still cancel)")
+    ap.add_argument("--sync-plan", action="store_true",
+                    help="run RTH A* inside the 20 Hz tick (old behaviour; on the Nano a failed plan took up to 0.9 s)")
+    ap.add_argument("--log", default="",
+                    help="directory for offboard_<stamp>.jsonl: one line per tick while autonomy is active "
+                         "(state, RTH phase, command, pose, obstacles, tick ms), buffered, ~2 KB/s")
     args = ap.parse_args()
+
+    # RTH A* on a worker thread (rth.py async_plan, 2026-12-19 Nano timing) and a short GIL switch interval so
+    # the 20 Hz tick gets the interpreter back within ~2 ms while the planner thread runs.
+    import rth as rth_mod
+    rth_mod.RTH_DEFAULTS["async_plan"] = not args.sync_plan
+    sys.setswitchinterval(0.002)
 
     import rclpy
     import px4_msgs.msg as px4m
@@ -568,6 +692,8 @@ def main():
         require_rc=(not args.no_rc_req),
         geofence_radius_m=args.geofence_r,
         max_agl_m=args.max_agl,
+        dry_run_shadow_follow=bool(args.shadow_follow),
+        pad_guidance_enabled=bool(args.enable_pad_guidance),
     )
     transport = Ros2DdsTransport(node, now_us)
     executive = OffboardExecutive(config=cfg, transport=transport)
@@ -682,11 +808,13 @@ def main():
         t = now_s()
         try:
             m = deserialize_message(raw, px4m.BatteryStatus)
+            dm_raw = getattr(m, "discharged_mah", None)
             with bridge.lock:
                 executive.update_battery(
                     t, voltage_v=float(m.voltage_v), remaining=float(m.remaining),
                     cell_count=int(m.cell_count), current_a=float(m.current_a),
                     connected=bool(m.connected), warning=int(m.warning),
+                    discharged_mah=float(dm_raw) if dm_raw is not None else None,
                 )
         except Exception:  # noqa: BLE001
             pass
@@ -718,10 +846,10 @@ def main():
     if args.obs_topic:
         subscribe(px4m.ObstacleDistance, "/fmu/in/obstacle_distance", on_obs_msg, qos, raw=False, keep_all=False)
 
-    last_shm = {"vio_t": 0.0, "obs_t": 0.0, "read_w": 0.0}
+    last_shm = {"vio_t": 0.0, "obs_t": 0.0, "pad_t": 0.0, "ir_tex_t": 0.0, "read_w": 0.0}
 
     def ingest_shm(t_now):
-        """Read pos_supervisor (.vio_px4.json) and obstacle_px4 (.obstacles.json) from /dev/shm at ~10 Hz."""
+        """Read pos_supervisor (.vio_px4.json), obstacle_px4 (.obstacles.json), .pad_fix.json, and .ir_texture.json at ~10 Hz."""
         w = time.monotonic()
         if w - last_shm["read_w"] < 0.09:
             return
@@ -734,9 +862,71 @@ def main():
             last_shm,
             now_wall=time.time(),
             read_obs=(not args.obs_topic),
+            pad_path=args.pad_state,
+            ir_tex_path=args.ir_tex_state,
         )
 
+    tick_hist = collections.deque(maxlen=int(max(1.0, args.rate) * 10))  # last ~10 s of tick wall times
+    dec_log = {"f": None, "t_flush": 0.0, "end_state": "IDLE", "end_w": -1e9}
+    if args.log:
+        try:
+            os.makedirs(args.log, exist_ok=True)
+            dec_log["f"] = open(os.path.join(args.log, "offboard_%s.jsonl" % time.strftime("%Y%m%d_%H%M%S")),
+                                "w", buffering=1 << 16)
+        except OSError as e:
+            print("offboard_node: no decision log (%s)" % e, flush=True)
+
+    def log_tick(t, tick_ms):
+        f = dec_log["f"]
+        if f is None:
+            return
+        # Log while a task runs and for 5 s after it ends (flight #9 logged 1,400 idle lines after a cancel).
+        if executive.state in ("IDLE", "PREFLIGHT_FAIL", "CANCELLED", "FAULT"):
+            if dec_log.get("end_state") != executive.state:
+                dec_log["end_state"] = executive.state
+                dec_log["end_w"] = time.monotonic()
+            if time.monotonic() - dec_log["end_w"] > 5.0:
+                return
+        else:
+            dec_log["end_state"] = None
+        lp = executive._lpos
+        out = executive._last_cmd_out or {}
+        ra = executive._last_rth_action or {}
+        rm = ra.get("meta") or {}
+        rec = {"t": round(t, 3), "w": round(time.time(), 3), "state": executive.state,
+               "nav": executive._status.get("nav_state"), "phase": ra.get("phase"), "reason": ra.get("reason"),
+               "vel": out.get("vel_ned"), "pos_sp": out.get("pos_ned"), "yawspeed": out.get("yawspeed"),
+               "pos": [lp.get("x"), lp.get("y"), lp.get("z")], "yaw": lp.get("heading"),
+               "home_d": executive.home_dist_m(), "min_obs": executive.min_obstacle_m(t),
+               "vio_src": executive._vio.get("source"), "vio_q": executive._vio.get("vio_q"),
+               "vio_n_feat": executive._vio.get("n_feat"),
+               "yaw_mode": rm.get("yaw_mode"), "yaw_scale": rm.get("yaw_scale"),
+               "pad_gate": executive._pad_gate_reason,
+               "home_shift": rm.get("home_shift"), "home_pending": rm.get("home_pending"),
+               "tick_ms": round(tick_ms, 1), "plan_ms": rth_mod._WORKER.last_ms if rth_mod._WORKER else None,
+               "dry_run": bool(cfg.dry_run)}
+        try:
+            f.write(json.dumps(rec, default=float) + "\n")
+            if time.monotonic() - dec_log["t_flush"] > 5.0:
+                f.flush()
+                dec_log["t_flush"] = time.monotonic()
+        except (OSError, ValueError, TypeError):
+            pass
+
+    idle_states = ("IDLE", "PREFLIGHT_FAIL", "CANCELLED", "FAULT")
+    last_full = {"w": 0.0}
+
+    def idle_skip(w):
+        # Nothing to stream while idle: run the full tick (DDS drain, breadcrumbs, entry checks) at 5 Hz.
+        # 20 Hz idle cost 19-23 % of a Nano core at load 8.6 (2026-12-19); breadcrumbs are 0.45 m apart.
+        # An HTTP start moves the state out of idle, so the next 50 ms tick runs in full.
+        return executive.state in idle_states and (w - last_full["w"]) < 0.2
+
     def tick():
+        w0 = time.monotonic()
+        if idle_skip(w0):
+            return
+        last_full["w"] = w0
         if poll is not None:
             poll.drain()
         t = now_s()
@@ -745,10 +935,22 @@ def main():
         with bridge.lock:
             ingest_shm(t)
             executive.step(t)
+            tick_ms = (time.monotonic() - w0) * 1e3
+            tick_hist.append(tick_ms)
+            log_tick(t, tick_ms)
 
     def write_state():
         with bridge.lock:
             st = executive.status(now_s())
+            if tick_hist:
+                th = sorted(tick_hist)
+                st["node"] = {"tick_ms_p50": round(th[len(th) // 2], 1),
+                              "tick_ms_p95": round(th[min(len(th) - 1, int(0.95 * len(th)))], 1),
+                              "tick_ms_max": round(th[-1], 1),
+                              "plan_ms_last": (round(rth_mod._WORKER.last_ms, 1)
+                                               if (rth_mod._WORKER and rth_mod._WORKER.last_ms is not None) else None),
+                              "async_plan": bool(rth_mod.RTH_DEFAULTS["async_plan"]),
+                              "shadow_follow": bool(cfg.dry_run and cfg.dry_run_shadow_follow)}
         if args.state_file:
             write_status_atomic(args.state_file, st)
 
@@ -756,16 +958,26 @@ def main():
     print("offboard_node: started (dry_run=%s, rate=%.1f Hz, ipc=127.0.0.1:%d, state=%s)" % (
         cfg.dry_run, args.rate, args.http_port, args.state_file), flush=True)
 
+    # tick() drains the PolledSubs itself; a separate 25 Hz drain timer only added rclpy executor wake-ups
+    # (main thread 14.8 % of a Nano core idle with it, 2026-12-19).
     node.create_timer(1.0 / args.rate, tick)
-    if poll is not None:
-        node.create_timer(1.0 / args.poll_hz, poll.drain)
     node.create_timer(0.20, write_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:  # noqa: BLE001
+        # SIGTERM (vio_bench.sh cleanup, timeout) shuts the rclpy context down under spin(); Humble then
+        # raises RCLError "context is not valid" instead of ExternalShutdownException (2026-12-19).
+        if rclpy.ok():
+            raise
     finally:
+        if dec_log["f"] is not None:
+            try:
+                dec_log["f"].close()
+            except OSError:
+                pass
         srv.shutdown()
         if poll is not None:
             poll.close()

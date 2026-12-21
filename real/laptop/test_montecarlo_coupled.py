@@ -1503,7 +1503,14 @@ def run_coupled_trial(seed, world_lib, belly_calib, temp_root, cand_dir):
                         "[%s] INV-4a PILOT OVERRIDE DROPPED! state=%s flag=%s ov_kind=%d nav=%d"
                         % (ctx, ex.state, ex._pilot_override_flag, ov_kind, nav_state)
                     )
-                if len(tr.setpoints) != sp_before or len(tr.commands) != cmd_before:
+                # 2026-12-19: a takeover while the FC is still in Offboard sends exactly one DO_SET_MODE
+                # Position (no setpoint); out of Offboard (pilot's own mode change, AUTO_LAND) nothing at all.
+                new_cmds = tr.commands[cmd_before:]
+                allowed_cmds = 1 if ex._status["nav_state"] == oe.NAV_OFFBOARD else 0
+                cmds_ok = (len(new_cmds) == allowed_cmds and all(
+                    c["command"] == oe.CMD_DO_SET_MODE and tuple(c["params"][:3]) == oe.PX4_MODE_POSCTL
+                    for c in new_cmds))
+                if len(tr.setpoints) != sp_before or not cmds_ok:
                     raise AssertionError(
                         "[%s] INV-4a Offboard emitted setpoint/cmd ON pilot-override tick! (+%d sp, +%d cmd)"
                         % (ctx, len(tr.setpoints) - sp_before, len(tr.commands) - cmd_before)
@@ -1926,7 +1933,14 @@ class TestCoupledMonteCarloStress(unittest.TestCase):
                                  "Override dropped in STATE_LANDING (after_accept=%s, trig=%s)" % (after_accept, trig))
                 self.assertTrue(ex._pilot_override_flag)
                 self.assertEqual(len(tr.setpoints), sp_n)
-                self.assertEqual(len(tr.commands), cmd_n)
+                # Still in Offboard (landing not yet accepted, stick trigger): one DO_SET_MODE Position
+                # hands the FC to the pilot (2026-12-19); after AUTO_LAND or a pilot mode change: nothing.
+                new_cmds = tr.commands[cmd_n:]
+                if nav_now == oe.NAV_OFFBOARD:
+                    self.assertEqual([(c["command"], tuple(c["params"][:3])) for c in new_cmds],
+                                     [(oe.CMD_DO_SET_MODE, oe.PX4_MODE_POSCTL)])
+                else:
+                    self.assertEqual(len(new_cmds), 0)
                 _assert_strict_json(st, "landing_override_status", "%s/%s" % (after_accept, trig))
 
     def test_coupled_notag_return_zero_low_alt_hover_trap_and_clock_jump(self):

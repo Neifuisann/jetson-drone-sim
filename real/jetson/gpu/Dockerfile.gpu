@@ -1,0 +1,39 @@
+# Dockerfile.gpu - Maxwell sm_53 CUDA + optional VPI 1.2 layer on top of drone-ros:vio
+# Target: Jetson Nano 4 GB (L4T R32.7.1 / JetPack 4.6.1, CUDA 10.2, TensorRT 8.2.1, VPI 1.2)
+#
+# Build on the Jetson (with default runtime "nvidia" enabled in /etc/docker/daemon.json):
+#   docker build -f scripts/gpu/Dockerfile.gpu -t drone-ros:vio-gpu .
+#
+# Host mount / runtime requirements for CUDA + VIC (VPI 1.2) inside drone-ros-vio:
+#   docker run --runtime nvidia --network host --ipc host --privileged \
+#       --device /dev/nvhost-ctrl --device /dev/nvhost-ctrl-gpu \
+#       --device /dev/nvhost-gpu --device /dev/nvhost-vic --device /dev/nvmap \
+#       -v /opt/nvidia/vpi1:/opt/nvidia/vpi1:ro \
+#       -v /usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/tegra:ro \
+#       ...
+# Note: Do NOT install packages.ros.org apt lists (expired bionic key on L4T R32.7.1).
+# Host L4T JetPack 4.6.1 already ships libnvvpi1 / python3-vpi1 under /opt/nvidia/vpi1
+# (mount read-only into container or install libnvvpi1/vpi1-dev from NVIDIA L4T apt repo).
+
+FROM drone-ros:vio
+SHELL ["/bin/bash", "-c"]
+
+ENV PATH="/usr/local/cuda-10.2/bin:/usr/local/cuda/bin:${PATH}"
+ENV LD_LIBRARY_PATH="/usr/local/cuda-10.2/lib64:/usr/local/cuda/lib64:/opt/nvidia/vpi1/lib64:/usr/lib/aarch64-linux-gnu/tegra:${LD_LIBRARY_PATH}"
+ENV PYTHONPATH="/opt/nvidia/vpi1/lib/python3.6/dist-packages:${PYTHONPATH}"
+
+# Build libdrone_gpu_cpu.so (ARM64 Cortex-A57 NEON) and libdrone_gpu_cuda.so (Maxwell sm_53)
+COPY scripts/gpu /tmp/drone_gpu
+RUN cd /tmp/drone_gpu \
+ && make -j2 cpu \
+ && if [ -x /usr/local/cuda/bin/nvcc ] || command -v nvcc >/dev/null 2>&1; then \
+        make CUDA_ARCH=sm_53 cuda; \
+    else \
+        echo "WARNING: nvcc unavailable in build layer; runtime will mount/build libdrone_gpu_cuda.so on host"; \
+    fi \
+ && mkdir -p /opt/drone_gpu \
+ && cp -a libdrone_gpu_*.so /opt/drone_gpu/ \
+ && rm -rf /tmp/drone_gpu
+
+# Runtime loader checks real/jetson/gpu/ first, then /opt/drone_gpu/
+ENV DRONE_GPU_LIB_DIR="/opt/drone_gpu"

@@ -1116,7 +1116,12 @@ class TestFullEndToEndAutonomyChain(unittest.TestCase):
                 self.assertEqual(len(ex.transport.setpoints), sp_before,
                                  "%s emitted a setpoint on override tick!" % label)
                 self.assertEqual(len(ex.transport.modes), md_before)
-                self.assertEqual(len(ex.transport.commands), cmd_before)
+                # 2026-12-19: a stick takeover still in Offboard sends one DO_SET_MODE Position; an SB flip,
+                # a mode change or a takeover outside Offboard sends nothing.
+                n_mode = 1 if (nav_now == oe.NAV_OFFBOARD and trig_kind in ("stick", "rate", "sticks_moving")) else 0
+                self.assertEqual([(c["command"], tuple(c["params"][:3])) for c in ex.transport.commands[cmd_before:]],
+                                 [(oe.CMD_DO_SET_MODE, oe.PX4_MODE_POSCTL)] * n_mode, label)
+                cmd_before += n_mode
 
                 # Subsequent 20 ticks (1.0 s) stay silent even if sticks re-center
                 for k in range(20):

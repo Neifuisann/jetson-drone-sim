@@ -41,6 +41,16 @@ import time
 import cv2
 import numpy as np
 
+try:
+    _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    from gpu import accel as _gpu_accel
+    from gpu.vpi_backend import VpiPyrLKTracker as _VpiPyrLKTracker
+except Exception:
+    _gpu_accel = None
+    _VpiPyrLKTracker = None
+
 W, H = 640, 360
 MIN_CORNER_EIG = 1.5e-4       # absolute Shi-Tomasi eigenvalue floor on normal contrast frames
 MIN_CORNER_EIG_CLAHE_BLUR = 2.2e-5  # 3x3-blurred eigenvalue floor under adaptive CLAHE (rejects white noise, keeps low-contrast floors)
@@ -50,11 +60,17 @@ _SPEC_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
 _SPEC_KERNEL_Q = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 _FB_CRIT = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03)
 _EIG_SCALE = 1.0 / ((4.0 * 255.0) ** 2 * 25.0)  # exact match to cv2.cornerMinEigenVal(blockSize=5, ksize=3)
+DEFAULT_OFFBOARD_SHM = "/dev/shm/drone_vio/.offboard.json"
+DEFAULT_VIO_SHM = "/dev/shm/drone_vio/.vio_px4.json"
+DEFAULT_PAD_SHM = "/dev/shm/drone_vio/.pad_fix.json"
 
 
 def _local_min_eig(img_u8, pts, blur3=False):
     """Exact 5x5 Sobel Shi-Tomasi min eigenvalue evaluated only at candidate corner coordinates.
-    Matches cv2.cornerMinEigenVal(img, 5) to float32 precision at 6.5x lower Nano CPU (2.45 vs 16.0 ms)."""
+    Matches cv2.cornerMinEigenVal(img, 5) to float32 precision at 6.5x lower Nano CPU (2.45 vs 16.0 ms);
+    uses fused C++/CUDA kernel in real/jetson/gpu/accel.py (~10x faster than NumPy) when built."""
+    if _gpu_accel is not None and _gpu_accel.get_backend() != "numpy" and img_u8.dtype == np.uint8:
+        return _gpu_accel.belly_local_min_eig(img_u8, pts, blur3=blur3)
     h, w = img_u8.shape[:2]
     p = pts.reshape(-1, 2)
     xi = np.clip(np.rint(p[:, 0]).astype(np.int32), 0, w - 1)
@@ -85,6 +101,9 @@ def _local_min_eig(img_u8, pts, blur3=False):
 
 def _patch_ncc(g0, g1, p0, p1, half=3):
     """Vectorized (2*half+1)^2 zero-mean normalized cross-correlation for tracked KLT point pairs."""
+    if (_gpu_accel is not None and _gpu_accel.get_backend() != "numpy"
+            and g0.dtype == np.uint8 and g1.dtype == np.uint8):
+        return _gpu_accel.belly_patch_ncc(g0, g1, p0, p1, half=half)
     h, w = g0.shape
     x0 = np.rint(p0[:, 0]).astype(np.int32)
     y0 = np.rint(p0[:, 1]).astype(np.int32)
@@ -207,13 +226,19 @@ def _equidistant_project(rx, ry, f, cx, cy, max_th):
 def specular_mask(g, base_mask):
     """Fast specular highlight + ceiling-reflection halo mask (~0.04 ms clean / ~0.35 ms glare, Python 3.6).
 
-    Masks saturated highlight cores (>= 218 DN) and sharp bright-over-local-background glare
-    ridges (>= 172 DN and +26 DN above 19x19 local mean at half-res), dilated ~30 px full-res
-    so Shi-Tomasi and KLT never lock onto virtual ceiling reflections on polished floors.
+    Delegates to fused C++/CUDA _gpu_accel.belly_specular_mask() when available (identical output),
+    falling back to pure OpenCV/NumPy otherwise. Masks saturated highlight cores (>= 218 DN) and sharp
+    bright-over-local-background glare ridges (>= 172 DN and +26 DN above local mean), dilated ~30 px
+    full-res so Shi-Tomasi and KLT never lock onto virtual ceiling reflections on polished floors.
     """
     h_img, w_img = g.shape[:2]
     if h_img < 4 or w_img < 4:
         return base_mask, None, 0.0
+    if (_gpu_accel is not None and _gpu_accel.get_backend() != "numpy"
+            and h_img >= 32 and w_img >= 32
+            and g.dtype == np.uint8 and base_mask.dtype == np.uint8
+            and base_mask.shape[:2] == (h_img, w_img)):
+        return _gpu_accel.belly_specular_mask(g, base_mask)
     _, mx, _, _ = cv2.minMaxLoc(g)
     if mx < 172.0:
         return base_mask, None, 0.0
@@ -247,10 +272,16 @@ class Tracker(object):
     """Specular-immune, gyro-prior equidistant KLT tracker with Kalal (2010) FB check,
     MAD-Kabsch IRLS refit, adaptive low-contrast CLAHE, and Foroosh (2002) phase-corr fallback."""
 
-    def __init__(self, w, h, use_phase_fallback=True):
+    def __init__(self, w, h, use_phase_fallback=True, use_vpi=None):
         self.w, self.h = int(w), int(h)
         self.mask = mask_img(self.w, self.h)
         self.use_phase_fallback = bool(use_phase_fallback)
+        want_vpi = (os.environ.get("BELLY_USE_VPI", "0") == "1") if use_vpi is None else bool(use_vpi)
+        self._vpi_fwd = (_VpiPyrLKTracker(self.w, self.h, win_size=15, max_level=3, prefer_vpi=True)
+                         if (want_vpi and _VpiPyrLKTracker is not None) else None)
+        self._vpi_bwd = (_VpiPyrLKTracker(self.w, self.h, win_size=9, max_level=0, num_iters=20, eps=0.03,
+                                          prefer_vpi=True)
+                         if (want_vpi and _VpiPyrLKTracker is not None) else None)
         self.key_img = self.key_pts = None
         self.key_rays = self.key_ok = None
         self.key_t = 0.0
@@ -395,7 +426,10 @@ class Tracker(object):
         pred_dyaw = d_yaw if abs(d_yaw) > 1e-4 else self._last_dyaw
         use_prior = (abs(pred_dyaw) > 1e-4) or (abs(s0_p) > 1e-3) or (abs(x0_p) > 1e-3) or (abs(y0_p) > 1e-3)
         if self.key_pts is not None and len(self.key_pts) >= 12 and diff_std >= 1.2:
-            if use_prior:
+            if self._vpi_fwd is not None and self._vpi_fwd.use_vpi:
+                p_init = self._predict_pts_from_gyro(self.key_pts, self.key_rays, pred_dyaw) if use_prior else None
+                nxt, st, _ = self._vpi_fwd.track(self.key_img, g_enh, self.key_pts, init_pts=p_init)
+            elif use_prior:
                 p_init = self._predict_pts_from_gyro(self.key_pts, self.key_rays, pred_dyaw)
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(
                     self.key_img, g_enh, self.key_pts, p_init,
@@ -412,11 +446,14 @@ class Tracker(object):
                 y1i = np.clip(np.rint(p1_st[:, 1]).astype(np.int32), 0, self.h - 1)
                 in_diff = mask[y1i, x1i] > 0
                 # Fast Kalal et al. (ICPR 2010) 0-level backward KLT check (1.8 ms on Nano vs 7 ms L1)
-                back, st_b, _ = cv2.calcOpticalFlowPyrLK(
-                    g_enh, self.key_img, nxt[st], self.key_pts[st].copy(),
-                    winSize=(9, 9), maxLevel=0, criteria=_FB_CRIT,
-                    flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
-                )
+                if self._vpi_bwd is not None and self._vpi_bwd.use_vpi:
+                    back, st_b, _ = self._vpi_bwd.track(g_enh, self.key_img, nxt[st], init_pts=self.key_pts[st].copy())
+                else:
+                    back, st_b, _ = cv2.calcOpticalFlowPyrLK(
+                        g_enh, self.key_img, nxt[st], self.key_pts[st].copy(),
+                        winSize=(9, 9), maxLevel=0, criteria=_FB_CRIT,
+                        flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                    )
                 fb_ok = (st_b.ravel() == 1) if st_b is not None else np.zeros(len(p0_st), dtype=bool)
                 if back is not None:
                     fb_err = np.linalg.norm(back.reshape(-1, 2) - p0_st, axis=1)
@@ -499,6 +536,199 @@ class Tracker(object):
         return float(step_x), float(step_y), float(step_yaw), nin
 
 
+def _read_json_safe(path):
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _is_rth_landing_active(offboard_doc, now_wall=None, max_age_s=3.0):
+    """True only when .offboard.json is fresh and indicates RTH or landing is active.
+
+    Immediately returns False whenever state is in ("IDLE", "CANCELLED", "FAULT", "PREFLIGHT_FAIL"),
+    even if a stale rth.phase or active_mode field remains in .offboard.json.
+    """
+    if not isinstance(offboard_doc, dict):
+        return False
+    nw = time.time() if now_wall is None else float(now_wall)
+    try:
+        ts = float(offboard_doc.get("t"))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(ts) or (ts - nw) > 2.0 or (nw - ts) > float(max_age_s):
+        return False
+    state = str(offboard_doc.get("state", "")).upper()
+    # Explicit executive state takes precedence over stale phases after takeover.
+    if offboard_doc.get("dry_run") or not offboard_doc.get("armed", True):
+        return False
+    if state in ("ACTIVE_RTH", "LANDING"):
+        return True
+    if state != "ACTIVE_MISSION":
+        return False
+    mis_d = offboard_doc.get("mission")
+    if isinstance(mis_d, dict):
+        mphase = str(mis_d.get("phase", "")).lower()
+        if mphase in ("land", "rth"):
+            return True
+    return False
+
+
+def _extract_pose_for_pad(vio_doc, now_wall=None, max_age_s=2.0, max_sensor_age_s=0.5):
+    """Extract (h_m, roll_rad, pitch_rad, yaw_rad) from fresh .vio_px4.json, or None.
+
+    Fails closed unless BOTH ekf_age <= 0.5 s and fc.rng.age <= 0.5 s (present and finite).
+    """
+    if not isinstance(vio_doc, dict):
+        return None
+    nw = time.time() if now_wall is None else float(now_wall)
+    try:
+        ts = float(vio_doc.get("t"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or (ts - nw) > 2.0 or (nw - ts) > float(max_age_s):
+        return None
+    try:
+        ekf_age = float(vio_doc.get("ekf_age"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ekf_age) or ekf_age < 0.0 or ekf_age > float(max_sensor_age_s):
+        return None
+    fc = vio_doc.get("fc")
+    if not isinstance(fc, dict):
+        return None
+    rng = fc.get("rng")
+    if not isinstance(rng, dict):
+        return None
+    try:
+        rng_age = float(rng.get("age"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rng_age) or rng_age < 0.0 or rng_age > float(max_sensor_age_s):
+        return None
+    att = vio_doc.get("att_deg")
+    if not isinstance(att, (list, tuple)) or len(att) < 3:
+        return None
+    try:
+        r_deg, p_deg, y_deg = float(att[0]), float(att[1]), float(att[2])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(r_deg) and math.isfinite(p_deg) and math.isfinite(y_deg)):
+        return None
+    h_m = None
+    if rng.get("dist_bottom_valid"):
+        try:
+            db = float(rng.get("dist_bottom"))
+            if math.isfinite(db) and db > 0.0:
+                h_m = db
+        except (TypeError, ValueError):
+            pass
+    if h_m is None:
+        ep = vio_doc.get("ekf_pos")
+        if isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            try:
+                z_d = float(ep[2])
+                if math.isfinite(z_d) and -z_d > 0.0:
+                    h_m = -z_d
+            except (TypeError, ValueError):
+                pass
+    if h_m is None:
+        return None
+    return h_m, math.radians(r_deg), math.radians(p_deg), math.radians(y_deg)
+
+
+class PadShmRunner(object):
+    """Opt-in (--pad-shm, default OFF) RTH/landing-gated A3 pad detector & atomic .pad_fix.json publisher.
+
+    Runs pad.Detector('A3') at <= max_hz (5 Hz) ONLY when .offboard.json indicates RTH/landing is active
+    (zero detector CPU during normal cruise), writing atomic /dev/shm/drone_vio/.pad_fix.json matching
+    offboard_node.py:601 / ingest_pad_json() exact schema: {"t": wall_s, "active": bool, "fix": dict|None}.
+    """
+
+    _is_rth_landing_active = staticmethod(_is_rth_landing_active)
+
+    def __init__(self, pad_size="A3", pad_shm_path=DEFAULT_PAD_SHM,
+                 offboard_path=DEFAULT_OFFBOARD_SHM, vio_path=DEFAULT_VIO_SHM,
+                 max_hz=5.0, detector=None):
+        self.pad_size = str(pad_size)
+        self.pad_shm_path = str(pad_shm_path)
+        self.offboard_path = str(offboard_path)
+        self.vio_path = str(vio_path)
+        self.max_hz = max(0.1, float(max_hz))
+        self._min_dt = 1.0 / self.max_hz
+        self._last_mono = -1e9
+        self._was_active = False
+        self._pad_mod = None
+        self.detector = detector
+        self.det_calls = 0
+        self.writes = 0
+
+    def _ensure_detector(self):
+        if self._pad_mod is None:
+            this_dir = os.path.dirname(os.path.abspath(__file__))
+            if this_dir not in sys.path:
+                sys.path.insert(0, this_dir)
+            import pad as _pad_mod
+            self._pad_mod = _pad_mod
+        if self.detector is None:
+            self.detector = self._pad_mod.Detector(self.pad_size)
+        return self.detector
+
+    def _write_atomic(self, payload):
+        if not self.pad_shm_path:
+            return False
+        tmp = "%s.%d.tmp" % (self.pad_shm_path, os.getpid())
+        try:
+            d = os.path.dirname(os.path.abspath(self.pad_shm_path))
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(tmp, "w") as fo:
+                json.dump(payload, fo, allow_nan=False)
+            os.replace(tmp, self.pad_shm_path)
+            self.writes += 1
+            return True
+        except (OSError, ValueError):
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
+
+    def step(self, g, now_mono=None, now_wall=None):
+        """Rate-gated (<= 5 Hz) & RTH/landing-gated pad detection step. Returns fix dict or None."""
+        nm = time.monotonic() if now_mono is None else float(now_mono)
+        if 0.0 <= (nm - self._last_mono) < self._min_dt:
+            return None
+        self._last_mono = nm
+        nw = time.time() if now_wall is None else float(now_wall)
+        if not math.isfinite(nw):
+            nw = time.time()
+        ob = _read_json_safe(self.offboard_path)
+        if not _is_rth_landing_active(ob, now_wall=nw):
+            if self._was_active:
+                self._was_active = False
+                if self.detector is not None:
+                    self.detector.reset()
+                self._write_atomic({"t": round(nw, 4), "active": False, "fix": None})
+            return None
+        self._was_active = True
+        pose = _extract_pose_for_pad(_read_json_safe(self.vio_path), now_wall=nw)
+        if pose is None:
+            if self.detector is not None:
+                self.detector.reset()
+            self._write_atomic({"t": round(nw, 4), "active": True, "fix": None})
+            return None
+        det = self._ensure_detector()
+        h_m, roll_r, pitch_r, yaw_r = pose
+        R = self._pad_mod.rotation(roll_r, pitch_r, yaw_r)
+        fix = det.update(g, h_m, R, nm)
+        self.det_calls += 1
+        self._write_atomic({"t": round(nw, 4), "active": True, "fix": fix})
+        return fix
+
+
 def open_log(d, keep=10):
     try:
         try:
@@ -529,6 +759,17 @@ def main():
     ap.add_argument("--frames", type=int, default=0, help="stop after this many frames (bench tests)")
     ap.add_argument("--cv-threads", type=int, default=1,
                     help="OpenCV worker threads (default 1: avoids 4-core spin-wait on Jetson Nano; 0 = OpenCV default)")
+    ap.add_argument("--pad-shm", action="store_true",
+                    help="opt-in (default OFF): run pad.Detector('A3') at <= 5 Hz ONLY during active RTH/landing "
+                         "and write atomic /dev/shm/drone_vio/.pad_fix.json")
+    ap.add_argument("--pad-shm-path", default=DEFAULT_PAD_SHM,
+                    help="atomic tmpfs JSON output path for --pad-shm")
+    ap.add_argument("--offboard-state", default=DEFAULT_OFFBOARD_SHM,
+                    help=".offboard.json path polled by --pad-shm to gate RTH/landing")
+    ap.add_argument("--vio-state", default=DEFAULT_VIO_SHM,
+                    help=".vio_px4.json path read by --pad-shm for attitude and HAGL")
+    ap.add_argument("--pad-hz", type=float, default=5.0,
+                    help="max pad detector rate when --pad-shm is active (default 5 Hz)")
     a = ap.parse_args()
     if a.cv_threads > 0:
         cv2.setNumThreads(a.cv_threads)
@@ -551,6 +792,9 @@ def main():
         time.sleep(3)
     print("belly_flow: 127.0.0.1:%d -> udp %s:%d" % (a.port, dst[0], dst[1]), flush=True)
     tr = Tracker(w, h)
+    pad_runner = (PadShmRunner(pad_size="A3", pad_shm_path=a.pad_shm_path,
+                               offboard_path=a.offboard_state, vio_path=a.vio_state,
+                               max_hz=a.pad_hz) if a.pad_shm else None)
     log = open_log(a.log_dir)
     prev_m = None
     n = 0
@@ -572,6 +816,8 @@ def main():
             if g.shape[1] != w or g.shape[0] != h:
                 g = cv2.resize(g, (w, h), interpolation=cv2.INTER_AREA)
             dx, dy, dyaw, nin = tr.step(g, p0)
+            if pad_runner is not None:
+                pad_runner.step(g, now_mono=p0, now_wall=t)
             proc = (time.monotonic() - p0) * 1e3
             dt = max(0.0, p0 - prev_m) if prev_m is not None else 0.0
             prev_m = p0

@@ -1,6 +1,8 @@
 # Return home and precision landing
 
-Updated 2026-12-16. Printed A3 pad primary. Natural features remain **unproven
+The updated controller passed 42 of 42 offline scenarios, including holds and cancellations. The 2026-12-20 bench test did not qualify it for flight. Keep SC in the middle on the bench. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
+
+Updated 2026-12-19. Printed A3 pad primary. Natural features remain **unproven
 on this floor**, secondary and off by default. See the
 [journal](journal/2026-12_rth.md).
 
@@ -14,6 +16,102 @@ uXRCE-DDS publishing belongs exclusively to `real/jetson/offboard_exec.py` via
 the shared `step_exec(obs)` contract and stays disabled until explicitly gated
 for flight. Physical Jetson Nano ARM64 runtime timing, real flight on the
 Kakute H7, and EV/OpenVINS EKF2 closed-loop in SITL remain unverified.
+
+## Before the first automatic RTH (2026-12-19)
+
+Review verdict on 2026-12-19: path to home and obstacle handling work, but three things blocked a real
+RTH. All three are fixed and tested; none has flown.
+
+| Problem found | Fix | Evidence |
+|---|---|---|
+| A* ran inside the 20 Hz tick. On the Nano (load 7-9) a failed plan with its 4 fallbacks took up to 0.9 s, during which PX4 kept the last setpoint | `rth.py` `async_plan`: `plan_with_fallbacks()` runs on a worker thread (latest request wins). `step()` hovers on a blocked leg until a plan arrives and drops any plan made > 0.60 m from where the drone is now, or for a target > 0.30 m away. The breadcrumb shortcut check is one numpy call (it was 14 scalar calls a step). Library default stays synchronous; `offboard_node.py` turns it on | Nano, same inputs, paced at 20 Hz: dense-clutter replay worst step 778 -> 54 ms (p99 643 -> 38 ms, 117 -> 4 late ticks); `sess257` stream worst 570 -> 42 ms (p99 235 -> 28 ms, 25 -> 0 late ticks). Synchronous mode gives bit-identical commands to the committed `rth.py` on 4575 recorded steps |
+| A stick takeover only stopped the stream: PX4 flew the last setpoint for `COM_OF_LOSS_T` 1.0 s with sticks ignored | `offboard_exec.cancel()` sends `DO_SET_MODE` Position when the FC is still in Offboard; never after an SB flip, which the pilot's switch decides | `TestRthAsyncPlanAndTakeover`, `mission_test.py pilot_takeover` (`posctl_cmds=1`, `extra_sp=0`) |
+| `offboard_node.py` was not started anywhere | `vio_bench.sh --px4` starts it dry-run with `--shadow-follow` and a decision log (`data/offboard/`) | Live on the Jetson with the full stack: 9 % of a core idle, tick p95 12 ms |
+
+Shadow flight #9 (18:42, `sess258/log100`, [journal](journal/2026-12_rth.md)) found three more, fixed the same
+evening and not flown:
+
+| Problem found | Fix | Evidence |
+|---|---|---|
+| An obstacle less than `min_standoff_m` 1.04 m from home makes home unreachable for A*. RTH flew detours toward it until the 36 s stagnation hold (room replay, box 1.0 m from home: 77 s, 16 m) | Home blocked = a real return (not an occlusion shadow) `< 1.04 m` from home for 1.0 s (exit at 1.19 m). RTH then flies to the nearest free spot (clearance `standoff_m` + 0.05 m) within 2.6 m of home, faces home, waits 8 s (`home_blocked_wait_s`) and holds; if it clears (a person walks away) it resumes and lands. No 0.10 m progress toward that spot for 12 s = hold where it is. Occlusion-shadow cells within 1.56 m of home are dropped (a box 1.1-1.3 m from home hid home behind its shadow). Within 0.30 m of home with no progress for 3 s counts as arrived (an obstacle 1.05-1.15 m away kept the shield from the 0.12 m arrival) | `TestFlight9Fixes`: wall / 0.9 m box at 0.90-1.00 m hold 0.30-0.50 m from home in 14-31 s; 1.05-1.30 m all land 0.00-0.29 m from home (before: wall 1.05 m and every box `<= 1.3 m` held). Flight #9 room, box 1.0 m from home: holds 2.0 m out after 34 s, 5.3 m flown. Flight #8 room 7/7 and flight #9 room 7/7 starts still land, 4/4 boxes 1.8 m from home land with `>= 1.38 m` clearance |
+| Live meant restarting the stack with `--offboard-args "--enable-live"` | Console button "RTH mode: DRY-RUN / LIVE" -> `POST /live/set {"live": true}` (bench_ctl proxies it). LIVE only on the ground, disarmed, no task running; it lasts one flight: the next disarm puts the node back in dry-run. Going back to dry-run needs no confirm | `test_live_switch_*`, console `test_rth_live_switch_button_2026_12_19`; on the Jetson 2026-12-19 19:25: bad value 400, LIVE 200 (`dry_run` false in `.offboard.json`), dry-run 200 |
+| A dry-run RTH that reached the landing ended in FAULT (no Auto.Land to confirm), and the decision log kept writing 1,400 idle lines after a cancel | Dry-run landing ends IDLE with "dry-run: would command Auto.Land here"; the log stops 5 s after CANCELLED / FAULT / IDLE | `test_dry_run_landing_ends_idle_not_fault` |
+
+RTH is never battery-gated above critical: it ignores the 3.75 V/cell mission reserve and refuses only below
+`crit_bat_land_v_cell` 3.50 V, where the executive commands Auto.Land anyway. Since 2026-12-19 the refusal message lists
+only what blocked it (flight #9 was refused for position `none`, q 33).
+
+## RTH from the transmitter: switch SC (flown 2026-12-19, flight #11)
+
+RadioMaster Pocket `SC` = ch7, mapped to AUX1 on the FC (`RC_MAP_AUX1 7`, `real/params/kakuteh7_px4_rc_aux1_sc.params`).
+
+| SC | What happens |
+|---|---|
+| middle -> **up**, flying | RTH starts, **live** even with the console in dry-run (the switch is the pilot's command); live ends at disarm |
+| up -> middle (or down) | cancels the RTH: Position. Also aborts the Auto.Land that RTH handed over to; never a critical-battery landing |
+| up at start-up, or still up after a cancel / landing | nothing until SC goes back to middle and up again |
+| sticks or SB during an SC RTH | cancel as before (sticks -> Position, SB -> the pilot's mode) |
+
+It needs the same entry checks as the console button (airborne, Position, SB middle, sticks centred, position
+valid, home set). A refused start is logged ("SC up: RTH refused: ...") and stays dry-run. The console's Autonomy line
+shows `SC UP / middle / down (aux1 +1.00)`. Bench check 2026-12-19: SC up = `aux1 +1.00` (ch7 confirmed); if the
+transmitter layout changes, find SC's channel and change `RC_MAP_AUX1`. Turn it off with `rc_rth_aux_index None` in `offboard_exec.py`.
+
+## Lidar home snapshot: landing on the real take-off spot (2026-12-21, not flown)
+
+Flight #12 (2026-12-20, `sess261/log100-102`, [journal](journal/2026-12_rth.md#2026-12-20-flight-12-three-sc-rths-rth-3-landed-12-m-off))
+handed off to PX4 Auto.Land 0.03-0.19 m from EKF home. RTH 3 touched down about 1.1 m from the take-off spot
+by lidar scan matching (pilot estimate about 1 m).
+The EKF drifted on the return leg (VIO 3 features, lidar rank 2 in the corridor) and the map localiser near home then
+tracked a wrong minimum that agreed with the drifted EKF. RTH can only be as good as the home estimate, so RTH now
+measures the EKF error over home directly:
+
+| Part | What it does | Default |
+|---|---|---|
+| `home_anchor.py` (`pos_supervisor` lidar thread) | Stores 12-30 levelled scans while hovering within 0.40 m of the lift-off point in the first 15 s after take-off, in the EKF frame of that moment. Within 1.5 m of it (EKF minus the current lock), matches 0.8 s of merged scans to them (ICP + ±1.5 m / ±12° search) at 4 Hz. Accepts a fix only if rank 3, ≥ 30 points within 0.10 m, ≥ 60 % of overlapping points within 0.10 m, median residual ≤ 0.075 m, and it fits the scan clearly better than "the EKF is right" (≥ 20 % and ≥ 10 more points), or both agree. Locks on 3 fixes within 3 s that agree within 0.25 m. Resets on leaving the 1.5 m circle and at disarm | on; `--no-home-anchor` turns it off |
+| `.vio_px4.json` `home_anchor` | `ok`, `err_n`, `err_e` (EKF minus true position, m), `lock_age_s`, `inside`, `ready`, last fix metrics | written at 5 Hz |
+| `offboard_exec` | passes a lock younger than 2 s as `home_shift`; "matching but not locked" as `home_pending` | `home_anchor_enabled` True |
+| `rth.py` | Aims at home plus the correction and freezes the correction once descent starts. In `acquire` with home > 0.25 m away and height ≥ 0.55 m, re-enters `return` at cruise speed. Waits up to 3 s over home while `home_pending` | `home_shift_max_m` 1.6, `home_reshift_m` 0.25, `home_anchor_wait_s` 3.0 |
+
+Offline on the three flight #12 bags (`real/laptop/fixtures/flight12_home_anchor.npz`, made by
+`make_home_anchor_fixture.py`):
+
+| RTH | Error by independent scan-to-scan ICP | Anchor lock (N, E) | Lock vs arrival over EKF home |
+|---|---|---|---|
+| 1 | ~0.1-0.4 m (hall has a 2nd ICP minimum 0.5-0.6 m north) | +0.27..+0.29, +0.18..+0.31 (most fixes refused as ambiguous) | 1.4 s before |
+| 2 | ~0.35 m | -0.16..-0.28, +0.25..+0.36 | 2.4 s after |
+| 3 | ~1.1 m | -1.13..-1.21, +0.23..+0.27 | at arrival (83.1 s) |
+
+Closed-loop kinematic check (`TestHomeAnchorFlight12`): with the RTH 3 error the old controller lands 1.2 m off; with the
+shift it lands within 0.32 m of the real home, also when the lock comes 2.4 s after arrival (flies back in `return`).
+On the Nano with live VIO running, the three fixture replays spent 0.28-0.55 s in scan processing per flight,
+with a maximum of 50 ms per scan. The 417 ms cold initialization ran before the first scan. Landing accuracy
+with the correction still needs a flight measurement. SC out of up cancels RTH. Disable the correction with
+`--no-home-anchor` in pos_supervisor or `home_anchor_enabled` set to False in the executive.
+
+## After the first live RTHs (flight #10, 2026-12-19)
+
+Flown in flight #11 ([report](journal/2026-12-19_flight-11-report.md)): 2 of 3 RTHs landed, 5-9 deg of yaw within 1 m of home,
+3 s from arrival to Auto.Land. The third held 9.4 m out because neither VIO nor the lidar gave a position there. The
+"position lost over home" landing did not come up, so it is still untested in the air.
+
+Flight #10 (`sess259`, [journal](journal/2026-12_rth.md)): 3 live RTHs from 6.4-12.4 m, path and obstacles fine,
+landings 0.10-0.22 m from EKF home. Fixed the same evening:
+
+| Problem | Fix | Evidence |
+|---|---|---|
+| RTH flew home lower than the pilot (1.05 m requested, flown at 1.2 m) | Console asks for 1.5 m; RTH cruises at the higher of that and its start height (cap 2.5 m, no upward sensor). It climbs and turns in place before it moves | `test_climbs_to_cruise_height_before_moving`: moves off at `>= 1.42 m` |
+| ~200 deg spin 0.3-0.5 m from home (yaw chasing the bearing of a wandering estimate) | Without a pad camera, within 1.0 m of home: hold the heading and slide at <= 0.30 m/s | flight #9 room, 12 runs with a 0.05-0.12 m/sqrt(s) position wander near home: yaw within 1 m of home 0 deg (old: median 30-40, max 65-77 deg) |
+| Slow landing: `align` turned to the take-off heading (120 deg, 9 s) and `acquire` waited 4 s for a pad that is never fed; the turn cost VIO features -> HOLDING 9 s / 19 s | `pad_available` False (offboard_exec: no `update_rth_perception`): no align, no pad wait. RTH descends at <= 0.50 m/s, centred and checking the spot, to 0.70 m, then PX4 Auto.Land (0.30 m/s) | arrival -> hand-over 2.0 s in all 12 runs (old 6.0 s median at 1.05 m); flight #8 and #9 rooms 7/7 + 7/7 land |
+| Position lost > 5 s over home -> HOLDING in the air | Over home (<= 0.30 m), in acquire with the spot checked: land instead. Elsewhere it still holds | `test_position_loss_over_checked_home_spot_lands`, `..._away_from_home_still_holds` |
+
+Still open:
+
+- No pad detector or lidar-mapped home reaches the executive, so only Tier 3 landing exists: every bin `>= 1.2 m`,
+  AGL `>= 0.5 m`, home error `<= 0.3 m`. The pilot stands `>= 2 m` from home. Landing accuracy is the EKF's: flight
+  #10's ~1 m error was drift (lidar matched no saved map, 65 % of scans rejected).
+- `sb_aux_index` is `None`: the SB switch is seen only through the FC mode change.
+- Live: the SC switch (above), the console "RTH mode" button (one flight), or `--offboard-args "--enable-live"`.
 
 ## Print and orientation
 

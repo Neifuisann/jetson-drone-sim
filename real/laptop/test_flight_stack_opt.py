@@ -2454,5 +2454,1085 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
         self.assertAlmostEqual(sup2.scan_yaw_rate_ned(100.0, scan_time), -0.65, places=6)
 
 
+class TestBrightDoorwayDepth(unittest.TestCase):
+    """2026-12-19 sess257 (data_bench/flight_20261219_1621): facing a sunlit doorway at x = -5.8 m, depth-only
+    front bins jumped 83 / 105 / 152 / 283 cm between frames while the lidar saw 10.2-10.7 m, and PX4
+    (CP_DIST 1.2) held the drone on full forward stick. Desk capture depth_cap_desk.npz: the IR glare fill
+    greyed a ~13 % region identically in both cameras."""
+
+    def test_persist_depth_rejects_range_flicker_and_keeps_real_wall(self):
+        import obstacle_px4 as op
+        # front bin 71 as logged in sess257 t = 104.6-111.0 s (cm, one value per depth frame)
+        seq = [154, 151, 82, 152, 281, 155, 283, 105]
+        prev = None
+        outs = []
+        for v in seq:
+            cur = np.full(op.NB, op.CLEAR, np.int64)
+            cur[71] = v
+            outs.append(int(op.persist_depth(cur, prev, 0.0)[71]))
+            prev = cur
+        lidar = np.full(op.NB, 801, np.int64)  # lidar: nothing within 8 m ahead
+        for i, o in enumerate(outs[1:], 1):
+            prev_v, cur_v = seq[i - 1], seq[i]
+            if abs(prev_v - cur_v) > max(30, 0.25 * min(prev_v, cur_v)):
+                self.assertEqual(o, op.UNKNOWN, "flicker %d -> %d confirmed" % (prev_v, cur_v))
+                d = np.full(op.NB, op.UNKNOWN, np.int64)
+                d[71] = o
+                self.assertEqual(int(op.merge(lidar, d, max_cm=800)[71]), 801, "lidar must decide")
+        # none of the near (< CP_DIST 1.2 m) phantom values survives
+        self.assertFalse(any(o < 120 for o in outs))
+        # a real wall approached at 1 m/s (13 cm per 0.13 s frame) is confirmed every frame after the first
+        prev = None
+        for k, v in enumerate([300, 287, 274, 261, 248, 235]):
+            cur = np.full(op.NB, op.CLEAR, np.int64)
+            cur[0] = v
+            o = int(op.persist_depth(cur, prev, 0.0)[0])
+            if k:
+                self.assertEqual(o, max(v, v + 13))
+            prev = cur
+        # yaw-compensated confirmation still works (existing behaviour)
+        a = np.full(op.NB, op.CLEAR, np.int64)
+        a[0] = 120
+        b = np.full(op.NB, op.CLEAR, np.int64)
+        b[70] = 130
+        self.assertEqual(int(op.persist_depth(b, a, dyaw_deg=10.0)[70]), 130)
+
+    def test_mask_saturated_depth(self):
+        import rs_ir_pub as rip
+        depth = np.full((480, 640), 1500, np.uint16)
+        ir = np.full((480, 640), 90, np.uint8)
+        out, f = rip.mask_saturated_depth(depth, ir, 250, 8)
+        self.assertIs(out, depth)
+        self.assertEqual(f, 0.0)
+        ir[200:240, 300:360] = 255  # sunlit patch
+        buf = np.empty_like(depth)
+        out, f = rip.mask_saturated_depth(depth, ir, 250, 8, out=buf)
+        self.assertIs(out, buf)
+        self.assertTrue((out[200:240, 300:360] == 0).all())
+        self.assertTrue((out[196, 330] == 0) and (out[244, 330] == 0), "rim not grown")
+        self.assertEqual(int(out[100, 100]), 1500)
+        self.assertEqual(int(out[300, 330]), 1500)
+        self.assertTrue(0.008 < f < 0.03, f)
+        self.assertEqual(int(depth[220, 330]), 1500, "input must not be modified")
+        # off / mismatched shapes pass through
+        self.assertIs(rip.mask_saturated_depth(depth, ir, 0, 8)[0], depth)
+        self.assertIs(rip.mask_saturated_depth(depth, ir[:240], 250, 8)[0], depth)
+
+    def test_second_peak_threshold_applied_with_camera_settings(self):
+        import rs_ir_pub as rip
+
+        class DC(object):
+            deepSeaSecondPeakThreshold = 325
+
+        class Adv(object):
+            def __init__(self, dev):
+                self.dev = dev
+
+            def is_enabled(self):
+                return self.dev["adv"]
+
+            def get_depth_control(self):
+                dc = DC()
+                dc.deepSeaSecondPeakThreshold = self.dev["sp"]
+                return dc
+
+            def set_depth_control(self, dc):
+                self.dev["sp"] = dc.deepSeaSecondPeakThreshold
+
+        fake_rs = types.SimpleNamespace(rs400_advanced_mode=Adv)
+        old_rs = rip.rs
+        rip.rs = fake_rs
+        try:
+            cam = rip.Camera.__new__(rip.Camera)
+            dev = {"adv": True, "sp": 325}
+            cam._set_second_peak(dev, 645)
+            self.assertEqual(dev["sp"], 645)
+            dev = {"adv": False, "sp": 325}
+            cam._set_second_peak(dev, 645)  # advanced mode off: warn, leave it
+            self.assertEqual(dev["sp"], 325)
+        finally:
+            rip.rs = old_rs
+        a = rip.parse_args([]) if hasattr(rip, "parse_args") else None
+        if a is not None:
+            self.assertEqual(a.depth_second_peak, 645)
+            self.assertEqual(a.depth_sat_thr, 250)
+
+    def test_glare_fill_keeps_texture_of_large_scattered_glare(self):
+        import cv2
+        import rs_ir_pub as rip
+        rng = np.random.default_rng(7)
+        img = np.clip(rng.normal(90, 30, size=(480, 640)), 20, 230).astype(np.uint8)
+        img = cv2.GaussianBlur(img, (3, 3), 0)
+        # far windows between people: sparse saturated pixels over a 280 x 160 region (~15 % of the frame)
+        reg = (slice(90, 250), slice(150, 430))
+        sp = rng.random((160, 280)) < 0.04
+        img[reg][sp] = 255
+        # one compact ceiling lamp elsewhere
+        img[30:42, 540:556] = 255
+        tm = rip.ToneMapper(clahe_clip=1.2, glare_thr=248.0)
+        lut = tm.lut(90.0, 12000.0, 64.0)
+        base = rip.ToneMapper(clahe_clip=1.2, glare_thr=0.0)
+        ref = base.process(img, base.lut(90.0, 12000.0, 64.0))
+        got = tm.process(img, lut)
+        lap = lambda im: float(np.abs(cv2.Laplacian(im[110:230, 170:410], cv2.CV_32F)).mean())
+        self.assertGreater(lap(got), 0.8 * lap(ref), "large scattered glare region was flattened")
+        old = rip.ToneMapper(clahe_clip=1.2, glare_thr=248.0, glare_blob_max_frac=0.0)
+        self.assertLess(lap(old.process(img, old.lut(90.0, 12000.0, 64.0))), 0.5 * lap(ref),
+                        "test does not reproduce the old haze")
+        # the compact lamp is still filled (no 255 left there)
+        self.assertLess(int(got[30:42, 540:556].max()), 250)
+
+
+class TestRthAsyncPlanAndTakeover(unittest.TestCase):
+    """2026-12-19 RTH review fixes before the first automatic RTH (docs/rth-precision-land.md):
+    A* off the 20 Hz tick (Nano: a failed plan held the tick up to 0.9 s), stick takeover -> Position,
+    offboard_node started dry-run with the stack."""
+
+    @classmethod
+    def setUpClass(cls):
+        if JETSON_DIR not in sys.path:
+            sys.path.insert(0, JETSON_DIR)
+        laptop_dir = os.path.dirname(os.path.abspath(__file__))
+        if laptop_dir not in sys.path:
+            sys.path.insert(0, laptop_dir)
+        import rth
+        import offboard_exec as oe
+        import test_adversarial_nav_ui as adv
+        cls.rth, cls.oe, cls.adv = rth, oe, adv
+
+    class _LatencyWorker(object):
+        """Deterministic stand-in for rth._PlanWorker: a request's result appears `lag` take() calls
+        (= 20 Hz ticks) after submit, planned on the map as it was at submit time."""
+
+        def __init__(self, rth_mod, lag, stale_offset=None):
+            self.rth, self.lag, self.stale_offset = rth_mod, int(lag), stale_offset
+            self.pending = None
+            self.ticks = 0
+            self.submits = 0
+            self.last_ms = None
+
+        def submit(self, owner, seq, omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
+            self.submits += 1
+            snap = self.rth._snapshot_map(omap)
+            self.pending = (self.ticks + self.lag, owner, seq, snap, np.array(cur, float),
+                            np.array(plan_tgt, float), np.array(goal_pos, float), has_crumb, dict(cfg))
+
+        def cancel_owner(self, owner):
+            if self.busy(owner):
+                self.pending = None
+
+        def busy(self, owner):
+            return self.pending is not None and self.pending[1] == owner
+
+        def take(self, owner):
+            self.ticks += 1
+            p = self.pending
+            if p is None or p[1] != owner or self.ticks < p[0]:
+                return None
+            self.pending = None
+            _, _, seq, snap, cur, tgt, goal, crumb, cfg = p
+            wps, status = self.rth.plan_with_fallbacks(snap, cur, tgt, goal, crumb, cfg)
+            if self.stale_offset is not None:
+                cur = cur + np.asarray(self.stale_offset, float)
+            return (seq, cur, tgt, wps, status)
+
+    def _with_worker(self, worker):
+        rth = self.rth
+        saved = (rth._WORKER, rth.RTH_DEFAULTS["async_plan"])
+        rth._WORKER = worker
+        rth.RTH_DEFAULTS["async_plan"] = True
+
+        def restore():
+            rth._WORKER, rth.RTH_DEFAULTS["async_plan"] = saved
+        self.addCleanup(restore)
+
+    def _sim(self, walls, start_ne, max_s=60.0):
+        sim = self.adv.TestRthAndClosedLoopAdversarial("test_closed_loop_rth_pillar_detour_and_tier1_pad_landing")
+        return sim._sim_rth(start_ne=start_ne, start_yaw=0.0, start_h=1.05, walls=walls, max_s=max_s)
+
+    def test_detour_lands_with_nano_plan_latency(self):
+        """Pillar between drone and home, every plan arriving 8 ticks (0.4 s, Nano p95 in clutter) late:
+        still detours with >= 0.70 m clearance and lands home; the main loop never ran A* itself."""
+        w = self._LatencyWorker(self.rth, lag=8)
+        self._with_worker(w)
+        ctrl, pos, _h, _yaw, _t, min_clr, _ph = self._sim([(1.8, 2.6, -0.5, 0.5)], (4.5, 0.0))
+        self.assertEqual(ctrl.phase, "land", "phase=%s reason=%s" % (ctrl.phase, ctrl.reason))
+        self.assertGreaterEqual(min_clr, 0.70)
+        self.assertLessEqual(float(np.linalg.norm(pos)), 0.15)
+        self.assertGreater(w.submits, 0, "async path not exercised")
+
+    def test_dead_end_still_holds_with_plan_latency(self):
+        w = self._LatencyWorker(self.rth, lag=8)
+        self._with_worker(w)
+        ctrl, _pos, _h, _yaw, _t, min_clr, _ph = self._sim([(1.5, 2.0, -12.0, 12.0)], (4.0, 0.0), max_s=45.0)
+        self.assertEqual(ctrl.phase, "hold")
+        self.assertGreaterEqual(min_clr, 0.70)
+
+    def test_stale_plan_is_never_flown(self):
+        """Every result claims it was planned 1 m from where the drone is: none may be followed. The drone
+        must not push into the pillar while it waits (hover), and never closer than the old clearance."""
+        w = self._LatencyWorker(self.rth, lag=2, stale_offset=(1.0, 0.0))
+        self._with_worker(w)
+        ctrl, _pos, _h, _yaw, _t, min_clr, _ph = self._sim([(1.8, 2.6, -0.5, 0.5)], (4.5, 0.0), max_s=30.0)
+        self.assertGreater(w.submits, 0)
+        self.assertFalse(ctrl._detour_wps, "a stale plan was accepted")
+        self.assertGreaterEqual(min_clr, 0.70)
+        self.assertNotEqual(ctrl.phase, "land")
+
+    def test_real_worker_keeps_step_fast_and_survives_planner_error(self):
+        rth = self.rth
+        w = rth._PlanWorker()
+        omap = rth._ObstacleMap() if hasattr(rth, "_ObstacleMap") else None
+        self.assertIsNotNone(omap)
+        cfg = dict(rth.RTH_DEFAULTS)
+        orig = rth.plan_with_fallbacks
+        calls = []
+
+        def slow(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise ValueError("boom")
+            time.sleep(0.25)
+            return orig(*a, **k)
+        rth.plan_with_fallbacks = slow
+        self.addCleanup(setattr, rth, "plan_with_fallbacks", orig)
+        t0 = time.perf_counter()
+        w.submit(7, 1, omap, (0.0, 0.0), (3.0, 0.0), (3.0, 0.0), False, cfg)
+        self.assertLess(time.perf_counter() - t0, 0.05, "submit blocked on the planner")
+        self.assertTrue(w.busy(7))
+        self.assertFalse(w.busy(8))
+        deadline = time.time() + 3.0
+        got = None
+        while got is None and time.time() < deadline:
+            got = w.take(7)
+            time.sleep(0.01)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], 1)
+        self.assertEqual(got[4], "ok")
+        w.submit(7, 2, omap, (0.0, 0.0), (3.0, 0.0), (3.0, 0.0), False, cfg)
+        got = None
+        deadline = time.time() + 3.0
+        while got is None and time.time() < deadline:
+            got = w.take(7)
+            time.sleep(0.01)
+        self.assertTrue(str(got[4]).startswith("error"), got)
+        w.submit(7, 3, omap, (0.0, 0.0), (3.0, 0.0), (3.0, 0.0), False, cfg)
+        got = None
+        deadline = time.time() + 3.0
+        while got is None and time.time() < deadline:
+            got = w.take(7)
+            time.sleep(0.01)
+        self.assertEqual((got[0], got[4]), (3, "ok"), "worker thread died after a planner exception")
+
+    def test_sync_mode_default_and_vectorised_shortcut_identical(self):
+        rth = self.rth
+        self.assertFalse(rth.RTH_DEFAULTS["async_plan"], "library default must stay synchronous")
+        rng = np.random.RandomState(3)
+        for _ in range(400):
+            yaw = rng.uniform(-math.pi, math.pi)
+            ang = yaw + rth._BIN_ANGLES
+            dirs = np.column_stack((np.cos(ang), np.sin(ang)))
+            bins = rng.choice([801, 65535, 120, 250, 60, 400], size=72).astype(np.int64)
+            clear = np.where(bins == 65535, 0.0, bins * 0.01)
+            U = rng.normal(size=(5, 2))
+            U /= np.linalg.norm(U, axis=1)[:, None]
+            sm, bu = rth.corridor_clearance_multi(dirs, bins, clear, U, 1.25)
+            for i in range(5):
+                s1, b1 = rth.corridor_clearance(dirs, bins, clear, U[i], 1.25)
+                self.assertEqual(bool(b1), bool(bu[i]))
+                self.assertAlmostEqual(s1, sm[i], places=9)
+
+    # --- stick takeover -> Position ----------------------------------------------------------------
+
+    def _live_rth(self, dry_run=False, shadow_follow=False):
+        oe, adv = self.oe, self.adv
+        tr = oe.MockTransport()
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=dry_run, dry_run_shadow_follow=shadow_follow), transport=tr)
+        adv._seed_ready_exec(ex, t=10.0, pos=(3.0, 0.0, -1.0))
+        if dry_run:
+            ok, msg = ex.start_rth(10.0)
+            self.assertTrue(ok, msg)
+            t = 10.0
+            for i in range(1, 61):  # the 2.0 s pre-stream runs in dry-run too
+                t = 10.0 + 0.05 * i
+                adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_POSCTL)
+                ex.step(t)
+                if ex.state == oe.STATE_ACTIVE_RTH:
+                    break
+        else:
+            t = adv._enter_offboard_live(ex, 10.0, is_rth=True)
+        return ex, tr, t
+
+    def test_stick_takeover_in_offboard_switches_fc_to_position(self):
+        oe, adv = self.oe, self.adv
+        ex, tr, t = self._live_rth()
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        n_sp, n_cmd = len(tr.setpoints), len(tr.commands)
+        t += 0.05
+        adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_OFFBOARD, rc=(0.0, 0.4, 0.0, 0.0),
+                           sticks_moving=True)
+        ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        new_cmds = tr.commands[n_cmd:]
+        modes = [c for c in new_cmds if c["command"] == oe.CMD_DO_SET_MODE]
+        self.assertEqual(len(modes), 1, new_cmds)
+        self.assertEqual(tuple(modes[0]["params"][:3]), oe.PX4_MODE_POSCTL)
+        self.assertEqual(len(tr.setpoints), n_sp, "no setpoint on the override tick")
+        # nothing more is streamed afterwards
+        n_sp = len(tr.setpoints)
+        for i in range(10):
+            t += 0.05
+            adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_POSCTL)
+            ex.step(t)
+        self.assertEqual(len(tr.setpoints), n_sp)
+
+    def test_pilot_mode_flip_is_not_overridden(self):
+        """Pilot flipped SB (FC already left Offboard): no DO_SET_MODE may fight the pilot's choice."""
+        oe, adv = self.oe, self.adv
+        ex, tr, t = self._live_rth()
+        n_cmd = len(tr.commands)
+        t += 0.05
+        adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_AUTO_LAND)
+        ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        self.assertFalse([c for c in tr.commands[n_cmd:] if c["command"] == oe.CMD_DO_SET_MODE])
+
+    def test_dry_run_cancel_publishes_nothing_and_shadow_follow(self):
+        oe, adv = self.oe, self.adv
+        # plain dry-run: sticks cancel the shadow RTH, nothing published
+        ex, tr, t = self._live_rth(dry_run=True)
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        t += 0.05
+        adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_POSCTL, rc=(0.0, 0.4, 0.0, 0.0),
+                           sticks_moving=True)
+        ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        self.assertEqual((len(tr.setpoints), len(tr.commands)), (0, 0))
+        # dry-run + shadow-follow: sticks do NOT cancel, a mode change still does
+        ex, tr, t = self._live_rth(dry_run=True, shadow_follow=True)
+        for i in range(20):
+            t += 0.05
+            adv._refresh_telem(ex, t, pos=(3.0 - 0.02 * i, 0.0, -1.0), nav=oe.NAV_POSCTL,
+                               rc=(0.0, 0.4, 0.0, 0.0), sticks_moving=True)
+            ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        t += 0.05
+        adv._refresh_telem(ex, t, pos=(2.6, 0.0, -1.0), nav=oe.NAV_AUTO_LAND)
+        ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        self.assertEqual((len(tr.setpoints), len(tr.commands)), (0, 0))
+
+    def test_shadow_follow_ignored_when_live(self):
+        oe, adv = self.oe, self.adv
+        tr = oe.MockTransport()
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=False, dry_run_shadow_follow=True), transport=tr)
+        adv._seed_ready_exec(ex, t=10.0, pos=(3.0, 0.0, -1.0))
+        t = adv._enter_offboard_live(ex, 10.0, is_rth=True)
+        t += 0.05
+        adv._refresh_telem(ex, t, pos=(3.0, 0.0, -1.0), nav=oe.NAV_OFFBOARD, rc=(0.0, 0.4, 0.0, 0.0),
+                           sticks_moving=True)
+        ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+
+    # --- launch ------------------------------------------------------------------------------------
+
+    def test_vio_bench_starts_offboard_node_dry_run(self):
+        src = open(os.path.join(JETSON_DIR, "vio_bench.sh")).read()
+        self.assertIn('OFFBOARD=1\n', src)
+        m = re.search(r'^OFFBOARD_ARGS="([^"]*)"', src, re.M)
+        self.assertIsNotNone(m)
+        self.assertNotIn("--enable-live", m.group(1), "offboard_node must default to dry-run")
+        self.assertIn("python3 /scripts/offboard_node.py $OFFBOARD_ARGS", src)
+        node = open(os.path.join(JETSON_DIR, "offboard_node.py")).read()
+        self.assertIn('rth_mod.RTH_DEFAULTS["async_plan"] = not args.sync_plan', node)
+        self.assertIn('dry_run=(not args.enable_live)', node)
+
+
+
+class TestFlight9Fixes(unittest.TestCase):
+    """2026-12-19 fixes after shadow-RTH flight #9 (sess258/log100): home blocked -> wait then hold near home,
+    console live switch (one flight), dry-run landing ends as "would land", RTH refusal lists real blockers."""
+
+    @classmethod
+    def setUpClass(cls):
+        for d in (JETSON_DIR, os.path.dirname(os.path.abspath(__file__))):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        import rth
+        import offboard_exec as oe
+        import offboard_node as on
+        import test_adversarial_nav_ui as adv
+        cls.rth, cls.oe, cls.on, cls.adv = rth, oe, on, adv
+
+    def _sim(self, walls, start=(3.7, 0.0), max_s=120.0, walls_after=None, t_switch=None):
+        """Closed-loop 20 Hz RTH (like adv._sim_rth) whose walls can change at t_switch (a person walking away)."""
+        adv, rth = self.adv, self.rth
+        ctrl = rth.Return(0.0, height=1.05)
+        pos = np.array(start, dtype=np.float64)
+        yaw, h, dt = math.pi, 1.05, 0.05
+        min_clr, path_len, t = 9.0, 0.0, 0.0
+        for i in range(int(max_s / dt)):
+            t = i * dt
+            w = walls_after if (t_switch is not None and t >= t_switch) else walls
+            bins = adv._raycast_72_bins(pos, yaw, w)
+            if w:
+                min_clr = min(min_clr, adv._min_wall_dist(pos, w))
+            v = ctrl.step(t, -pos, yaw, h, bins, mapped=None, fix=None, fresh=True)
+            self.assertTrue(np.isfinite(v).all())
+            if ctrl.phase in ("land", "hold", "cancel"):
+                break
+            path_len += float(np.hypot(v[0], v[1])) * dt
+            pos = pos + v[:2] * dt
+            h = max(0.15, h - v[2] * dt)
+            yaw = rth.wrap(yaw + v[3] * dt)
+        return ctrl, pos, t, min_clr, path_len
+
+    def test_obstacle_near_home_holds_near_home_quickly(self):
+        # 0.4 x 0.9 m box whose near face is 1.0 m from home, between the drone and home (flight #9 replay case)
+        box = [(1.0, 1.4, -0.45, 0.45)]
+        ctrl, pos, t, min_clr, path_len = self._sim(box)
+        self.assertEqual(ctrl.phase, "hold", (ctrl.phase, ctrl.reason))
+        self.assertTrue(ctrl.reason.startswith("home blocked"), ctrl.reason)
+        self.assertLess(t, 50.0, "took %.1f s (was 77 s before the fix)" % t)
+        self.assertLess(path_len, 12.0, "wandered %.1f m (was 16 m)" % path_len)
+        self.assertLess(float(np.hypot(*pos)), 1.6, "held %.2f m from home" % float(np.hypot(*pos)))
+        self.assertGreaterEqual(min_clr, 0.70)
+        self.assertTrue(any("home blocked" in e for e in ctrl.events))
+
+    def test_person_walks_away_from_home_then_lands(self):
+        person = [(0.6, 0.9, -0.15, 0.15)]  # 0.6 m from home, leaves after 12 s
+        ctrl, pos, t, min_clr, _ = self._sim(person, walls_after=[], t_switch=12.0)
+        self.assertEqual(ctrl.phase, "land", (ctrl.phase, ctrl.reason, ctrl.events[-4:]))
+        self.assertLess(float(np.hypot(*pos)), 0.15)
+        self.assertTrue(any("home clear again" in e for e in ctrl.events), ctrl.events)
+
+    def test_wall_just_inside_standoff_keeps_old_behaviour(self):
+        # nearest wall 1.10 m from home: plannable (>= min_standoff 1.04), so no home-blocked state
+        wall = [(-1.5, -1.1, -3.0, 3.0)]
+        ctrl, _pos, _t, _clr, _ = self._sim(wall, start=(3.0, 0.0), max_s=60.0)
+        self.assertFalse(any("home blocked" in e for e in ctrl.events), ctrl.events)
+
+    def test_obstacle_distance_sweep_near_home(self):
+        """Obstacle d m from home (wall beside home, or 0.9 m box between drone and home): below min_standoff
+        (1.04 m) RTH holds near home quickly; from 1.05 m it lands within the 0.30 m Tier 3 limit. Before the
+        2026-12-19 fixes: wall 1.05 m and every box <= 1.3 m ended in a hold (occlusion shadow over home,
+        0.12 m arrival unreachable past the shield)."""
+        for d in (0.9, 1.0, 1.05, 1.1, 1.2, 1.3):
+            for lab, walls, st in (("wall", [(-d - 0.4, -d, -3.0, 3.0)], (3.0, 0.0)),
+                                   ("box", [(d, d + 0.4, -0.45, 0.45)], (3.7, 0.0))):
+                ctrl, pos, t, min_clr, path_len = self._sim(walls, start=st, max_s=90.0)
+                where = "%s %.2f m: %s %s t=%.1f home %.2f" % (lab, d, ctrl.phase, ctrl.reason, t, np.hypot(*pos))
+                self.assertGreaterEqual(min_clr, 0.70, where)
+                if d < 1.04:
+                    self.assertEqual(ctrl.phase, "hold", where)
+                    self.assertTrue(ctrl.reason.startswith("home blocked"), where)
+                    self.assertLess(t, 40.0, where)
+                    self.assertLess(float(np.hypot(*pos)), 1.0, where)
+                else:
+                    self.assertEqual(ctrl.phase, "land", where)
+                    self.assertLessEqual(float(np.hypot(*pos)), 0.30, where)
+
+    def test_rth_started_next_to_home_lands(self):
+        """Start 0.2 m from home before any progress was recorded: the near-home arrival check once did
+        float - None (TypeError on every tick) - found in the flight #9 room replay."""
+        for start in ((0.2, 0.0), (0.0, 0.25), (0.05, 0.05)):
+            ctrl, pos, _t, _clr, _ = self._sim([], start=start, max_s=40.0)
+            self.assertEqual(ctrl.phase, "land", (start, ctrl.phase, ctrl.reason))
+            self.assertLess(float(np.hypot(*pos)), 0.15)
+
+    def test_home_boxed_in_holds_near_home(self):
+        # Home boxed in on three sides 0.8 m out, drone starts behind the closed side: hold at a free spot near home.
+        walls = [(-0.9, -0.8, -0.9, 0.9), (0.8, 0.9, -0.9, 0.9), (-0.9, 0.9, 0.8, 0.9)]
+        ctrl, pos, t, min_clr, path_len = self._sim(walls, start=(0.0, 3.0), max_s=120.0)
+        self.assertEqual(ctrl.phase, "hold", (ctrl.phase, ctrl.reason))
+        self.assertTrue(ctrl.reason.startswith("home blocked"), ctrl.reason)
+        self.assertLess(t, 60.0, "%.1f s %s" % (t, ctrl.reason))
+        self.assertLessEqual(float(np.hypot(*pos)), 2.7)
+        self.assertGreaterEqual(min_clr, 0.70)
+
+    # --- executive -------------------------------------------------------------------------------
+
+    def _ready_exec(self, dry_run=True):
+        oe, adv = self.oe, self.adv
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=dry_run), transport=oe.MockTransport())
+        return ex
+
+    def test_live_switch_rules_and_one_flight(self):
+        oe, adv = self.oe, self.adv
+        ex = self._ready_exec()
+        ex.update_status(1.0, oe.ARMING_STATE_DISARMED, oe.NAV_POSCTL)
+        ok, msg = ex.set_live(1.0, True)
+        self.assertTrue(ok, msg)
+        self.assertFalse(ex.cfg.dry_run)
+        self.assertFalse(ex.status(1.0)["dry_run"])
+        self.assertTrue(ex.status(1.0)["live_one_flight"])
+        # fly: arm, then disarm -> dry-run again
+        ex.update_status(2.0, oe.ARMING_STATE_ARMED, oe.NAV_POSCTL)
+        self.assertFalse(ex.cfg.dry_run)
+        ok, msg = ex.set_live(2.5, True)  # already live; re-arming LIVE in the air is refused
+        self.assertFalse(ok)
+        ex.update_status(3.0, oe.ARMING_STATE_DISARMED, oe.NAV_POSCTL)
+        self.assertTrue(ex.cfg.dry_run, "LIVE must end at disarm")
+        # never while armed
+        ex.update_status(4.0, oe.ARMING_STATE_ARMED, oe.NAV_POSCTL)
+        ok, msg = ex.set_live(4.0, True)
+        self.assertFalse(ok)
+        self.assertTrue(ex.cfg.dry_run)
+        # never while a task runs (either direction)
+        ex2 = self._ready_exec(dry_run=False)
+        adv._seed_ready_exec(ex2, t=10.0, pos=(3.0, 0.0, -1.0))
+        adv._enter_offboard_live(ex2, 10.0, is_rth=True)
+        ok, msg = ex2.set_live(13.0, False)
+        self.assertFalse(ok, msg)
+        self.assertFalse(ex2.cfg.dry_run)
+
+    def test_live_switch_http_route(self):
+        oe, on = self.oe, self.on
+        ex = self._ready_exec()
+        ex.update_status(1.0, oe.ARMING_STATE_DISARMED, oe.NAV_POSCTL)
+        br = on.CommandBridge(ex, lambda: 1.0)
+        code, obj = br.handle("POST", "/live/set", {"live": "yes"})
+        self.assertEqual(code, 400)
+        code, obj = br.handle("POST", "/live/set", {"live": True})
+        self.assertEqual((code, obj["dry_run"]), (200, False))
+        code, obj = br.handle("POST", "/live/set", {"live": False})
+        self.assertEqual((code, obj["dry_run"]), (200, True))
+        import bench_ctl
+        self.assertIn("/live/set", bench_ctl.OFFBOARD_PROXY_PATHS if hasattr(bench_ctl, "OFFBOARD_PROXY_PATHS")
+                      else open(os.path.join(JETSON_DIR, "bench_ctl.py")).read())
+
+    def test_dry_run_landing_ends_idle_not_fault(self):
+        oe = self.oe
+        ex = self._ready_exec(dry_run=True)
+        ex.state = oe.STATE_ACTIVE_RTH
+        ex._initiate_landing(5.0, "rth_land")
+        self.assertEqual(ex.state, oe.STATE_IDLE)
+        self.assertIn("would command Auto.Land", ex.last_reason)
+        self.assertEqual((len(ex.transport.commands), len(ex.transport.setpoints)), (0, 0))
+        ex_live = self._ready_exec(dry_run=False)
+        ex_live.state = oe.STATE_ACTIVE_RTH
+        ex_live._initiate_landing(5.0, "rth_land")
+        self.assertEqual(ex_live.state, oe.STATE_LANDING)
+
+    def test_rth_refusal_lists_only_blockers(self):
+        """Flight #9: refused for position, but the message also showed the 3.75 V mission reserve."""
+        oe, adv = self.oe, self.adv
+        ex = self._ready_exec()
+        adv._seed_ready_exec(ex, t=10.0, pos=(3.0, 0.0, -1.0))
+        t = 10.05
+        ex.update_battery(t, 4 * 3.63, 0.5, cell_count=4)   # below mission reserve, above critical
+        ex.update_vio(t, 33, lag_ms=0.0, source="none")      # the real blocker
+        ok, msg = ex.start_rth(t)
+        self.assertFalse(ok)
+        self.assertIn("vio_ok", msg)
+        self.assertNotIn("battery_ok", msg)
+        ex.update_vio(t + 0.05, 95, lag_ms=20.0, source="lidar")
+        ok, msg = ex.start_rth(t + 0.05)
+        self.assertTrue(ok, "RTH must not be battery-gated above critical: %s" % msg)
+
+
+
+class TestFlight10Fixes(unittest.TestCase):
+    """2026-12-19 fixes after the first live RTHs (flight #10, sess259/log100-102): climb to the cruise height
+    first, no yaw chase near home, no pad steps without a pad camera, RTH-controlled Tier 3 descent to 0.70 m,
+    and land instead of HOLDING when position is lost over the checked home spot."""
+
+    @classmethod
+    def setUpClass(cls):
+        for d in (JETSON_DIR, os.path.dirname(os.path.abspath(__file__))):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        import rth
+        import offboard_exec as oe
+        import test_adversarial_nav_ui as adv
+        cls.rth, cls.oe, cls.adv = rth, oe, adv
+
+    def _sim(self, start, yaw0, h0, height, params=None, walls=(), walk=0.0, seed=0, max_s=90.0):
+        adv, rth = self.adv, self.rth
+        rng = np.random.RandomState(seed)
+        ctrl = rth.Return(0.0, height=height, params=params)
+        pos = np.array(start, dtype=np.float64)
+        yaw, h, dt = yaw0, h0, 0.05
+        d = np.zeros(2)
+        log = []
+        for i in range(int(max_s / dt)):
+            t = i * dt
+            if np.hypot(*pos) < 1.5 and walk > 0:
+                d += rng.normal(0.0, walk * math.sqrt(dt), 2)
+            est = pos + d
+            v = ctrl.step(t, -est, yaw, h, adv._raycast_72_bins(pos, yaw, list(walls)), mapped=None, fix=None, fresh=True)
+            self.assertTrue(np.isfinite(v).all())
+            log.append((t, ctrl.phase, h, float(np.hypot(v[0], v[1])), float(v[2]), float(v[3]), float(np.hypot(*est))))
+            if ctrl.phase in ("land", "hold", "cancel"):
+                break
+            pos = pos + v[:2] * dt
+            h = h - v[2] * dt
+            yaw = rth.wrap(yaw + v[3] * dt)
+        return ctrl, log
+
+    def test_climbs_to_cruise_height_before_moving(self):
+        ctrl, log = self._sim((4.0, 0.0), math.pi, 1.2, 1.5, params={"pad_available": False})
+        self.assertEqual(ctrl.phase, "land", ctrl.reason)
+        moving = [r for r in log if r[3] > 0.05]
+        self.assertTrue(moving)
+        self.assertGreaterEqual(moving[0][2], 1.42, "moved off at %.2f m" % moving[0][2])
+        cruise = [r[2] for r in log if r[1] in ("retrace", "return") and r[3] > 0.2]
+        self.assertGreater(min(cruise), 1.40)
+        # higher than requested: keep it; above the cap: come down to 2.5 m
+        for h0, want in ((2.0, 2.0), (2.8, 2.5)):
+            c = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+            c.step(0.0, np.array([-3.0, 0.0]), 0.0, h0, self.adv._raycast_72_bins((3.0, 0.0), 0.0, []), fresh=True)
+            self.assertAlmostEqual(c.height, want, places=2)
+
+    def test_no_yaw_chase_near_home_without_pad(self):
+        """RTH 2: 200 deg spin 0.3-0.5 m from home while the estimate wandered. Now: heading held within 1 m."""
+        for seed in range(4):
+            ctrl, log = self._sim((0.7, 0.3), 2.0, 1.5, 1.5, params={"pad_available": False}, walk=0.10, seed=seed)
+            turn = sum(abs(r[5]) * 0.05 for r in log if r[6] < 1.0)
+            self.assertEqual(ctrl.phase, "land", (seed, ctrl.reason))
+            self.assertLess(math.degrees(turn), 2.0, "seed %d turned %.0f deg near home" % (seed, math.degrees(turn)))
+
+    def test_no_pad_skips_align_and_descends_to_handover(self):
+        ctrl, log = self._sim((3.0, 1.0), 2.5, 1.2, 1.5, params={"pad_available": False})
+        phases = [r[1] for r in log]
+        self.assertEqual(ctrl.phase, "land", ctrl.reason)
+        self.assertNotIn("align", phases)
+        t_arr = next(r[0] for r in log if r[1] == "acquire")
+        self.assertLess(log[-1][0] - t_arr, 3.0, "arrival -> land %.1f s" % (log[-1][0] - t_arr))
+        self.assertLessEqual(log[-1][2], 0.76)
+        self.assertGreaterEqual(log[-1][2], 0.65)
+        self.assertLessEqual(max(r[4] for r in log), 0.50 + 1e-9)
+        self.assertTrue(any("no pad camera" in e for e in ctrl.events))
+
+    def test_pad_available_keeps_align(self):
+        ctrl, log = self._sim((3.0, 1.0), 2.5, 1.05, 1.05)
+        self.assertIn("align", [r[1] for r in log])
+
+    def test_clearance_change_during_descent_lands(self):
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+        clear = self.adv._raycast_72_bins((0.0, 0.0), 0.0, [])
+        h, t = 1.5, 0.0
+        while ctrl.phase != "land" and t < 10.0:
+            bins = clear.copy()
+            if ctrl._t3_desc and h < 1.2:
+                bins[10] = 90  # something 0.9 m away appears during the descent
+            v = ctrl.step(t, np.array([0.02, 0.0]), 0.0, h, bins, fresh=True)
+            self.assertNotEqual(ctrl.phase, "hold", ctrl.reason)
+            h -= v[2] * 0.05
+            t += 0.05
+        self.assertEqual(ctrl.phase, "land")
+        self.assertTrue(any("clearance changed during the descent" in e for e in ctrl.events), ctrl.events)
+        self.assertGreater(h, 0.9)
+
+    # --- executive -------------------------------------------------------------------------------
+
+    def _live_rth(self, pos, height_m=1.5):
+        oe, adv = self.oe, self.adv
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=False), transport=oe.MockTransport())
+        adv._seed_ready_exec(ex, t=10.0, pos=pos)
+        t = adv._enter_offboard_live(ex, 10.0, is_rth=True, height_m=height_m)
+        return ex, t
+
+    def _lose_position(self, ex, t, secs):
+        for _ in range(int(secs / 0.05)):
+            t += 0.05
+            self.adv._refresh_telem(ex, t)
+            ex.update_vio(t, quality=55, lag_ms=0.0, source="holdover")
+            ex.step(t)
+            if ex.state in (self.oe.STATE_LANDING, self.oe.STATE_HOLDING):
+                break
+        return t
+
+    def test_position_loss_over_checked_home_spot_lands(self):
+        oe = self.oe
+        ex, t = self._live_rth((0.05, 0.0, -1.0), height_m=1.05)  # the mock holds 1.05 m
+        for _ in range(10):  # arrive -> acquire, spot checked (the mock never descends)
+            t += 0.05
+            self.adv._refresh_telem(ex, t)
+            ex.step(t)
+        self.assertFalse(ex.rth_ctrl._pad_available, "no update_rth_perception -> no pad steps")
+        self.assertEqual(ex.rth_ctrl.phase, "acquire")
+        self._lose_position(ex, t, 6.0)
+        self.assertEqual(ex.state, oe.STATE_LANDING, ex.last_reason)
+        self.assertIn("position lost over the checked home spot", ex.last_reason)
+
+    def test_position_loss_away_from_home_still_holds(self):
+        oe = self.oe
+        ex, t = self._live_rth((2.0, 0.0, -1.0))
+        self._lose_position(ex, t, 6.0)
+        self.assertEqual(ex.state, oe.STATE_HOLDING, ex.last_reason)
+
+    def test_perception_feed_turns_pad_steps_on(self):
+        oe = self.oe
+        ex, t = self._live_rth((2.0, 0.0, -1.0))
+        t += 0.05
+        ex.update_rth_perception(mapped=None, pad_fix=None, overhead_clear=False, t=t)
+        self.adv._refresh_telem(ex, t)
+        ex.step(t)
+        self.assertTrue(ex.rth_ctrl._pad_available)
+
+    def test_console_requests_1p5_m(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "flight_console.py")).read()
+        self.assertIn("RTH_HEIGHT_M = 1.5", src)
+        self.assertIn('{"height_m": RTH_HEIGHT_M', src)
+
+
+
+class TestScSwitchRth(unittest.TestCase):
+    """SC switch on the transmitter (2026-12-19): SC into up starts RTH (live even with the console in dry-run),
+    SC leaving up cancels it to Position; edge-triggered; RTH-started Auto.Land is aborted too, a critical-battery
+    landing is not."""
+
+    @classmethod
+    def setUpClass(cls):
+        for d in (JETSON_DIR, os.path.dirname(os.path.abspath(__file__))):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        import offboard_exec as oe
+        import test_adversarial_nav_ui as adv
+        cls.oe, cls.adv = oe, adv
+
+    def _exec(self, dry_run=True, pos=(3.0, 0.0, -1.0)):
+        oe = self.oe
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=dry_run), transport=oe.MockTransport())
+        self.adv._seed_ready_exec(ex, t=10.0, pos=pos)
+        return ex
+
+    def _tick(self, ex, t, sc, nav=None, rc=(0.0, 0.0, 0.0, 0.0), sticks_moving=False):
+        oe = self.oe
+        if nav is None:
+            nav = oe.NAV_OFFBOARD if (ex._mode_cmd_sent_t is not None or ex.state == oe.STATE_ACTIVE_RTH) else oe.NAV_POSCTL
+        self.adv._refresh_telem(ex, t, nav=nav, rc=rc, sticks_moving=sticks_moving)
+        ex.update_rc(t, rc[0], rc[1], rc[2], rc[3], valid=True, aux=(sc, 0.0, 0.0, 0.0, 0.0, 0.0),
+                     sticks_moving=sticks_moving)
+        if ex._mode_cmd_sent_t is not None and not ex._mode_cmd_acked:
+            ex.update_command_ack(t, oe.CMD_DO_SET_MODE, oe.CMD_RESULT_ACCEPTED)
+        ex.step(t)
+
+    def _fly_sc(self, ex, t, seq):
+        for sc, n in seq:
+            for _ in range(n):
+                t += 0.05
+                self._tick(ex, t, sc)
+        return t
+
+    def _modes(self, ex, since=0):
+        return [tuple(c["params"][:3]) for c in ex.transport.commands[since:] if c["command"] == self.oe.CMD_DO_SET_MODE]
+
+    def test_sc_up_starts_live_rth_and_middle_cancels(self):
+        oe = self.oe
+        ex = self._exec(dry_run=True)
+        t = self._fly_sc(ex, 10.0, [(0.0, 5), (1.0, 60)])
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH, ex.last_reason)
+        self.assertFalse(ex.cfg.dry_run, "an SC RTH is live")
+        self.assertTrue(ex.status(t)["rc_rth"]["active"])
+        self.assertGreater(len(ex.transport.setpoints), 0, "setpoints really sent")
+        n = len(ex.transport.commands)
+        t = self._fly_sc(ex, t, [(0.0, 1)])
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        self.assertIn("SC switch left up", ex.last_reason)
+        self.assertEqual(self._modes(ex, n), [oe.PX4_MODE_POSCTL])
+        ex.update_status(t + 0.1, oe.ARMING_STATE_DISARMED, oe.NAV_POSCTL)
+        self.assertTrue(ex.cfg.dry_run, "back to dry-run at disarm")
+
+    def test_sc_already_up_does_nothing_until_cycled(self):
+        oe = self.oe
+        ex = self._exec()
+        t = self._fly_sc(ex, 10.0, [(1.0, 40)])
+        self.assertEqual(ex.state, oe.STATE_IDLE)
+        t = self._fly_sc(ex, t, [(0.0, 3), (1.0, 3)])
+        self.assertIn(ex.state, (oe.STATE_ENTERING, oe.STATE_ACTIVE_RTH))
+
+    def test_stick_cancel_then_sc_needs_cycle(self):
+        oe = self.oe
+        ex = self._exec(dry_run=False)
+        t = self._fly_sc(ex, 10.0, [(0.0, 3), (1.0, 60)])
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        t += 0.05
+        self._tick(ex, t, 1.0, rc=(0.0, 0.4, 0.0, 0.0), sticks_moving=True)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        t = self._fly_sc(ex, t, [(1.0, 20)])
+        self.assertEqual(ex.state, oe.STATE_CANCELLED, "SC still up: no restart")
+        t = self._fly_sc(ex, t, [(0.0, 2), (1.0, 2)])
+        self.assertIn(ex.state, (oe.STATE_ENTERING, oe.STATE_ACTIVE_RTH))
+
+    def test_sc_up_refused_on_ground_stays_dry_run(self):
+        oe = self.oe
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=True), transport=oe.MockTransport())
+        self.adv._seed_ready_exec(ex, t=10.0)
+        ex.update_land_detected(10.0, landed=True, ground_contact=True)
+        t = 10.0
+        for sc in (0.0, 0.0, 1.0, 1.0):
+            t += 0.05
+            self.adv._refresh_telem(ex, t, nav=oe.NAV_POSCTL, landed=True)
+            ex.update_rc(t, 0.0, 0.0, 0.0, 0.0, valid=True, aux=(sc, 0, 0, 0, 0, 0))
+            ex.step(t)
+        self.assertNotIn(ex.state, (oe.STATE_ENTERING, oe.STATE_ACTIVE_RTH))
+        self.assertTrue(ex.cfg.dry_run)
+        self.assertTrue(any("SC up: RTH refused" in e for e in ex.events), list(ex.events)[-3:])
+
+    def test_sc_middle_aborts_rth_auto_land_not_battery_land(self):
+        oe = self.oe
+        ex = self._exec(dry_run=False)
+        t = self._fly_sc(ex, 10.0, [(0.0, 3), (1.0, 60)])
+        ex._initiate_landing(t, "rth_land")
+        ex._land_accepted = True
+        n = len(ex.transport.commands)
+        t += 0.05
+        self._tick(ex, t, 0.0, nav=oe.NAV_AUTO_LAND)
+        self.assertEqual(ex.state, oe.STATE_CANCELLED)
+        self.assertEqual(self._modes(ex, n), [oe.PX4_MODE_POSCTL])
+        # critical-battery landing: SC to middle does not abort it
+        ex2 = self._exec(dry_run=False)
+        t = self._fly_sc(ex2, 10.0, [(0.0, 3), (1.0, 60)])
+        ex2._initiate_landing(t, "critical_battery_land")
+        ex2._land_accepted = True
+        n = len(ex2.transport.commands)
+        t += 0.05
+        self._tick(ex2, t, 0.0, nav=oe.NAV_AUTO_LAND)
+        self.assertEqual(ex2.state, oe.STATE_LANDING)
+        self.assertEqual(self._modes(ex2, n), [])
+
+    def test_switch_off_when_unmapped_index(self):
+        oe = self.oe
+        ex = oe.OffboardExecutive(oe.ExecConfig(dry_run=True, rc_rth_aux_index=None), transport=oe.MockTransport())
+        self.adv._seed_ready_exec(ex, t=10.0, pos=(3.0, 0.0, -1.0))
+        t = self._fly_sc(ex, 10.0, [(0.0, 3), (1.0, 10)])
+        self.assertEqual(ex.state, oe.STATE_IDLE)
+
+
+
+class TestHomeAnchorFlight12(unittest.TestCase):
+    """2026-12-21: flight #12 RTH 3 (sess261/log102, bag rec_20261220_092257) handed off to Auto.Land 0.19 m from
+    EKF home and landed ~1.1 m from the take-off spot. The lidar home snapshot matches return scans to the scans taken
+    while hovering after take-off; RTH aims at home + the measured EKF error (rth.py home_shift)."""
+
+    FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "flight12_home_anchor.npz")
+
+    @classmethod
+    def setUpClass(cls):
+        for d in (JETSON_DIR, os.path.join(os.path.dirname(JETSON_DIR), "loopclose"),
+                  os.path.dirname(os.path.abspath(__file__))):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        import home_anchor
+        import rth
+        import offboard_exec as oe
+        import test_adversarial_nav_ui as adv
+        cls.ha, cls.rth, cls.oe, cls.adv = home_anchor, rth, oe, adv
+
+    def _replay(self, k):
+        D = np.load(self.FIX)
+        rows, pts = D["f%d_rows" % k], D["f%d_pts" % k]
+        A = self.ha.HomeScanAnchor()
+        out, i0 = [], 0
+        A.max_cap = 0
+        for r in rows:
+            n_p = int(r[7])
+            L = pts[i0:i0 + n_p].astype(np.float64)
+            i0 += n_p
+            st = A.on_scan(r[0], L, (r[1], r[2]), r[3], r[4], r[5], bool(r[6]))
+            A.max_cap = max(A.max_cap, A.n_cap)
+            out.append((r[0], st, A.err, A.inside, (r[1], r[2])))
+        return A, out
+
+    def test_flight12_rth3_locks_on_the_real_error(self):
+        """Independent scan-to-scan ICP (start-hover cloud, scipy) put RTH 3's EKF error at ~(-1.1, +0.22) m N/E."""
+        A, out = self._replay(3)
+        self.assertGreaterEqual(A.max_cap, 12)
+        locks = [o for o in out if o[1] == "lock" and o[0] > 50.0]
+        self.assertTrue(locks, "no lock on RTH 3")
+        t_lock, err = locks[0][0], locks[0][2]
+        self.assertLess(t_lock, 84.0, "lock at %.1f s, RTH reached home at 83.1 s" % t_lock)
+        self.assertLess(math.hypot(err[0] + 1.15, err[1] - 0.25), 0.20, err)
+        for o in locks:
+            self.assertLess(math.hypot(o[2][0] + 1.15, o[2][1] - 0.25), 0.25, o)
+
+    def test_flight12_rth2_locks_and_rth1_stays_small(self):
+        _, out2 = self._replay(2)
+        locks2 = [o for o in out2 if o[1] == "lock" and o[0] > 50.0]
+        self.assertTrue(locks2)
+        self.assertLess(locks2[0][0], 86.0)
+        for o in locks2:  # scipy reference ~(-0.23, +0.26)
+            self.assertLess(math.hypot(o[2][0] + 0.23, o[2][1] - 0.30), 0.25, o)
+        _, out1 = self._replay(1)
+        for o in out1:  # RTH 1 "landed OK"; the hall has a second ICP minimum 0.5-0.6 m north
+            if o[1] == "lock" and o[0] > 50.0:
+                self.assertLess(math.hypot(*o[2]), 0.50, o)
+
+    def test_no_lock_outside_the_radius_and_reset_on_disarm(self):
+        for k in (1, 2, 3):
+            A, out = self._replay(k)
+            for o in out:
+                if o[1] == "far":
+                    self.assertIsNone(o[2])
+            A.on_scan(200.0, np.zeros((5, 2)), (0.0, 0.0), 0.0, 0.0, 0.0, False)
+            self.assertIsNone(A.grid)
+            self.assertFalse(A.status()["ok"])
+
+    def test_search_must_outscore_the_uncorrected_match_before_first_lock(self):
+        anchor = self.ha.HomeScanAnchor()
+        anchor.grid = object()
+        anchor.centre = (0.0, 0.0)
+        anchor._search = lambda *args, **kw: (np.array([0.8, 0.0, 0.0]), None)
+
+        def icp(grid, points, prior):
+            count = 50 if prior[0] > 0.5 else 48
+            return {"pose": prior, "rank": 3, "n": 80, "inl": count / 80,
+                    "n_d10": count, "inl_vis": 0.8, "med_res": 0.03}
+
+        anchor._icp = icp
+        for t in (1.0, 1.3, 1.6):
+            result = anchor.on_scan(t, np.zeros((80, 2)), (0.0, 0.0), 0.0, 1.0, 0.0, True)
+            self.assertEqual(result, "ambig")
+        self.assertFalse(anchor.status()["ok"])
+
+    def test_synthetic_room_offsets(self):
+        """Box room 6 x 4 m with an inner corner; EKF offset (0.8, -0.4) on return -> lock within 0.10 m."""
+        rng = np.random.RandomState(3)
+        walls = [((-2.0, 4.0), (-1.5, -1.5)), ((-2.0, 4.0), (2.5, 2.5)), ((-2.0, -2.0), (-1.5, 2.5)),
+                 ((4.0, 4.0), (-1.5, 2.5)), ((1.0, 2.0), (1.0, 1.0)), ((1.0, 1.0), (1.0, 2.5))]
+
+        def scan(px, py, yaw):
+            out = []
+            for a in np.radians(np.arange(0, 360, 2.0)):
+                c, s_ = math.cos(a + yaw), math.sin(a + yaw)
+                best = 9.0
+                for (x0, x1), (y0, y1) in walls:
+                    if abs(x1 - x0) < 1e-9 and abs(c) > 1e-9:
+                        tt = (x0 - px) / c
+                        yy = py + tt * s_
+                        if tt > 0 and min(y0, y1) <= yy <= max(y0, y1):
+                            best = min(best, tt)
+                    if abs(y1 - y0) < 1e-9 and abs(s_) > 1e-9:
+                        tt = (y0 - py) / s_
+                        xx = px + tt * c
+                        if tt > 0 and min(x0, x1) <= xx <= max(x0, x1):
+                            best = min(best, tt)
+                if best < 8.5:
+                    r = best + rng.normal(0, 0.01)
+                    out.append((r * math.cos(a), r * math.sin(a)))
+            return np.array(out)
+
+        for off in ((0.8, -0.4), (0.0, 0.0)):
+            A = self.ha.HomeScanAnchor()
+            t = 0.0
+            for i in range(20):  # hover over the take-off spot (FLU x = N, y = -E)
+                t += 0.17
+                A.on_scan(t, scan(0.0, 0.0, 0.0), (0.0, 0.0), 0.0, 1.2, 0.0, True)
+            A.force_finish()
+            self.assertIsNotNone(A.grid)
+            st = None
+            for i in range(30):  # back near home, truth (0.3, -0.2) N/E, EKF = truth + off
+                t += 0.17
+                tn, te = 0.3, -0.2
+                st = A.on_scan(t, scan(tn, -te, -0.3), (tn + off[0], te + off[1]), 0.3, 1.2, 0.1, True)
+            self.assertTrue(A.locked, st)
+            self.assertLess(math.hypot(A.err[0] - off[0], A.err[1] - off[1]), 0.10, (off, A.err))
+
+    def _rth_run(self, d, shift_from=1.5, shift_after_acquire=False, pending_s=0.0, max_s=90.0):
+        """Return via step_exec; estimate = truth + d. The snapshot error (d) is fed within shift_from m of home."""
+        rth, adv = self.rth, self.adv
+        ctrl = rth.Return(0.0, height=1.5, params={"pad_available": False})
+        pos = np.array([4.0, 0.0])
+        yaw, h, dt = math.pi, 1.5, 0.05
+        t_acq = None
+        log = []
+        for i in range(int(max_s / dt)):
+            t = i * dt
+            est = pos + np.asarray(d)
+            near = np.hypot(*pos) < shift_from
+            if ctrl.phase == "acquire" and t_acq is None:
+                t_acq = t
+            give = near and (not shift_after_acquire or (t_acq is not None and t - t_acq >= pending_s))
+            obs = {"t": t, "pos_ned": (est[0], est[1], -h), "yaw": yaw, "h": h,
+                   "bins": adv._raycast_72_bins(pos, yaw, []), "home": {"valid": True, "n": 0.0, "e": 0.0},
+                   "fresh": True, "bins_fresh": True, "h_valid": True, "vio_required": False,
+                   "home_shift": tuple(d) if give else None,
+                   "home_pending": bool(near and not give)}
+            out = ctrl.step_exec(obs)
+            v = np.array([out["vn"], out["ve"], out["vd"], out["yaw_rate"]])
+            log.append((t, ctrl.phase, float(np.hypot(*pos))))
+            if ctrl.phase in ("land", "hold", "cancel"):
+                break
+            pos = pos + v[:2] * dt
+            h = h - v[2] * dt
+            yaw = rth.wrap(yaw + v[3] * dt)
+        return ctrl, pos, log
+
+    def test_rth_lands_on_the_real_home_with_the_shift(self):
+        d = (-1.15, 0.25)  # flight #12 RTH 3
+        ctrl, pos, _ = self._rth_run(d, shift_from=0.0)  # never fed: the flown behaviour
+        self.assertEqual(ctrl.phase, "land", ctrl.reason)
+        self.assertGreater(np.hypot(*pos), 1.0)
+        ctrl, pos, log = self._rth_run(d)
+        self.assertEqual(ctrl.phase, "land", ctrl.reason)
+        self.assertLess(np.hypot(*pos), 0.32, pos)
+        self.assertTrue(any("lidar home snapshot" in e for e in ctrl.events))
+
+    def test_rth_late_lock_in_acquire_flies_back_instead_of_holding(self):
+        for d in ((-1.15, 0.25), (-0.23, 0.30)):
+            ctrl, pos, log = self._rth_run(d, shift_after_acquire=True, pending_s=2.4)
+            self.assertEqual(ctrl.phase, "land", (d, ctrl.reason))
+            self.assertLess(np.hypot(*pos), 0.32, (d, pos))
+            phases = [r[1] for r in log]
+            i_acq = phases.index("acquire")
+            if math.hypot(*d) > 0.25:
+                self.assertIn("return", phases[i_acq:], d)
+
+    def test_rth_pending_wait_is_bounded(self):
+        """Snapshot matching but never locking (RTH 1's two-minima hall): descend after home_anchor_wait_s."""
+        ctrl, pos, log = self._rth_run((0.0, 0.0), shift_after_acquire=True, pending_s=1e9)
+        self.assertEqual(ctrl.phase, "land", ctrl.reason)
+        t_acq = next(r[0] for r in log if r[1] == "acquire")
+        self.assertLess(log[-1][0] - t_acq, 3.0 + 3.0)
+
+    def test_home_shift_below_hover_floor_keeps_the_existing_hold(self):
+        ctrl = self.rth.Return(0.0, height=1.05, params={"pad_available": False})
+        ctrl.phase = "acquire"
+        ctrl.arrival = 10.0
+        out = ctrl.step_exec({
+            "t": 10.1, "pos_ned": (0.0, 0.0, -0.45), "yaw": 0.0, "h": 0.45,
+            "bins": np.full(72, 800, dtype=np.uint16),
+            "home": {"valid": True, "n": 0.0, "e": 0.0},
+            "fresh": True, "bins_fresh": True, "h_valid": True,
+            "vio_required": False, "home_shift": (0.46, 0.0),
+        })
+        self.assertEqual(ctrl.phase, "hold")
+        self.assertEqual((out["vn"], out["ve"], out["vd"]), (0.0, 0.0, 0.0))
+
+    def test_shift_frozen_once_descending(self):
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+        ctrl._t3_desc = True
+        ctrl._update_home_shift(0.0, (1.0, 0.0), True)
+        self.assertEqual(list(ctrl._home_shift), [0.0, 0.0])
+        self.assertFalse(ctrl._home_pending)
+        ctrl._t3_desc = False
+        ctrl._update_home_shift(0.0, (5.0, 0.0), False)  # above home_shift_max_m
+        self.assertEqual(list(ctrl._home_shift), [0.0, 0.0])
+        ctrl._update_home_shift(0.0, (float("nan"), 0.0), False)
+        self.assertEqual(list(ctrl._home_shift), [0.0, 0.0])
+
+    def test_executive_home_anchor_gating(self):
+        ex = self.oe.OffboardExecutive(self.oe.ExecConfig())
+        self.assertEqual(ex._home_anchor_obs(10.0), (None, False))
+        ha = {"ok": True, "ready": True, "inside": True, "err_n": -1.2, "err_e": 0.25, "lock_age_s": 0.3,
+              "snap_age_s": 0.2}
+        ex.update_home_anchor(10.0, ha)
+        self.assertEqual(ex._home_anchor_obs(10.2), ((-1.2, 0.25), False))
+        self.assertEqual(ex._home_anchor_obs(12.0), (None, False))  # file not refreshed
+        ex.update_home_anchor(10.0, dict(ha, lock_age_s=3.0))
+        self.assertEqual(ex._home_anchor_obs(10.1), (None, True))  # old lock: matching, not locked now
+        ex.update_home_anchor(10.0, dict(ha, ok=False))
+        self.assertEqual(ex._home_anchor_obs(10.1), (None, True))
+        ex.update_home_anchor(10.0, dict(ha, ok=False, inside=False))
+        self.assertEqual(ex._home_anchor_obs(10.1), (None, False))
+        ex.update_home_anchor(10.0, dict(ha, err_n=3.0))
+        self.assertEqual(ex._home_anchor_obs(10.1), (None, True))
+        ex.cfg.home_anchor_enabled = False
+        ex.update_home_anchor(10.0, ha)
+        self.assertEqual(ex._home_anchor_obs(10.1), (None, False))
+
+
 if __name__ == "__main__":
     unittest.main()

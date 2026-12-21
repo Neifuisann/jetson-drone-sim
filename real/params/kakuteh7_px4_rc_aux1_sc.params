@@ -1,0 +1,10 @@
+# RTH from the transmitter (2026-12-19, pilot request after flight #10 / sess259): switch SC on the RadioMaster Pocket
+# starts and cancels RTH through offboard_exec.py (rc_rth_aux_index 1).
+# SC = ch7 on the Pocket's default layout (SB = ch6 and SD = ch8 confirmed 2026-11-23, docs/kakute-h7.md). In
+# sess259 log100-102 ch7 read 1500 (middle) except 1850 briefly in log101. RC7 calibrated 1000/1500/2000, RC7_REV 1,
+# so aux1 = -1 / 0 / +1. Mapping AUX1 changes nothing in PX4 itself (no payload/camera uses AUX1 here); it only
+# publishes ch7 as manual_control_setpoint.aux1 to the Jetson. Verify on the bench: the console's Autonomy line shows
+# "SC UP / middle / down" with the aux1 value as SC is flipped.
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261219_2017_pre_rc_aux1_sc.params
+# Vehicle-Id Component-Id Name Value Type
+1	1	RC_MAP_AUX1	7	6

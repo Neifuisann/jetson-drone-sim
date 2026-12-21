@@ -36,6 +36,18 @@
 #             --px4 --lidar and this, OpenVINS 13.6 Hz, vio_px4.py 15 Hz at 70-115 ms, load 6.4 (still
 #             drone, 2026-12-02 evening). The first such run that afternoon gave load 7 and OpenVINS
 #             7-9 Hz (cause of the difference not known); watch the OpenVINS rate in flight logs.
+# --no-offboard  (--px4 starts offboard_node.py, the Mission / RTH executive, by default since 2026-12-19)
+#             leave it out. offboard_node runs DRY-RUN unless --offboard-args contains --enable-live: it reads
+#             /fmu/out and the /dev/shm state files, computes the RTH / mission commands, logs them
+#             (data/offboard/offboard_<t>.jsonl, one line per tick while a task is active) and publishes
+#             nothing to the FC. It answers the console's Home / RTH buttons (bench_ctl.py -> 127.0.0.1:14680).
+#             The console's "RTH mode" button (POST /live/set) makes ONE flight live: only disarmed and idle,
+#             back to dry-run at the next disarm (2026-12-19), so the stack never has to be restarted for it.
+#             Default --shadow-follow: in dry-run the sticks do not cancel the shadow task, so a hand-flown
+#             return can be compared with what RTH would have commanded. Idle cost 9 % of a Nano core at
+#             load 8 (2026-12-19); RTH A* runs on its own thread (rth.py async_plan), 20 Hz tick p95 13 ms.
+# --offboard-args "..."  options for offboard_node.py instead of "--shadow-follow" (e.g. "--enable-live"
+#             for live on every flight; never by default).
 # --px4-dev   the adapter, default the one /dev/serial/by-id/*-port0 entry (CP210x, FTDI and CH34x
 #             adapters end in -port0; the Kakute's own USB and the RealSense do not).
 # --lidar-map (with --px4 --lidar) a map from real/loopclose/scan_loc.py map, in ~/drone_ws/data:
@@ -77,6 +89,8 @@
 #             the old stamps: replay those with 0.0148 - E/2. OpenVINS uses it fixed
 #             (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its
 #             filters or the IMU message.
+# For a camera-only CUDA trial, put libdrone_gpu_cuda.so in gpu/ir/ and write 1 to
+# data/.ir_cuda before Apply. Write 0 and Apply to revert. Other nodes keep their backend.
 # --rs "..."  extra rs_ir_pub.py options; default "--exposure 0 --alternate" (updated 2026-12-04):
 #             30 fps on USB 3 with the projector on every other frame; OpenVINS gets 15 Hz of clean
 #             exposure-compensated log tone-mapped IR (--tone-map, default on), depth comes from the
@@ -136,6 +150,8 @@ CLEAN30=0
 CLEAN30_TONE=
 PROFILE_IR=0
 WARM_MAP=
+OFFBOARD=1
+OFFBOARD_ARGS="--shadow-follow"
 CALIB_SET=0
 ROT_SET=0
 while [ $# -gt 0 ]; do
@@ -152,6 +168,8 @@ while [ $# -gt 0 ]; do
 	--px4-dev) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; PX4_DEV=$2; shift 2 ;;
 	--obstacles) OBSTACLES=1; shift ;;
 	--no-obstacles) OBSTACLES=0; shift ;;
+	--no-offboard) OFFBOARD=0; shift ;;
+	--offboard-args) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; OFFBOARD_ARGS=$2; shift 2 ;;
 	--lidar-map) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; LIDAR_MAP=$2; shift 2 ;;
 	--lidar-mount) [ $# -ge 2 ] || { echo "missing value for $1" >&2; exit 1; }; LIDAR_MOUNT=$2; LIDAR_MOUNT_SET=1; shift 2 ;;
 	--supervisor) SUPERVISOR=1; shift ;;
@@ -278,16 +296,22 @@ if [ -n "$IMG_ID" ] && [ ! -s "$ENVF" ]; then
 	if grep -q "^AMENT_PREFIX_PATH=.*ov_msckf" "$ENVF_TMP"; then mv "$ENVF_TMP" "$ENVF"; else rm -f "$ENVF_TMP"; fi
 fi
 if [ -s "$ENVF" ]; then ENTRY=(--env-file "$ENVF" --entrypoint /bin/bash); else ENTRY=(-e PYTHONPATH=/opt/rs); fi
+GPU_MOUNT=()
+if [ -d "$PWD/gpu" ]; then
+	GPU_MOUNT=(-v "$PWD/gpu:/opt/drone_gpu:ro")
+fi
 exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	--network host --ipc host --privileged -v /dev:/dev \
 	-v "$RS_LIB:$RS_LIB:ro" -v "$RS_PY:/opt/rs/pyrealsense2:ro" \
 	-v "$PWD/scripts:/scripts" -v "$PWD/openvins_bench:/config" -v "$PWD/data:/data" \
+	${GPU_MOUNT[@]+"${GPU_MOUNT[@]}"} \
 	-e CYCLONEDDS_URI="<CycloneDDS><Domain><Discovery><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex></Discovery><Internal><SocketReceiveBufferSize max=\"8MB\"/></Internal></Domain></CycloneDDS>" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
 	-e WARM_MAP="$WARM_MAP" \
 	-e CLEAN30="$CLEAN30" -e SHADOW="$SHADOW" -e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
+	-e OFFBOARD="$OFFBOARD" -e OFFBOARD_ARGS="$OFFBOARD_ARGS" \
 	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
 # The FC link (uXRCE agent / MAVLink) starts first, then the camera: the agent needs ~1 s for its
@@ -349,7 +373,16 @@ MOUNT_ARR=()
 [ -n "$LIDAR_MOUNT" ] && read -ra MOUNT_ARR <<< "$LIDAR_MOUNT"
 CAM_READY=/dev/shm/drone_vio/.camera_ready
 mkdir -p /dev/shm/drone_vio; rm -f "$CAM_READY"
-python3 /scripts/rs_ir_pub.py ${RS_RESET[@]+"${RS_RESET[@]}"} --ready-file "$CAM_READY" ${RS_ARR[@]+"${RS_ARR[@]}"} &
+IR_LIB_DIR=
+IR_NICE=()
+if [ "$(cat /data/.ir_cuda 2>/dev/null)" = 1 ] && [ -r /opt/drone_gpu/ir/libdrone_gpu_cuda.so ]; then
+    IR_LIB_DIR=/opt/drone_gpu/ir
+    RS_ARR+=(--profile-ir)
+    # Keep the 66.7 ms clean frame deadline during bag discovery. Normal CFS
+    # scheduling only, below the real-time DDS agent. No host priority change.
+    IR_NICE=(nice -n -3)
+fi
+DRONE_GPU_LIB_DIR="$IR_LIB_DIR" ${IR_NICE[@]+"${IR_NICE[@]}"} python3 /scripts/rs_ir_pub.py ${RS_RESET[@]+"${RS_RESET[@]}"} --ready-file "$CAM_READY" ${RS_ARR[@]+"${RS_ARR[@]}"} &
 RS_PID=$!
 # A private directory in this disposable container, not the host-shared /dev/shm.
 if [ "$REC" -eq 0 ]; then
@@ -375,7 +408,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 	# writing /data/.obstacles.json synchronously on the SD card stalled obstacle_px4.py up to 2.05 s
 	# (57 gaps > 1 s, 11x Hold) whenever Linux flushed dirty bag pages in log85 (2026-12-04).
 	mkdir -p /dev/shm/drone_vio
-	rm -f /dev/shm/drone_vio/.vio_px4.json /dev/shm/drone_vio/.obstacles.json /data/.vio_px4.json /data/.obstacles.json
+	rm -f /dev/shm/drone_vio/.vio_px4.json /dev/shm/drone_vio/.obstacles.json /dev/shm/drone_vio/.offboard.json /data/.vio_px4.json /data/.obstacles.json
 	if [ "$SUPERVISOR" = 1 ]; then
 		SUP_MAP=()
 		if [ -n "$LIDAR_MAP" ]; then
@@ -402,6 +435,11 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		if [ "${#OBST[@]}" -lt 2 ]; then
 			python3 /scripts/obstacle_px4.py ${OBST[@]+"${OBST[@]}"} --state-file /dev/shm/drone_vio/.obstacles.json &
 		fi
+	fi
+	if [ "$OFFBOARD" = 1 ]; then
+		# Dry-run unless OFFBOARD_ARGS has --enable-live (header). Word-split on purpose: plain options only.
+		# shellcheck disable=SC2086
+		python3 /scripts/offboard_node.py $OFFBOARD_ARGS --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json &
 	fi
 fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then

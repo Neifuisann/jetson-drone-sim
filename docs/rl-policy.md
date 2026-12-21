@@ -1,5 +1,7 @@
 # RL navigation policy (map-free point to point)
 
+The v6 GRU passed 6 of 6 offline scenarios with the shield. The flight stack has no live RL control. A remembered depth hit now needs 3 consecutive valid clear frames to clear early. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
+
 A small neural network that flies the drone from goal to goal (gates, gaps, a pad) using only
 what it sees: VIO velocity and attitude, the direction to the next goal, D430 depth and the lidar.
 Unlike the contest baseline ([competition-p2p.md](competition-p2p.md)), it is not given the

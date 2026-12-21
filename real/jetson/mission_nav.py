@@ -42,6 +42,8 @@ import heapq
 import json
 import math
 import os
+import threading
+import time
 
 import numpy as np
 
@@ -50,6 +52,21 @@ try:
 except ImportError:
     _cv2 = None
 
+from nav_primitives import (
+    ActivePerceptionYaw,
+    CbfQpSafetyFilter,
+    EgoBsplineOptimizer,
+    LidarBystanderTracker,
+    OrcaDynamicFilter,
+    SmoothVelocityFilter,
+    _QP_EPS,
+    _linear_program_1,
+    _linear_program_2,
+    _linear_program_3,
+    _sanitize_qp_lines,
+    make_halfplane,
+    solve_2d_halfplane_qp,
+)
 from offboard_exec import (
     NAN,
     OBS_INC_DEG,
@@ -399,6 +416,10 @@ class PlannerConfig(object):
         "orca_responsibility": 1.0,     # 1.0 = non-cooperative walking human (drone takes 100% duty)
         "orca_wall_yield_m": 0.72,      # temporary static wall standoff when passing human in narrow hall
         "tracker_min_speed_ms": 0.45,   # minimum tracked cluster speed to classify as moving bystander
+        "near_clear_frames": 12,        # consecutive clear depth frames required to carve < 1.65 m phantom cells
+        "async_plan": False,            # opt-in latest-request-wins background A* + EGO B-spline worker
+        "plan_accept_m": 0.80,          # max drone drift from async plan start to accept worker result
+        "info_bias_enabled": True,      # L3 bounded Fisher-info yaw bias inside D430 +-35 deg safe cone
     }
 
     def __init__(self, **kwargs):
@@ -437,6 +458,7 @@ class LocalOccupancyGrid(object):
         self.soft_pen = np.zeros((self.n_cells, self.n_cells), dtype=np.float32)
         self._occ_flat = self.occ.ravel()
         self._seen_flat = self.seen.ravel()
+        self._near_clear_hits = np.zeros(self.n_cells * self.n_cells, dtype=np.uint8)
         self._blocked_flat = bytearray(self.n_cells * self.n_cells)
         self._edt_src = np.empty((self.n_cells, self.n_cells), dtype=np.uint8)
         self._edt_dst = np.empty((self.n_cells, self.n_cells), dtype=np.float32)
@@ -501,6 +523,9 @@ class LocalOccupancyGrid(object):
 
     def update_from_bins(self, pos_ne, yaw, bins, max_hit_m=None):
         """Integrate one 72-bin obstacle_px4 scan (cm, BODY_FRD) into the local NED grid (vectorized NumPy)."""
+        # Only consecutive scans can certify clearance of a near obstacle.
+        previous_clear = self._near_clear_hits
+        self._near_clear_hits = np.zeros_like(previous_clear)
         if bins is None or len(bins) != OBS_NB:
             return
         if max_hit_m is None:
@@ -548,12 +573,17 @@ class LocalOccupancyGrid(object):
                         cj_b = cj[inb]
                         idx_b = ci_b * n_c + cj_b
                         seen_flat[idx_b] = True
-                        # Only carve occupancy inside the forward +-35 deg D430 depth cone AND
-                        # outside the 1.65 m low-table vertical-FOV blind zone (1.30 m level,
-                        # 1.59 m at +5 deg braking pitch) so rounding a 0.65 m table never erases it.
-                        carve_m = in_depth_cone[rr[inb]] & (dists[cc[inb]] >= np.float32(1.65))
-                        if np.any(carve_m):
-                            cidx = idx_b[carve_m]
+                        # Inside forward +-35 deg D430 depth cone:
+                        # - Beyond 1.65 m (outside low-table vFOV blind zone): carve immediately.
+                        # - Inside 1.65 m: track consecutive unobstructed far depth readings
+                        #   (r_m >= d + 0.45 m and r_m >= 2.0 m); carve phantom cells only after
+                        #   near_clear_frames consecutive confirmations so real close low tables
+                        #   seen briefly overhead during pitch/turns remain protected.
+                        in_dc = in_depth_cone[rr[inb]]
+                        dc_dists = dists[cc[inb]]
+                        far_carve = in_dc & (dc_dists >= np.float32(1.65))
+                        if np.any(far_carve):
+                            cidx = idx_b[far_carve]
                             cur_occ = occ_flat[cidx]
                             nz = cur_occ > np.float32(0.0)
                             if np.any(nz):
@@ -561,9 +591,42 @@ class LocalOccupancyGrid(object):
                                 was_occ = cur_occ[nz] >= occ_thresh
                                 new_occ = np.maximum(np.float32(0.0), cur_occ[nz] - np.float32(self.cfg.occ_miss_dec))
                                 occ_flat[cidx_nz] = new_occ
+                                self._near_clear_hits[cidx_nz] = np.uint8(0)
                                 if np.any(was_occ & (new_occ < occ_thresh)):
                                     dirty = True
                                     carved = True
+                        ray_r = r_m[rr[inb]]
+                        near_carve = (
+                            in_dc
+                            & (dc_dists < np.float32(1.65))
+                            & (ray_r >= np.float32(2.0))
+                            & (ray_r >= dc_dists + np.float32(0.45))
+                        )
+                        if np.any(near_carve):
+                            nidx = idx_b[near_carve]
+                            n_occ = occ_flat[nidx]
+                            nz_n = n_occ >= occ_thresh
+                            if np.any(nz_n):
+                                nidx_u = np.unique(nidx[nz_n])
+                                cnt = np.minimum(
+                                    np.uint16(255),
+                                    previous_clear[nidx_u].astype(np.uint16) + np.uint16(1),
+                                ).astype(np.uint8)
+                                self._near_clear_hits[nidx_u] = cnt
+                                ready = cnt >= np.uint8(max(3, int(self.cfg.near_clear_frames)))
+                                if np.any(ready):
+                                    ridx = nidx_u[ready]
+                                    was_occ_n = occ_flat[ridx] >= occ_thresh
+                                    new_occ_n = np.maximum(
+                                        np.float32(0.0),
+                                        occ_flat[ridx] - np.float32(max(self.cfg.occ_miss_dec * 2.0, 0.50)),
+                                    )
+                                    occ_flat[ridx] = new_occ_n
+                                    cleared_n = was_occ_n & (new_occ_n < occ_thresh)
+                                    if np.any(cleared_n):
+                                        self._near_clear_hits[ridx[cleared_n]] = np.uint8(0)
+                                        dirty = True
+                                        carved = True
 
         # Vectorized obstacle hit marking (close hits < 2.5 m latch immediately to protect against low tables)
         hits = (r_m < np.float32(max_hit_m)) & (r_m > np.float32(0.15))
@@ -585,6 +648,7 @@ class LocalOccupancyGrid(object):
                 inc = np.where(hr_b < np.float32(2.5), inc_close, np.float32(self.cfg.occ_hit_inc))
                 new_h = np.minimum(np.float32(self.cfg.occ_max), cur_h + inc)
                 occ_flat[hidx] = new_h
+                self._near_clear_hits[hidx] = np.uint8(0)
                 crossed = was_free & (new_h >= occ_thresh)
                 if np.any(crossed):
                     dirty = True
@@ -907,1168 +971,123 @@ class LocalOccupancyGrid(object):
         return smoothed[1:]
 
 
-class SmoothVelocityFilter(object):
-    """Accel- and jerk-limited 3D velocity + yaw-rate smoother matched to PX4 MPC limits."""
+# Core velocity filter, 2D QP, CBF-QP, EGO B-spline, ORCA, LidarBystanderTracker,
+# and ActivePerceptionYaw are imported from nav_primitives.py (single source of truth).
+
+
+def _snapshot_grid(grid):
+    """Consistent copy of LocalOccupancyGrid for non-blocking background A* + B-spline planning."""
+    g = LocalOccupancyGrid.__new__(LocalOccupancyGrid)
+    g.cfg = PlannerConfig.from_dict(grid.cfg.to_dict())
+    g.res = grid.res
+    g.half = grid.half
+    g.n_cells = grid.n_cells
+    g.origin = grid.origin.copy()
+    g.occ = grid.occ.copy()
+    g.seen = grid.seen.copy()
+    g.blocked = grid.blocked.copy()
+    g.soft_pen = grid.soft_pen.copy()
+    g._occ_flat = g.occ.ravel()
+    g._seen_flat = g.seen.ravel()
+    g._near_clear_hits = grid._near_clear_hits.copy()
+    g._blocked_flat = bytearray(grid._blocked_flat)
+    g._edt_src = np.empty((g.n_cells, g.n_cells), dtype=np.uint8)
+    g._edt_dst = np.empty((g.n_cells, g.n_cells), dtype=np.float32)
+    g._dirty = bool(grid._dirty)
+    g._dirty_carve = bool(grid._dirty_carve)
+    g._inflated_once = bool(grid._inflated_once)
+    g._pending_hits = list(grid._pending_hits)
+    g._hard_r_m = grid._hard_r_m
+    g._soft_r_m = grid._soft_r_m
+    g._soft_span = grid._soft_span
+    g._hard_r_cells = grid._hard_r_cells
+    g._soft_r_cells = grid._soft_r_cells
+    g._hard_disk = grid._hard_disk
+    g._soft_disk = grid._soft_disk
+    g._hd_di = grid._hd_di
+    g._hd_dj = grid._hd_dj
+    g._sd_di = grid._sd_di
+    g._sd_dj = grid._sd_dj
+    g._sd_w = grid._sd_w
+    return g
+
+
+class _MissionPlanWorker(object):
+    """Daemon thread running plan_astar() + EgoBsplineOptimizer.optimize() off the 20 Hz loop.
+
+    Latest request wins per owner so step_exec() stays < 2 ms p95 even under dense clutter replans.
+    """
 
     def __init__(self):
-        self.v = np.zeros(3, dtype=np.float64)
-        self.a = np.zeros(3, dtype=np.float64)
-        self.yaw_rate = 0.0
-        self._init = False
-
-    def reset(self, vel_ned=None):
-        if vel_ned is not None and _finite(*vel_ned):
-            self.v = np.array([float(vel_ned[0]), float(vel_ned[1]), float(vel_ned[2])], dtype=np.float64)
-        else:
-            self.v = np.zeros(3, dtype=np.float64)
-        self.a = np.zeros(3, dtype=np.float64)
-        self.yaw_rate = 0.0
-        self._init = True
-
-    def step(self, v_des, yaw_rate_des, dt, accel_xy, jerk_xy, accel_z=1.0, max_yaw_acc=1.5,
-             emergency_brake=False, brake_accel=1.25):
-        if not self._init:
-            self.reset()
-        dt = max(0.01, min(float(dt), 0.2)) if _finite(dt) else 0.05
-        vd = np.asarray(v_des, dtype=np.float64)
-        if vd.shape != (3,) or not np.isfinite(vd).all():
-            vd = np.zeros(3, dtype=np.float64)
-            emergency_brake = True
-        if not _finite(yaw_rate_des):
-            yaw_rate_des = 0.0
-        accel_xy = float(accel_xy) if (_finite(accel_xy) and float(accel_xy) > 0.05) else 0.80
-        jerk_xy = float(jerk_xy) if (_finite(jerk_xy) and float(jerk_xy) > 0.05) else 2.50
-        brake_accel = float(brake_accel) if (_finite(brake_accel) and float(brake_accel) > 0.05) else 1.25
-        if emergency_brake:
-            # Safety always beats comfort jerk limiting: allow crisp braking deceleration
-            dv = vd[:2] - self.v[:2]
-            dv_n = float(np.linalg.norm(dv))
-            max_dv = brake_accel * dt
-            if dv_n > max_dv:
-                self.v[:2] += dv * (max_dv / dv_n)
-            else:
-                self.v[:2] = vd[:2]
-            self.a[:2] = 0.0
-        else:
-            # Desired acceleration to reach vd[:2] over a short smooth horizon
-            a_req = (vd[:2] - self.v[:2]) / max(dt, 0.15)
-            an = float(np.linalg.norm(a_req))
-            if an > accel_xy:
-                a_req = a_req * (accel_xy / an)
-            da = a_req - self.a[:2]
-            dan = float(np.linalg.norm(da))
-            max_da = jerk_xy * dt
-            if dan > max_da:
-                self.a[:2] += da * (max_da / dan)
-            else:
-                self.a[:2] = a_req
-            # Cap actual step so we never overshoot target velocity
-            dv_step = self.a[:2] * dt
-            err = vd[:2] - self.v[:2]
-            if float(np.dot(dv_step, err)) > 0.0 and float(np.linalg.norm(dv_step)) > float(np.linalg.norm(err)):
-                self.v[:2] = vd[:2]
-                self.a[:2] = 0.0
-            else:
-                self.v[:2] += dv_step
-
-        # Vertical velocity (accel-limited)
-        dz_v = vd[2] - self.v[2]
-        max_dz = accel_z * dt
-        self.v[2] += max(-max_dz, min(max_dz, dz_v))
-
-        # Yaw rate (accel-limited)
-        dyr = float(yaw_rate_des) - self.yaw_rate
-        max_dyr = max_yaw_acc * dt
-        self.yaw_rate += max(-max_dyr, min(max_dyr, dyr))
-        return self.v.copy(), float(self.yaw_rate)
-
-
-# ======================================================================
-# Wave-4 SOTA Planning & Safety: Exact 2D Half-Plane QP, CBF-QP,
-# EGO ESDF-Free Cubic B-Spline, and Non-Cooperative ORCA + Lidar Tracker
-# ======================================================================
-
-_QP_EPS = 1e-9
-
-
-def make_halfplane(nx, ny, c):
-    """Convert normalized half-plane constraint n . v >= c into RVO2 line (px, py, dx, dy).
-
-    Feasible region lies to the LEFT of directed line p + t * d:
-      det(d, v - p) = dx * (vy - py) - dy * (vx - px) = nx * vx + ny * vy - c >= 0
-    with d = (ny, -nx), p = (c * nx, c * ny).
-    """
-    nrm = math.hypot(nx, ny)
-    if nrm < _QP_EPS or not math.isfinite(nrm) or not math.isfinite(c):
-        return None
-    inv = 1.0 / nrm
-    ux = nx * inv
-    uy = ny * inv
-    c_n = c * inv
-    px = c_n * ux
-    py = c_n * uy
-    if not (math.isfinite(c_n) and math.isfinite(px) and math.isfinite(py)):
-        return None
-    return (px, py, uy, -ux)
-
-
-def _linear_program_1(lines, line_no, radius, opt_x, opt_y, direction_opt):
-    px, py, dx, dy = lines[line_no]
-    dot_p = px * dx + py * dy
-    disc = dot_p * dot_p + radius * radius - (px * px + py * py)
-    if not math.isfinite(disc) or disc < 0.0:
-        return False, 0.0, 0.0
-    sqrt_disc = math.sqrt(disc)
-    t_left = -dot_p - sqrt_disc
-    t_right = -dot_p + sqrt_disc
-
-    for i in range(line_no):
-        ipx, ipy, idx, idy = lines[i]
-        denom = dx * idy - dy * idx
-        num = idx * (py - ipy) - idy * (px - ipx)
-        if not (math.isfinite(denom) and math.isfinite(num)):
-            return False, 0.0, 0.0
-        if abs(denom) <= _QP_EPS:
-            if num < -_QP_EPS:
-                return False, 0.0, 0.0
-            continue
-        t = num / denom
-        if not math.isfinite(t):
-            return False, 0.0, 0.0
-        if denom > 0.0:
-            if t < t_right:
-                t_right = t
-        else:
-            if t > t_left:
-                t_left = t
-        if t_left > t_right + 1e-8:
-            return False, 0.0, 0.0
-
-    if t_left > t_right:
-        t_mid = 0.5 * (t_left + t_right)
-        t_left = t_mid
-        t_right = t_mid
-
-    if direction_opt:
-        t_opt = t_right if (opt_x * dx + opt_y * dy) > 0.0 else t_left
-    else:
-        t_opt = dx * (opt_x - px) + dy * (opt_y - py)
-        if t_opt < t_left:
-            t_opt = t_left
-        elif t_opt > t_right:
-            t_opt = t_right
-
-    out_x = px + t_opt * dx
-    out_y = py + t_opt * dy
-    if not (math.isfinite(out_x) and math.isfinite(out_y)):
-        return False, 0.0, 0.0
-    return True, out_x, out_y
-
-
-def _linear_program_2(lines, radius, opt_x, opt_y, direction_opt):
-    if direction_opt:
-        rx = opt_x * radius
-        ry = opt_y * radius
-    else:
-        n2 = opt_x * opt_x + opt_y * opt_y
-        if n2 > radius * radius and n2 > _QP_EPS:
-            sc = radius / math.sqrt(n2)
-            rx = opt_x * sc
-            ry = opt_y * sc
-        else:
-            rx = opt_x
-            ry = opt_y
-
-    for i in range(len(lines)):
-        px, py, dx, dy = lines[i]
-        det_v = dx * (ry - py) - dy * (rx - px)
-        if (not math.isfinite(det_v)) or det_v < -1e-8:
-            ok, nx, ny = _linear_program_1(lines, i, radius, opt_x, opt_y, direction_opt)
-            if not ok:
-                return i, rx, ry
-            rx, ry = nx, ny
-    return len(lines), rx, ry
-
-
-def _linear_program_3(lines, num_obst_lines, begin_line, radius, rx, ry):
-    distance = 0.0
-    n_lines = len(lines)
-    c_cap = radius + 1e4
-    for i in range(begin_line, n_lines):
-        ipx, ipy, idx, idy = lines[i]
-        viol = idx * (ipy - ry) - idy * (ipx - rx)
-        if math.isfinite(viol) and viol > distance + 1e-8:
-            proj_lines = list(lines[:num_obst_lines])
-            for j in range(num_obst_lines, i):
-                jpx, jpy, jdx, jdy = lines[j]
-                det_ij = idx * jdy - idy * jdx
-                if abs(det_ij) <= _QP_EPS:
-                    if idx * jdx + idy * jdy > 0.0:
-                        continue
-                    ptx = 0.5 * (ipx + jpx)
-                    pty = 0.5 * (ipy + jpy)
-                else:
-                    t_int = (jdx * (ipy - jpy) - jdy * (ipx - jpx)) / det_ij
-                    if not math.isfinite(t_int):
-                        continue
-                    ptx = ipx + t_int * idx
-                    pty = ipy + t_int * idy
-                if not (math.isfinite(ptx) and math.isfinite(pty)):
-                    continue
-                pdx = jdx - idx
-                pdy = jdy - idy
-                pn = math.hypot(pdx, pdy)
-                if pn > _QP_EPS and math.isfinite(pn):
-                    udx = pdx / pn
-                    udy = pdy / pn
-                    # Canonicalize projected line to closest-to-origin point so near-parallel
-                    # intersections cannot blow up px^2 + py^2 in _linear_program_1.
-                    pc = udx * pty - udy * ptx
-                    if math.isfinite(pc):
-                        if pc < -c_cap:
-                            pc = -c_cap
-                        elif pc > c_cap:
-                            pc = c_cap
-                        proj_lines.append((-pc * udy, pc * udx, udx, udy))
-
-            fail_k, cand_x, cand_y = _linear_program_2(proj_lines, radius, -idy, idx, True)
-            if fail_k == len(proj_lines) and math.isfinite(cand_x) and math.isfinite(cand_y):
-                rx, ry = cand_x, cand_y
-            new_viol = idx * (ipy - ry) - idy * (ipx - rx)
-            if math.isfinite(new_viol):
-                distance = max(0.0, new_viol)
-    return rx, ry
-
-
-def _sanitize_qp_lines(lines, vmax, num_fixed_lines=0):
-    """Validate and canonicalize half-plane lines (px, py, dx, dy) into unit-direction
-    origin-closest form (-c * dy, c * dx, dx, dy) without squaring overflow.
-
-    Returns (clean_lines, clean_num_fixed, ok_bool). Any non-finite or zero-direction line
-    fails closed (ok_bool=False) so callers never silently drop a corrupted safety constraint.
-    """
-    clean = []
-    n_fix_in = max(0, int(num_fixed_lines))
-    n_fix_out = 0
-    c_min_keep = -(vmax + 1.0)
-    c_max_clamp = vmax + 1e4
-    _isfin = math.isfinite
-    _hypot = math.hypot
-
-    for idx, ln in enumerate(lines):
-        if ln is None or len(ln) < 4:
-            return [], 0, False
-        try:
-            px = float(ln[0])
-            py = float(ln[1])
-            dx = float(ln[2])
-            dy = float(ln[3])
-        except (TypeError, ValueError):
-            return [], 0, False
-        if not (_isfin(px) and _isfin(py) and _isfin(dx) and _isfin(dy)):
-            return [], 0, False
-        d_len = _hypot(dx, dy)
-        if not _isfin(d_len) or d_len <= _QP_EPS:
-            return [], 0, False
-        inv_d = 1.0 / d_len
-        udx = dx * inv_d
-        udy = dy * inv_d
-        p_scale = max(abs(px), abs(py))
-        if p_scale > 1e150:
-            inv_s = 1.0 / p_scale
-            c_scaled = udx * (py * inv_s) - udy * (px * inv_s)
-            if not _isfin(c_scaled):
-                return [], 0, False
-            if c_scaled < -1e-12:
-                continue
-            if c_scaled > 1e-12:
-                c = c_max_clamp
-            else:
-                c = c_scaled * p_scale
-                if not _isfin(c):
-                    c = c_max_clamp if c_scaled >= 0.0 else c_min_keep - 1.0
-        else:
-            c = udx * py - udy * px
-            if not _isfin(c):
-                return [], 0, False
-        if c < c_min_keep:
-            continue
-        if c > c_max_clamp:
-            c = c_max_clamp
-        clean.append((-c * udy, c * udx, udx, udy))
-        if idx < n_fix_in:
-            n_fix_out += 1
-    return clean, n_fix_out, True
-
-
-def solve_2d_halfplane_qp(v_nom_x, v_nom_y, lines, vmax, num_fixed_lines=0):
-    """Exact 2D minimum-intervention QP over ||v|| <= vmax and half-plane lines (van den Berg STAR 2011).
-
-    Returns (vx, vy, feasible_bool). Always returns finite velocity inside ||v|| <= vmax.
-    """
-    try:
-        vnx = float(v_nom_x)
-        vny = float(v_nom_y)
-        vm = float(vmax)
-    except (TypeError, ValueError):
-        return 0.0, 0.0, True
-    if not (math.isfinite(vnx) and math.isfinite(vny) and math.isfinite(vm)) or vm <= 0.0:
-        return 0.0, 0.0, True
-    if vm > 1e6:
-        vm = 1e6
-
-    if not lines:
-        nrm = math.hypot(vnx, vny)
-        if nrm > vm:
-            s = vm / nrm
-            return vnx * s, vny * s, True
-        return vnx, vny, True
-
-    clean, clean_fixed, ok = _sanitize_qp_lines(lines, vm, num_fixed_lines=num_fixed_lines)
-    if not ok:
-        return 0.0, 0.0, False
-    if not clean:
-        nrm = math.hypot(vnx, vny)
-        if nrm > vm:
-            s = vm / nrm
-            return vnx * s, vny * s, True
-        return vnx, vny, True
-
-    fail_line, rx, ry = _linear_program_2(clean, vm, vnx, vny, False)
-    if fail_line == len(clean):
-        if not (math.isfinite(rx) and math.isfinite(ry)):
-            return 0.0, 0.0, False
-        nrm = math.hypot(rx, ry)
-        if nrm > vm + 1e-9:
-            s = vm / nrm
-            rx *= s
-            ry *= s
-        return rx, ry, True
-
-    if fail_line < clean_fixed:
-        n_fix_eff = 0
-        rx, ry = _linear_program_3(clean, 0, 0, vm, 0.0, 0.0)
-    else:
-        n_fix_eff = max(0, min(clean_fixed, fail_line))
-        rx, ry = _linear_program_3(clean, n_fix_eff, fail_line, vm, rx, ry)
-
-    if not (math.isfinite(rx) and math.isfinite(ry)):
-        return 0.0, 0.0, False
-
-    # Project v_nom (direction_opt=False) onto the exact minimax-violation feasible set
-    # obtained by relaxing non-fixed lines by d_star = max violation at (rx, ry).
-    # Prevents LP3's linear direction_opt=True from flinging a hovering drone at full vmax
-    # down open directions of a narrow infeasible corridor (< 2 * hard_standoff).
-    d_star = 0.0
-    for i in range(n_fix_eff, len(clean)):
-        ipx, ipy, idx, idy = clean[i]
-        viol = idx * (ipy - ry) - idy * (ipx - rx)
-        if math.isfinite(viol) and viol > d_star:
-            d_star = viol
-    for eps_relax in (1e-6, 1e-4):
-        d_shift = d_star + eps_relax
-        relaxed = list(clean[:n_fix_eff])
-        for i in range(n_fix_eff, len(clean)):
-            ipx, ipy, idx, idy = clean[i]
-            relaxed.append((ipx + d_shift * idy, ipy - d_shift * idx, idx, idy))
-        fail_r, rx2, ry2 = _linear_program_2(relaxed, vm, vnx, vny, False)
-        if fail_r == len(relaxed) and math.isfinite(rx2) and math.isfinite(ry2):
-            rx, ry = rx2, ry2
-            break
-
-    if not (math.isfinite(rx) and math.isfinite(ry)):
-        return 0.0, 0.0, False
-    nrm = math.hypot(rx, ry)
-    if nrm > vm + 1e-9:
-        s = vm / nrm
-        rx *= s
-        ry *= s
-    return rx, ry, False
-
-
-class CbfQpSafetyFilter(object):
-    """Minimum-intervention braking-aware 2D CBF-QP filter (Ames ECC 2019; Singletary IROS 2021/RA-L 2022).
-
-    Enforces stopping-distance barriers h_k = r_k - r_s accounting for PX4 velocity-loop lag tau
-    and braking deceleration a_b while preserving 100% safe tangential sliding velocity, and
-    unifies static obstacles, unknown-sector guards, and ORCA dynamic half-planes in one 2D QP.
-    """
-
-    def __init__(self, hard_standoff=0.95, gamma=1.15, brake_accel=1.25, obs_delay_s=0.25,
-                 gamma_rec=0.85, wall_yield_m=0.72, active_margin_m=0.85, sector_reduce_deg=10.0):
-        self.hard_standoff = float(hard_standoff)
-        self.gamma = float(gamma)
-        self.brake_accel = max(0.2, float(brake_accel))
-        self.obs_delay_s = max(0.0, float(obs_delay_s))
-        self.gamma_rec = float(gamma_rec)
-        self.wall_yield_m = float(wall_yield_m)
-        self.active_margin_m = float(active_margin_m)
-        self.sector_reduce_deg = float(sector_reduce_deg)
-        ang = np.arange(OBS_NB, dtype=np.float64) * math.radians(OBS_INC_DEG)
-        self._cos_frd = np.cos(ang)
-        self._sin_frd = np.sin(ang)
-
-    def _v_in_max(self, r_m, standoff):
-        h = r_m - standoff
-        if h > 0.0:
-            a_b = self.brake_accel
-            a_tau = a_b * self.obs_delay_s
-            v_brk = math.sqrt(a_tau * a_tau + 2.0 * a_b * h) - a_tau
-            v_lin = self.gamma * h
-            return v_brk if v_brk < v_lin else v_lin
-        return -self.gamma_rec * (-h)
-
-    def _build_lines_from_rays(self, ux_arr, uy_arr, r_arr, vmax, standoff):
-        stop_d = (vmax * vmax) / (2.0 * self.brake_accel) + vmax * self.obs_delay_s
-        r_cut = standoff + max(stop_d + 0.25, self.active_margin_m)
-        idx = np.flatnonzero((r_arr >= 0.0) & (r_arr < r_cut))
-        if idx.size == 0:
-            return []
-
-        order = idx[np.argsort(r_arr[idx])]
-        if self.sector_reduce_deg > 0.0 and idx.size > 16:
-            cos_dedup = math.cos(math.radians(self.sector_reduce_deg))
-            kept = []
-            for k in order:
-                ux = float(ux_arr[k])
-                uy = float(uy_arr[k])
-                rk = float(r_arr[k])
-                dup = False
-                for kux, kuy, kr in kept:
-                    if ux * kux + uy * kuy >= cos_dedup and rk >= kr - 0.02:
-                        dup = True
-                        break
-                if dup:
-                    continue
-                kept.append((ux, uy, rk))
-        else:
-            kept = [(float(ux_arr[k]), float(uy_arr[k]), float(r_arr[k])) for k in order]
-
-        n_kept = len(kept)
-        eff_st = [standoff] * n_kept
-        enc = [i for i in range(n_kept) if kept[i][2] < standoff]
-        if len(enc) >= 2:
-            # In corridors narrower than 2 * standoff, two encroached nearly-opposing rays
-            # (e.g. +-85 deg at 0.70 m) otherwise form a steep acute recovery wedge that flings
-            # a hovering drone down the hallway at full vmax. Cap opposing-pair standoff at
-            # midpoint 0.5 * (r_i + r_j) so asymmetric walls still center smoothly without fling.
-            for ia_pos in range(len(enc)):
-                ia = enc[ia_pos]
-                ux_a, uy_a, r_a = kept[ia]
-                for ib_pos in range(ia_pos + 1, len(enc)):
-                    ib = enc[ib_pos]
-                    ux_b, uy_b, r_b = kept[ib]
-                    if ux_a * ux_b + uy_a * uy_b < -0.5:
-                        mid_r = 0.5 * (r_a + r_b)
-                        if mid_r < eff_st[ia]:
-                            eff_st[ia] = mid_r
-                        if mid_r < eff_st[ib]:
-                            eff_st[ib] = mid_r
-
-        lines = []
-        for i in range(n_kept):
-            ux, uy, rk = kept[i]
-            ln = make_halfplane(-ux, -uy, -self._v_in_max(rk, eff_st[i]))
-            if ln is not None:
-                lines.append(ln)
-        return lines
-
-    def filter_vel_ned(self, v_nom_ned, yaw, bins72, vmax, extra_lines=(), mask_bins=None):
-        """Filter NED velocity against 72x5 deg bins + optional ORCA half-planes.
-
-        Returns (v_out_ned (2,) float64, emerg_bool, unk_block_bool, active_bool).
-        """
-        try:
-            yaw_f = float(yaw)
-        except (TypeError, ValueError):
-            yaw_f = float("nan")
-        if not math.isfinite(yaw_f):
-            return np.zeros(2, dtype=np.float64), True, True, True
-
-        try:
-            vmax_raw = float(vmax)
-        except (TypeError, ValueError):
-            vmax_raw = 0.0
-        vmax_f = max(0.0, vmax_raw) if math.isfinite(vmax_raw) else 0.0
-        try:
-            vn_raw = float(v_nom_ned[0])
-            ve_raw = float(v_nom_ned[1])
-        except (TypeError, ValueError, IndexError):
-            vn_raw, ve_raw = 0.0, 0.0
-        vn_nom = vn_raw if math.isfinite(vn_raw) else 0.0
-        ve_nom = ve_raw if math.isfinite(ve_raw) else 0.0
-
-        if bins72 is None or len(bins72) != OBS_NB:
-            return np.zeros(2, dtype=np.float64), False, True, True
-
-        b_in = np.asarray(bins72)
-        if b_in.dtype.kind == "u":
-            has_unk = int(b_in.max()) >= OBS_UNKNOWN
-            b = b_in.astype(np.float64)
-            is_unk = (b >= OBS_UNKNOWN - 0.5) if has_unk else None
-        elif b_in.dtype.kind == "i":
-            has_unk = (int(b_in.max()) >= OBS_UNKNOWN) or (int(b_in.min()) < 0)
-            b = b_in.astype(np.float64)
-            is_unk = ((b < 0.0) | (b >= OBS_UNKNOWN - 0.5)) if has_unk else None
-        else:
-            b = b_in.astype(np.float64, copy=False)
-            fin_b = np.isfinite(b)
-            is_unk_arr = (~fin_b) | (b < 0.0) | (b >= OBS_UNKNOWN - 0.5)
-            has_unk = bool(np.any(is_unk_arr))
-            is_unk = is_unk_arr if has_unk else None
-
-        r_m = np.where(is_unk, np.inf, b * 0.01) if has_unk else (b * 0.01)
-
-        # When ORCA dynamic lines are active in narrow halls, yield static wall standoff cleanly
-        # (still >= 0.32 m physical wall margin) and balance static vs dynamic in LP3 (n_fix=0).
-        eff_rs = min(self.hard_standoff, self.wall_yield_m) if extra_lines else self.hard_standoff
-
-        if mask_bins is not None:
-            m_arr = np.asarray(mask_bins, dtype=np.bool_)
-            r_m = np.where(m_arr & (r_m >= eff_rs), np.inf, r_m)
-
-        sp_nom = math.hypot(vn_nom, ve_nom)
-        near_r = float(np.min(r_m)) if (not has_unk or np.any(np.isfinite(r_m))) else 99.0
-        if sp_nom <= 1e-4 and (not extra_lines) and near_r >= eff_rs and (not has_unk):
-            return np.zeros(2, dtype=np.float64), False, False, False
-
-        cy = math.cos(yaw_f)
-        sy = math.sin(yaw_f)
-        ux = cy * self._cos_frd - sy * self._sin_frd
-        uy = sy * self._cos_frd + cy * self._sin_frd
-
-        unk_block = False
-        if sp_nom > 1e-4 and has_unk:
-            uh_n = vn_nom / sp_nom
-            uh_e = ve_nom / sp_nom
-            along = ux * uh_n + uy * uh_e
-            if np.any(is_unk & (along > 0.92)):
-                return np.zeros(2, dtype=np.float64), True, True, True
-
-        static_lines = self._build_lines_from_rays(ux, uy, r_m, vmax_f, standoff=eff_rs)
-        if has_unk:
-            for k in np.flatnonzero(is_unk):
-                ln_u = make_halfplane(-float(ux[k]), -float(uy[k]), 0.0)
-                if ln_u is not None:
-                    static_lines.append(ln_u)
-
-        all_lines = list(static_lines)
-        if extra_lines:
-            all_lines.extend(extra_lines)
-
-        n_fix = 0 if extra_lines else len(static_lines)
-        vn, ve, feasible = solve_2d_halfplane_qp(
-            vn_nom, ve_nom, all_lines, vmax_f, num_fixed_lines=n_fix
-        )
-        emerg = bool((near_r < (eff_rs - 0.10)) or (not feasible))
-        active = bool(math.hypot(vn - vn_nom, ve - ve_nom) > 1e-3)
-        return np.array([vn, ve], dtype=np.float64), emerg, unk_block, active
-
-
-class EgoBsplineOptimizer(object):
-    """Vectorized EGO-Planner ESDF-free {p, v} cubic B-spline smoother (Zhou et al. RA-L 2021)."""
-
-    def __init__(self, ctrl_spacing_m=0.45, safe_clearance_m=1.18, w_smooth=1.0, w_coll=14.0,
-                 w_guide=0.18, max_iters=8, step_size=0.06, sample_ds_m=0.10):
-        self.ctrl_spacing_m = float(ctrl_spacing_m)
-        self.safe_clearance_m = float(safe_clearance_m)
-        self.w_smooth = float(w_smooth)
-        self.w_coll = float(w_coll)
-        self.w_guide = float(w_guide)
-        self.max_iters = int(max_iters)
-        self.step_size = float(step_size)
-        self.sample_ds_m = float(sample_ds_m)
-
-    def _resample_polyline(self, pts):
-        arr = np.asarray(pts, dtype=np.float64)
-        if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) == 0:
-            return np.zeros((0, 2), dtype=np.float64)
-        arr = arr[:, :2]
-        fin = np.all(np.isfinite(arr), axis=1)
-        if not np.all(fin):
-            arr = arr[fin]
-        if len(arr) < 2:
-            return arr.copy()
-        diffs = np.diff(arr, axis=0)
-        seg_l = np.hypot(diffs[:, 0], diffs[:, 1])
-        keep = np.concatenate([[True], np.isfinite(seg_l) & (seg_l > 1e-4)])
-        arr = arr[keep]
-        if len(arr) < 2:
-            return arr.copy()
-        diffs = np.diff(arr, axis=0)
-        seg_l = np.hypot(diffs[:, 0], diffs[:, 1])
-        cum = np.concatenate([[0.0], np.cumsum(seg_l)])
-        total = float(cum[-1])
-        if (not math.isfinite(total)) or total < 1e-3:
-            return arr[[0, -1]].copy()
-        n_ctrl = max(4, min(22, int(math.ceil(total / self.ctrl_spacing_m)) + 1))
-        s_grid = np.linspace(0.0, total, n_ctrl)
-        return np.column_stack([np.interp(s_grid, cum, arr[:, 0]), np.interp(s_grid, cum, arr[:, 1])])
-
-    def _extract_bbox_occ(self, grid, guide):
-        if grid is None or len(guide) == 0 or not bool(np.all(np.isfinite(guide))):
-            return None
-        res = grid.res
-        pad = self.safe_clearance_m + 0.60
-        i0, j0 = grid.world_to_cell(float(np.min(guide[:, 0])) - pad, float(np.min(guide[:, 1])) - pad)
-        i1, j1 = grid.world_to_cell(float(np.max(guide[:, 0])) + pad, float(np.max(guide[:, 1])) + pad)
-        n = grid.n_cells
-        i0, i1 = max(0, min(n, i0)), max(0, min(n, i1 + 1))
-        j0, j1 = max(0, min(n, j0)), max(0, min(n, j1 + 1))
-        if i0 >= i1 or j0 >= j1:
-            return None
-        sub = grid.occ[i0:i1, j0:j1] >= np.float32(grid.cfg.occ_thresh)
-        if not np.any(sub):
-            return None
-        oi, oj = np.nonzero(sub)
-        o0 = float(grid.origin[0]) - grid.half
-        o1 = float(grid.origin[1]) - grid.half
-        return np.column_stack([
-            o0 + (i0 + oi).astype(np.float64) * res,
-            o1 + (j0 + oj).astype(np.float64) * res,
-        ])
-
-    def _eval_clamped_cubic_bspline(self, ctrl):
-        m = len(ctrl)
-        if m < 2:
-            return ctrl.copy(), np.zeros(len(ctrl)), np.zeros(len(ctrl))
-        if m == 2:
-            d = ctrl[1] - ctrl[0]
-            L = float(np.hypot(d[0], d[1]))
-            if not math.isfinite(L) or L <= 1e-6:
-                n_s = 2
-                L = 0.0
-            else:
-                n_s = max(2, min(200, int(math.ceil(L / self.sample_ds_m)) + 1))
-            t = np.linspace(0.0, 1.0, n_s)
-            return ctrl[0][None, :] + t[:, None] * d[None, :], t * L, np.zeros(n_s, dtype=np.float64)
-
-        cp = np.vstack([ctrl[0], ctrl[0], ctrl, ctrl[-1], ctrl[-1]])
-        n_segs = len(cp) - 3
-        samples_per_seg = max(3, int(math.ceil(self.ctrl_spacing_m / self.sample_ds_m)))
-        u = np.linspace(0.0, 1.0, samples_per_seg, endpoint=False)
-        om = 1.0 - u
-        B = np.column_stack([
-            (om ** 3) / 6.0,
-            (3.0 * u ** 3 - 6.0 * u ** 2 + 4.0) / 6.0,
-            (-3.0 * u ** 3 + 3.0 * u ** 2 + 3.0 * u + 1.0) / 6.0,
-            (u ** 3) / 6.0,
-        ])
-        dB = np.column_stack([
-            -0.5 * (om ** 2),
-            1.5 * u ** 2 - 2.0 * u,
-            -1.5 * u ** 2 + u + 0.5,
-            0.5 * u ** 2,
-        ])
-        ddB = np.column_stack([om, 3.0 * u - 2.0, -3.0 * u + 1.0, u])
-
-        idx4 = np.arange(n_segs)[:, None] + np.arange(4)[None, :]
-        P_all = cp[idx4]
-        pos = np.einsum("su,nud->nsd", B, P_all).reshape(-1, 2)
-        vel = np.einsum("su,nud->nsd", dB, P_all).reshape(-1, 2)
-        acc = np.einsum("su,nud->nsd", ddB, P_all).reshape(-1, 2)
-        cross = np.abs(vel[:, 0] * acc[:, 1] - vel[:, 1] * acc[:, 0])
-        v2 = vel[:, 0] ** 2 + vel[:, 1] ** 2
-        kap_body = cross / np.power(np.maximum(v2, 1e-6), 1.5)
-
-        pts = np.vstack([pos, ctrl[-1:]])
-        kap = np.concatenate([kap_body, np.array([0.0], dtype=np.float64)])
-        diffs = np.diff(pts, axis=0)
-        arc = np.concatenate([[0.0], np.cumsum(np.hypot(diffs[:, 0], diffs[:, 1]))])
-        return pts, arc, kap
-
-    def _curve_is_clear(self, grid, pts):
-        n = grid.n_cells
-        bf = grid._blocked_flat
-        inv_res = 1.0 / grid.res
-        o0 = float(grid.origin[0]) - grid.half
-        o1 = float(grid.origin[1]) - grid.half
-        _floor = math.floor
-        for k in range(1, len(pts) - 1):
-            pn_k = float(pts[k, 0])
-            pe_k = float(pts[k, 1])
-            if not (_finite(pn_k, pe_k)):
-                return False
-            ci = int(_floor((pn_k - o0) * inv_res + 0.5))
-            cj = int(_floor((pe_k - o1) * inv_res + 0.5))
-            if 0 <= ci < n and 0 <= cj < n and bf[ci * n + cj]:
-                return False
-        return True
-
-    def optimize(self, start_ne, astar_waypoints, grid):
-        """Smooth A* guiding polyline into a collision-free cubic B-spline with analytic curvature."""
-        poly = []
-        if start_ne is not None and len(start_ne) >= 2 and _finite(start_ne[0], start_ne[1]):
-            poly.append((float(start_ne[0]), float(start_ne[1])))
-        if astar_waypoints is not None:
-            for w in astar_waypoints:
-                if w is not None and len(w) >= 2 and _finite(w[0], w[1]):
-                    poly.append((float(w[0]), float(w[1])))
-        if not poly:
-            empty = np.zeros((0, 2), dtype=np.float64)
-            z1 = np.zeros(0, dtype=np.float64)
-            return {"pts": empty, "arc": z1, "kappa": z1, "ctrl": empty, "fallback": True}
-        guide = self._resample_polyline(poly)
-        m = len(guide)
-        if m <= 2:
-            pts, arc, kap = self._eval_clamped_cubic_bspline(guide)
-            return {"pts": pts, "arc": arc, "kappa": kap, "ctrl": guide, "fallback": False}
-
-        obs_pts = self._extract_bbox_occ(grid, guide)
-        Q = guide.copy()
-        V = np.zeros_like(Q)
-        sf = self.safe_clearance_m
-        sf2 = sf * sf
-        mu = 0.55
-        ws2 = 2.0 * self.w_smooth
-
-        for _ in range(self.max_iters):
-            Q_look = Q + mu * V
-            Q_look[0] = guide[0]
-            Q_look[-1] = guide[-1]
-            grad = np.zeros_like(Q)
-
-            d2 = Q_look[2:] - 2.0 * Q_look[1:-1] + Q_look[:-2]
-            grad[1:-1] += (-2.0 * ws2) * d2
-            if m > 3:
-                grad[1:-2] += ws2 * d2[1:]
-                grad[2:-1] += ws2 * d2[:-1]
-
-            grad[1:-1] += (2.0 * self.w_guide) * (Q_look[1:-1] - guide[1:-1])
-
-            if obs_pts is not None and len(obs_pts) > 0:
-                Qi = Q_look[1:-1]
-                Gi = guide[1:-1]
-                dn = Qi[:, 0:1] - obs_pts[None, :, 0]
-                de = Qi[:, 1:2] - obs_pts[None, :, 1]
-                d2_mat = dn * dn + de * de
-                k_min = np.argmin(d2_mat, axis=1)
-                d_min = np.sqrt(d2_mat[np.arange(m - 2), k_min])
-                active = d_min < sf
-                if np.any(active):
-                    ai = np.flatnonzero(active)
-                    p_ij = obs_pts[k_min[ai]]
-                    q_a = Qi[ai]
-                    g_a = Gi[ai]
-                    d_a = d_min[ai]
-                    diff_q = q_a - p_ij
-                    diff_g = g_a - p_ij
-                    g_nrm = np.hypot(diff_g[:, 0], diff_g[:, 1])
-                    v_ij = np.where(
-                        (d_a[:, None] > 1e-4),
-                        diff_q / np.maximum(d_a[:, None], 1e-6),
-                        diff_g / np.maximum(g_nrm[:, None], 1e-6),
-                    )
-                    dot_g = v_ij[:, 0] * diff_g[:, 0] + v_ij[:, 1] * diff_g[:, 1]
-                    use_g = (g_nrm > 1e-4) & ((d_a < 0.25) | (dot_g < 0.0))
-                    if np.any(use_g):
-                        v_ij[use_g] = diff_g[use_g] / g_nrm[use_g, None]
-                    d_ij = diff_q[:, 0] * v_ij[:, 0] + diff_q[:, 1] * v_ij[:, 1]
-                    c_ij = sf - d_ij
-                    pos_c = c_ij > 0.0
-                    if np.any(pos_c):
-                        ci_p = c_ij[pos_c]
-                        dc = np.where(ci_p <= sf, 3.0 * ci_p * ci_p, 6.0 * sf * ci_p - 3.0 * sf2)
-                        grad[1 + ai[pos_c]] -= (self.w_coll * dc)[:, None] * v_ij[pos_c]
-
-            gn = np.hypot(grad[:, 0], grad[:, 1])
-            cap = np.where(gn > 4.0, 4.0 / np.maximum(gn, 1e-9), 1.0)
-            step = -self.step_size * (grad * cap[:, None])
-            V = mu * V + step
-            V[0] = 0.0
-            V[-1] = 0.0
-            Q = Q + V
-            Q[0] = guide[0]
-            Q[-1] = guide[-1]
-
-        pts, arc, kap = self._eval_clamped_cubic_bspline(Q)
-        if grid is not None and not self._curve_is_clear(grid, pts):
-            for alpha in (0.5, 0.25, 0.0):
-                Qb = alpha * Q + (1.0 - alpha) * guide
-                pts_b, arc_b, kap_b = self._eval_clamped_cubic_bspline(Qb)
-                if alpha == 0.0 or self._curve_is_clear(grid, pts_b):
-                    return {"pts": pts_b, "arc": arc_b, "kappa": kap_b, "ctrl": Qb, "fallback": True}
-        return {"pts": pts, "arc": arc, "kappa": kap, "ctrl": Q, "fallback": False}
-
-
-class OrcaDynamicFilter(object):
-    """Non-cooperative 2D ORCA velocity-obstacle half-plane generator (van den Berg STAR 2011)."""
-
-    def __init__(self, drone_radius=0.40, dyn_margin=0.50, time_horizon=2.8,
-                 responsibility=1.0, resolve_dt=0.30, max_range_m=6.5):
-        self.drone_radius = float(drone_radius)
-        self.dyn_margin = float(dyn_margin)
-        self.time_horizon = max(0.5, float(time_horizon))
-        self.responsibility = float(responsibility)
-        self.resolve_dt = max(0.10, float(resolve_dt))
-        self.max_range_m = float(max_range_m)
-        self._side_mem = {}
-
-    def reset(self):
-        self._side_mem.clear()
-
-    def build_lines(self, pos_ne, vel_ne, dynamic_obs, v_nom_ne=None):
-        lines = []
-        pa_n = float(pos_ne[0])
-        pa_e = float(pos_ne[1])
-        va_n = float(vel_ne[0]) if _finite(vel_ne[0]) else 0.0
-        va_e = float(vel_ne[1]) if _finite(vel_ne[1]) else 0.0
-        inv_tau = 1.0 / self.time_horizon
-        inv_res = 1.0 / self.resolve_dt
-        active_ids = set()
-
-        for idx, ob in enumerate(dynamic_obs):
-            if isinstance(ob, dict):
-                bn, be = float(ob["pn"]), float(ob["pe"])
-                bvn, bve = float(ob["vn"]), float(ob["ve"])
-                br = float(ob.get("r", 0.30))
-                tid = ob.get("id", idx)
-            else:
-                bn, be, bvn, bve, br = float(ob[0]), float(ob[1]), float(ob[2]), float(ob[3]), float(ob[4])
-                tid = ob[5] if len(ob) > 5 else idx
-            if not _finite(bn, be, bvn, bve, br):
-                continue
-
-            rel_n = bn - pa_n
-            rel_e = be - pa_e
-            dist_sq = rel_n * rel_n + rel_e * rel_e
-            if dist_sq > self.max_range_m * self.max_range_m:
-                continue
-            active_ids.add(tid)
-
-            comb_r = self.drone_radius + br + self.dyn_margin
-            comb_r_sq = comb_r * comb_r
-            vrel_n = va_n - bvn
-            vrel_e = va_e - bve
-
-            if dist_sq > comb_r_sq:
-                wn = vrel_n - inv_tau * rel_n
-                we = vrel_e - inv_tau * rel_e
-                w_len_sq = wn * wn + we * we
-                dot_prod = wn * rel_n + we * rel_e
-
-                if dot_prod < 0.0 and (dot_prod * dot_prod > comb_r_sq * w_len_sq):
-                    w_len = math.sqrt(max(w_len_sq, _QP_EPS))
-                    uwn, uwe = wn / w_len, we / w_len
-                    dx, dy = uwe, -uwn
-                    mag = comb_r * inv_tau - w_len
-                    un, ue = mag * uwn, mag * uwe
-                else:
-                    leg = math.sqrt(max(0.0, dist_sq - comb_r_sq))
-                    det_pw = rel_n * we - rel_e * wn
-                    prev_side = self._side_mem.get(tid, 0)
-                    if abs(det_pw) < 0.12 * math.sqrt(dist_sq):
-                        if prev_side != 0:
-                            choose_left = (prev_side > 0)
-                        elif v_nom_ne is not None and _finite(v_nom_ne[0], v_nom_ne[1]):
-                            det_nom = rel_n * (float(v_nom_ne[1]) - bve) - rel_e * (float(v_nom_ne[0]) - bvn)
-                            choose_left = (det_nom >= 0.0)
-                        else:
-                            choose_left = True
-                    else:
-                        choose_left = (det_pw > 0.0)
-                    self._side_mem[tid] = 1 if choose_left else -1
-
-                    inv_d2 = 1.0 / dist_sq
-                    if choose_left:
-                        dx = (rel_n * leg - rel_e * comb_r) * inv_d2
-                        dy = (rel_n * comb_r + rel_e * leg) * inv_d2
-                    else:
-                        dx = -(rel_n * leg + rel_e * comb_r) * inv_d2
-                        dy = -(-rel_n * comb_r + rel_e * leg) * inv_d2
-                    proj = vrel_n * dx + vrel_e * dy
-                    un = proj * dx - vrel_n
-                    ue = proj * dy - vrel_e
-            else:
-                wn = vrel_n - inv_res * rel_n
-                we = vrel_e - inv_res * rel_e
-                w_len = math.hypot(wn, we)
-                if w_len > 1e-6:
-                    uwn, uwe = wn / w_len, we / w_len
-                else:
-                    d_now = math.hypot(rel_n, rel_e)
-                    uwn, uwe = (-rel_n / d_now, -rel_e / d_now) if d_now > 1e-6 else (-1.0, 0.0)
-                dx, dy = uwe, -uwn
-                mag = comb_r * inv_res - w_len
-                un, ue = mag * uwn, mag * uwe
-
-            lines.append((va_n + self.responsibility * un, va_e + self.responsibility * ue, dx, dy))
-
-        for old_id in list(self._side_mem.keys()):
-            if old_id not in active_ids:
-                self._side_mem.pop(old_id, None)
-        return lines
-
-
-class LidarBystanderTracker(object):
-    """Lightweight 10 Hz 2D lidar moving-bystander detector & alpha-beta tracker (< 0.05 ms)."""
-
-    def __init__(self, max_range_m=6.5, cluster_gap_m=0.52, max_width_m=1.15,
-                 assoc_gate_m=0.75, alpha=0.65, beta=0.48, min_speed_ms=0.45,
-                 min_hits=3, min_disp_m=0.22, max_miss_s=0.45):
-        self.max_range_m = float(max_range_m)
-        self.cluster_gap_m = float(cluster_gap_m)
-        self.max_width_m = float(max_width_m)
-        self.assoc_gate_m = float(assoc_gate_m)
-        self.alpha = float(alpha)
-        self.beta = float(beta)
-        self.min_speed_ms = float(min_speed_ms)
-        self.min_hits = int(min_hits)
-        self.min_disp_m = float(min_disp_m)
-        self.max_miss_s = float(max_miss_s)
-        ang = np.arange(OBS_NB, dtype=np.float64) * math.radians(OBS_INC_DEG)
-        self._cos_b = np.cos(ang).tolist()
-        self._sin_b = np.sin(ang).tolist()
-        self._tracks = {}
-        self._next_id = 1
-        self._last_t = None
-        self._last_yaw = None
-        self._last_mask = None
-
-    def reset(self):
-        self._tracks.clear()
-        self._next_id = 1
-        self._last_t = None
-        self._last_yaw = None
-        self._last_mask = None
-
-    def _cluster_scan(self, pos_ne, yaw, bins72):
-        if bins72 is None or len(bins72) != OBS_NB:
-            return []
-        b_list = np.asarray(bins72, dtype=np.float64).tolist()
-        cy = math.cos(float(yaw))
-        sy = math.sin(float(yaw))
-        p0_n = float(pos_ne[0])
-        p0_e = float(pos_ne[1])
-        max_cm = self.max_range_m * 100.0
-        gap = self.cluster_gap_m
-        _hypot = math.hypot
-        _isfin = math.isfinite
-        cos_b = self._cos_b
-        sin_b = self._sin_b
-
-        pn = [0.0] * OBS_NB
-        pe = [0.0] * OBS_NB
-        valid = [False] * OBS_NB
-        any_v = False
-        for k in range(OBS_NB):
-            bv = b_list[k]
-            if _isfin(bv) and 15.0 < bv < max_cm and bv < OBS_UNKNOWN - 0.5:
-                rm = bv * 0.01
-                ck = cos_b[k]
-                sk = sin_b[k]
-                pn[k] = p0_n + rm * (cy * ck - sy * sk)
-                pe[k] = p0_e + rm * (sy * ck + cy * sk)
-                valid[k] = True
-                any_v = True
-        if not any_v:
-            return []
-
-        clusters = []
-        cur = []
-        for k in range(OBS_NB):
-            if not valid[k]:
-                if cur:
-                    clusters.append(cur)
-                    cur = []
-                continue
-            if not cur:
-                cur = [k]
-            else:
-                pk = cur[-1]
-                if _hypot(pn[k] - pn[pk], pe[k] - pe[pk]) <= gap:
-                    cur.append(k)
-                else:
-                    clusters.append(cur)
-                    cur = [k]
-        if cur:
-            clusters.append(cur)
-
-        if len(clusters) >= 2 and clusters[0][0] == 0 and clusters[-1][-1] == OBS_NB - 1:
-            if _hypot(pn[0] - pn[OBS_NB - 1], pe[0] - pe[OBS_NB - 1]) <= gap:
-                clusters[0] = clusters[-1] + clusters[0]
-                clusters.pop()
-
-        out = []
-        for cl in clusters:
-            n_cl = len(cl)
-            if n_cl < 2:
-                continue
-            k0, k1 = cl[0], cl[-1]
-            # Reject clusters truncated abruptly at the forward D430 FOV edges (bins 63-65 / 7-9,
-            # covering both +-35 deg offline cones and +-43.5 deg live 87 deg D430 FOV): a sub-lidar
-            # 0.65 m low table clipped by the D430 edge exhibits apparent centroid crawl as the drone
-            # yaws past it, whereas 1.7 m humans are continuous across 360-deg lidar bins.
-            if k0 in (63, 64, 65) or k1 in (7, 8, 9):
-                continue
-            width = _hypot(pn[k1] - pn[k0], pe[k1] - pe[k0])
-            if width > self.max_width_m:
-                continue
-            sn = 0.0
-            se = 0.0
-            for bk in cl:
-                sn += pn[bk]
-                se += pe[bk]
-            cn_arc = sn / n_cl
-            ce_arc = se / n_cl
-            dn_c = cn_arc - p0_n
-            de_c = ce_arc - p0_e
-            d_c = _hypot(dn_c, de_c)
-            r_est = max(0.24, min(0.42, 0.5 * width + 0.08))
-            if d_c > 0.15:
-                cn = cn_arc + (dn_c / d_c) * (0.55 * r_est)
-                ce = ce_arc + (de_c / d_c) * (0.55 * r_est)
-            else:
-                cn, ce = cn_arc, ce_arc
-            out.append({"pn": cn, "pe": ce, "r": r_est, "bins": cl})
-        return out
-
-    def update(self, t, pos_ne, yaw, bins72):
-        """Update tracker on a new scan; returns (confirmed_dyn_obs_list, dynamic_bin_mask_72)."""
-        t_f = float(t)
-        yaw_f = float(yaw)
-        if not (_finite(t_f, yaw_f) and _finite(pos_ne[0], pos_ne[1])):
-            return [], np.zeros(OBS_NB, dtype=np.bool_)
-
-        # Rebase safely on backward clock jump or instantaneous yaw teleport (> 0.22 rad)
-        if self._last_t is not None and t_f < self._last_t - 0.5:
-            self.reset()
-        if self._last_t is not None and abs(t_f - self._last_t) < 0.06:
-            if not self._tracks:
-                return [], None
-            dyn = self.current_obstacles(t_f)
-            return dyn, (self._last_mask if dyn else None)
-        if self._last_yaw is not None and abs(wrap_pi(yaw_f - self._last_yaw)) > 0.22:
-            self._tracks.clear()
-            self._last_t = t_f
-            self._last_yaw = yaw_f
-            self._last_mask = None
-            return [], None
-
-        dt = (t_f - self._last_t) if (self._last_t is not None and 0.04 < (t_f - self._last_t) < 1.0) else 0.10
-        self._last_t = t_f
-        self._last_yaw = yaw_f
-
-        meas = self._cluster_scan(pos_ne, yaw_f, bins72)
-        if not meas and not self._tracks:
-            self._last_mask = None
-            return [], None
-
-        preds = {}
-        for tid, tr in self._tracks.items():
-            preds[tid] = (tr["pn"] + tr["vn"] * dt, tr["pe"] + tr["ve"] * dt)
-
-        used_meas = set()
-        track_ids = sorted(self._tracks.keys(), key=lambda i: (-self._tracks[i]["hits"], i))
-        for tid in track_ids:
-            pr_n, pr_e = preds[tid]
-            best_j = -1
-            best_d = self.assoc_gate_m
-            for j, m in enumerate(meas):
-                if j in used_meas:
-                    continue
-                d = math.hypot(m["pn"] - pr_n, m["pe"] - pr_e)
-                if d < best_d:
-                    best_d = d
-                    best_j = j
-            tr = self._tracks[tid]
-            if best_j >= 0:
-                used_meas.add(best_j)
-                m = meas[best_j]
-                rn = m["pn"] - pr_n
-                re = m["pe"] - pr_e
-                if tr["hits"] == 1:
-                    tr["vn"] = (m["pn"] - tr["pn"]) / dt
-                    tr["ve"] = (m["pe"] - tr["pe"]) / dt
-                    tr["pn"] = m["pn"]
-                    tr["pe"] = m["pe"]
-                else:
-                    tr["pn"] = pr_n + self.alpha * rn
-                    tr["pe"] = pr_e + self.alpha * re
-                    tr["vn"] = tr["vn"] + (self.beta / dt) * rn
-                    tr["ve"] = tr["ve"] + (self.beta / dt) * re
-                v_sp = math.hypot(tr["vn"], tr["ve"])
-                if v_sp > 3.0:
-                    sc = 3.0 / v_sp
-                    tr["vn"] *= sc
-                    tr["ve"] *= sc
-                tr["r"] = 0.7 * tr["r"] + 0.3 * m["r"]
-                tr["hits"] += 1
-                tr["last_seen"] = t_f
-                tr["bins"] = m["bins"]
-            else:
-                tr["pn"], tr["pe"] = pr_n, pr_e
-                tr["bins"] = ()
-
-        for j, m in enumerate(meas):
-            if j in used_meas:
-                continue
-            self._tracks[self._next_id] = {
-                "id": self._next_id,
-                "pn": m["pn"],
-                "pe": m["pe"],
-                "pn0": m["pn"],
-                "pe0": m["pe"],
-                "t0": t_f,
-                "vn": 0.0,
-                "ve": 0.0,
-                "r": m["r"],
-                "hits": 1,
-                "last_seen": t_f,
-                "bins": m["bins"],
-            }
-            self._next_id += 1
-
-        for tid in list(self._tracks.keys()):
-            if (t_f - self._tracks[tid]["last_seen"]) > self.max_miss_s:
-                self._tracks.pop(tid, None)
-
-        dyn = self.current_obstacles(t_f)
-        if not dyn:
-            self._last_mask = None
-            return [], None
-        mask = np.zeros(OBS_NB, dtype=np.bool_)
-        for ob in dyn:
-            tr = self._tracks.get(ob["id"])
-            if tr:
-                for bk in tr["bins"]:
-                    mask[bk] = True
-                    mask[(bk - 1) % OBS_NB] = True
-                    mask[(bk + 1) % OBS_NB] = True
-        self._last_mask = mask
-        return dyn, mask
-
-    def current_obstacles(self, t_now):
-        out = []
-        min_spd = self.min_speed_ms
-        min_disp = self.min_disp_m
-        min_avg_spd = 0.60 * min_spd
-        min_h = self.min_hits
-        for tid, tr in self._tracks.items():
-            if tr["hits"] >= min_h:
-                dn = tr["pn"] - tr["pn0"]
-                de = tr["pe"] - tr["pe0"]
-                disp = math.hypot(dn, de)
-                v_sp = math.hypot(tr["vn"], tr["ve"])
-                age = max(0.20, float(tr["last_seen"]) - float(tr.get("t0", tr["last_seen"])))
-                # Velocity must align with net track displacement (rejects noisy static-table
-                # edge jitter whose instantaneous velocity reverses sign between frames).
-                aligned = (disp > 1e-6 and v_sp > 1e-6
-                           and ((tr["vn"] * dn + tr["ve"] * de) / (v_sp * disp)) >= 0.65)
-                if (v_sp >= min_spd
-                        and disp >= min_disp
-                        and (disp / age) >= min_avg_spd
-                        and aligned):
-                    dt_c = max(0.0, float(t_now) - tr["last_seen"])
-                    out.append({
-                        "id": tid,
-                        "pn": tr["pn"] + tr["vn"] * dt_c,
-                        "pe": tr["pe"] + tr["ve"] * dt_c,
-                        "vn": tr["vn"],
-                        "ve": tr["ve"],
-                        "r": tr["r"],
-                    })
-        return out
+        self._cv = threading.Condition()
+        self._req = None
+        self._res = {}
+        self.busy_owner = None
+        self.last_ms = None
+        self._thr = threading.Thread(target=self._run, name="mission_plan", daemon=True)
+        self._thr.start()
+
+    def submit(self, owner, seq, epoch, grid, start_ne, goal_ne, goal_tol_m, bspline_opt=None):
+        with self._cv:
+            self._req = (
+                owner, int(seq), int(epoch), _snapshot_grid(grid),
+                np.array(start_ne, dtype=np.float64),
+                np.array(goal_ne, dtype=np.float64),
+                float(goal_tol_m),
+                bspline_opt,
+            )
+            self._cv.notify()
+
+    def busy(self, owner):
+        with self._cv:
+            return self.busy_owner == owner or (self._req is not None and self._req[0] == owner)
+
+    def take(self, owner):
+        with self._cv:
+            return self._res.pop(owner, None)
+
+    def cancel_owner(self, owner):
+        with self._cv:
+            if self._req is not None and self._req[0] == owner:
+                self._req = None
+            self._res.pop(owner, None)
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while self._req is None:
+                    self._cv.wait()
+                req, self._req = self._req, None
+                self.busy_owner = req[0]
+            owner, seq, epoch, grid_snap, start_ne, goal_ne, goal_tol_m, bspline_opt = req
+            t0 = time.time()
+            spline = None
+            err = None
+            try:
+                plan = grid_snap.plan_astar(start_ne, goal_ne, goal_tol_m=goal_tol_m)
+                if plan and bspline_opt is not None:
+                    spline = bspline_opt.optimize(start_ne, plan, grid_snap)
+            except Exception as exc:  # noqa: BLE001 - never kill worker thread
+                plan = None
+                spline = None
+                err = str(exc)
+            with self._cv:
+                self.last_ms = (time.time() - t0) * 1e3
+                self._res[owner] = (seq, epoch, start_ne, goal_ne, plan, spline, err)
+                self.busy_owner = None
+
+
+_MP_WORKER = None
+_MP_WORKER_LOCK = threading.Lock()
+_MP_OWNER_SEQ = [0]
+
+
+def _mission_plan_worker():
+    global _MP_WORKER
+    with _MP_WORKER_LOCK:
+        if _MP_WORKER is None:
+            _MP_WORKER = _MissionPlanWorker()
+        return _MP_WORKER
 
 
 class MissionNav(object):
@@ -2154,6 +1173,19 @@ class MissionNav(object):
         self._dyn_obs_now = []
         self._dyn_bin_mask = None
         self._orca_pause_s = 0.0
+        self._active_yaw = ActivePerceptionYaw()
+        with _MP_WORKER_LOCK:
+            _MP_OWNER_SEQ[0] += 1
+            self._plan_owner = _MP_OWNER_SEQ[0]
+        self._plan_seq = 0
+        self._plan_epoch = 0
+        self.last_yaw_scale = 1.0
+        self.last_yaw_mode = "normal"
+        self.last_yaw_bias_deg = 0.0
+        self.last_tex_fresh = False
+        self._last_ap = {"pos_blind": False, "src_l": None, "yaw_scale": 1.0,
+                         "speed_scale": 1.0, "vio_marginal": False,
+                         "tex_fresh": False, "yaw_bias_rad": 0.0, "ir_tex": None}
 
     def _task_goal_ned(self, task, home):
         """Resolve task (n, e) into local EKF NED metres."""
@@ -2226,6 +1258,10 @@ class MissionNav(object):
             "wp_dist_m": round(float(wp_dist_m), 3) if (wp_dist_m is not None and _finite(wp_dist_m)) else None,
             "detour_active": bool(self._detour_active),
             "dynamic_obs_n": len(self._dyn_obs_now),
+            "yaw_mode": str(self.last_yaw_mode),
+            "yaw_scale": round(float(self.last_yaw_scale), 3),
+            "yaw_bias_deg": round(float(self.last_yaw_bias_deg), 2),
+            "tex_fresh": bool(self.last_tex_fresh),
             "progress_pct": pct,
             "waypoints_ned": self._waypoints_ned_preview(home),
         }
@@ -2248,6 +1284,9 @@ class MissionNav(object):
 
     def _advance_task(self, t, events):
         self.task_idx += 1
+        self._plan_epoch += 1
+        if self.cfg.async_plan and _MP_WORKER is not None:
+            _MP_WORKER.cancel_owner(self._plan_owner)
         self._task_start_t = None
         self._hold_target = None
         self._detour_path = []
@@ -2421,15 +1460,17 @@ class MissionNav(object):
         yr = self.cfg.yaw_kp * err
         return max(-yaw_rate_max_rads, min(yaw_rate_max_rads, yr)), err
 
-    def _yaw_rate_cmd_hysteresis(self, yaw_now, yaw_target, yaw_rate_max_rads):
-        """Hysteretic S1 yaw-rate command preventing +-180 deg branch-cut limit cycles while blocked."""
+    def _yaw_rate_cmd_hysteresis(self, yaw_now, yaw_target, yaw_rate_max_rads,
+                                 ir_tex=None, now_t=None):
+        """Hysteretic S1 yaw-rate command with L1 richness-guided large-turn direction."""
         if not _finite(yaw_now, yaw_target, yaw_rate_max_rads) or float(yaw_rate_max_rads) <= 0.0:
             return 0.0, 0.0
         err = wrap_pi(float(yaw_target) - float(yaw_now))
         mr = float(yaw_rate_max_rads)
-        if abs(err) >= 2.35:
+        if abs(err) >= 2.35 or (abs(err) >= 2.00 and self._blocked_turn_dir == 0 and ir_tex is not None):
             if self._blocked_turn_dir == 0:
-                self._blocked_turn_dir = 1 if err >= 0.0 else -1
+                self._blocked_turn_dir = self._active_yaw.choose_turn_dir(
+                    yaw_now, err, ir_tex=ir_tex, now_t=now_t)
             return float(self._blocked_turn_dir * mr), err
         if abs(err) < 2.00:
             self._blocked_turn_dir = 0
@@ -2446,6 +1487,9 @@ class MissionNav(object):
             self._yaw_align_tgt = None
             self._yaw_align_best_err = None
             self._yaw_align_prog_t = None
+            self._plan_epoch += 1
+            if self.cfg.async_plan and _MP_WORKER is not None:
+                _MP_WORKER.cancel_owner(self._plan_owner)
             if self._last_replan_t > t + 0.05:
                 self._last_replan_t = -1e9
             if self._last_depth_seen_t > t + 0.05:
@@ -2646,34 +1690,75 @@ class MissionNav(object):
                     n_c = self.grid.n_cells
                     rad_c = max(2, int(math.ceil(0.55 / self.grid.res)))
                     occ_thr_f = np.float32(self.grid.cfg.occ_thresh)
+                    near_hits_2d = self.grid._near_clear_hits.reshape(n_c, n_c)
                     carved_dyn = False
-                    for ob in self._dyn_obs_now:
-                        if not isinstance(ob, dict):
-                            continue
-                        if not _finite(ob.get("pn"), ob.get("pe"), ob.get("vn", 0.0), ob.get("ve", 0.0)):
-                            continue
-                        ob_pn = float(ob["pn"])
-                        ob_pe = float(ob["pe"])
-                        ob_vn = float(ob.get("vn", 0.0))
-                        ob_ve = float(ob.get("ve", 0.0))
-                        for back_s in (0.0, 0.25):
-                            ci_d, cj_d = self.grid.world_to_cell(
-                                ob_pn - back_s * ob_vn,
-                                ob_pe - back_s * ob_ve,
-                            )
-                            i0, i1 = max(0, ci_d - rad_c), min(n_c, ci_d + rad_c + 1)
-                            j0, j1 = max(0, cj_d - rad_c), min(n_c, cj_d + rad_c + 1)
-                            if i0 < i1 and j0 < j1:
-                                sub_o = self.grid.occ[i0:i1, j0:j1]
-                                if np.any(sub_o >= occ_thr_f):
-                                    sub_o.fill(np.float32(0.0))
-                                    carved_dyn = True
+                    carve_pts = []
+                    if self._byst_tracker is not None:
+                        carve_pts.extend(self._byst_tracker.trail_points(self._dyn_obs_now))
+                    if not carve_pts:
+                        for ob in self._dyn_obs_now:
+                            if not isinstance(ob, dict):
+                                continue
+                            if not _finite(ob.get("pn"), ob.get("pe"), ob.get("vn", 0.0), ob.get("ve", 0.0)):
+                                continue
+                            ob_pn = float(ob["pn"])
+                            ob_pe = float(ob["pe"])
+                            ob_vn = float(ob.get("vn", 0.0))
+                            ob_ve = float(ob.get("ve", 0.0))
+                            for back_s in (0.0, 0.25, 0.50):
+                                carve_pts.append((ob_pn - back_s * ob_vn, ob_pe - back_s * ob_ve, 0.30))
+                    for cp_n, cp_e, _cp_r in carve_pts:
+                        ci_d, cj_d = self.grid.world_to_cell(cp_n, cp_e)
+                        i0, i1 = max(0, ci_d - rad_c), min(n_c, ci_d + rad_c + 1)
+                        j0, j1 = max(0, cj_d - rad_c), min(n_c, cj_d + rad_c + 1)
+                        if i0 < i1 and j0 < j1:
+                            sub_o = self.grid.occ[i0:i1, j0:j1]
+                            if np.any(sub_o >= occ_thr_f):
+                                sub_o.fill(np.float32(0.0))
+                                near_hits_2d[i0:i1, j0:j1].fill(np.uint8(0))
+                                carved_dyn = True
                     if carved_dyn:
                         self.grid._dirty = True
                         self.grid._dirty_carve = True
 
         if obs.get("bins_fresh", True):
             self.grid.update_from_bins(pos_ne, yaw, bins_for_grid)
+
+        # Evaluate L1-L4 ActivePerceptionYaw policy (backward-compatible when vio_source/ir_tex absent).
+        if obs.get("vio_required", True):
+            pos_src = obs.get("vio_source")
+            if pos_src is None:
+                pos_src = obs.get("pos_source")
+        else:
+            pos_src = None
+        vio_q = obs.get("vio_q")
+        if vio_q is None:
+            vio_q = obs.get("vio_quality")
+        n_feat = obs.get("vio_n_feat")
+        if n_feat is None:
+            n_feat = obs.get("n_feat")
+        ir_tex = obs.get("ir_tex")
+        ap = self._active_yaw.evaluate(
+            pos_source=pos_src,
+            vio_quality=vio_q,
+            n_feat=n_feat,
+            ir_tex=ir_tex,
+            now_t=t,
+            yaw=yaw,
+            yaw_rate_hint=float(self._blocked_turn_dir),
+            perception_aware=True,
+            freeze_on_loss=True,
+        )
+        self._last_ap = ap
+        self.last_yaw_scale = float(ap["yaw_scale"])
+        self.last_tex_fresh = bool(ap["tex_fresh"])
+        self.last_yaw_bias_deg = 0.0
+        if ap["pos_blind"]:
+            self.last_yaw_mode = "frozen_blind"
+        elif self.last_yaw_scale < 0.99:
+            self.last_yaw_mode = "scaled"
+        else:
+            self.last_yaw_mode = "normal"
 
         task = self.tasks[self.task_idx]
         if self._task_start_t is None:
@@ -2735,9 +1820,13 @@ class MissionNav(object):
             hn, he, h_agl, hyaw = self._hold_target
             tgt_agl = float(task["agl"]) if task.get("agl") is not None else h_agl
             tgt_yaw = math.radians(float(task["yaw_deg"])) if task.get("yaw_deg") is not None else hyaw
-            yr_max = math.radians(float(task["yaw_rate_deg_s"]))
+            yr_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
             vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
-            yr_des, _ = self._yaw_rate_cmd(yaw, tgt_yaw, yr_max)
+            if ap["pos_blind"]:
+                yr_des = 0.0
+                self._vel_filt.yaw_rate = 0.0
+            else:
+                yr_des, _ = self._yaw_rate_cmd(yaw, tgt_yaw, yr_max)
             vxy_des = np.clip((np.array([hn, he]) - pos_ne) * self.cfg.pos_hold_kp, -0.35, 0.35)
             vxy_safe, abort_act = self._guard_stationary_task(
                 t, task, pos_ne, yaw, bins, vxy_des, events, obs, speed_cap=0.35)
@@ -2745,6 +1834,8 @@ class MissionNav(object):
                 return abort_act
             v_cmd, yr = self._vel_filt.step([vxy_safe[0], vxy_safe[1], vd_des], yr_des, dt,
                                             task["accel_ms2"], task["jerk_ms3"])
+            if ap["pos_blind"]:
+                yr = 0.0
             if elapsed >= float(task["duration_s"]):
                 self._advance_task(t, events)
                 if self.done:
@@ -2759,7 +1850,7 @@ class MissionNav(object):
             self.phase = "yaw_scan"
             hn, he, h_agl, hyaw = self._hold_target
             tgt_agl = float(task["agl"]) if task.get("agl") is not None else h_agl
-            yr_max = math.radians(float(task["yaw_rate_deg_s"]))
+            yr_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
             vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
             vxy_des = np.clip((np.array([hn, he]) - pos_ne) * self.cfg.pos_hold_kp, -0.30, 0.30)
             vxy_safe, abort_act = self._guard_stationary_task(
@@ -2767,48 +1858,66 @@ class MissionNav(object):
             if abort_act is not None:
                 return abort_act
 
-            dwell_list = task.get("dwell_at_deg")
-            if dwell_list:
-                if not self._scan_headings:
-                    self._scan_headings = [wrap_pi(math.radians(a)) for a in dwell_list]
-                    self._scan_idx = 0
-                tgt_yaw = self._scan_headings[self._scan_idx]
-                yr_des, yerr = self._yaw_rate_cmd(yaw, tgt_yaw, yr_max)
-                if abs(yerr) <= math.radians(float(task["accept_yaw_deg"])):
-                    if self._scan_dwell_since is None:
-                        self._scan_dwell_since = t
-                        events.append("inspect heading %.0f deg" % math.degrees(tgt_yaw))
-                    elif (t - self._scan_dwell_since) >= float(task["dwell_s"]):
-                        self._scan_dwell_since = None
-                        self._scan_idx += 1
-                        if self._scan_idx >= len(self._scan_headings):
-                            self._advance_task(t, events)
-                            if self.done:
-                                return self._pack_action(mode="hold", phase="complete", reason="mission complete",
-                                                         done=True, events=events, obs=obs)
+            if ap["pos_blind"]:
+                # L4: freeze yaw strictly on holdover / none / land during yaw_scan!
+                yr_des = 0.0
+                self._vel_filt.yaw_rate = 0.0
+                if self._scan_dwell_since is not None:
+                    self._scan_dwell_since += max(0.0, dt)
             else:
-                if self._scan_start_yaw is None:
-                    self._scan_start_yaw = yaw
-                    self._scan_prev_yaw = yaw
-                    self._scan_accum_rad = 0.0
-                dy = wrap_pi(yaw - self._scan_prev_yaw)
-                self._scan_accum_rad += dy
-                self._scan_prev_yaw = yaw
-                sweep_rad = math.radians(float(task["sweep_deg"]))
-                sgn = 1.0 if sweep_rad >= 0.0 else -1.0
-                prog = sgn * self._scan_accum_rad
-                rem = abs(sweep_rad) - prog
-                if rem <= math.radians(float(task["accept_yaw_deg"])):
-                    yr_des = 0.0
-                    self._advance_task(t, events)
-                    if self.done:
-                        return self._pack_action(mode="hold", phase="complete", reason="mission complete",
-                                                 done=True, events=events, obs=obs)
+                dwell_list = task.get("dwell_at_deg")
+                if dwell_list:
+                    if not self._scan_headings:
+                        self._scan_headings = [wrap_pi(math.radians(a)) for a in dwell_list]
+                        self._scan_idx = 0
+                    tgt_yaw = self._scan_headings[self._scan_idx]
+                    yr_des, yerr = self._yaw_rate_cmd_hysteresis(
+                        yaw, tgt_yaw, yr_max, ir_tex=ir_tex, now_t=t)
+                    if abs(yerr) <= math.radians(float(task["accept_yaw_deg"])):
+                        if self._scan_dwell_since is None:
+                            self._scan_dwell_since = t
+                            events.append("inspect heading %.0f deg" % math.degrees(tgt_yaw))
+                        elif (t - self._scan_dwell_since) >= float(task["dwell_s"]):
+                            self._scan_dwell_since = None
+                            self._scan_idx += 1
+                            if self._scan_idx >= len(self._scan_headings):
+                                self._advance_task(t, events)
+                                if self.done:
+                                    return self._pack_action(mode="hold", phase="complete", reason="mission complete",
+                                                             done=True, events=events, obs=obs)
                 else:
-                    yr_des = sgn * min(yr_max, max(0.08, rem * self.cfg.yaw_kp))
+                    if self._scan_start_yaw is None:
+                        self._scan_start_yaw = yaw
+                        self._scan_prev_yaw = yaw
+                        self._scan_accum_rad = 0.0
+                    dy = wrap_pi(yaw - self._scan_prev_yaw)
+                    self._scan_accum_rad += dy
+                    self._scan_prev_yaw = yaw
+                    sweep_rad = math.radians(float(task["sweep_deg"]))
+                    sgn = 1.0 if sweep_rad >= 0.0 else -1.0
+                    prog = sgn * self._scan_accum_rad
+                    rem = abs(sweep_rad) - prog
+                    if rem <= math.radians(float(task["accept_yaw_deg"])):
+                        yr_des = 0.0
+                        self._advance_task(t, events)
+                        if self.done:
+                            return self._pack_action(mode="hold", phase="complete", reason="mission complete",
+                                                     done=True, events=events, obs=obs)
+                    else:
+                        if ap["tex_fresh"]:
+                            ap_dir = self._active_yaw.evaluate(
+                                pos_source=pos_src, vio_quality=vio_q, n_feat=n_feat,
+                                ir_tex=ir_tex, now_t=t, yaw=None, yaw_rate_hint=sgn,
+                                perception_aware=True, freeze_on_loss=True,
+                            )
+                            yr_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap_dir["yaw_scale"])
+                            self.last_yaw_scale = float(ap_dir["yaw_scale"])
+                        yr_des = sgn * min(yr_max, max(0.08 * float(ap["yaw_scale"]), rem * self.cfg.yaw_kp))
 
             v_cmd, yr = self._vel_filt.step([vxy_safe[0], vxy_safe[1], vd_des], yr_des, dt,
                                             task["accel_ms2"], task["jerk_ms3"])
+            if ap["pos_blind"]:
+                yr = 0.0
             return self._pack_action(
                 mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
                 phase=self.phase, events=events, obs=obs)
@@ -2820,7 +1929,11 @@ class MissionNav(object):
             tgt_agl = float(task["agl"]) if task.get("agl") is not None else h_agl
             yr_max = math.radians(float(task["yaw_rate_deg_s"]))
             vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
-            yr_des, _ = self._yaw_rate_cmd(yaw, hyaw, yr_max)
+            if ap["pos_blind"]:
+                yr_des = 0.0
+                self._vel_filt.yaw_rate = 0.0
+            else:
+                yr_des, _ = self._yaw_rate_cmd(yaw, hyaw, yr_max * float(ap["yaw_scale"]))
             vxy_des = np.clip((np.array([hn, he]) - pos_ne) * self.cfg.pos_hold_kp, -0.30, 0.30)
             vxy_safe, abort_act = self._guard_stationary_task(
                 t, task, pos_ne, yaw, bins, vxy_des, events, obs, speed_cap=0.30)
@@ -2855,6 +1968,8 @@ class MissionNav(object):
 
             v_cmd, yr = self._vel_filt.step([vxy_safe[0], vxy_safe[1], vd_des], yr_des, dt,
                                             task["accel_ms2"], task["jerk_ms3"])
+            if ap["pos_blind"]:
+                yr = 0.0
             return self._pack_action(
                 mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
                 phase=self.phase, events=events, obs=obs)
@@ -2884,12 +1999,47 @@ class MissionNav(object):
             tgt_yaw_final = wrap_pi(math.radians(float(task["yaw_deg"])))
             yaw_ok = abs(wrap_pi(tgt_yaw_final - yaw)) <= math.radians(float(task["accept_yaw_deg"]))
         if dist_goal <= float(task["accept_radius_m"]) and alt_err <= float(task["accept_alt_m"]) and yaw_ok:
+            prev_v_xy = self._vel_filt.v[:2].copy()
+            prev_dir = delta_goal / max(dist_goal, 1e-6)
+            if float(np.linalg.norm(prev_v_xy)) > 0.12:
+                prev_dir = prev_v_xy / float(np.linalg.norm(prev_v_xy))
             events.append("reached waypoint %d/%d (err=%.2f m)" % (self.task_idx + 1, len(self.tasks), dist_goal))
             self._advance_task(t, events)
             if self.done:
                 return self._pack_action(mode="hold", phase="complete", reason="mission complete",
                                          done=True, events=events, obs=obs, wp_dist_m=0.0)
-            v_cmd, yr = self._vel_filt.step([0.0, 0.0, 0.0], 0.0, dt, task["accel_ms2"], task["jerk_ms3"])
+            # Smooth goto -> goto velocity blend on collinear / gentle (<= 60 deg) clear legs
+            # instead of braking to zero velocity on every intermediate waypoint!
+            nxt_task = self.tasks[self.task_idx]
+            blend_v = [0.0, 0.0, 0.0]
+            blend_yr = 0.0
+            ap_tr = self._last_ap
+            if nxt_task["type"] == "goto":
+                nxt_goal = np.array(self._task_goal_ned(nxt_task, home), dtype=np.float64)
+                nxt_dvec = nxt_goal - pos_ne
+                nxt_dist = float(np.linalg.norm(nxt_dvec))
+                if nxt_dist > 0.30:
+                    nxt_dir = nxt_dvec / nxt_dist
+                    turn_dot = float(np.dot(prev_dir, nxt_dir))
+                    if (turn_dot >= 0.50
+                            and self._polar_corridor_clear(yaw, bins_static, nxt_dir, nxt_dist)
+                            and self.grid.segment_clear(pos_ne, nxt_goal)):
+                        b_spd = min(float(task["speed_ms"]), float(nxt_task["speed_ms"]))
+                        b_spd *= (0.55 + 0.45 * turn_dot) * float(ap_tr.get("speed_scale", 1.0))
+                        v_raw_tr = nxt_dir * b_spd
+                        if self._cbf is not None:
+                            v_tr_safe, _, _, _ = self._cbf.filter_vel_ned(v_raw_tr, yaw, bins, b_spd)
+                        else:
+                            v_tr_safe, _, _ = self._apply_reactive_guard(pos_ne, yaw, bins, v_raw_tr, b_spd)
+                        vd_tr = self._alt_vel(h, float(nxt_task["agl"]), nxt_task["z_speed_ms"])
+                        blend_v = [float(v_tr_safe[0]), float(v_tr_safe[1]), float(vd_tr)]
+                        if not ap_tr.get("pos_blind", False) and nxt_task["yaw_policy"] == "face_target":
+                            yr_max_tr = math.radians(float(nxt_task["yaw_rate_deg_s"])) * float(ap_tr.get("yaw_scale", 1.0))
+                            blend_yr, _ = self._yaw_rate_cmd(yaw, math.atan2(float(nxt_dir[1]), float(nxt_dir[0])), yr_max_tr)
+            v_cmd, yr = self._vel_filt.step(blend_v, blend_yr, dt, task["accel_ms2"], task["jerk_ms3"])
+            if ap_tr.get("pos_blind", False):
+                self._vel_filt.yaw_rate = 0.0
+                yr = 0.0
             return self._pack_action(mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
                                      phase="transition", events=events, obs=obs, wp_dist_m=0.0)
 
@@ -2933,7 +2083,64 @@ class MissionNav(object):
                 if not self.grid.segment_clear(pos_ne, self._detour_path[0]):
                     need_replan = True
 
-            if need_replan:
+            ap = self._last_ap
+            ir_tex = obs.get("ir_tex")
+            if self.cfg.async_plan:
+                worker = _mission_plan_worker()
+                got = worker.take(self._plan_owner)
+                if got is not None:
+                    _seq, p_epoch, p_start, p_goal, p_plan, p_spline, _p_err = got
+                    if (p_epoch == self._plan_epoch
+                            and float(np.linalg.norm(p_start - pos_ne)) <= float(self.cfg.plan_accept_m)
+                            and float(np.linalg.norm(p_goal - goal_ne)) <= 0.30):
+                        if p_plan:
+                            if not self._detour_active:
+                                events.append("obstacle blocking leg -> A* detour (%d nodes)" % len(p_plan))
+                            self._detour_path = p_plan
+                            self._detour_active = True
+                            self._blocked_since = None
+                            self._blocked_turn_dir = 0
+                            self._spline_cache = p_spline
+                        else:
+                            self._detour_path = []
+                            self._spline_cache = None
+                            if self._blocked_since is None:
+                                self._blocked_since = t
+                                events.append("no clear A* path to waypoint -> checking deadlock")
+                if need_replan and not worker.busy(self._plan_owner):
+                    self._last_replan_t = t
+                    self._plan_seq += 1
+                    worker.submit(
+                        self._plan_owner, self._plan_seq, self._plan_epoch,
+                        self.grid, pos_ne, goal_ne,
+                        float(task["accept_radius_m"]) * 0.90,
+                        self._bspline_opt,
+                    )
+                if not self._detour_path and worker.busy(self._plan_owner):
+                    # Waiting for non-blocking background A* + EGO B-spline: hover smoothly.
+                    vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
+                    if ap["pos_blind"]:
+                        yr_wait = 0.0
+                        self._vel_filt.yaw_rate = 0.0
+                    else:
+                        yr_wait_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
+                        yr_wait, _ = self._yaw_rate_cmd_hysteresis(
+                            yaw, math.atan2(float(goal_dir[1]), float(goal_dir[0])), yr_wait_max,
+                            ir_tex=ir_tex, now_t=t,
+                        )
+                    v_cmd, yr = self._vel_filt.step(
+                        [0.0, 0.0, vd_des], yr_wait, dt,
+                        task["accel_ms2"], task["jerk_ms3"],
+                        emergency_brake=False, brake_accel=self.cfg.brake_accel_ms2,
+                    )
+                    if ap["pos_blind"]:
+                        yr = 0.0
+                    self.phase = "planning"
+                    return self._pack_action(
+                        mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
+                        phase="planning", reason="async planning", events=events,
+                        obs=obs, wp_dist_m=dist_goal)
+            elif need_replan:
                 self._last_replan_t = t
                 plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=float(task["accept_radius_m"]) * 0.90)
                 if plan:
@@ -2958,15 +2165,22 @@ class MissionNav(object):
                         task, "waypoint unreachable (blocked > %.1f s)" % self.cfg.blocked_timeout_s,
                         events, obs)
                 # Hold XY while actively yawing the forward D430 depth cone toward the blocked goal
-                # (with +-180 deg branch-cut hysteresis) so transient phantom hits get carved cleanly.
+                # (with +-180 deg branch-cut hysteresis & L1 richness turn direction); freeze if blind!
                 vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
-                yr_blk_max = math.radians(float(task["yaw_rate_deg_s"]))
-                yr_blk_des, _ = self._yaw_rate_cmd_hysteresis(
-                    yaw, math.atan2(float(goal_dir[1]), float(goal_dir[0])), yr_blk_max
-                )
+                if ap["pos_blind"]:
+                    yr_blk_des = 0.0
+                    self._vel_filt.yaw_rate = 0.0
+                else:
+                    yr_blk_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
+                    yr_blk_des, _ = self._yaw_rate_cmd_hysteresis(
+                        yaw, math.atan2(float(goal_dir[1]), float(goal_dir[0])), yr_blk_max,
+                        ir_tex=ir_tex, now_t=t,
+                    )
                 v_cmd, yr = self._vel_filt.step([0.0, 0.0, vd_des], yr_blk_des, dt,
                                                 task["accel_ms2"], task["jerk_ms3"],
                                                 emergency_brake=True, brake_accel=self.cfg.brake_accel_ms2)
+                if ap["pos_blind"]:
+                    yr = 0.0
                 self.phase = "blocked"
                 return self._pack_action(
                     mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
@@ -2974,7 +2188,8 @@ class MissionNav(object):
                     obs=obs, wp_dist_m=dist_goal)
 
         # ---- Pure-pursuit + EGO B-spline curvature-aware speed profiler ----
-        speed_cap = float(task["speed_ms"])
+        ap = self._last_ap
+        speed_cap = float(task["speed_ms"]) * float(ap.get("speed_scale", 1.0))
         yaw_la_dir = None
         next_stops = (
             self.task_idx + 1 >= len(self.tasks)
@@ -3048,8 +2263,9 @@ class MissionNav(object):
             except Exception:  # noqa: BLE001
                 pass
 
-        # ---- Yaw policy + FASTER depth_seen visibility-gated yaw-while-moving ----
-        yr_max = math.radians(float(task["yaw_rate_deg_s"]))
+        # ---- Yaw policy + FASTER depth_seen + ActivePerceptionYaw (L1-L4) ----
+        ir_tex = obs.get("ir_tex")
+        base_yr_max = math.radians(float(task["yaw_rate_deg_s"]))
         u_yaw = math.atan2(u_sub[1], u_sub[0])
         travel_yaw_err = abs(wrap_pi(u_yaw - yaw))
         if self._detour_active or task["yaw_policy"] == "face_target":
@@ -3058,6 +2274,16 @@ class MissionNav(object):
                     tgt_yaw = math.atan2(yaw_la_dir[1], yaw_la_dir[0])
                 else:
                     tgt_yaw = u_yaw
+                # L3: bounded Fisher-info yaw bias (+-20 deg) clamped strictly inside +-35 deg
+                # of travel bearing u_yaw so D430 depth cone still covers swept corridor.
+                if (ap.get("tex_fresh", False)
+                        and self.cfg.info_bias_enabled
+                        and not ap["pos_blind"]
+                        and not ap.get("vio_marginal", False)
+                        and dist_goal > 0.80):
+                    biased, bias_rad = self._active_yaw.apply_info_bias(tgt_yaw, ap.get("ir_tex"))
+                    tgt_yaw = self._active_yaw.clamp_to_safe_cone(u_yaw, biased)
+                    self.last_yaw_bias_deg = math.degrees(wrap_pi(tgt_yaw - u_yaw))
             else:
                 tgt_yaw = yaw
         elif task["yaw_policy"] == "fixed":
@@ -3065,7 +2291,33 @@ class MissionNav(object):
         else:  # "hold"
             tgt_yaw = self._hold_target[3]
 
-        yr_des, yaw_err = self._yaw_rate_cmd(yaw, tgt_yaw, yr_max)
+        if ap["pos_blind"]:
+            # L4: freeze yaw strictly on holdover / none / land!
+            yr_des = 0.0
+            yaw_err = wrap_pi(tgt_yaw - yaw)
+            yr_max = 0.0
+            self._vel_filt.yaw_rate = 0.0
+        else:
+            raw_err = wrap_pi(tgt_yaw - yaw)
+            if ap.get("tex_fresh", False):
+                turn_hint = 1.0 if raw_err >= 0.0 else -1.0
+                ap_dir = self._active_yaw.evaluate(
+                    pos_source=obs.get("vio_source") if obs.get("vio_source") is not None else obs.get("pos_source"),
+                    vio_quality=obs.get("vio_q") if obs.get("vio_q") is not None else obs.get("vio_quality"),
+                    n_feat=obs.get("vio_n_feat") if obs.get("vio_n_feat") is not None else obs.get("n_feat"),
+                    ir_tex=ir_tex, now_t=t, yaw=None, yaw_rate_hint=turn_hint,
+                    perception_aware=True, freeze_on_loss=True,
+                )
+                yr_max = base_yr_max * float(ap_dir["yaw_scale"])
+                self.last_yaw_scale = float(ap_dir["yaw_scale"])
+            else:
+                yr_max = base_yr_max * float(ap["yaw_scale"])
+            if abs(raw_err) >= math.radians(115.0) and ir_tex is not None:
+                tdir = self._active_yaw.choose_turn_dir(yaw, raw_err, ir_tex=ir_tex, now_t=t)
+                yr_des = float(tdir * yr_max)
+                yaw_err = raw_err
+            else:
+                yr_des, yaw_err = self._yaw_rate_cmd(yaw, tgt_yaw, yr_max)
         if (self._detour_active or task["yaw_policy"] == "face_target") and dist_goal > 0.35:
             if self.cfg.use_fast_yaw:
                 # D430 +-35 deg horizontal FOV minus +-15 deg swept-corridor shoulder @ 1.5 m = 20 deg:
@@ -3199,6 +2451,9 @@ class MissionNav(object):
             eff_accel, eff_jerk,
             emergency_brake=emerg_brake, brake_accel=self.cfg.brake_accel_ms2,
         )
+        if ap["pos_blind"]:
+            self._vel_filt.yaw_rate = 0.0
+            yr = 0.0
 
         # Output mode: pos_vel_ned on clean unobstructed legs if configured and home vertical ref is finite, else vel_ned
         hd_raw = home.get("d")

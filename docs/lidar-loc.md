@@ -1,5 +1,7 @@
 # Lidar as a loop closer, and lidar + depth as one obstacle map
 
+The 5-scan lidar window is the supervisor default. The 6-bag hall map is staged outside the auto-map search path. Its coverage in flight is unverified. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
+
 The YDLIDAR S2 Pro ([lidar.md](lidar.md)) used for two things beyond the viewer. State: built and tested
 in PX4 SITL, offline on sim recordings (2026-12-02), and on real airborne Kakute H7 scans from
 `rec_20261204_131232` / `log85_20000101_070920.ulg` (2026-12-04, [journal](journal/2026-12_sensor-fusion.md)).
@@ -120,6 +122,11 @@ when `scipy` is missing (Jetson: OpenCV, `0.7-1.4 s` per build on the Nano, 2026
   arms/prop tips at r ~ 0.28 m), `--depth-kth 10`, `--depth-min-pts 12`, `near_guard` `< rmin` point guard
   (blocks `601 CLEAR` blind-spot leaks), and 2-frame persistence `--depth-persist 2` (`persist_depth`, returning
   `UNKNOWN` on `prev == CLEAR` / `None` / `clr_after_obs`) to reject 1-frame passive-stereo speckle drops.
+  Since 2026-12-19 the two frames must also agree on the range (+-max(30 cm, 25 %)), else `UNKNOWN` and the
+  lidar decides (sess257: depth flickering 83 / 152 / 283 cm in one bin facing a sunlit doorway, lidar 10 m).
+  The camera side of the same fix is in `rs_ir_pub.py`: ASIC second-peak threshold 645 (`--depth-second-peak`,
+  was the Default 325; repeating-texture aliasing gave stable 81 / 105 / 152 / 283 cm) and depth zeroed where the
+  dotted IR is saturated (`--depth-sat-thr 250`). Journal 2026-12_kakute-h7-px4.md, 2026-12-19 16:21.
   `rebin_depth` uses `min_sub = 1 if inc_deg >= INC - 1e-6 else max(2, int(INC // inc_deg))` to prevent 1-sub-bin
   `+-40 deg` `CLEAR` leaks. Passive stereo SGBM fallback (`depth_obstacle.passive_stereo_depth`,
   `Half_3WAY_ZM15_g8_sp245`, opt-in `--stereo-sgbm` in `rs_ir_pub.py`, OFF by default): across `131232_air` (`1,289`

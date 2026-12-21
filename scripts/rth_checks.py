@@ -137,17 +137,23 @@ assert nav_t3.status_dict()['landing_tier'] == 'ekf_clear'
 nav_t3.step(5.1, [0.10, 0.0], 0., 1.0, clear)
 assert nav_t3.phase == 'land'
 
-# Tier 3 MUST hold on unknown bin, obstructed bin (<1.20 m), far home (>0.30 m), or low h (<0.50 m).
+# Tier 3 MUST hold on unknown bin, obstructed bin (<1.20 m), or low h (<0.50 m).
 for label, h_t, hm_t, b_t in [
     ('unk_bin', 1.0, [0.0, 0.0], unknown),
     ('obs_bin', 1.0, [0.0, 0.0], np.where(np.arange(72) == 10, 100, 800)),
-    ('far_home', 1.0, [0.45, 0.0], clear),
     ('low_h', 0.42, [0.0, 0.0], clear),
 ]:
     n_chk = Return(0.)
     n_chk.phase, n_chk.arrival, n_chk.prev_h = 'acquire', 0.0, h_t
     n_chk.step(5.0, hm_t, 0., h_t, b_t)
     assert n_chk.phase == 'hold' and not n_chk.fallback, (label, n_chk.phase, n_chk.reason)
+# Far home (>0.30 m) in acquire: never land there; since 2026-12-21 (home_reshift_m 0.25, lidar home snapshot)
+# it flies back over home in 'return' instead of holding 0.45 m off.
+n_chk = Return(0.)
+n_chk.phase, n_chk.arrival, n_chk.prev_h = 'acquire', 0.0, 1.0
+v_far = n_chk.step(5.0, [0.45, 0.0], 0., 1.0, clear)
+assert n_chk.phase == 'return' and not n_chk.fallback and n_chk.phase != 'land', (n_chk.phase, n_chk.reason)
+assert any('flying back to it' in e for e in n_chk.events)
 
 # 5. Dead-end enclosure: hold when overhead=False, climb_over only when overhead=True.
 boxed = np.full(72, 150)  # 1.5 m walls on all 4 sides around drone

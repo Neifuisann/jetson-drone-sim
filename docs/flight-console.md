@@ -1,5 +1,7 @@
 # Flight console and pre-flight checks (Kakute H7 drone, PX4 + Jetson VIO)
 
+The recorder reuses the container ROS environment and reserves each new bag name. Automatic flight logging is capped at 600 s by default. Check for actual writes before relying on the bag. The Nano clock resets at boot. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
+
 One window for a flight day: checks with fix buttons, VIO for flight, belly camera, VIO/EKF map,
 obstacles + depth, and logging. Built 2026-12-03 after the log67 crash (journal
 `journal/2026-12_sensor-fusion.md`, "log67 motor-1 loss: not mechanical").

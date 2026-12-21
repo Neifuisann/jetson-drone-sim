@@ -40,6 +40,12 @@ import time
 
 import numpy as np
 
+try:
+    from flight_physics import OnlineBatteryModel, OnlineFlightPhysics
+except ImportError:
+    OnlineBatteryModel = None
+    OnlineFlightPhysics = None
+
 # PX4 v1.18 VehicleStatus enums (verified against px4_v118_test/msg/versioned/VehicleStatus.msg)
 ARMING_STATE_DISARMED = 1
 ARMING_STATE_ARMED = 2
@@ -205,6 +211,10 @@ class ExecConfig(object):
 
     DEFAULTS = {
         "dry_run": True,
+        # Dry-run only: keep the shadow RTH/mission running while the pilot flies (sticks would cancel it
+        # at once), so a hand-flown return can be compared with what the controller would have commanded.
+        # Mode changes still cancel. Ignored when dry_run is False.
+        "dry_run_shadow_follow": False,
         "rate_hz": 20.0,
         "prestream_s": 2.0,
         "mode_ack_timeout_s": 1.5,
@@ -218,6 +228,12 @@ class ExecConfig(object):
         "max_obs_age_s": 1.0,
         "max_vio_age_s": 1.5,
         "max_rth_perc_age_s": 1.0,
+        "max_ir_tex_age_s": 1.0,
+        # Lidar home snapshot (pos_supervisor -> .vio_px4.json home_anchor, home_anchor.py): RTH aims at home + the
+        # measured EKF error. Flight #12 RTH 3 (2026-12-20) landed ~1.2 m off the take-off spot on EKF home.
+        "home_anchor_enabled": True,
+        "max_home_anchor_age_s": 1.0,     # .vio_px4.json is written at ~5 Hz
+        "max_home_lock_age_s": 2.0,       # a lock older than this is not passed on (RTH keeps the last one)
         "max_bat_age_s": 3.0,
         "require_vio": True,
         "require_obs": True,
@@ -240,6 +256,16 @@ class ExecConfig(object):
         "low_bat_rth_rem": 0.18,
         "crit_bat_land_v_cell": 3.50,
         "bat_debounce_s": 3.0,
+        # Optional R_int sag-compensated resting-voltage telemetry/gating (Flight #11, 2026-12-19:
+        # 48% 4S pack at ~20.8 A hover with R_int ~0.040 Ohm dipped to 3.485 V/cell loaded while
+        # unloaded resting OCV was ~3.69 V/cell). Always telemetry-computed into safety.*; only
+        # alters low/crit battery gating when bat_sag_comp_enabled=True, and ALWAYS keeps a strict
+        # hard loaded floor (crit_bat_hard_loaded_v_cell) + sag cap so true collapse still lands!
+        "bat_r_int_pack_ohm": 0.040,
+        "bat_sag_comp_enabled": False,
+        "bat_max_sag_comp_v_cell": 0.25,
+        "bat_max_valid_current_a": 120.0,
+        "crit_bat_hard_loaded_v_cell": 3.30,
         "max_mission_duration_s": 270.0,  # 4.5 min safe mission budget (log13 5.4 min -> 3.64 V/cell)
         # ESC thermal telemetry (telemetry-only by default: log13 AM32 2.22 EDT ADC/VREF drift showed
         # spurious 111 C + 21.8 V at 5.3 A/motor; opt-in gate only once calibrated sensor verified)
@@ -253,6 +279,20 @@ class ExecConfig(object):
         # VIO / EKF / FC health (log13/sess229: brief vio_q<50 dips ok while EKF+flow+lidar hold)
         "vio_drop_timeout_s": 5.0,
         "vio_loss_action": "hold",  # "hold" or "rth"
+        # Position lost > vio_drop_timeout_s while RTH is already over home on a spot it checked clear: land
+        # instead of HOLDING (flight #10, 2026-12-19: 19 s hover over home). Elsewhere it still holds.
+        # RTH from the transmitter (pilot request 2026-12-19): SC on the RadioMaster Pocket = ch7, mapped to AUX1 on the
+        # FC (RC_MAP_AUX1 7, real/params/kakuteh7_px4_rc_aux1_sc.params) -> manual_control_setpoint.aux1, -1..+1.
+        # SC moving INTO up (>= rc_rth_up_min) while flying starts RTH; SC leaving up cancels it (Position). The switch
+        # is the pilot's command, so with rc_rth_live it runs live even when the console is in dry-run (live until
+        # disarm, as the console button). SC already up at start-up or after an RTH ended does nothing until it goes
+        # back to middle. None = off.
+        "rc_rth_aux_index": 1,
+        "rc_rth_up_min": 0.5,
+        "rc_rth_live": True,
+        "rc_rth_height_m": 1.5,
+        "land_on_pos_loss_over_home": True,
+        "land_on_pos_loss_home_m": 0.30,
         "vio_degraded_speed_ms": 0.35,
         "max_ekf_reset_step_m": 0.30,
         "max_ekf_vel_reset_ms": 0.50,
@@ -286,6 +326,20 @@ class ExecConfig(object):
         "breadcrumb_loop_prune_m": 0.45,
         # Ground rangefinder offset
         "h_ground_default_m": 0.196,
+        # Opt-in gated belly precision-pad terminal guidance (Handover #9, 2026-12-19):
+        # OFF by default -> zero risk / zero extra wait when flying without a printed A3 pad.
+        # When enabled, validates pad fixes through strict tilt, contrast, lock-frame, freshness,
+        # height, and EKF-home agreement gates; skips the blind 120-deg take-off-heading align turn
+        # before lock and automatically falls back to Tier 2/3 hover-land if no pad is seen.
+        "pad_guidance_enabled": False,
+        "pad_max_tilt_deg": 12.0,
+        "pad_min_contrast": 22,
+        "pad_min_lock_frames": 3,
+        "pad_max_age_s": 0.45,
+        "pad_max_home_disagreement_m": 1.25,
+        "pad_min_h_m": 0.25,
+        "pad_max_h_m": 2.40,
+        "pad_acquire_timeout_s": 2.5,
     }
 
     def __init__(self, **kwargs):
@@ -524,6 +578,71 @@ class BreadcrumbTrail(object):
         return list(self.points)
 
 
+class PadGuidanceGate(object):
+    """Strict opt-in safety gate for belly precision-pad terminal guidance (Handover #9).
+
+    Validates Dec 16 A3 nested pad fixes (real/jetson/pad.py) against:
+      1. Explicit opt-in (`pad_guidance_enabled`)
+      2. 3-frame lock & freshness (`locked`, `frames >= pad_min_lock_frames`, `age <= pad_max_age_s`)
+      3. Image contrast (`contrast >= pad_min_contrast`)
+      4. Attitude tilt bound (`max(|roll|, |pitch|) <= pad_max_tilt_deg`)
+      5. Valid AGL band (`pad_min_h_m <= h <= pad_max_h_m`)
+      6. EKF-home agreement (`|pad_vec - home_vec| <= pad_max_home_disagreement_m`)
+
+    Any gate failure returns `(None, reason)` so RTH falls back automatically to Tier 2/3 land.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def evaluate(self, fix, fix_t, t_now, roll_rad, pitch_rad, h_m, home_vec_ne=None, att_fresh=True):
+        if not self.cfg.pad_guidance_enabled:
+            return None, "disabled"
+        if not isinstance(fix, dict):
+            return None, "no_fix"
+        if not fix.get("locked"):
+            return None, "not_locked"
+        if fix_t is None or not _age_ok(t_now, fix_t, self.cfg.pad_max_age_s):
+            return None, "stale"
+        if not att_fresh:
+            return None, "attitude_stale"
+        n_v = fix.get("n")
+        e_v = fix.get("e")
+        if not _finite(n_v, e_v, h_m, roll_rad, pitch_rad):
+            return None, "non_finite"
+        n_f, e_f, h_f = float(n_v), float(e_v), float(h_m)
+        if not (self.cfg.pad_min_h_m <= h_f <= self.cfg.pad_max_h_m):
+            return None, "height_out_of_range: %.2f m" % h_f
+        tilt_deg = max(abs(math.degrees(float(roll_rad))), abs(math.degrees(float(pitch_rad))))
+        if tilt_deg > float(self.cfg.pad_max_tilt_deg):
+            return None, "tilt_exceeded: %.1f deg" % tilt_deg
+        if "contrast" in fix and fix.get("contrast") is not None:
+            try:
+                c_val = float(fix["contrast"])
+                if not math.isfinite(c_val) or c_val < float(self.cfg.pad_min_contrast):
+                    return None, "low_contrast: %s" % str(fix["contrast"])
+            except (TypeError, ValueError):
+                return None, "low_contrast: invalid"
+        if "frames" in fix and fix.get("frames") is not None:
+            try:
+                fr_val = int(fix["frames"])
+                if fr_val < int(self.cfg.pad_min_lock_frames):
+                    return None, "insufficient_frames: %d" % fr_val
+            except (TypeError, ValueError):
+                return None, "insufficient_frames: invalid"
+        if home_vec_ne is not None and len(home_vec_ne) >= 2 and _finite(home_vec_ne[0], home_vec_ne[1]):
+            dis_m = math.hypot(n_f - float(home_vec_ne[0]), e_f - float(home_vec_ne[1]))
+            if dis_m > float(self.cfg.pad_max_home_disagreement_m):
+                return None, "home_disagreement: %.2f m" % dis_m
+        clean = dict(fix)
+        clean["n"] = n_f
+        clean["e"] = e_f
+        return clean, "ok"
+
+
+# cancel() never sends DO_SET_MODE Position for this override: the pilot's SB position decides the mode.
+OVERRIDE_SB_REASON = "SB switch moved out of middle"
+
 class OffboardExecutive(object):
     """Sole PX4 v1.18 Offboard controller, safety supervisor, and Mission <-> RTH arbiter."""
 
@@ -545,6 +664,7 @@ class OffboardExecutive(object):
         self.rth_ctrl = None
         self._last_mission_action = None
         self._last_rth_action = None
+        self._last_rth_landing_tier = None
         self._last_rth_height = 1.05
         self._last_rth_use_bc = True
 
@@ -574,6 +694,10 @@ class OffboardExecutive(object):
 
         # Latest telemetry snapshots
         self._armed_prev = False
+        self._live_one_flight = False  # set_live(): LIVE for one flight, dry-run again at disarm
+        self._sc_up_prev = None        # SC switch state last tick (None = unknown / RC invalid): edge detection
+        self._sc_rth_active = False    # the running RTH was started by SC (SC leaving up cancels it)
+        self._sc_aux = None
         self._airborne = False
         self._status = {"t": -1e9, "arming_state": ARMING_STATE_DISARMED, "nav_state": NAV_POSCTL,
                         "failsafe": False, "pre_flight_checks_pass": False}
@@ -591,13 +715,27 @@ class OffboardExecutive(object):
         self._prev_rc = None
         self._rc_rate_exceeded = False
         self._bat = {"t": -1e9, "connected": False, "voltage_v": NAN, "current_a": NAN,
-                     "remaining": NAN, "cell_count": 0, "warning": 0, "v_cell": None, "v_cell_ema": None}
-        self._esc = {"t": -1e9, "temps_c": [], "max_c": None, "edt_suspect": False}
-        self._vio = {"t": -1e9, "quality": 0, "lag_ms": 999.0, "source": "none", "ekf_vel_suspect": False}
+                     "remaining": NAN, "cell_count": 0, "warning": 0, "v_cell": None, "v_cell_ema": None,
+                     "sag_v_cell": 0.0, "v_cell_rest": None, "v_cell_rest_ema": None}
+        self._esc = {"t": -1e9, "temps_c": [], "max_c": None, "edt_suspect": False, "rpms": []}
+        self._bat_model = OnlineBatteryModel(n_cells=4) if OnlineBatteryModel is not None else None
+        self._bat_snap = None
+        self._phys_model = OnlineFlightPhysics() if OnlineFlightPhysics is not None else None
+        self._phys_snap = None
+        self._prev_vel_for_acc = None
+        self._last_motors_u = None
+        self._last_motors_t = -1e9
+        self._vio = {"t": -1e9, "quality": 0, "lag_ms": 999.0, "source": "none",
+                     "ekf_vel_suspect": False, "vio_q": None, "n_feat": None}
         self._att = {"t": -1e9, "roll": 0.0, "pitch": 0.0}
+        self._ir_tex = {"t": -1e9, "data": None}
+        self._home_anchor = {"t": -1e9, "data": None}
         self._obs = {"t": -1e9, "bins": None}
         self._mapped = None
         self._pad_fix = None
+        self._pad_fix_t = None
+        self._pad_gate = PadGuidanceGate(self.cfg)
+        self._pad_gate_reason = "disabled" if not self.cfg.pad_guidance_enabled else "no_fix"
         self._overhead_clear = False
         self._rth_perc_t = None
 
@@ -628,6 +766,29 @@ class OffboardExecutive(object):
         entry = "%.2f: %s" % (float(t), str(msg))
         self.events.append(entry)
 
+    def set_live(self, t, live):
+        """Console live switch (2026-12-19). LIVE only on the ground, disarmed, with no task running, and only
+        for one flight: the next disarm puts the executive back in dry-run. Dry-run can be chosen any time no
+        task is running. Returns (ok, msg)."""
+        t = _valid_t(t)
+        if t is None:
+            t = self._last_step_t if _valid_t(self._last_step_t) is not None else 0.0
+        live = bool(live)
+        if self.state not in (STATE_IDLE, STATE_PREFLIGHT_FAIL, STATE_CANCELLED, STATE_FAULT):
+            return False, "a task is running (%s): cancel it first" % self.state
+        if live:
+            if self._status["arming_state"] == ARMING_STATE_ARMED:
+                return False, "LIVE can only be switched on on the ground, disarmed"
+            self.cfg.dry_run = False
+            self._live_one_flight = True
+            msg = "LIVE for the next flight: RTH / mission commands WILL be sent to the FC (dry-run again at disarm)"
+        else:
+            self.cfg.dry_run = True
+            self._live_one_flight = False
+            msg = "DRY-RUN: nothing is sent to the FC"
+        self._log_event(t, msg)
+        return True, msg
+
     def update_status(self, t, arming_state, nav_state, failsafe=False, pre_flight_checks_pass=True):
         t = _valid_t(t)
         if t is None:
@@ -652,11 +813,19 @@ class OffboardExecutive(object):
                 self._try_capture_home(t, source="arming")
         elif not armed and self._armed_prev:
             self._airborne = False
+            if getattr(self, "_live_one_flight", False):
+                self._live_one_flight = False
+                self.cfg.dry_run = True
+                self._log_event(t, "disarmed: back to DRY-RUN (LIVE lasts one flight)")
             if self.state == STATE_LANDING:
+                lt_meta = (self._last_rth_action or {}).get("meta") or {}
+                if lt_meta.get("landing_tier") is not None:
+                    self._last_rth_landing_tier = lt_meta.get("landing_tier")
                 self.state = STATE_IDLE
                 self.active_mode = "none"
                 self.target_mode = "none"
                 self.last_reason = "landed"
+                self._last_rth_action = None
                 self._clear_active_timers()
                 self._log_event(t, "landing complete (disarmed) -> IDLE")
             elif self.state in (STATE_ENTERING, STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING):
@@ -767,6 +936,22 @@ class OffboardExecutive(object):
         if armed and self._airborne and xy_valid and _finite(x, y) and self.state != STATE_ACTIVE_RTH:
             if self._obs["bins"] is not None and _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s):
                 self.breadcrumbs.maybe_record(x, y, self._obs["bins"], home=self.home)
+        # Step OnlineFlightPhysics automatically only when real motor outputs u were supplied recently
+        acc_est = None
+        if v_xy_valid and v_z_valid and _finite(vx, vy, vz):
+            pv = self._prev_vel_for_acc
+            if pv is not None:
+                dt_v = t - pv[0]
+                if 0.005 <= dt_v <= 0.5:
+                    acc_est = ((float(vx) - pv[1]) / dt_v,
+                               (float(vy) - pv[2]) / dt_v,
+                               (float(vz) - pv[3]) / dt_v)
+                elif dt_v < -0.5:
+                    acc_est = None
+            self._prev_vel_for_acc = (t, float(vx), float(vy), float(vz))
+            if (self._phys_model is not None and acc_est is not None
+                    and self._last_motors_u is not None and _age_ok(t, self._last_motors_t, 0.5)):
+                self.update_flight_physics(t, vel_ned=(vx, vy, vz), acc_ned=acc_est, u=self._last_motors_u)
 
     def update_rc(self, t, roll, pitch, yaw, throttle, valid=True, aux=None, sticks_moving=False):
         t = _valid_t(t)
@@ -803,39 +988,91 @@ class OffboardExecutive(object):
             "sticks_moving": bool(sticks_moving),
         }
 
-    def update_battery(self, t, voltage_v, remaining, cell_count=0, current_a=NAN, connected=True, warning=0):
+    def update_battery(self, t, voltage_v, remaining, cell_count=0, current_a=NAN, connected=True, warning=0,
+                       discharged_mah=None):
         t = _valid_t(t)
         if t is None:
             return
         v = float(voltage_v) if _finite(voltage_v) else NAN
+        cur = float(current_a) if _finite(current_a) else NAN
         cc = int(cell_count) if cell_count else 0
         if cc <= 0 and math.isfinite(v) and v > 6.0:
             # Infer 3S/4S/6S from pack voltage only when cell_count is unset
             cc = max(1, int(round(v / 3.9)))
         v_cell = (v / float(cc)) if (cc > 0 and math.isfinite(v) and v > 0.0) else None
+        # Bounded R_int sag compensation (V_rest_cell = V_loaded_cell + I * R_pack / n_cells).
+        # Ignores missing, negative, or out-of-range current readings so a faulty current sensor
+        # can never hide a depleted battery.
+        r_pack = float(self.cfg.bat_r_int_pack_ohm)
+        if (v_cell is not None and cc > 0 and r_pack > 0.0 and math.isfinite(cur)
+                and 0.0 <= cur <= float(self.cfg.bat_max_valid_current_a)):
+            sag_v_cell = min(float(self.cfg.bat_max_sag_comp_v_cell), cur * (r_pack / float(cc)))
+        else:
+            sag_v_cell = 0.0
+        v_cell_rest = (v_cell + sag_v_cell) if v_cell is not None else None
         prev_ema = self._bat.get("v_cell_ema")
+        prev_rest_ema = self._bat.get("v_cell_rest_ema")
         dt = max(0.0, min(t - self._bat["t"], 2.0)) if self._bat["t"] > -1e8 else 0.0
         if v_cell is None:
             v_ema = None
+            v_rest_ema = None
         elif prev_ema is None or dt <= 0.0 or self.cfg.bat_ema_tau_s <= 0.0:
             v_ema = v_cell
+            v_rest_ema = v_cell_rest
         else:
             alpha = 1.0 - math.exp(-dt / self.cfg.bat_ema_tau_s)
             v_ema = prev_ema + alpha * (v_cell - prev_ema)
+            base_rest = prev_rest_ema if prev_rest_ema is not None else v_cell_rest
+            v_rest_ema = base_rest + alpha * (v_cell_rest - base_rest)
         self._bat = {
             "t": t,
             "connected": bool(connected),
             "voltage_v": v,
-            "current_a": float(current_a) if _finite(current_a) else NAN,
+            "current_a": cur,
             "remaining": float(remaining) if _finite(remaining) else NAN,
             "cell_count": cc,
             "warning": int(warning),
             "v_cell": v_cell,
             "v_cell_ema": v_ema,
+            "sag_v_cell": sag_v_cell,
+            "v_cell_rest": v_cell_rest,
+            "v_cell_rest_ema": v_rest_ema,
         }
+        # Diagnostic-only 1-RC battery RLS (never alters bat_sag_comp_enabled=False or 3.30 V/cell floor)
+        if self._bat_model is not None and connected and cc > 0 and math.isfinite(v) and math.isfinite(cur):
+            if self._bat_model.n_cells != cc:
+                self._bat_model = OnlineBatteryModel(n_cells=cc)
+            dm = None
+            if discharged_mah is not None and _finite(discharged_mah):
+                dm = float(discharged_mah)
+            snap = self._bat_model.step(t, v, cur, discharged_mah=dm)
+            if isinstance(snap, dict) and snap.get("valid"):
+                self._bat_snap = snap
 
-    def update_esc(self, t, temps_c, edt_suspect=False):
-        """Ingest per-motor ESC temperatures (deg C from /fmu/out/esc_status).
+    def _battery_gate_voltages(self):
+        """Return (v_gate, v_loaded, v_rest) cell voltages for battery safety gating.
+
+        When bat_sag_comp_enabled=False (default), v_gate == v_loaded (unchanged legacy behavior).
+        When bat_sag_comp_enabled=True, v_gate == v_rest (bounded R_int sag-compensated resting
+        voltage EMA), while v_loaded is always checked against crit_bat_hard_loaded_v_cell.
+        """
+        bt = self._bat
+        v_loaded = bt["v_cell_ema"] if bt.get("v_cell_ema") is not None else bt.get("v_cell")
+        v_rest = bt["v_cell_rest_ema"] if bt.get("v_cell_rest_ema") is not None else bt.get("v_cell_rest")
+        if self.cfg.bat_sag_comp_enabled and v_rest is not None:
+            return v_rest, v_loaded, v_rest
+        return v_loaded, v_loaded, v_rest
+
+    def _battery_is_critical(self):
+        """True when battery is critically low (resting/gate below crit_bat_land_v_cell,
+        loaded voltage below absolute hard floor crit_bat_hard_loaded_v_cell, or PX4 warning>=2)."""
+        v_gate, v_loaded, _ = self._battery_gate_voltages()
+        hard_floor = (v_loaded is not None and v_loaded <= self.cfg.crit_bat_hard_loaded_v_cell)
+        gate_crit = (v_gate is not None and v_gate <= self.cfg.crit_bat_land_v_cell)
+        return bool(gate_crit or hard_floor or self._bat["warning"] >= 2)
+
+    def update_esc(self, t, temps_c, edt_suspect=False, rpms=None):
+        """Ingest per-motor ESC temperatures (deg C from /fmu/out/esc_status) and optional RPMs.
 
         Never uses ESC EDT voltage. When edt_suspect=True (AM32 v2.22 floating ADC drift flagged
         by pos_supervisor.py), thermal readings are still recorded for telemetry visibility but
@@ -845,19 +1082,172 @@ class OffboardExecutive(object):
         if t is None:
             return
         valid = [float(c) for c in (temps_c or ()) if _finite(c) and -40.0 < float(c) < 250.0]
+        valid_rpms = []
+        if isinstance(rpms, (list, tuple)) and len(rpms) >= 4:
+            cand = [float(r) for r in rpms[:4] if _finite(r) and 0.0 <= float(r) <= 60000.0]
+            if len(cand) == 4:
+                valid_rpms = cand
         self._esc = {
             "t": t,
             "temps_c": valid,
             "max_c": max(valid) if valid else None,
             "edt_suspect": bool(edt_suspect),
+            "rpms": valid_rpms,
         }
+        if self._phys_model is not None:
+            self._phys_model.esc_edt_suspect = bool(edt_suspect)
+
+    def update_flight_physics(self, t, vel_ned=None, acc_ned=None, u=None, quat=None,
+                              euler_rpy=None, rpm=None, esc_temp_c=None, v_bat=None):
+        """Update diagnostic OnlineFlightPhysics observer (wind, thrust invariants, motor/ESC health)."""
+        t = _valid_t(t)
+        if t is None or self._phys_model is None:
+            return False
+        if u is None:
+            return False
+        try:
+            u4 = tuple(float(u[i]) for i in range(4))
+        except (TypeError, ValueError, IndexError):
+            return False
+        if not all(math.isfinite(x) for x in u4):
+            return False
+        self._last_motors_u = u4
+        self._last_motors_t = t
+        lp = self._lpos
+        if vel_ned is None:
+            if not (lp["v_xy_valid"] and lp["v_z_valid"] and _finite(lp["vx"], lp["vy"], lp["vz"])):
+                return False
+            vel_ned = (lp["vx"], lp["vy"], lp["vz"])
+        if acc_ned is None:
+            return False
+        if quat is None and euler_rpy is None:
+            if not (_age_ok(t, self._att["t"], self.cfg.max_vio_age_s) and lp.get("heading_valid", True)
+                    and _finite(self._att["roll"], self._att["pitch"], lp["heading"])):
+                return False
+            euler_rpy = (self._att["roll"], self._att["pitch"], lp["heading"])
+        if rpm is None:
+            esc_rpms = self._esc.get("rpms") or []
+            if len(esc_rpms) >= 4 and _age_ok(t, self._esc["t"], self.cfg.max_esc_age_s):
+                rpm = esc_rpms[:4]
+        if esc_temp_c is None:
+            esc_ts = self._esc.get("temps_c") or []
+            if len(esc_ts) >= 4 and _age_ok(t, self._esc["t"], self.cfg.max_esc_age_s):
+                esc_temp_c = esc_ts[:4]
+        if v_bat is None and _age_ok(t, self._bat["t"], self.cfg.max_bat_age_s) and _finite(self._bat["voltage_v"]):
+            v_bat = self._bat["voltage_v"]
+        self._phys_model.esc_edt_suspect = bool(self._esc.get("edt_suspect", False))
+        snap = self._phys_model.step(
+            t, vel_ned=vel_ned, acc_ned=acc_ned, u=u4,
+            quat=quat, euler_rpy=euler_rpy, rpm=rpm, esc_temp_c=esc_temp_c, v_bat=v_bat,
+        )
+        if isinstance(snap, dict) and snap.get("valid"):
+            self._phys_snap = snap
+            return True
+        return False
+
+    def update_ir_texture(self, t, tex_dict):
+        """Ingest rs_ir_pub.py .ir_texture.json snapshot: {t, tex, L, C, R, fast_n, grid_cov, clip}."""
+        t = _valid_t(t)
+        if t is None:
+            return False
+        if tex_dict is None:
+            self._ir_tex = {"t": t, "data": None}
+            return True
+        if not isinstance(tex_dict, dict):
+            return False
+        if "t" in tex_dict and tex_dict.get("t") is not None:
+            if isinstance(tex_dict.get("t"), bool) or not _finite(tex_dict.get("t")):
+                return False
+        # Reject stale sample relative to executive clock or older than latest accepted sample
+        if self._ir_tex["data"] is not None and self._ir_tex["t"] > -1e8:
+            if t < self._ir_tex["t"] - 0.5:
+                # Backward clock jump: accept rebase below
+                pass
+            elif t < self._ir_tex["t"]:
+                return False
+        if self._last_step_t is not None and -0.05 <= (self._last_step_t - t):
+            if (self._last_step_t - t) > float(self.cfg.max_ir_tex_age_s):
+                return False
+        clean = {"t": float(t)}
+        for k in ("tex", "L", "C", "R"):
+            if k not in tex_dict:
+                return False
+            v = tex_dict.get(k)
+            if isinstance(v, bool) or v is None:
+                return False
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(fv) or fv < 0.0:
+                return False
+            clean[k] = round(fv, 3)
+        for k, is_int in (("fast_n", True), ("grid_cov", False), ("clip", False)):
+            if k not in tex_dict or tex_dict.get(k) is None:
+                clean[k] = 0 if is_int else 0.0
+                continue
+            v = tex_dict.get(k)
+            if isinstance(v, bool):
+                return False
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(fv) or fv < 0.0:
+                return False
+            if k == "grid_cov" and fv > 1.0:
+                return False
+            clean[k] = int(round(fv)) if is_int else round(fv, 3)
+        self._ir_tex = {"t": float(t), "data": clean}
+        return True
+
+    def update_home_anchor(self, t, ha):
+        """Store pos_supervisor's home_anchor dict (ok, ready, inside, err_n, err_e, lock_age_s, snap_age_s)."""
+        t = _valid_t(t)
+        if t is None:
+            return False
+        if not isinstance(ha, dict):
+            self._home_anchor = {"t": t, "data": None}
+            return False
+        self._home_anchor = {"t": float(t), "data": dict(ha)}
+        return True
+
+    def _home_anchor_obs(self, t):
+        """(home_shift (N, E) or None, home_pending) for RTH from a fresh home_anchor snapshot."""
+        ha = self._home_anchor["data"]
+        if (not self.cfg.home_anchor_enabled or ha is None
+                or not _age_ok(t, self._home_anchor["t"], self.cfg.max_home_anchor_age_s)):
+            return None, False
+        snap_age = ha.get("snap_age_s")
+        if not _finite(snap_age) or float(snap_age) > self.cfg.max_home_anchor_age_s:
+            return None, False
+        lock_age = ha.get("lock_age_s")
+        en, ee = ha.get("err_n"), ha.get("err_e")
+        if (ha.get("ok") and _finite(lock_age, en, ee) and float(lock_age) <= self.cfg.max_home_lock_age_s
+                and math.hypot(float(en), float(ee)) <= 1.6):
+            return (float(en), float(ee)), False
+        return None, bool(ha.get("ready") and ha.get("inside"))
+
+    def set_pad_guidance(self, t, enabled):
+        """Opt-in/out toggle for gated belly precision-pad terminal guidance (only while idle/disarmed)."""
+        t = _valid_t(t)
+        if t is None:
+            t = self._last_step_t if _valid_t(self._last_step_t) is not None else 0.0
+        if self.state not in (STATE_IDLE, STATE_PREFLIGHT_FAIL, STATE_CANCELLED, STATE_FAULT):
+            return False, "a task is running (%s): cancel it first" % self.state
+        self.cfg.pad_guidance_enabled = bool(enabled)
+        self._pad_gate_reason = "no_fix" if self.cfg.pad_guidance_enabled else "disabled"
+        msg = "precision pad guidance %s" % ("ENABLED (gated A3 + auto fallback)" if enabled else "DISABLED")
+        self._log_event(t, msg)
+        return True, msg
 
     def _supervisor_ok(self, t):
         """Return True iff pos_supervisor pose source is fresh and healthy.
 
         In pos_supervisor.py, source='lidar' / 'lidar_r2' means active lidar ICP lock while
-        OpenVINS quality ('q') can be 0 (--no-vio) or <50. By contrast, source='holdover' (both
-        VIO and lidar lost; pure EKF dead-reckoning, quality=55), 'land' (frozen landing latch),
+        OpenVINS quality ('q') can be 0 (--no-vio) or <50. source='lidar_odom' (bridged local
+        lidar + belly_vel odometry) passes when quality >= min_vio_quality. By contrast,
+        source='holdover' (pure EKF dead-reckoning, quality=55), 'land' (frozen landing latch),
         and 'none' must NEVER pass as healthy external localization!
         """
         vo = self._vio
@@ -880,7 +1270,8 @@ class OffboardExecutive(object):
         if _finite(roll, pitch):
             self._att = {"t": t, "roll": float(roll), "pitch": float(pitch)}
 
-    def update_vio(self, t, quality, lag_ms=0.0, source="vio", ekf_vel_suspect=False):
+    def update_vio(self, t, quality, lag_ms=0.0, source="vio", ekf_vel_suspect=False,
+                   vio_q=None, n_feat=None):
         t = _valid_t(t)
         if t is None:
             return
@@ -892,13 +1283,37 @@ class OffboardExecutive(object):
             lag_val = float(lag_ms) if (lag_ms is not None and _finite(lag_ms)) else 999.0
         except (TypeError, ValueError):
             lag_val = 999.0
+        vq_val = None
+        if vio_q is not None:
+            try:
+                if _finite(vio_q):
+                    vq_val = int(float(vio_q))
+            except (TypeError, ValueError):
+                vq_val = None
+        nf_val = None
+        if n_feat is not None:
+            try:
+                if _finite(n_feat):
+                    nf_val = int(float(n_feat))
+            except (TypeError, ValueError):
+                nf_val = None
         self._vio = {
             "t": t,
             "quality": q_val,
             "lag_ms": lag_val,
             "source": str(source or "none"),
             "ekf_vel_suspect": bool(ekf_vel_suspect),
+            "vio_q": vq_val,
+            "n_feat": nf_val,
         }
+
+    def update_pad_fix(self, t, fix):
+        """Ingest live belly-camera pad detector fix (evaluated by PadGuidanceGate when enabled)."""
+        t = _valid_t(t)
+        if t is None:
+            return
+        self._pad_fix = dict(fix) if isinstance(fix, dict) else None
+        self._pad_fix_t = t
 
     def update_obstacles(self, t, bins):
         t = _valid_t(t)
@@ -927,8 +1342,10 @@ class OffboardExecutive(object):
         self._overhead_clear = bool(overhead_clear)
         if t is not None:
             self._rth_perc_t = _valid_t(t)
+            self._pad_fix_t = self._rth_perc_t
         else:
             self._rth_perc_t = None
+            self._pad_fix_t = None
 
     def update_command_ack(self, t, command, result):
         t = _valid_t(t)
@@ -1110,12 +1527,13 @@ class OffboardExecutive(object):
         if self.cfg.require_battery:
             bt = self._bat
             bt_age = t - bt["t"]
-            vc = bt["v_cell_ema"] if bt.get("v_cell_ema") is not None else bt["v_cell"]
+            vc, v_loaded, _ = self._battery_gate_voltages()
             rem = bt["remaining"]
             rem_ok = (not self.cfg.use_battery_rem_gate) or (not math.isfinite(rem)) or (rem >= self.cfg.min_entry_bat_rem)
+            hard_ok = (v_loaded is not None and v_loaded > self.cfg.crit_bat_hard_loaded_v_cell)
             bt_ok = (_age_ok(t, bt["t"], self.cfg.max_bat_age_s) and bt["connected"]
                      and vc is not None and vc >= self.cfg.min_entry_v_cell
-                     and rem_ok and bt["warning"] < 2)
+                     and hard_ok and rem_ok and bt["warning"] < 2)
             rec("battery_ok", bt_ok, "v_cell=%s rem=%s warn=%d age=%.2f s" % (
                 ("%.2fV" % vc) if vc is not None else "None",
                 ("%.0f%%" % (rem * 100)) if math.isfinite(rem) else "?",
@@ -1191,6 +1609,8 @@ class OffboardExecutive(object):
         self.mission_ctrl = adapt_controller(controller)
         self.rth_ctrl = None
         self._last_mission_action = None
+        self._last_rth_action = None
+        self._last_rth_landing_tier = None
         self._pilot_override_flag = False
         self._rc_rate_exceeded = False
         self._ekf_reset_detected = False
@@ -1229,6 +1649,7 @@ class OffboardExecutive(object):
             bc = self.breadcrumbs.as_list() if use_breadcrumbs else None
             self.rth_ctrl = adapt_controller(rth_controller) if rth_controller is not None else self.rth_factory(
                 self.home, breadcrumbs=bc, height_m=h_req, reason=reason)
+            self._configure_rth_pad_mode(self.rth_ctrl)
             self.state = STATE_ACTIVE_RTH
             self.active_mode = "rth"
             self.target_mode = "rth"
@@ -1250,20 +1671,33 @@ class OffboardExecutive(object):
         if not ready["ok"]:
             blocking = [f for f in ready["failures"]
                         if not f.startswith(("battery_ok:", "esc_temp_ok:"))]
-            vc = self._bat.get("v_cell_ema") if self._bat.get("v_cell_ema") is not None else self._bat.get("v_cell")
+            vc, v_loaded, _ = self._battery_gate_voltages()
             bat_usable = (not self.cfg.require_battery or (
                 self._bat["connected"] and vc is not None
-                and vc >= self.cfg.crit_bat_land_v_cell))
+                and vc >= self.cfg.crit_bat_land_v_cell
+                and v_loaded is not None and v_loaded > self.cfg.crit_bat_hard_loaded_v_cell))
             if blocking or not bat_usable:
                 self.state = STATE_PREFLIGHT_FAIL
-                self.last_reason = "; ".join(ready["failures"])
+                # Only what actually blocks RTH (2026-12-19 flight #9: listing the mission battery reserve
+                # "battery_ok: 3.63V" next to the real cause read as if the battery had refused RTH).
+                reasons = list(blocking)
+                if not bat_usable:
+                    if v_loaded is not None and v_loaded <= self.cfg.crit_bat_hard_loaded_v_cell:
+                        reasons.append("battery below hard loaded floor %.2f V/cell (v_loaded=%.2fV)" % (
+                            self.cfg.crit_bat_hard_loaded_v_cell, v_loaded))
+                    else:
+                        reasons.append("battery below critical %.2f V/cell (v_cell=%s)" % (
+                            self.cfg.crit_bat_land_v_cell, ("%.2fV" % vc) if vc is not None else "None"))
+                self.last_reason = "; ".join(reasons)
                 self._log_event(t, "RTH entry rejected: %s" % self.last_reason)
                 return False, self.last_reason
 
         bc = self.breadcrumbs.as_list() if use_breadcrumbs else None
         self.rth_ctrl = adapt_controller(rth_controller) if rth_controller is not None else self.rth_factory(
             self.home, breadcrumbs=bc, height_m=h_req, reason=reason)
+        self._configure_rth_pad_mode(self.rth_ctrl)
         self._last_rth_action = None
+        self._last_rth_landing_tier = None
         self._pilot_override_flag = False
         self._rc_rate_exceeded = False
         self._ekf_reset_detected = False
@@ -1327,10 +1761,20 @@ class OffboardExecutive(object):
             t = self._last_step_t if _valid_t(self._last_step_t) is not None else 0.0
         self.cmd_seq += 1
         was_active = self.state in (STATE_ENTERING, STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING, STATE_LANDING)
+        if (was_active and self._status["nav_state"] == NAV_OFFBOARD
+                and OVERRIDE_SB_REASON not in str(reason)):
+            # Still in Offboard after a stick takeover or a console cancel. Never after an SB flip: the FC
+            # may still report Offboard on that tick and Position would overwrite the pilot's Land.
+            # hand the FC to Position now. Only stopping the stream left PX4 flying the last setpoint
+            # (up to 0.55 m/s) for COM_OF_LOSS_T = 1.0 s before its own fallback, sticks ignored meanwhile
+            # (2026-12-19 RTH review). No setpoint is sent on the override tick (pinned by the takeover tests).
+            self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_POSCTL)
         self.state = STATE_CANCELLED
         self.active_mode = "none"
         self.target_mode = "none"
         self.last_reason = str(reason)
+        self._last_rth_action = None
+        self._last_rth_landing_tier = None
         self._clear_active_timers()
         if pilot:
             self._pilot_override_flag = True
@@ -1380,7 +1824,9 @@ class OffboardExecutive(object):
         st = self._status
         if st["arming_state"] != ARMING_STATE_ARMED:
             return "FC disarmed"
-        if self.cfg.require_rc and self._rc["valid"] and _age_ok(t, self._rc["t"], self.cfg.max_rc_age_s):
+        shadow_follow = bool(self.cfg.dry_run and self.cfg.dry_run_shadow_follow)
+        if (self.cfg.require_rc and not shadow_follow and self._rc["valid"]
+                and _age_ok(t, self._rc["t"], self.cfg.max_rc_age_s)):
             if self._rc["sticks_moving"]:
                 return "pilot_override: sticks_moving flag"
             if self._rc_rate_exceeded:
@@ -1395,7 +1841,7 @@ class OffboardExecutive(object):
                 if 0 <= idx < 6:
                     aval = self._rc["aux"][idx]
                     if not _finite(aval) or abs(aval) > self.cfg.sb_mid_tol:
-                        return "pilot_override: SB switch moved out of middle"
+                        return "pilot_override: " + OVERRIDE_SB_REASON
 
         nav = st["nav_state"]
         if self.state == STATE_ENTERING:
@@ -1504,6 +1950,16 @@ class OffboardExecutive(object):
         yaw_rate = max(-self.cfg.max_yaw_rate_rads, min(self.cfg.max_yaw_rate_rads, float(yaw_rate)))
         return float(v_xy[0]), float(v_xy[1]), float(vd), float(yaw_rate), notes
 
+    def _configure_rth_pad_mode(self, ctrl):
+        """Apply opt-in pad guidance timing onto Return controller without breaking custom factories."""
+        if not self.cfg.pad_guidance_enabled or ctrl is None:
+            return
+        raw = getattr(ctrl, "rth", ctrl)
+        rcfg = getattr(raw, "cfg", None)
+        if isinstance(rcfg, dict):
+            rcfg["pad_skip_align_without_lock"] = True
+            rcfg["acquire_timeout_s"] = float(self.cfg.pad_acquire_timeout_s)
+
     def _build_obs(self, t, dt, pilot_override=False):
         lp = self._lpos
         h = self.current_agl()
@@ -1514,14 +1970,38 @@ class OffboardExecutive(object):
         perc_fresh = (self._rth_perc_t is None
                       or _age_ok(t, self._rth_perc_t, self.cfg.max_rth_perc_age_s))
         att_fresh = _age_ok(t, self._att["t"], self.cfg.max_vio_age_s)
+        roll_v = self._att["roll"] if att_fresh else 0.0
+        pitch_v = self._att["pitch"] if att_fresh else 0.0
+        home_vec_ne = None
+        if self.home["valid"] and _finite(self.home["n"], self.home["e"], lp["x"], lp["y"]):
+            home_vec_ne = (self.home["n"] - lp["x"], self.home["e"] - lp["y"])
+        if self.cfg.pad_guidance_enabled:
+            # Fail closed on stale/missing attitude: never silently pass 0.0 deg level tilt!
+            fix_out, gate_reason = self._pad_gate.evaluate(
+                self._pad_fix, self._pad_fix_t, t,
+                self._att["roll"] if att_fresh else NAN,
+                self._att["pitch"] if att_fresh else NAN,
+                h, home_vec_ne=home_vec_ne, att_fresh=att_fresh)
+            self._pad_gate_reason = gate_reason
+            perc_fed = True
+        else:
+            fix_out = self._pad_fix if perc_fresh else None
+            self._pad_gate_reason = "disabled"
+            perc_fed = (self._rth_perc_t is not None)
+        ir_tex_fresh = (self._ir_tex["data"] is not None
+                        and _age_ok(t, self._ir_tex["t"], self.cfg.max_ir_tex_age_s))
+        ir_tex_out = dict(self._ir_tex["data"]) if ir_tex_fresh else None
+        home_shift, home_pending = self._home_anchor_obs(t)
         return {
             "t": float(t),
             "dt": float(dt),
+            "home_shift": home_shift,
+            "home_pending": home_pending,
             "pos_ned": (lp["x"], lp["y"], lp["z"]),
             "vel_ned": (lp["vx"], lp["vy"], lp["vz"]),
             "yaw": lp["heading"],
-            "roll": self._att["roll"] if att_fresh else 0.0,
-            "pitch": self._att["pitch"] if att_fresh else 0.0,
+            "roll": roll_v,
+            "pitch": pitch_v,
             "h": h,
             "h_valid": _finite(h),
             "dist_bottom_valid": bool(lp["dist_bottom_valid"]),
@@ -1529,15 +2009,22 @@ class OffboardExecutive(object):
             "bins_fresh": bins_fresh,
             "home": dict(self.home),
             "mapped": self._mapped if perc_fresh else None,
-            "fix": self._pad_fix if perc_fresh else None,
+            "fix": fix_out,
             "fresh": fresh,
             "pilot_override": bool(pilot_override),
             "overhead_clear": bool(self._overhead_clear) if perc_fresh else False,
+            # A pad camera / lidar-home feed exists (update_rth_perception or opt-in pad_guidance_enabled).
+            "perception_fed": perc_fed,
+            "pad_skip_align_without_lock": bool(self.cfg.pad_guidance_enabled),
             "battery_v_cell": self._bat.get("v_cell_ema") if self._bat.get("v_cell_ema") is not None else self._bat["v_cell"],
             "battery_rem": self._bat["remaining"] if math.isfinite(self._bat["remaining"]) else None,
             "esc_max_c": self._esc["max_c"] if (t - self._esc["t"]) <= self.cfg.max_esc_age_s else None,
             "vio_quality": self._vio["quality"],
+            "vio_q": self._vio.get("vio_q"),
+            "vio_n_feat": self._vio.get("n_feat"),
             "vio_source": self._vio["source"],
+            "vio_required": bool(self.cfg.require_vio),
+            "ir_tex": ir_tex_out,
             "breadcrumbs": self.breadcrumbs.as_list(),
         }
 
@@ -1573,13 +2060,19 @@ class OffboardExecutive(object):
         """Rebase future-stamped timers and invalidate pre-jump stale sensors on backward clock jumps."""
         if self._last_step_t is not None and t < self._last_step_t - 0.5:
             for snap in (self._status, self._land, self._lpos, self._rc,
-                         self._bat, self._esc, self._vio, self._att, self._obs):
+                         self._bat, self._esc, self._vio, self._att, self._ir_tex, self._obs):
                 if _finite(snap.get("t")) and snap["t"] > t + 0.5:
                     snap["t"] = -1e9
+            if self._prev_vel_for_acc is not None and self._prev_vel_for_acc[0] > t + 0.5:
+                self._prev_vel_for_acc = None
+            if self._last_motors_t > t + 0.5:
+                self._last_motors_t = -1e9
             if self._prev_rc is not None and _finite(self._prev_rc.get("t")) and self._prev_rc["t"] > t + 0.5:
                 self._prev_rc = None
             if self._rth_perc_t is not None and self._rth_perc_t > t + 0.5:
                 self._rth_perc_t = None
+            if self._pad_fix_t is not None and self._pad_fix_t > t + 0.5:
+                self._pad_fix_t = None
             while self._pub_hist and self._pub_hist[-1] > t + 0.05:
                 self._pub_hist.pop()
         for attr in ("_t_enter", "_mode_cmd_sent_t", "_mode_cmd_last_t",
@@ -1598,6 +2091,7 @@ class OffboardExecutive(object):
                 self.state = STATE_FAULT
                 self.active_mode = "none"
                 self.target_mode = "none"
+                self._last_rth_action = None
                 self._clear_active_timers()
                 self.last_reason = "non-finite step timestamp -> stopping stream"
             return self.status()
@@ -1605,6 +2099,8 @@ class OffboardExecutive(object):
         dt = (t - self._last_step_t) if self._last_step_t is not None else (1.0 / self.cfg.rate_hz)
         dt = max(0.0, min(dt, 0.5))
         self._last_step_t = t
+
+        self._check_rc_rth_switch(t)
 
         # Nothing to stream in passive states
         if self.state in (STATE_IDLE, STATE_PREFLIGHT_FAIL, STATE_CANCELLED, STATE_FAULT):
@@ -1615,6 +2111,7 @@ class OffboardExecutive(object):
             self.state = STATE_FAULT
             self.active_mode = "none"
             self.target_mode = "none"
+            self._last_rth_action = None
             self._clear_active_timers()
             self.last_reason = "FC heartbeat lost (age=%.2f s)" % (t - self._status["t"])
             self._log_event(t, "FAULT: %s -> stopping Offboard stream" % self.last_reason)
@@ -1623,10 +2120,14 @@ class OffboardExecutive(object):
         # 2. Landing completion & pilot-override monitor
         if self.state == STATE_LANDING:
             if self._status["arming_state"] != ARMING_STATE_ARMED or self._land["landed"]:
+                lt_meta = (self._last_rth_action or {}).get("meta") or {}
+                if lt_meta.get("landing_tier") is not None:
+                    self._last_rth_landing_tier = lt_meta.get("landing_tier")
                 self.state = STATE_IDLE
                 self.active_mode = "none"
                 self.target_mode = "none"
                 self.last_reason = "landed"
+                self._last_rth_action = None
                 self._clear_active_timers()
                 self._log_event(t, "landing complete -> IDLE")
                 return self.status(t)
@@ -1647,6 +2148,7 @@ class OffboardExecutive(object):
                 self.active_mode = "none"
                 self.target_mode = "none"
                 self.last_reason = "AUTO_LAND command rejected (ack=%d)" % rej
+                self._last_rth_action = None
                 self._clear_active_timers()
                 self._log_event(t, "FAULT: %s -> handed off to POSCTL" % self.last_reason)
                 return self.status(t)
@@ -1665,6 +2167,7 @@ class OffboardExecutive(object):
             self.active_mode = "none"
             self.target_mode = "none"
             self.last_reason = "AUTO_LAND mode request timed out"
+            self._last_rth_action = None
             self._clear_active_timers()
             self._log_event(t, "FAULT: %s -> handed off to POSCTL" % self.last_reason)
             return self.status(t)
@@ -1688,6 +2191,7 @@ class OffboardExecutive(object):
             self.state = STATE_FAULT
             self.active_mode = "none"
             self.target_mode = "none"
+            self._last_rth_action = None
             self._clear_active_timers()
             self.last_reason = "local position invalid/stale (age=%.2f s) -> stopping stream" % lpos_age
             self._log_event(t, "FAULT: %s" % self.last_reason)
@@ -1818,13 +2322,13 @@ class OffboardExecutive(object):
         bt = self._bat
         if not _age_ok(t, bt["t"], self.cfg.max_bat_age_s) or not bt["connected"]:
             return
-        vc = bt["v_cell_ema"] if bt.get("v_cell_ema") is not None else bt["v_cell"]
+        vc, v_loaded, _ = self._battery_gate_voltages()
         rem = bt["remaining"]
         rem_low = (self.cfg.use_battery_rem_gate and math.isfinite(rem) and rem <= self.cfg.low_bat_rth_rem)
         is_low = ((vc is not None and vc <= self.cfg.low_bat_rth_v_cell)
                   or rem_low
                   or bt["warning"] >= 1)
-        is_crit = ((vc is not None and vc <= self.cfg.crit_bat_land_v_cell) or bt["warning"] >= 2)
+        is_crit = self._battery_is_critical()
 
         if is_low:
             if self._low_bat_since is None:
@@ -1834,8 +2338,9 @@ class OffboardExecutive(object):
                        or (self.state == STATE_HOLDING
                            and (self.active_mode == "mission"
                                 or (self._rth_paused_by_vio and self._supervisor_ok(t)))))):
-                self._log_event(t, "low battery (v_cell_ema=%s, rem=%s) -> automatic RTH" % (
+                self._log_event(t, "low battery (v_cell_ema=%s, v_loaded=%s, rem=%s) -> automatic RTH" % (
                     ("%.2fV" % vc) if vc is not None else "?",
+                    ("%.2fV" % v_loaded) if v_loaded is not None else "?",
                     ("%.0f%%" % (rem * 100)) if math.isfinite(rem) else "?"))
                 self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=True,
                                reason="low_battery_auto_rth")
@@ -1848,8 +2353,9 @@ class OffboardExecutive(object):
             elif (t - self._crit_bat_since) >= self.cfg.bat_debounce_s and self.state in (
                 STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING
             ):
-                self._log_event(t, "critical battery (v_cell_ema=%s) -> commanding Auto.Land" % (
-                    ("%.2fV" % vc) if vc is not None else "?"))
+                self._log_event(t, "critical battery (v_gate=%s, v_loaded=%s) -> commanding Auto.Land" % (
+                    ("%.2fV" % vc) if vc is not None else "?",
+                    ("%.2fV" % v_loaded) if v_loaded is not None else "?"))
                 self._initiate_landing(t, "critical_battery_land")
         else:
             self._crit_bat_since = None
@@ -1889,6 +2395,71 @@ class OffboardExecutive(object):
                 self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=True,
                                reason="mission_budget_auto_rth")
 
+    def _check_rc_rth_switch(self, t):
+        """SC switch: rising edge into up starts RTH, leaving up cancels an SC-started RTH (see rc_rth_* config)."""
+        idx = self.cfg.rc_rth_aux_index
+        if idx is None:
+            return
+        idx = int(idx) - 1
+        rc = self._rc
+        if not (0 <= idx < 6) or not rc["valid"] or not _age_ok(t, rc["t"], self.cfg.max_rc_age_s):
+            self._sc_up_prev = None  # unknown: no edge across an RC gap (PX4 handles RC loss)
+            self._sc_aux = None
+            return
+        a = rc["aux"][idx]
+        if not _finite(a):
+            self._sc_up_prev = None
+            self._sc_aux = None
+            return
+        self._sc_aux = float(a)
+        up = a >= self.cfg.rc_rth_up_min
+        prev = self._sc_up_prev
+        self._sc_up_prev = up
+        if prev is None or up == prev:
+            return
+        if up:
+            if self.state in (STATE_ACTIVE_RTH, STATE_LANDING) or (
+                    self.state == STATE_ENTERING and self.target_mode == "rth"):
+                return
+            forced = bool(self.cfg.rc_rth_live and self.cfg.dry_run)
+            if forced:
+                self.cfg.dry_run = False
+                self._live_one_flight = True
+            ok, msg = self.start_rth(t, height_m=self.cfg.rc_rth_height_m, use_breadcrumbs=True,
+                                     reason="rc_switch_rth")
+            if ok:
+                self._sc_rth_active = True
+                self._log_event(t, "SC up: RTH started%s" % (" (LIVE until disarm)" if forced else ""))
+            else:
+                if forced:
+                    self.cfg.dry_run = True
+                    self._live_one_flight = False
+                self._log_event(t, "SC up: RTH refused: %s" % msg)
+            return
+        # SC left up
+        if self._sc_rth_active and self.state in (STATE_ENTERING, STATE_ACTIVE_RTH, STATE_HOLDING, STATE_LANDING):
+            landing_by_rth = (self.state == STATE_LANDING and "battery" not in str(self.last_reason).lower())
+            if (landing_by_rth and self._status["nav_state"] == NAV_AUTO_LAND
+                    and not self.cfg.dry_run):
+                # RTH already handed over to Auto.Land: the pilot asked to abort, so give back Position.
+                self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_POSCTL)
+            if self.state != STATE_LANDING or landing_by_rth:
+                self.cancel(t, reason="pilot_override: SC switch left up", pilot=True)
+        self._sc_rth_active = False
+
+    def _over_checked_home_spot(self, t):
+        """True when RTH is landing over home: phase acquire/descend (every tick there needs all 72 bins >= standoff,
+        else RTH stops), spot verified, within land_on_pos_loss_home_m of home. Flight #10, 2026-12-19."""
+        if not self.cfg.land_on_pos_loss_over_home:
+            return False
+        raw = getattr(self.rth_ctrl, "rth", self.rth_ctrl)
+        if raw is None or getattr(raw, "phase", None) not in ("acquire", "descend"):
+            return False
+        if getattr(raw, "_spot_clear_since", None) is None:
+            return False
+        hd = self.home_dist_m()
+        return hd is not None and hd <= self.cfg.land_on_pos_loss_home_m
+
     def _check_vio_health(self, t):
         if not self.cfg.require_vio:
             self._vio_bad_since = None
@@ -1924,6 +2495,12 @@ class OffboardExecutive(object):
                             or vo.get("ekf_vel_suspect")):
                         reason = "VIO/supervisor lost during RTH > %.1f s (src=%s, ekf_pois=%s)" % (
                             self.cfg.vio_drop_timeout_s, vo["source"], bool(vo.get("ekf_vel_suspect")))
+                        if self._over_checked_home_spot(t) and not vo.get("ekf_vel_suspect"):
+                            # Already over home on a spot RTH checked clear (flight #10 RTH 3 hovered 19 s here):
+                            # come straight down; the belly camera still gives velocity.
+                            self._log_event(t, "%s, over the checked home spot -> landing" % reason)
+                            self._initiate_landing(t, "position lost over the checked home spot")
+                            return
                         self._enter_hold(t, reason)
                         self._rth_paused_by_vio = True
         else:
@@ -1968,6 +2545,17 @@ class OffboardExecutive(object):
         self._t_land_cmd = t
         self._land_accepted = False
         self._land_cmd_rejected = None
+        if self.cfg.dry_run:
+            # Shadow run: nothing was sent, so no AUTO_LAND can ever be confirmed. End here as "would land"
+            # instead of timing out into FAULT 1.5 s later (flight #9, 2026-12-19).
+            self.state = STATE_IDLE
+            self.active_mode = "none"
+            self.target_mode = "none"
+            self.last_reason = "dry-run: would command Auto.Land here (%s)" % reason
+            self._last_rth_action = None
+            self._clear_active_timers()
+            self._log_event(t, "DRY-RUN: would command Auto.Land (1, 4, 6): %s -> IDLE" % reason)
+            return
         self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_LAND)
         self._emit_setpoint(t, False, True, vel_ned=(0.0, 0.0, 0.0), yawspeed=0.0)
         self._log_event(t, "commanded Auto.Land (1, 4, 6): %s" % reason)
@@ -2083,28 +2671,50 @@ class OffboardExecutive(object):
             "events": list(m_act.get("events") or []),
         }
 
-        # RTH block
+        # RTH block (clear phase to "idle" whenever RTH is not actively running/landing/holding)
         r_act = self._last_rth_action or {}
         r_meta = r_act.get("meta") or {}
         pf = self._pad_fix or {}
+        rth_active_state = (self.state in (STATE_ACTIVE_RTH, STATE_LANDING)
+                            or (self.state == STATE_HOLDING and self.active_mode == "rth"))
+        r_phase = str(r_act.get("phase", "idle")) if rth_active_state else "idle"
+        l_tier = r_meta.get("landing_tier")
+        if l_tier is None and self.state == STATE_IDLE:
+            l_tier = self._last_rth_landing_tier
         rth_info = {
-            "phase": str(r_act.get("phase", "idle")),
+            "phase": r_phase,
             "reason": str(r_act.get("reason", "")),
             "fallback": bool(r_act.get("fallback", False)),
-            "landing_tier": r_meta.get("landing_tier"),
+            "landing_tier": l_tier,
             "home_dist_m": round(hd, 3) if (hd is not None and _finite(hd)) else None,
             "pad_locked": bool(pf.get("locked", False)),
             "pad_ids": list(pf.get("ids") or []),
+            "pad_guidance_enabled": bool(self.cfg.pad_guidance_enabled),
+            "pad_gate_reason": str(self._pad_gate_reason),
+            "yaw_scale": r_meta.get("yaw_scale"),
+            "yaw_mode": r_meta.get("yaw_mode"),
             "detour_active": bool(r_meta.get("detour_active", False)),
             "events": list(r_meta.get("events") or r_act.get("events") or []),
         }
+
+        ir_tex_fresh = (self._ir_tex["data"] is not None
+                        and _age_ok(now_t, self._ir_tex["t"], self.cfg.max_ir_tex_age_s))
+        ir_tex_age_s = (round(max(0.0, now_t - self._ir_tex["t"]), 3)
+                        if (self._ir_tex["data"] is not None and self._ir_tex["t"] > -1e8) else None)
+        bs = self._bat_snap if (isinstance(self._bat_snap, dict) and self._bat_snap.get("valid")) else None
+        ps = self._phys_snap if (isinstance(self._phys_snap, dict) and self._phys_snap.get("valid")) else None
 
         return {
             "t": time.time(),
             "sim_t": round(now_t, 3),
             "dry_run": bool(self.cfg.dry_run),
+            "armed": self._status["arming_state"] == ARMING_STATE_ARMED,
+            "live_one_flight": bool(getattr(self, "_live_one_flight", False)),
+            "rc_rth": {"aux_index": self.cfg.rc_rth_aux_index, "aux": self._sc_aux, "up": self._sc_up_prev,
+                       "active": bool(self._sc_rth_active)},
             "state": self.state,
             "active_mode": self.active_mode,
+            "target_mode": self.target_mode,
             "last_reason": self.last_reason,
             "cmd_seq": int(self.cmd_seq),
             "breadcrumbs_n": len(self.breadcrumbs.points),
@@ -2119,11 +2729,26 @@ class OffboardExecutive(object):
                 "min_obs_m": round(min_obs, 3) if (min_obs is not None and _finite(min_obs)) else None,
                 "battery_v_cell": round(self._bat["v_cell"], 3) if (self._bat["v_cell"] is not None and _finite(self._bat["v_cell"])) else None,
                 "battery_v_cell_ema": round(self._bat["v_cell_ema"], 3) if (self._bat.get("v_cell_ema") is not None and _finite(self._bat["v_cell_ema"])) else None,
+                "battery_v_cell_rest": round(self._bat["v_cell_rest"], 3) if (self._bat.get("v_cell_rest") is not None and _finite(self._bat["v_cell_rest"])) else None,
+                "battery_v_cell_rest_ema": round(self._bat["v_cell_rest_ema"], 3) if (self._bat.get("v_cell_rest_ema") is not None and _finite(self._bat["v_cell_rest_ema"])) else None,
+                "battery_sag_v_cell": round(self._bat["sag_v_cell"], 3) if _finite(self._bat.get("sag_v_cell", 0.0)) else 0.0,
+                "battery_current_a": round(self._bat["current_a"], 2) if _finite(self._bat.get("current_a", NAN)) else None,
+                "bat_sag_comp_enabled": bool(self.cfg.bat_sag_comp_enabled),
+                "bat_r0_ohm": round(float(bs["r_int_ohm"]), 5) if (bs is not None and _finite(bs.get("r_int_ohm"))) else None,
+                "bat_v_cell_oc": round(float(bs["v_cell_oc"]), 4) if (bs is not None and _finite(bs.get("v_cell_oc"))) else None,
+                "bat_rem_min": round(float(bs["rem_min"]), 2) if (bs is not None and _finite(bs.get("rem_min"))) else None,
+                "phys_wind_acc": round(float(ps["wind_acc_norm"]), 3) if (ps is not None and _finite(ps.get("wind_acc_norm"))) else None,
+                "phys_eta_aero": round(float(ps["eta_aero"]), 4) if (ps is not None and _finite(ps.get("eta_aero"))) else None,
+                "phys_health": str(ps.get("health_level", "ok")) if ps is not None else "ok",
                 "esc_max_c": round(self._esc["max_c"], 1) if (self._esc["max_c"] is not None and _finite(self._esc["max_c"]) and esc_fresh) else None,
                 "esc_temps_c": [round(c, 1) for c in self._esc["temps_c"] if _finite(c)] if esc_fresh else [],
                 "esc_edt_suspect": bool(self._esc.get("edt_suspect", False)) if esc_fresh else False,
                 "vio_q": int(self._vio["quality"]),
+                "vio_q_raw": self._vio.get("vio_q"),
+                "vio_n_feat": self._vio.get("n_feat"),
                 "vio_source": str(self._vio["source"]),
+                "ir_tex": dict(self._ir_tex["data"]) if ir_tex_fresh else None,
+                "ir_tex_age_s": ir_tex_age_s,
                 "offboard_hz": off_hz,
             },
             "mission": mission_info,

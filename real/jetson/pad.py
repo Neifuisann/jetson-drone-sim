@@ -41,6 +41,23 @@ _DST60 = np.float32([[0, 0], [59, 0], [59, 59], [0, 59]])
 _LUT_X = np.arange(256, dtype=np.float32)
 _BIT_WEIGHTS = (1 << np.arange(15, -1, -1, dtype=np.int32))
 _OTSU_FLAG = cv2.THRESH_BINARY + cv2.THRESH_OTSU
+_K3_RECT = np.ones((3, 3), dtype=np.uint8)
+_REFINE_TS = np.linspace(0.15, 0.85, 12, dtype=np.float32)
+_REFINE_OFFS = {
+    3: np.arange(-3, 4, dtype=np.float32),
+    4: np.arange(-4, 5, dtype=np.float32),
+}
+_BORDER_IDX = np.array([
+    0, 1, 2, 3, 4, 5,
+    6, 11, 12, 17, 18, 23, 24, 29,
+    30, 31, 32, 33, 34, 35,
+], dtype=np.intp)
+_INNER_IDX = np.array([
+    7, 8, 9, 10,
+    13, 14, 15, 16,
+    19, 20, 21, 22,
+    25, 26, 27, 28,
+], dtype=np.intp)
 # 4-angle 1D directional motion-deblur high-boost kernels (applied ONLY to rejected 60x60 candidate tiles)
 _DEBLUR_KERNELS = (
     np.array([[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [-0.45, -0.55, 3.0, -0.55, -0.45],
@@ -163,18 +180,42 @@ def _decode_binary_tile(binary, exact_lut, hamming_lut, core_lo, core_hi):
 
 
 def _decode_tile(tile, exact_lut, hamming_lut, min_contrast):
-    """Fast-path Otsu decode + blur/glare/shadow fallback (runs extra stages ONLY on rejected dark-border tiles)."""
+    """Fast-path Otsu decode + outer-border darkness gate + blur/glare/shadow fallback.
+
+    Runs expensive Stages 2-4 ONLY on rejected dark-border tiles with genuine blur/glare/shadow
+    ambiguity (skips bright-bordered concrete quads and crisp non-marker decoys early).
+    """
     mn, mx, _, _ = cv2.minMaxLoc(tile)
-    if mx - mn < min_contrast:
+    span = mx - mn
+    if span < min_contrast:
+        return None
+    # Fast outer-border darkness gate (36 central 6x6 cell sums = 1,296 px, ~6 us):
+    # reject white quiet-zones / page outlines (border brighter than interior) and bright/uniform
+    # concrete quads before Otsu & expensive Stages 2-4.
+    cells = tile.reshape(6, 10, 6, 10)[:, 2:8, :, 2:8].sum(axis=(1, 3), dtype=np.int32).ravel()
+    b_sums = cells[_BORDER_IDX]
+    i_sums = cells[_INNER_IDX]
+    b_mean = float(b_sums.sum()) * 0.05
+    i_mean = float(i_sums.sum()) * 0.0625
+    if b_mean >= i_mean + 360.0:  # border >= +10 DN brighter than interior (page outline / white border)
+        return None
+    if mx < 235.0 and b_mean >= i_mean - 144.0:  # non-glare quad whose border is not darker than interior
         return None
     # Stage 1: fast global Otsu (handles clean frames in ~25 us)
-    binary = cv2.threshold(tile, 0, 1, _OTSU_FLAG)[1]
+    thr, binary = cv2.threshold(tile, 0, 1, _OTSU_FLAG)
     hit, b_err1 = _decode_binary_tile(binary, exact_lut, hamming_lut, 1, 9)
     if hit is not None:
         return hit
-    # Fast reject inverted white-bordered holes (e.g. page outline / quiet zone): >= 12/20 white border cells
-    if b_err1 >= 12 and mx < 235.0:
+    # Fast reject bright/mixed-border non-markers before expensive Stages 2-4
+    if b_err1 >= 12 or (b_err1 >= 10 and mx < 235.0):
         return None
+    # Fast clean-decoy gate: crisp dark border (b_err1==0), no glare blow-out (mx<245), uniform border
+    # lighting, and every inner 6x6 cell cleanly separated from Otsu thr -> Stages 2-4 cannot flip bits.
+    if b_err1 == 0 and mx < 245.0:
+        span36 = 36.0 * span
+        if (float(b_sums.max() - b_sums.min()) < 0.45 * span36
+                and float(np.min(np.abs(i_sums.astype(np.float32) - 36.0 * float(thr)))) > 0.18 * span36):
+            return None
     # Stage 2: unsharp mask + tighter central-core [2:8] sampling (defeats blur bleed)
     blur5 = cv2.GaussianBlur(tile, (5, 5), 1.2)
     sharp = cv2.addWeighted(tile, 1.9, blur5, -0.9, 0)
@@ -205,15 +246,93 @@ def _decode_tile(tile, exact_lut, hamming_lut, min_contrast):
     return None
 
 
+def _apriltag2_tile_thresh(img, min_span=24, tile=4):
+    """AprilTag-2 (Wang & Olson IROS 2016) 4x4 tile min-max adaptive binarizer.
+
+    Computes per-4x4-tile min/max, dilates/erodes over a 3x3 tile neighborhood (12x12 half-res =
+    24x24 full-res), suppresses low-contrast tiles (max - min < min_span) to 0 (eliminating concrete
+    speckle contour explosions), and outputs 255 where img < midpoint threshold (dark borders).
+    """
+    h, w = img.shape[:2]
+    th = h // tile
+    tw = w // tile
+    if th < 2 or tw < 2:
+        m = cv2.boxFilter(img, -1, (15, 15), borderType=cv2.BORDER_REPLICATE)
+        return cv2.compare(m, cv2.add(img, 3), cv2.CMP_GT)
+    hc, wc = th * tile, tw * tile
+    view = img[:hc, :wc].reshape(th, tile, tw, tile)
+    t_min = view.min(axis=1).min(axis=2)
+    t_max = view.max(axis=1).max(axis=2)
+    n_max = cv2.dilate(t_max, _K3_RECT)
+    n_min = cv2.erode(t_min, _K3_RECT)
+    span = cv2.subtract(n_max, n_min)
+    thr = ((n_min.astype(np.uint16) + n_max.astype(np.uint16)) >> 1).astype(np.uint8)
+    thr = np.where(span >= int(min_span), thr, np.uint8(0))
+    thr_up = cv2.resize(thr, (wc, hc), interpolation=cv2.INTER_NEAREST)
+    if hc == h and wc == w:
+        return cv2.compare(img, thr_up, cv2.CMP_LT)
+    bw = np.zeros((h, w), dtype=np.uint8)
+    bw[:hc, :wc] = cv2.compare(img[:hc, :wc], thr_up, cv2.CMP_LT)
+    return bw
+
+
 def _refine_quad_edges(src, pts, cx, cy, inv_f, pinhole=False, n_samples=12, search_half=3, max_shift_px=2.5):
     """Fisheye-aware AprilTag 2/3 (Wang & Olson IROS 2016) Huber-IRLS edge line-fit corner refinement.
 
-    Samples perpendicular dark->light edge gradients at interior stations (avoiding blur-rounded
-    corners), undistorts into rectilinear plane (exact straight lines even under 150 deg fisheye),
-    fits 4 Huber-IRLS lines, intersects them, and maps subpixel corners back to image pixels.
+    Vectorized across all 4 edges on a tight full-res local crop around the quad bbox for L1-cache
+    locality (~0.15 ms/quad). Samples perpendicular dark->light edge gradients at interior stations,
+    undistorts into rectilinear plane, fits 4 Huber-IRLS lines, intersects them, and maps subpixel
+    corners back to full-res image pixels.
     """
     h, w = src.shape[:2]
-    offs = np.arange(-search_half, search_half + 1, dtype=np.float32)
+    sh = int(search_half)
+    pad = sh + 3
+    x0_c = max(0, int(math.floor(float(pts[:, 0].min()))) - pad)
+    y0_c = max(0, int(math.floor(float(pts[:, 1].min()))) - pad)
+    x1_c = min(w, int(math.ceil(float(pts[:, 0].max()))) + pad + 1)
+    y1_c = min(h, int(math.ceil(float(pts[:, 1].max()))) + pad + 1)
+    ch, cw = y1_c - y0_c, x1_c - x0_c
+    if ch < 4 or cw < 4:
+        return pts
+    crop = np.ascontiguousarray(src[y0_c:y1_c, x0_c:x1_c])
+    offs = _REFINE_OFFS.get(sh)
+    if offs is None:
+        offs = np.arange(-sh, sh + 1, dtype=np.float32)
+    ts = _REFINE_TS if n_samples == 12 else np.linspace(0.15, 0.85, n_samples, dtype=np.float32)
+
+    p0s = pts
+    p1s = np.roll(pts, -1, axis=0)
+    ev = p1s - p0s
+    elens = np.hypot(ev[:, 0], ev[:, 1])
+    if float(elens.min()) < 10.0:
+        return pts
+    nx = ev[:, 1] / elens
+    ny = -ev[:, 0] / elens
+
+    # Vectorized bilinear sampling across all 4 edges simultaneously: shape (4, n_samples, 2*sh+1)
+    bx = p0s[:, 0:1] + ev[:, 0:1] * ts[None, :]
+    by = p0s[:, 1:2] + ev[:, 1:2] * ts[None, :]
+    sx = (bx - np.float32(x0_c))[:, :, None] + nx[:, None, None] * offs[None, None, :]
+    sy = (by - np.float32(y0_c))[:, :, None] + ny[:, None, None] * offs[None, None, :]
+    ix = np.floor(sx).astype(np.int32)
+    iy = np.floor(sy).astype(np.int32)
+    row_ok = ((ix >= 0) & (ix < cw - 1) & (iy >= 0) & (iy < ch - 1)).all(axis=2)
+    if int(row_ok.sum(axis=1).min()) < 4:
+        return pts
+    ix_c = np.clip(ix, 0, cw - 2)
+    iy_c = np.clip(iy, 0, ch - 2)
+    fx = sx - ix
+    fy = sy - iy
+    v00 = crop[iy_c, ix_c].astype(np.float32)
+    v10 = crop[iy_c, ix_c + 1].astype(np.float32)
+    v01 = crop[iy_c + 1, ix_c].astype(np.float32)
+    v11 = crop[iy_c + 1, ix_c + 1].astype(np.float32)
+    prof = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
+    grad = prof[:, :, 2:] - prof[:, :, :-2]
+    not_glare = (prof.max(axis=2) < 252.0) | (prof[:, :, :sh + 1].min(axis=2) < 120.0)
+    pos_grad = np.maximum(grad, 0.0)
+    w_sum = pos_grad.sum(axis=2)
+    valid = row_ok & not_glare & (w_sum > 12.0)
 
     def _to_rect(x_arr, y_arr):
         px = (x_arr - cx) * inv_f
@@ -225,41 +344,39 @@ def _refine_quad_edges(src, pts, cx, cy, inv_f, pinhole=False, n_samples=12, sea
         return px * s, py * s
 
     u0x, u0y = _to_rect(pts[:, 0].astype(np.float64), pts[:, 1].astype(np.float64))
+    offs_mid = offs[1:-1]
+    huber_r = 0.75 * inv_f
+    # Vectorized sub-pixel edge positions for all 4 edges simultaneously: shape (4, n_samples)
+    w_safe = np.where(valid, w_sum, np.float32(1.0))
+    sub_off_all = (pos_grad * offs_mid[None, None, :]).sum(axis=2) / w_safe
+    px_all = (bx + sub_off_all * nx[:, None]).astype(np.float64)
+    py_all = (by + sub_off_all * ny[:, None]).astype(np.float64)
+    ux_all, uy_all = _to_rect(px_all, py_all)
+    # 3-iteration Huber-IRLS across all 4 edges in parallel (shape (4, n_samples))
+    wt_base = np.where(valid, w_sum, np.float32(0.0)).astype(np.float64)
+    wt = wt_base.copy()
+    valid_cnt = valid.sum(axis=1)
+    a_v = np.zeros(4, dtype=np.float64)
+    b_v = np.ones(4, dtype=np.float64)
+    c_v = np.zeros(4, dtype=np.float64)
+    for _ in range(3):
+        wsum = np.maximum(wt.sum(axis=1), 1e-12)
+        mx = (wt * ux_all).sum(axis=1) / wsum
+        my = (wt * uy_all).sum(axis=1) / wsum
+        dx_c = ux_all - mx[:, None]
+        dy_c = uy_all - my[:, None]
+        sxx = (wt * dx_c * dx_c).sum(axis=1)
+        syy = (wt * dy_c * dy_c).sum(axis=1)
+        sxy = (wt * dx_c * dy_c).sum(axis=1)
+        ang2 = 0.5 * np.arctan2(2.0 * sxy, sxx - syy)
+        a_v = -np.sin(ang2)
+        b_v = np.cos(ang2)
+        c_v = a_v * mx + b_v * my
+        res = np.abs(a_v[:, None] * ux_all + b_v[:, None] * uy_all - c_v[:, None])
+        wt = wt_base * np.where(res <= huber_r, 1.0, huber_r / np.maximum(res, 1e-9))
     lines = []
     for e_i in range(4):
-        p0 = pts[e_i]
-        p1 = pts[(e_i + 1) & 3]
-        ex = float(p1[0] - p0[0])
-        ey = float(p1[1] - p0[1])
-        elen = math.hypot(ex, ey)
-        if elen < 10.0:
-            return pts
-        nx, ny = ey / elen, -ex / elen  # outward normal (dark border -> bright quiet zone)
-        ts = np.linspace(0.15, 0.85, n_samples, dtype=np.float32)
-        bx = float(p0[0]) + ts * ex
-        by = float(p0[1]) + ts * ey
-        sx = bx[:, None] + offs[None, :] * nx
-        sy = by[:, None] + offs[None, :] * ny
-        ix = np.floor(sx).astype(np.int32)
-        iy = np.floor(sy).astype(np.int32)
-        row_ok = ((ix >= 0) & (ix < w - 1) & (iy >= 0) & (iy < h - 1)).all(axis=1)
-        if int(row_ok.sum()) < 4:
-            return pts
-        sx, sy, ix, iy = sx[row_ok], sy[row_ok], ix[row_ok], iy[row_ok]
-        bx_ok, by_ok = bx[row_ok], by[row_ok]
-        fx = sx - ix
-        fy = sy - iy
-        v00 = src[iy, ix].astype(np.float32)
-        v10 = src[iy, ix + 1].astype(np.float32)
-        v01 = src[iy + 1, ix].astype(np.float32)
-        v11 = src[iy + 1, ix + 1].astype(np.float32)
-        prof = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
-        grad = prof[:, 2:] - prof[:, :-2]
-        not_glare = prof.max(axis=1) < 252.0
-        pos_grad = np.maximum(grad, 0.0)
-        w_sum = pos_grad.sum(axis=1)
-        valid = not_glare & (w_sum > 12.0)
-        if int(valid.sum()) < 4:
+        if int(valid_cnt[e_i]) < 4:
             dxu = float(u0x[(e_i + 1) & 3] - u0x[e_i])
             dyu = float(u0y[(e_i + 1) & 3] - u0y[e_i])
             lu = math.hypot(dxu, dyu)
@@ -267,32 +384,8 @@ def _refine_quad_edges(src, pts, cx, cy, inv_f, pinhole=False, n_samples=12, sea
                 return pts
             a_l, b_l = dyu / lu, -dxu / lu
             lines.append((a_l, b_l, a_l * float(u0x[e_i]) + b_l * float(u0y[e_i])))
-            continue
-        sub_off = (pos_grad[valid] * offs[1:-1][None, :]).sum(axis=1) / w_sum[valid]
-        px_e = (bx_ok[valid] + sub_off * nx).astype(np.float64)
-        py_e = (by_ok[valid] + sub_off * ny).astype(np.float64)
-        ux, uy = _to_rect(px_e, py_e)
-        wt_base = w_sum[valid].astype(np.float64)
-        wt = wt_base.copy()
-        a_l, b_l, c_l = 0.0, 1.0, 0.0
-        huber_r = 0.75 * inv_f
-        for _ in range(3):
-            wsum = float(wt.sum())
-            if wsum <= 1e-12:
-                break
-            mx = float((wt * ux).sum() / wsum)
-            my = float((wt * uy).sum() / wsum)
-            dx_c = ux - mx
-            dy_c = uy - my
-            sxx = float((wt * dx_c * dx_c).sum())
-            syy = float((wt * dy_c * dy_c).sum())
-            sxy = float((wt * dx_c * dy_c).sum())
-            ang2 = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
-            a_l, b_l = -math.sin(ang2), math.cos(ang2)
-            c_l = a_l * mx + b_l * my
-            res = np.abs(a_l * ux + b_l * uy - c_l)
-            wt = wt_base * np.where(res <= huber_r, 1.0, huber_r / np.maximum(res, 1e-9))
-        lines.append((a_l, b_l, c_l))
+        else:
+            lines.append((float(a_v[e_i]), float(b_v[e_i]), float(c_v[e_i])))
 
     out = np.empty((4, 2), dtype=np.float32)
     for k in range(4):
@@ -321,7 +414,8 @@ def _refine_quad_edges(src, pts, cx, cy, inv_f, pinhole=False, n_samples=12, sea
     return out
 
 
-def _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, min_contrast, scale_pts=1.0):
+def _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, min_contrast,
+                           scale_pts=1.0, pt_off=0.0):
     contours = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[-2]
     contourArea = cv2.contourArea
     scored = []
@@ -339,10 +433,13 @@ def _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, min_contra
     isContourConvex = cv2.isContourConvex
     getPerspectiveTransform = cv2.getPerspectiveTransform
     warpPerspective = cv2.warpPerspective
+    bh_bw, bw_bw = bw.shape[:2]
     out = []
     seen = []
     for area, contour in scored:
         peri = arcLength(contour, True)
+        if peri * peri > 45.0 * area:
+            continue
         poly = approxPolyDP(contour, .035 * peri, True)
         quad = None
         if len(poly) == 4 and isContourConvex(poly):
@@ -361,10 +458,62 @@ def _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, min_contra
         if quad is None:
             continue
         pts = quad.reshape(4, 2).astype(np.float32)
+        q0x, q0y = float(pts[0, 0]), float(pts[0, 1])
+        q1x, q1y = float(pts[1, 0]), float(pts[1, 1])
+        q2x, q2y = float(pts[2, 0]), float(pts[2, 1])
+        q3x, q3y = float(pts[3, 0]), float(pts[3, 1])
+        # Fast O(1) outer-border darkness pre-check on bw BEFORE warpPerspective:
+        # sample 8% inward from each of the 4 edge midpoints (center of black border on real markers;
+        # white = 0 on quiet-zone / page-outline hole contours -> skips 100% of inverted holes in <1 us).
+        cx_q = 0.25 * (q0x + q1x + q2x + q3x)
+        cy_q = 0.25 * (q0y + q1y + q2y + q3y)
+        dark_sides = 0
+        for mx_q, my_q in ((0.5 * (q0x + q1x), 0.5 * (q0y + q1y)),
+                           (0.5 * (q1x + q2x), 0.5 * (q1y + q2y)),
+                           (0.5 * (q2x + q3x), 0.5 * (q2y + q3y)),
+                           (0.5 * (q3x + q0x), 0.5 * (q3y + q0y))):
+            ix_q = int(0.92 * mx_q + 0.08 * cx_q + 0.5)
+            iy_q = int(0.92 * my_q + 0.08 * cy_q + 0.5)
+            if 0 <= ix_q < bw_bw and 0 <= iy_q < bh_bw and bw[iy_q, ix_q] > 0:
+                dark_sides += 1
+        if dark_sides < 2:
+            continue
+        # Ensure clockwise orientation (shoelace signed area > 0 in image coords, y down)
+        area2 = ((q0x * q1y - q1x * q0y) + (q1x * q2y - q2x * q1y) +
+                 (q2x * q3y - q3x * q2y) + (q3x * q0y - q0x * q3y))
+        if area2 < 0.0:
+            q0x, q0y, q1x, q1y, q2x, q2y, q3x, q3y = q3x, q3y, q2x, q2y, q1x, q1y, q0x, q0y
+            pts = np.array([[q0x, q0y], [q1x, q1y], [q2x, q2y], [q3x, q3y]], dtype=np.float32)
         if scale_pts != 1.0:
-            pts *= scale_pts
-        if contourArea(pts, oriented=True) < 0:
-            pts = pts[::-1].copy()
+            # OpenCV findContours traces pixel centers inside the foreground blob (shrinking a quad by
+            # 0.5 px per side in contour coordinates = 1.0 px at 0.5x scale). Expand each edge outward
+            # by 0.5 contour px in O(1) scalar math before mapping to full-res.
+            e0x, e0y = q1x - q0x, q1y - q0y
+            e1x, e1y = q2x - q1x, q2y - q1y
+            e2x, e2y = q3x - q2x, q3y - q2y
+            e3x, e3y = q0x - q3x, q0y - q3y
+            l0 = max(math.hypot(e0x, e0y), 1e-6)
+            l1 = max(math.hypot(e1x, e1y), 1e-6)
+            l2 = max(math.hypot(e2x, e2y), 1e-6)
+            l3 = max(math.hypot(e3x, e3y), 1e-6)
+            n0x, n0y = e0y / l0, -e0x / l0
+            n1x, n1y = e1y / l1, -e1x / l1
+            n2x, n2y = e2y / l2, -e2x / l2
+            n3x, n3y = e3y / l3, -e3x / l3
+            # Exact miter outward expansion of each edge by 0.5 contour px:
+            # delta = 0.5 * (n_prev + n_curr) / max(1 + n_prev.n_curr, 0.5) handles oblique quads cleanly.
+            s0 = 0.5 / max(1.0 + n3x * n0x + n3y * n0y, 0.5)
+            s1 = 0.5 / max(1.0 + n0x * n1x + n0y * n1y, 0.5)
+            s2 = 0.5 / max(1.0 + n1x * n2x + n1y * n2y, 0.5)
+            s3 = 0.5 / max(1.0 + n2x * n3x + n2y * n3y, 0.5)
+            sp = float(scale_pts)
+            po = float(pt_off)
+            pts = np.array([
+                [(q0x + s0 * (n3x + n0x)) * sp + po, (q0y + s0 * (n3y + n0y)) * sp + po],
+                [(q1x + s1 * (n0x + n1x)) * sp + po, (q1y + s1 * (n0y + n1y)) * sp + po],
+                [(q2x + s2 * (n1x + n2x)) * sp + po, (q2y + s2 * (n1y + n2y)) * sp + po],
+                [(q3x + s3 * (n2x + n3x)) * sp + po, (q3y + s3 * (n2y + n3y)) * sp + po],
+            ], dtype=np.float32)
         tile = warpPerspective(src, getPerspectiveTransform(pts, _DST60), (60, 60))
         hit = _decode_tile(tile, exact_lut, hamming_lut, min_contrast)
         if hit is not None:
@@ -378,9 +527,9 @@ def _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, min_contra
     return out
 
 
-def _square_ids_with_p95(g, min_contrast=16, fractal=False):
+def _square_ids_with_p95(g, min_contrast=16, fractal=False, full_res=False):
     if g is None or not hasattr(g, 'shape') or g.ndim != 2 or g.size == 0:
-        return [], 255.0, g
+        return [], 255.0, g, False
     h_img, w_img = g.shape[:2]
     scale = (w_img / 640.0) ** 2
     min_area = max(70.0, 140.0 * scale)
@@ -388,13 +537,30 @@ def _square_ids_with_p95(g, min_contrast=16, fractal=False):
     exact_lut = _CODE_LUT_FRACTAL if fractal else _CODE_LUT
     hamming_lut = _HAMMING_LUT_FRACTAL if fractal else _HAMMING_LUT
     tile_mc = min(min_contrast, 14) if is_ultradim else min_contrast
-    # Bit-exact fast adaptive threshold via boxFilter: src <= mean - C <=> mean > src + (C - 1).
+    if (not full_res) and w_img >= 360:
+        # Half-res (320x180 for 640x360) AprilTag-2 4x4 tile min-max thresholding (span >= 24;
+        # lowered to 14 on ultra-dim stretched frames) avoids full-res boxFilter(27x27) concrete
+        # contour explosion (~7,000 -> ~60-1,300 contours) while warping/refining at full-res.
+        small = cv2.pyrDown(src)
+        min_span = 14 if is_ultradim else 24
+        bw_sm = _apriltag2_tile_thresh(small, min_span=min_span, tile=4)
+        out = _extract_quads_from_bw(src, bw_sm, max(24.0, min_area * 0.25),
+                                     exact_lut, hamming_lut, tile_mc, scale_pts=2.0, pt_off=0.0)
+        # Blur-gated ArUco3 half-res wide-window rescue (25x25 @ 0.5x = 50x50 effective):
+        # reuses already-computed `small`; skips sharp/smooth concrete (lap_energy >= 1.05).
+        if not out and w_img >= 400:
+            lap_energy = float(cv2.mean(cv2.absdiff(small, cv2.GaussianBlur(small, (3, 3), 0)))[0])
+            if lap_energy < 1.05:
+                m_sm = cv2.boxFilter(small, -1, (25, 25), borderType=cv2.BORDER_REPLICATE)
+                bw_r = cv2.compare(m_sm, cv2.add(small, 2), cv2.CMP_GT)
+                out = _extract_quads_from_bw(src, bw_r, max(24.0, min_area * 0.25),
+                                             exact_lut, hamming_lut, tile_mc, scale_pts=2.0, pt_off=0.0)
+        return out, p95, src, True
+    # Full-res fallback (only when image width < 360 or full_res=True explicitly requested)
     c_off = 1 if is_ultradim else 3
     mean_img = cv2.boxFilter(src, -1, (27, 27), borderType=cv2.BORDER_REPLICATE)
     bw = cv2.compare(mean_img, cv2.add(src, c_off), cv2.CMP_GT)
     out = _extract_quads_from_bw(src, bw, min_area, exact_lut, hamming_lut, tile_mc, scale_pts=1.0)
-    # Blur-gated ArUco3 half-res wide-window rescue (25x25 @ 0.5x = 50x50 effective):
-    # Skips sharp bare concrete (lap_energy >= 1.8) while rescuing heavy 10-20 px motion blur (~0.3-0.7).
     if not out and w_img >= 400:
         small = cv2.pyrDown(src)
         lap_energy = float(cv2.mean(cv2.absdiff(small, cv2.GaussianBlur(small, (3, 3), 0)))[0])
@@ -402,18 +568,19 @@ def _square_ids_with_p95(g, min_contrast=16, fractal=False):
             m_sm = cv2.boxFilter(small, -1, (25, 25), borderType=cv2.BORDER_REPLICATE)
             bw_sm = cv2.compare(m_sm, cv2.add(small, 2), cv2.CMP_GT)
             out = _extract_quads_from_bw(src, bw_sm, max(35.0, min_area * 0.25),
-                                         exact_lut, hamming_lut, tile_mc, scale_pts=2.0)
-    return out, p95, src
+                                         exact_lut, hamming_lut, tile_mc, scale_pts=2.0, pt_off=0.0)
+    return out, p95, src, False
 
 
-def square_ids(g, min_contrast=16, fractal=False):
-    """SOTA black-border detector with Hamming-1, local surface glare/shadow threshold,
-    directional tile deblur, ultra-dim stretch, convex-hull healing, and blur-gated 0.5x rescue.
+def square_ids(g, min_contrast=16, fractal=False, full_res=False):
+    """SOTA black-border detector with half-res AprilTag-2 4x4 tile min-max thresholding,
+    outer-border darkness gate, Hamming-1, local surface glare/shadow threshold, directional
+    tile deblur, ultra-dim stretch, convex-hull healing, and blur-gated 0.5x rescue.
 
     Handles nested ID 16 inside ID 45 + aux ID 23 (and optional 4 Fractal corner satellites
     when fractal=True) with 0% FP across concrete, square decoys, and dark sensor noise.
     """
-    for item in _square_ids_with_p95(g, min_contrast=min_contrast, fractal=fractal)[0]:
+    for item in _square_ids_with_p95(g, min_contrast=min_contrast, fractal=fractal, full_res=full_res)[0]:
         yield item
 
 
@@ -421,11 +588,12 @@ class Detector(object):
     def __init__(self, size, fallback=None, pinhole=False, calib=None,
                  min_h=0.12, max_h=2.5, min_contrast=22, edge_tol=0.28,
                  agree_m=0.055, step_m=0.08, max_dt_s=0.42, lock_frames=3,
-                 fractal=False, refine_edges=True):
+                 fractal=False, refine_edges=True, full_res=False):
         self.size = SIZES[size]
         self.pinhole = bool(pinhole)
         self.fractal = bool(fractal)
         self.refine_edges = bool(refine_edges)
+        self.full_res = bool(full_res)
         self.cal = calib if calib is not None else C
         self.Q = np.array(self.cal['Q'], dtype=np.float64)
         self.lever = np.array([self.cal['lever_wz'][1], -self.cal['lever_wz'][0], 0.], dtype=np.float64)
@@ -490,7 +658,7 @@ class Detector(object):
     def markers(self, g):
         if self.native:
             return self._aruco_markers(g)
-        found, _, _ = _square_ids_with_p95(g, fractal=self.fractal)
+        found, _, _, _ = _square_ids_with_p95(g, fractal=self.fractal, full_res=self.full_res)
         return found
 
     def _select_consensus(self, fixes):
@@ -540,15 +708,16 @@ class Detector(object):
             return None
         mn, mx, _, _ = cv2.minMaxLoc(g)
         contrast = int(mx) - int(mn)
-        eff_min_contrast = min(self.min_contrast, 10) if mx < 65.0 else self.min_contrast
+        eff_min_contrast = min(self.min_contrast, 6) if mx < 65.0 else self.min_contrast
         if contrast < eff_min_contrast:
             self.reset()
             return None
         if self.native:
             mks = self._aruco_markers(g)
             src_ref = g
+            from_half = False
         else:
-            mks, _, src_ref = _square_ids_with_p95(g, fractal=self.fractal)
+            mks, _, src_ref, from_half = _square_ids_with_p95(g, fractal=self.fractal, full_res=self.full_res)
         if not mks:
             self.reset()
             return None
@@ -580,7 +749,11 @@ class Detector(object):
             if side is None:
                 continue
             if do_refine:
-                pts = _refine_quad_edges(src_ref, pts, cx, cy, inv_f, pinhole=pinhole)
+                if from_half:
+                    pts = _refine_quad_edges(src_ref, pts, cx, cy, inv_f, pinhole=pinhole,
+                                             search_half=4, max_shift_px=3.5)
+                else:
+                    pts = _refine_quad_edges(src_ref, pts, cx, cy, inv_f, pinhole=pinhole)
             x0, y0 = float(pts[0, 0]), float(pts[0, 1])
             x1, y1 = float(pts[1, 0]), float(pts[1, 1])
             x2, y2 = float(pts[2, 0]), float(pts[2, 1])

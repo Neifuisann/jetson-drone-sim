@@ -197,6 +197,7 @@ class ShadowCore(object):
 
     def __init__(self, pol, db, goals_rel, vmax=1.0, use_lidar=False, use_px4=False,
                  lidar_rmin=0.1, hagl=1.0, log_path=None,
+                 use_shield=False, shield_standoff=0.92,
                  wall_clock=time.time, mono_clock=time.monotonic):
         self.pol = pol
         self.db = db
@@ -205,6 +206,7 @@ class ShadowCore(object):
         self.use_lidar = bool(use_lidar)
         self.use_px4 = bool(use_px4)
         self.lidar_rmin = float(lidar_rmin)
+        self.shield = rp.SafetyShield(hard_standoff=float(shield_standoff), mode="cbf_qp") if use_shield else None
         self._wall = wall_clock
         self._mono = mono_clock
         self.writer = _AsyncCsvWriter(log_path, CSV_HEADER) if log_path else None
@@ -228,9 +230,14 @@ class ShadowCore(object):
         if R is None:
             return False
         poses = self.st["poses"]
-        # Backward timestamp jump resets the 3-point velocity window so recovery takes 3 frames
+        # Backward timestamp jump resets the 3-point velocity window, recurrent hidden state & shield buffers
         if poses and t_stamp <= poses[-1][0]:
             poses = []
+            if hasattr(self.pol, "reset"):
+                self.pol.reset()
+            if self.shield is not None and hasattr(self.shield, "reset"):
+                self.shield.reset()
+            self.st["act"].fill(0.0)
         poses.append((float(t_stamp), p, R, self._mono()))
         self.st["poses"] = poses[-3:]
         return True
@@ -248,15 +255,32 @@ class ShadowCore(object):
     def on_px4_lpos_values(self, ts_us, xy_valid, v_xy_valid, x, y, z, vx, vy, vz, db_valid, dist_bottom):
         if db_valid and math.isfinite(dist_bottom) and 0.0 < float(dist_bottom) < 100.0:
             self.st["hagl"] = float(dist_bottom)
-        if not (xy_valid and v_xy_valid) or self.st["px4_att"] is None:
+        if not (xy_valid and v_xy_valid):
+            self.st["px4_state"] = None
+            if hasattr(self.pol, "reset"):
+                self.pol.reset()
+            if self.shield is not None and hasattr(self.shield, "reset"):
+                self.shield.reset()
+            self.st["act"].fill(0.0)
             return False
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
+        if self.st["px4_att"] is None:
+            return False
+        if not (math.isfinite(ts_us) and math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
                 and math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
             return False
+        ts_s = float(ts_us) * 1e-6
+        prev_ps = self.st["px4_state"]
+        # Backward PX4 timestamp jump resets recurrent hidden state, shield buffers & action history
+        if prev_ps is not None and ts_s < prev_ps[0]:
+            if hasattr(self.pol, "reset"):
+                self.pol.reset()
+            if self.shield is not None and hasattr(self.shield, "reset"):
+                self.shield.reset()
+            self.st["act"].fill(0.0)
         roll_n, pitch_n, yaw_n = self.st["px4_att"]
         # NED -> NWU (x forward/north, y left/west, z up)
         self.st["px4_state"] = (
-            float(ts_us) * 1e-6,
+            ts_s,
             np.array([float(x), -float(y), -float(z)], dtype=np.float64),
             np.array([float(vx), -float(vy), -float(vz)], dtype=np.float64),
             roll_n, pitch_n, yaw_n, self._mono(),
@@ -312,9 +336,21 @@ class ShadowCore(object):
                 scan_age = mono_now - st["scan"][0]
                 if 0.0 <= scan_age < 0.5:
                     lb = rp.lidar_bins(st["scan"][1], st["scan"][2], rmin=self.lidar_rmin)
+        vh_meas = rp.rot2(-yaw).dot(v[:2])
+        stamp_f = float(stamp) if math.isfinite(float(stamp)) else None
+        t_shield = stamp_f
+        temporal = None
+        arch = getattr(self.pol, "arch", "mlp")
+        if self.shield is not None and arch == "circ_gru_v7":
+            self.shield.observe(depth_bins=dbins, lidar_bins_m=lb, v_meas=vh_meas, t_s=stamp_f, yaw=yaw)
+            t_shield = self.shield._last_t
+            temporal = self.shield.get_v7_temporal_obs()
         o = rp.build_obs(p3[:2], v[:2], yaw, roll, pitch, g1, g2, self.vmax, st["act"], dbins, lb)
         tp = time.perf_counter()
-        act = self.pol(o)
+        if arch == "circ_gru_v7":
+            act = self.pol(o, temporal=temporal)
+        else:
+            act = self.pol(o)
         pms = (time.perf_counter() - tp) * 1e3
         if np.all(np.isfinite(act)):
             st["act"] = np.clip(act, -1.0, 1.0).astype(np.float32)
@@ -322,6 +358,12 @@ class ShadowCore(object):
             act = np.zeros(rp.ACT_DIM, dtype=np.float32)
             st["act"] = act
         vh = rp.action_to_vel(act, self.vmax)
+        shield_active = False
+        if self.shield is not None:
+            vh, _, _, shield_active = self.shield.filter_vel(
+                vh, dbins, lb, vmax=self.vmax, v_meas=vh_meas, t_s=t_shield, yaw=yaw
+            )
+            st["act"] = np.clip(vh / max(self.vmax, 1e-6), -1.0, 1.0).astype(np.float32)
         vw = rp.rot2(yaw).dot(vh)
         sms = (time.perf_counter() - t0) * 1e3
         now_wall = self._wall()
@@ -350,21 +392,43 @@ class ShadowCore(object):
         return {
             "act": act, "vh": vh, "vw": vw, "depth_min": dmin, "lidar_min": lmin,
             "policy_ms": pms, "step_ms": sms, "pose_age_ms": pose_age_ms,
+            "shield_active": shield_active, "arch": getattr(self.pol, "arch", "mlp"),
         }
 
 
 def bench(a):
     pol = rp.Policy(a.policy)
+    if hasattr(pol, "reset"):
+        pol.reset()
     n_iter = max(1, int(a.n))
     rng = np.random.RandomState(0)
     obs = rng.uniform(-1, 1, (n_iter, rp.OBS_DIM)).astype(np.float32)
     for i in range(min(50, n_iter)):
         pol(obs[i])
     t = []
+    temp_sample = None
+    if getattr(pol, "arch", "") == "circ_gru_v7":
+        temp_sample = (
+            rng.uniform(0.1, 1.0, rp.N_LIDAR).astype(np.float32),
+            rng.uniform(0.0, 0.5, rp.N_LIDAR).astype(np.float32),
+            rng.uniform(0.1, 1.0, rp.N_DEPTH).astype(np.float32),
+            np.array([0.0, 0.25, 0.1, 0.05], dtype=np.float32),
+        )
     for i in range(n_iter):
         t0 = time.perf_counter()
-        pol(obs[i])
+        if temp_sample is not None:
+            pol(obs[i], temporal=temp_sample)
+        else:
+            pol(obs[i])
         t.append((time.perf_counter() - t0) * 1e3)
+    sh = rp.SafetyShield(hard_standoff=float(getattr(a, "standoff", 0.92)), mode="cbf_qp")
+    db_sample = rng.uniform(0.7, 5.0, rp.N_DEPTH).astype(np.float32)
+    lb_sample = rng.uniform(0.8, 6.0, rp.N_LIDAR).astype(np.float32)
+    ts_sh = []
+    for i in range(min(500, n_iter)):
+        t0 = time.perf_counter()
+        sh.filter_vel(np.array([0.8, 0.2], dtype=np.float32), db_sample, lb_sample, vmax=1.0)
+        ts_sh.append((time.perf_counter() - t0) * 1e3)
     db = rp.DepthBins(385.0, 385.0, 320.0, 240.0, 640, 480, step=4)
     z = (rng.uniform(0.5, 8.0, (480, 640)) * (rng.uniform(0, 1, (480, 640)) > 0.2)).astype(np.float32)
     td = []
@@ -372,9 +436,11 @@ def bench(a):
         t0 = time.perf_counter()
         db.bins(z, 0.05, -0.1, 1.0)
         td.append((time.perf_counter() - t0) * 1e3)
-    print("policy %s (%s): forward pass median %.3f ms, p99 %.3f ms over %d; depth binning (640x480, step 4) "
+    print("policy %s [arch=%s] (%s): forward pass median %.3f ms, p99 %.3f ms over %d; "
+          "CBF-QP shield median %.3f ms, p99 %.3f ms; depth binning (640x480, step 4) "
           "median %.2f ms, p99 %.2f ms; numpy %s, python %s" % (
-              a.policy, pol.meta, np.median(t), np.percentile(t, 99), n_iter, np.median(td), np.percentile(td, 99),
+              a.policy, getattr(pol, "arch", "mlp"), pol.meta, np.median(t), np.percentile(t, 99), n_iter,
+              np.median(ts_sh), np.percentile(ts_sh, 99), np.median(td), np.percentile(td, 99),
               np.__version__, sys.version.split()[0]))
 
 
@@ -384,6 +450,8 @@ def main():
     ap.add_argument("--goal", action="append", default=[])
     ap.add_argument("--vmax", type=float, default=1.0)
     ap.add_argument("--lidar", action="store_true", help="use /scan (ydlidar_s2.py) for the lidar sectors")
+    ap.add_argument("--shield", action="store_true", help="apply CBF-QP SafetyShield in shadow mode")
+    ap.add_argument("--standoff", type=float, default=0.92, help="m, CBF-QP SafetyShield standoff radius")
     ap.add_argument("--px4", action="store_true",
                     help="Kakute H7 PX4 shadow mode: read EKF pose/vel/att/HAGL from /fmu/out/* (still sends NOTHING)")
     ap.add_argument("--cam-pitch", type=float, default=None,
@@ -414,7 +482,8 @@ def main():
     os.makedirs(a.log, exist_ok=True)
     path = os.path.join(a.log, "shadow_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
     core = ShadowCore(pol, db, goals_rel, vmax=a.vmax, use_lidar=a.lidar, use_px4=a.px4,
-                      lidar_rmin=lidar_rmin, hagl=a.hagl, log_path=path)
+                      lidar_rmin=lidar_rmin, hagl=a.hagl, log_path=path,
+                      use_shield=a.shield, shield_standoff=a.standoff)
     print("rl_shadow: %s (%s), vmax %.1f m/s, cam_pitch %.1f deg, rmin %.2f m, %d goals, log %s. SHADOW: nothing is sent." % (
         a.policy, pol.meta, a.vmax, cam_pitch_deg, rmin, len(goals_rel), path), flush=True)
 

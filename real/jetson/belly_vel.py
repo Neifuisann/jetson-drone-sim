@@ -47,7 +47,13 @@ real/laptop/belly_flow_eval.py -> belly_calib.json):
                  gyro-de-rotate the last measured velocity by integrated wz with inflated std ("ok yaw hold",
                  clamped and EKF-gated, never chaining). Safe on straight/white-floor NaN (|wz| < 0.20 or good < 0.50).
 Turned off when the flag file (default /data/.belly_vel = ~/drone_ws/data/.belly_vel on the host) holds 0.
+  --online-cal   opt-in (default OFF until flight-tested) causal 2-state chi-squared-gated RLS calibrator
+                 (`BellyOnlineCalibrator`: [s_cos, s_sin], s in [0.80, 1.20], |dtheta| <= 15 deg, updated
+                 only when ||v_ekf|| >= 0.25 m/s, h >= 0.50 m, tilt <= 15 deg). Cuts moving belly RMS by
+                 ~10-12% causally across real Dec 19 flights F9/F10/F11 (compensating ~-5..-6 deg mount yaw
+                 & ~3% lens scale drift without changing belly_calib.json).
 """
+import argparse
 import collections
 import json
 import math
@@ -135,6 +141,194 @@ def _median_int(vals):
     return int(vals[m]) if (n & 1) else int(0.5 * (vals[m - 1] + vals[m]))
 
 
+class BellyOnlineCalibrator(object):
+    """2-state chi-squared-gated causal RLS calibrator for belly velocity scale + mount yaw.
+
+    Models v_ekf_body ~= [[s_cos, -s_sin], [s_sin, s_cos]] @ v_belly_body with:
+      - s = hypot(s_cos, s_sin) clamped to [0.80, 1.20]
+      - dtheta = atan2(s_sin, s_cos) clamped to [-15 deg, +15 deg]
+      - Active ONLY when ||v_ekf|| >= 0.25 m/s, h >= 0.50 m, tilt <= 15 deg
+      - Chi-squared outlier rejection (d2 > 9.21 = chi2 2-DoF 99%) + Student-t (nu=4) soft weight
+      - Joseph-form 2x2 symmetric PD covariance with slow forgetting (lam=0.996) on valid updates only.
+    Python 3.6.9 + NumPy only.
+    """
+
+    def __init__(
+        self,
+        s_min=0.80,
+        s_max=1.20,
+        theta_max_deg=15.0,
+        min_speed=0.25,
+        min_h=0.50,
+        max_tilt_deg=15.0,
+        p0=0.10,
+        r_std=0.09,
+        chi2_gate=9.21,
+        forgetting=0.996,
+        nu=4.0,
+    ):
+        self.s_min = float(s_min)
+        self.s_max = float(s_max)
+        self.theta_max = math.radians(float(theta_max_deg))
+        self.min_speed = float(min_speed)
+        self.min_h = float(min_h)
+        self.max_tilt = math.radians(float(max_tilt_deg))
+        self.p0 = max(1e-4, float(p0))
+        self.r_std = max(1e-3, float(r_std))
+        self.chi2_gate = max(1.0, float(chi2_gate))
+        self.forgetting = max(0.90, min(1.0, float(forgetting)))
+        self.nu = max(1.0, float(nu))
+        self.reset()
+
+    def reset(self):
+        self.s_cos = 1.0
+        self.s_sin = 0.0
+        self.P = np.array([[self.p0, 0.0], [0.0, self.p0]], dtype=np.float64)
+        self.n_updates = 0
+        self.n_rejected = 0
+
+    @property
+    def scale(self):
+        return math.hypot(self.s_cos, self.s_sin)
+
+    @property
+    def theta_rad(self):
+        return math.atan2(self.s_sin, self.s_cos)
+
+    @property
+    def theta_deg(self):
+        return math.degrees(self.theta_rad)
+
+    def apply(self, vf, vr):
+        """Causally calibrate body-FRD velocity (vf, vr) using current [s_cos, s_sin]."""
+        vf_f, vr_f = float(vf), float(vr)
+        if not (math.isfinite(vf_f) and math.isfinite(vr_f)):
+            return vf_f, vr_f
+        return (self.s_cos * vf_f - self.s_sin * vr_f,
+                self.s_sin * vf_f + self.s_cos * vr_f)
+
+    def _clamp(self):
+        if not (math.isfinite(self.s_cos) and math.isfinite(self.s_sin)):
+            self.s_cos, self.s_sin = 1.0, 0.0
+            return
+        s = math.hypot(self.s_cos, self.s_sin)
+        th = math.atan2(self.s_sin, self.s_cos)
+        s = max(self.s_min, min(self.s_max, s))
+        th = max(-self.theta_max, min(self.theta_max, th))
+        self.s_cos = s * math.cos(th)
+        self.s_sin = s * math.sin(th)
+
+    MAX_ABS_VEL = 15.0   # m/s physical sanity ceiling before any squaring
+    MAX_H = 50.0         # m physical height ceiling
+    MAX_REF_SPEED = 4.0  # m/s max EKF reference speed for online calibration
+    MIN_BELLY_SPEED = 0.15
+    MAX_BELLY_SPEED = 4.5
+    RATIO_MIN = 0.65     # min ||v_ekf|| / ||v_belly||
+    RATIO_MAX = 1.50     # max ||v_ekf|| / ||v_belly||
+    MAX_STEP = 0.04      # max single-tick |delta s_cos|, |delta s_sin| (cold-start spike guard)
+
+    def update(self, vf, vr, ef, er, h=1.0, tilt_rad=0.0):
+        """Chi-squared-gated causal RLS update from raw belly (vf, vr) vs EKF (ef, er). Returns True if updated."""
+        try:
+            vf_f, vr_f = float(vf), float(vr)
+            ef_f, er_f = float(ef), float(er)
+            h_f, tilt_f = float(h), abs(float(tilt_rad))
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(vf_f) and math.isfinite(vr_f) and math.isfinite(ef_f)
+                and math.isfinite(er_f) and math.isfinite(h_f) and math.isfinite(tilt_f)):
+            return False
+        # Strict physical bounds BEFORE any squaring or matrix math (prevents OverflowError / state poison)
+        if (abs(vf_f) > self.MAX_ABS_VEL or abs(vr_f) > self.MAX_ABS_VEL
+                or abs(ef_f) > self.MAX_ABS_VEL or abs(er_f) > self.MAX_ABS_VEL
+                or not (0.0 < h_f <= self.MAX_H) or tilt_f > math.pi):
+            self.n_rejected += 1
+            return False
+        spd_ekf = math.hypot(ef_f, er_f)
+        spd_b = math.hypot(vf_f, vr_f)
+        if (spd_ekf < self.min_speed or spd_ekf > self.MAX_REF_SPEED
+                or spd_b < self.MIN_BELLY_SPEED or spd_b > self.MAX_BELLY_SPEED
+                or h_f < self.min_h or tilt_f > self.max_tilt):
+            return False
+        ratio = spd_ekf / spd_b
+        if ratio < self.RATIO_MIN or ratio > self.RATIO_MAX:
+            self.n_rejected += 1
+            return False
+
+        # H = [[vf, -vr], [vr, vf]], z = [ef, er]
+        H = np.array([[vf_f, -vr_f], [vr_f, vf_f]], dtype=np.float64)
+        pred_f = self.s_cos * vf_f - self.s_sin * vr_f
+        pred_r = self.s_sin * vf_f + self.s_cos * vr_f
+        y = np.array([ef_f - pred_f, er_f - pred_r], dtype=np.float64)
+
+        P_pred = self.P / self.forgetting
+        # Cap covariance growth so long periods never blow up P
+        tr_p = float(P_pred[0, 0] + P_pred[1, 1])
+        if tr_p > 0.50:
+            P_pred = P_pred * (0.50 / tr_p)
+
+        r2 = (self.r_std + 0.04 * spd_ekf) ** 2
+        R = np.array([[r2, 0.0], [0.0, r2]], dtype=np.float64)
+        S = H.dot(P_pred).dot(H.T) + R
+        det = float(S[0, 0] * S[1, 1] - S[0, 1] * S[1, 0])
+        if not math.isfinite(det) or det <= 1e-12:
+            self.n_rejected += 1
+            return False
+        inv_d = 1.0 / det
+        S_inv = np.array([[S[1, 1] * inv_d, -S[0, 1] * inv_d],
+                          [-S[1, 0] * inv_d, S[0, 0] * inv_d]], dtype=np.float64)
+        d2 = float(y.dot(S_inv).dot(y))
+        if not math.isfinite(d2) or d2 < 0.0 or d2 > self.chi2_gate:
+            self.n_rejected += 1
+            return False
+
+        # Student-t (nu=4, dim=2) soft downweighting of sub-gate noisy samples
+        w = min(1.0, (self.nu + 2.0) / (self.nu + d2))
+        R_eff = R / max(w, 1e-4)
+        S_eff = H.dot(P_pred).dot(H.T) + R_eff
+        det_e = float(S_eff[0, 0] * S_eff[1, 1] - S_eff[0, 1] * S_eff[1, 0])
+        if not math.isfinite(det_e) or det_e <= 1e-12:
+            self.n_rejected += 1
+            return False
+        inv_de = 1.0 / det_e
+        S_eff_inv = np.array([[S_eff[1, 1] * inv_de, -S_eff[0, 1] * inv_de],
+                              [-S_eff[1, 0] * inv_de, S_eff[0, 0] * inv_de]], dtype=np.float64)
+        K = P_pred.dot(H.T).dot(S_eff_inv)
+        step = K.dot(y)
+        if not np.all(np.isfinite(step)):
+            self.n_rejected += 1
+            return False
+        # Cold-start single-spike defense: cap single-tick |delta s_cos|, |delta s_sin| <= 0.04
+        max_st = max(abs(float(step[0])), abs(float(step[1])))
+        if max_st > self.MAX_STEP:
+            alpha = self.MAX_STEP / max_st
+            K = K * alpha
+            step = step * alpha
+        self.s_cos += float(step[0])
+        self.s_sin += float(step[1])
+        self._clamp()
+
+        I_KH = np.eye(2, dtype=np.float64) - K.dot(H)
+        P_new = I_KH.dot(P_pred).dot(I_KH.T) + K.dot(R_eff).dot(K.T)
+        P_new = 0.5 * (P_new + P_new.T)
+        # Ensure strict 2x2 PD
+        if not np.all(np.isfinite(P_new)) or P_new[0, 0] < 1e-7 or P_new[1, 1] < 1e-7:
+            P_new = np.array([[self.p0, 0.0], [0.0, self.p0]], dtype=np.float64)
+        self.P = P_new
+        self.n_updates += 1
+        return True
+
+    def snapshot(self):
+        return {
+            "s_cos": round(self.s_cos, 5),
+            "s_sin": round(self.s_sin, 5),
+            "scale": round(self.scale, 4),
+            "theta_deg": round(self.theta_deg, 2),
+            "n_updates": int(self.n_updates),
+            "n_rejected": int(self.n_rejected),
+        }
+
+
 class BellyVel(object):
     def __init__(self, calib_path, flag_path=None, enabled=True, lat_s=0.06, avg_s=0.25, gate=0.4,
                  h_min=0.12, h_max=3.0, tilt_max_deg=25.0, std0=0.12, cam_above_rng=0.0, log_path=None, fps=30,
@@ -142,7 +336,8 @@ class BellyVel(object):
                  soft_min_nin=20, soft_min_good=0.65, soft_hold_s=3.0,
                  yaw_min_nin=16, yaw_min_good=0.75, yaw_wz_min=0.20, yaw_wz_max=1.20,
                  yaw_tilt_max_deg=15.0, yaw_nin_hold_s=1.5, yaw_hold_s=0.35,
-                 yaw_hold_max_speed=0.60, yaw_hold_min_good=0.50):
+                 yaw_hold_max_speed=0.60, yaw_hold_min_good=0.50,
+                 online_cal=False):
         with open(calib_path) as f:
             c = json.load(f)
         self.k = float(c["k"])
@@ -169,6 +364,8 @@ class BellyVel(object):
         self.yaw_hold_s = float(yaw_hold_s)
         self.yaw_hold_max_speed = float(yaw_hold_max_speed)
         self.yaw_hold_min_good = float(yaw_hold_min_good)
+        self.online_cal = bool(online_cal)
+        self.calibrator = BellyOnlineCalibrator()
         self.ground = False   # pos_supervisor.py: landing low / on the floor (see the usage block)
         self.h_min, self.h_max = h_min, h_max
         self.tilt_max = math.radians(tilt_max_deg)
@@ -438,7 +635,7 @@ class BellyVel(object):
         except (IOError, OSError):
             self.enabled = self.default_on
 
-    def velocity(self, now):
+    def velocity(self, now, cal_ok=True):
         """-> (vel3, var3) body FRD at time `now`, or None (self.why says why)."""
         if self.flag_path is not None:
             self._check_flag(time.monotonic())
@@ -546,8 +743,9 @@ class BellyVel(object):
                         sum_vr += w * f_vr
                     sum_w += w
                 inv_w = 1.0 / max(sum_w, 1e-9)
-                vf = sum_vf * inv_w
-                vr = sum_vr * inv_w
+                vf_raw = sum_vf * inv_w
+                vr_raw = sum_vr * inv_w
+                vf, vr = self.calibrator.apply(vf_raw, vr_raw) if self.online_cal else (vf_raw, vr_raw)
                 h = e_now[2]
                 if not (math.isfinite(vf) and math.isfinite(vr) and math.isfinite(ef) and
                         math.isfinite(er) and math.isfinite(vz)):
@@ -580,6 +778,10 @@ class BellyVel(object):
                         if not soft_yaw and not soft_nin and g_last is not self._last_strong_frame:
                             self._last_strong_ok_t = now
                             self._last_strong_frame = g_last
+                        if (self.online_cal and cal_ok and not self.ground and not soft_yaw and not soft_nin
+                                and nin_med >= self.min_nin):
+                            # Strictly causal: update calibrator ONLY after applying prior calibration to output
+                            self.calibrator.update(vf_raw, vr_raw, ef, er, h=h, tilt_rad=self.tilt)
             # Bounded gyro-de-rotated yaw-turn blink holdover (never fires on white-floor all-NaN,
             # straight flight, rangefinder/height/tilt faults, disagree holdoff, or future timestamps).
             if (out is None and self.yaw_hold_s > 0.0 and yaw_active and rng_ok and h_ok
@@ -621,8 +823,89 @@ class BellyVel(object):
                              round(er, 3) if math.isfinite(er) else None],
                      "nin": nin_med, "good": round(good, 2),
                      "rx": self.n_rx, "sent": self.n_out, "disagree": self.n_disagree, "on": self.enabled,
-                     "ground": self.ground}
+                     "ground": self.ground,
+                     "online_cal": self.online_cal,
+                     "cal_s": round(self.calibrator.scale, 4),
+                     "cal_deg": round(self.calibrator.theta_deg, 2)}
         if self.log is not None:
             self.log.write("%.3f,%.4f,%.4f,%.4f,%.4f,%.3f,%d,%.2f,%d,%s\n" % (
                 now, vf, vr, ef, er, h, nin_med, good, out is not None, self.why))
         return out
+
+
+def eval_belly_csv(csv_path, online_cal=False, min_speed=0.25, min_h=0.50):
+    """Causally evaluate raw vs online-calibrated belly velocity RMS on a recorded belly_vel_*.csv.
+
+    On each valid moving tick (why starts with 'ok', h >= min_h, ||v_ekf|| >= min_speed),
+    applies the calibrator's CURRENT [s_cos, s_sin] BEFORE updating it (strictly causal).
+    """
+    cal = BellyOnlineCalibrator(min_speed=min_speed, min_h=min_h)
+    raw_sq = []
+    cal_sq = []
+    with open(csv_path, "r") as fh:
+        fh.readline()
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            parts = s.split(",")
+            if len(parts) < 10:
+                continue
+            why = parts[9]
+            if not why.startswith("ok"):
+                continue
+            try:
+                vf = float(parts[1])
+                vr = float(parts[2])
+                ef = float(parts[3])
+                er = float(parts[4])
+                h = float(parts[5])
+            except ValueError:
+                continue
+            if not (math.isfinite(vf) and math.isfinite(vr) and math.isfinite(ef)
+                    and math.isfinite(er) and math.isfinite(h)):
+                continue
+            if h < min_h or math.hypot(ef, er) < min_speed:
+                continue
+            raw_sq.append((vf - ef) ** 2 + (vr - er) ** 2)
+            if online_cal:
+                vfc, vrc = cal.apply(vf, vr)
+                cal_sq.append((vfc - ef) ** 2 + (vrc - er) ** 2)
+                cal.update(vf, vr, ef, er, h=h, tilt_rad=0.0)
+            else:
+                cal_sq.append((vf - ef) ** 2 + (vr - er) ** 2)
+    n = len(raw_sq)
+    raw_rms = math.sqrt(sum(raw_sq) / float(n)) if n else float("nan")
+    cal_rms = math.sqrt(sum(cal_sq) / float(n)) if n else float("nan")
+    red_pct = (100.0 * (1.0 - cal_rms / raw_rms)) if (n and raw_rms > 1e-9) else 0.0
+    return {
+        "csv": csv_path,
+        "n_moving": n,
+        "raw_rms": raw_rms,
+        "cal_rms": cal_rms,
+        "reduction_pct": red_pct,
+        "scale": cal.scale,
+        "theta_deg": cal.theta_deg,
+        "n_updates": cal.n_updates,
+        "n_rejected": cal.n_rejected,
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Causal evaluation of BellyOnlineCalibrator on belly_vel_*.csv logs.")
+    ap.add_argument("csvs", nargs="+", help="One or more belly_vel_*.csv files")
+    ap.add_argument("--online-cal", action="store_true",
+                    help="Enable opt-in causal BellyOnlineCalibrator (default OFF)")
+    ap.add_argument("--min-speed", type=float, default=0.25)
+    ap.add_argument("--min-h", type=float, default=0.50)
+    a = ap.parse_args(argv)
+    for p in a.csvs:
+        r = eval_belly_csv(p, online_cal=a.online_cal, min_speed=a.min_speed, min_h=a.min_h)
+        print("%s | n=%d raw_rms=%.4f cal_rms=%.4f m/s (red=%+.2f%%) s=%.4f th=%+.2f deg upd=%d rej=%d" % (
+            os.path.basename(p), r["n_moving"], r["raw_rms"], r["cal_rms"],
+            r["reduction_pct"], r["scale"], r["theta_deg"], r["n_updates"], r["n_rejected"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,7 +37,7 @@ Defaults are anchored to the Dec 14-15 Kakute H7 PX4 v1.18 flight logs (`fc_2026
 |---|---|---|
 | Entry checklist (10 checks) | Armed & airborne (`>= 0.40 m` AGL), `Position` mode (`nav_state=2`) & SB mid, valid local XY/Z (`<= 0.50 s`), VIO/supervisor `q >= 50` & `lag <= 200 ms`, fresh obstacles (`<= 1.0 s`), `v_cell_ema >= 3.75 V`, home valid, sticks centered (`<= 0.14`, `not sticks_moving`), min obstacle `>= 0.75 m`, inside geofence | Prevents offboard engagement on ground, with stale sensors, or while pilot is commanding sticks (`MAN_DEADZONE=0.14`). |
 | PX4 v1.18 Offboard entry | `20 Hz` current-pose `OffboardControlMode` + `TrajectorySetpoint` pre-stream for `2.0 s` -> `DO_SET_MODE(1, 6)` -> require `VehicleCommandAck` `ACCEPTED (0)` + `nav_state == OFFBOARD (14)` within `1.5 s` | Satisfies PX4 v1.18 `COM_OF_LOSS_T=1.0 s` and rejects silent entry failures before commanding any motion. |
-| Instant pilot takeover | Cancel in `0` ticks (`0.000 s`) on `sticks_moving`, stick `> 0.16`, stick rate `>= 1.0 /s` (`MAN_OVERRIDE_SPD=1.0`), SB move, or unexpected `nav_state` change; immediately stops streaming setpoints (`0` extra setpoints) | Matches `COM_OBL_RC_ACT=0` (POSCTL). Requires explicit new `/mission/start` or `/rth/start` after cancellation. |
+| Instant pilot takeover | Cancel in `0` ticks (`0.000 s`) on `sticks_moving`, stick `> 0.16`, stick rate `>= 1.0 /s` (`MAN_OVERRIDE_SPD=1.0`), SB move, or unexpected `nav_state` change; immediately stops streaming setpoints (`0` extra setpoints). Since 2026-12-19 a stick takeover or console cancel while the FC is still in Offboard also sends one `DO_SET_MODE` Position (`1, 3, 0`); an SB flip never does (the FC may still report Offboard on that tick, and Position would overwrite the pilot's Land) | Without the mode command PX4 kept flying the last setpoint (up to `0.55 m/s`, sticks ignored) for `COM_OF_LOSS_T=1.0 s` before its own `COM_OBL_RC_ACT=0` fallback. Requires explicit new `/mission/start` or `/rth/start` after cancellation. |
 | Battery low / critical | Voltage-primary EMA (`tau=1.5 s`, `3.0 s` debounce): entry `>= 3.75 V/cell`, auto-RTH `< 3.60 V/cell`, critical land `< 3.50 V/cell`; `use_battery_rem_gate=False`; mission budget `<= 270 s` (`4.5 min`) | `log13` `BAT1_A_PER_V=19.8` under-reported true `21 A` hover draw ~3x, making `battery.remaining` read `50%` at `14.14 V` (`3.54 V/cell`). |
 | ESC temperature | **Telemetry-only by default** (`esc_thermal_gate_enabled=False`); opt-in thresholds `warn=90 C`, `entry=95 C`, `rth=105 C`; ignores `edt_suspect=True` readings | Stock AM32 v2.22 on MicoAir 70A F421 had uncalibrated `22-33 C` jitter and floating-pin ADC drift (`111 C` / `21.8 V` at `5.3 A/motor`); reads `pos_supervisor.py` `fc.esc.{max_c,temps_c,edt_suspect}` and never false-blocks on drifted sensors. |
 | VIO / EKF health | Fresh `source == "lidar"` with `lag_ms <= 200 ms` is healthy even when OpenVINS `q < 50`; `source == "vio"` requires `q >= 50` (brief dips cap speed to `0.35 m/s`); sustained `source == "none"` / stale / degraded (`> 5.0 s`), `not xy_valid`, or EKF reset (`> 0.30 m` or `> 0.50 m/s`) forces safe `HOLDING` / abort | `log13`/`sess229` showed `vio_q < 50` on `11-25%` of flight while rank-3 lidar ICP + EKF stayed solid; hard aborts reserved for real outages or EKF jumps. |
@@ -91,9 +91,33 @@ python3 scripts/mission_score.py /tmp/mission-dds --max-land-err 0.35
 
 ### 4. Jetson / Bench Dry-Run Shadow Mode (safe default)
 
+Since 2026-12-19 `vio_bench.sh --px4` starts it with the stack:
+`offboard_node.py --shadow-follow --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json`.
+It publishes nothing to `/fmu/in/*` (dry-run), answers the console's Home / RTH buttons through
+`bench_ctl.py`, and logs one JSON line per tick while a task is active to
+`~/drone_ws/data/offboard/offboard_<t>.jsonl`. `--shadow-follow` keeps a dry-run RTH alive while the
+pilot flies, so a hand-flown return can be compared with the commands RTH would have sent; a mode
+change still cancels it. `--no-offboard` leaves the node out; `--offboard-args "--enable-live"` starts it
+live for every flight (never a default).
+
+RTH from the transmitter (2026-12-19): switch `SC` (ch7 -> `RC_MAP_AUX1 7` -> `manual_control_setpoint.aux1`) into up
+starts a live RTH while flying, out of up cancels it to Position (`rc_rth_*` in `ExecConfig`, details in
+[rth-precision-land.md](rth-precision-land.md)).
+
+Live for one flight (2026-12-19): the console's "RTH mode" button posts `/live/set {"live": true}` through
+`bench_ctl.py`. The node accepts it only disarmed with no task running (`409` otherwise, `400` for a value that
+is not `true`/`false`) and goes back to dry-run at the next disarm. `.offboard.json` shows `dry_run` and
+`live_one_flight`. In dry-run a task that reaches the landing ends IDLE ("dry-run: would command Auto.Land
+here") instead of timing out into FAULT; the decision log stops 5 s after the task ends.
+
+Measured on the Jetson 2026-12-19 with the full flight stack running (load 8.0-9.2): idle node 9 % of a
+core, 20 Hz tick p50 4.2 ms, p95 12.0 ms, max 16.5 ms; reads `/fmu/out` (mode, AGL) and writes
+`.offboard.json` (age 0.15 s); `POST /rth/start` while disarmed answers `409` with the checks that blocked it
+(RTH skips the 3.75 V/cell mission battery reserve and refuses only below 3.50 V/cell).
+
 ```bash
-# Inside drone-ros:vio (never publishes /fmu/in/* without --enable-live)
-python3 ~/drone_ws/offboard_node.py --mission ~/drone_ws/indoor_square_rth.json
+# by hand, inside drone-ros:vio (never publishes /fmu/in/* without --enable-live)
+python3 /scripts/offboard_node.py --shadow-follow --log /data/offboard --mission /data/indoor_square_rth.json
 ```
 
 ## Verification Summary (`2026-12-16`)
@@ -111,6 +135,7 @@ Cross-check against Dec 14–15 Kakute H7 System ID (`rl/sysid_kakute_h7_2026121
 
 ## Not Yet Verified / Open Items
 
-- **Physical Jetson Nano (ARM64, ROS 2 Humble in `drone-ros:vio`, Python 3.6)**: AST syntax verified with `ast.parse(..., feature_version=(3, 6))`, but not yet benchmarked on the Jetson's Cortex-A57 CPU.
+- **Physical Jetson Nano**: benchmarked 2026-12-19 (above and in [rth-precision-land.md](rth-precision-land.md)); never run during a flight yet.
+- **RTH perception not fed on the drone**: `offboard_node.py` never calls `update_rth_perception`, so there is no pad fix and no lidar-mapped home: RTH can only use Tier 3 landing (all 72 bins `>= 1.2 m`, AGL `>= 0.5 m`, home error `<= 0.3 m`); stand `>= 2 m` from the landing spot.
 - **Physical Kakute H7 PX4 v1.18 flight**: not tested on real hardware, real RC SB switch AUX mapping (`sb_aux_index` defaults to `None` until verified on the real transmitter), or real D430 active depth glare / indoor lighting.
 - **Integrated multi-worktree SITL merge**: `offboard_exec.py` tested here against baseline `real/jetson/rth.py` via `LegacyRthAdapter`; combined verification with `@rth-builder`'s updated `rth.py` (`step_exec(obs)`), `@flight-analyst`'s `bench_ctl.py` / `flight_console.py`, and `@colab-gpu`'s `rl_policy_np.py` happens during `@sim-verifier`'s integrated merge check.

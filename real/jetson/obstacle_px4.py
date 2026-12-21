@@ -29,6 +29,9 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           computed negative scale and reversed stick acceleration. Filtering < 0.35 m (clears arms/props
           at r ~ 0.28 m), requiring 12 pts & 10th-nearest per 2-deg bin, and 2-frame persistence removes
           1-frame speckle drops while passing persistent obstacles after one extra depth frame (~0.13 s).
+          Since 2026-12-19 the two frames must also agree on the range (+-max(30 cm, 25 %)), else the bin is
+          unknown and the lidar decides: sess257 was held at x = -5.8 m facing a sunlit doorway by depth bins
+          jumping 83 / 152 / 283 cm frame to frame while the lidar saw 10 m ahead.
   --lidar-kth 3 + --lidar-rmin 0.50 (--sim 0.15) + --lidar-persist 2 + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
           3rd-nearest (median) of ~5 lidar beams per 5-deg bin; rmin 0.50 m clears T810 arm/mast/prop self-hits
           (log32 2026-12-19 CP#7: 1 single scan at t=289.93 s grazed the rear mast at 180-183 deg / 37-47 cm,
@@ -145,10 +148,313 @@ def rebin_depth(d2, off_deg, inc_deg, n, rmax_cm):
     return out
 
 
-def persist_depth(curr, prev, dyaw_deg=0.0):
-    """Require an obstacle in a bin for 2 consecutive depth frames (yaw-compensated); reject 1-frame spikes/clears."""
+def _cluster_widths(bins, clear_val=CLEAR, agree_cm=35, agree_frac=0.25):
+    """Contiguous circular run length of range-consistent obstacle bins per 5-deg bin (length NB)."""
+    n = len(bins)
+    w = np.zeros(n, dtype=np.int32)
+    is_obs = np.zeros(n, dtype=bool)
+    vals = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        v = int(bins[i])
+        vals[i] = v
+        if 0 < v < clear_val:
+            is_obs[i] = True
+    if not is_obs.any():
+        return w
+    # Adjacency between i and (i+1)%n when both are obstacles with mutually agreeing range
+    adj = np.zeros(n, dtype=bool)
+    for i in range(n):
+        j = (i + 1) % n
+        if is_obs[i] and is_obs[j]:
+            mn = vals[i] if vals[i] < vals[j] else vals[j]
+            tol = max(int(agree_cm), int(float(agree_frac) * float(mn)))
+            if abs(vals[i] - vals[j]) <= tol:
+                adj[i] = True
+    if adj.all():
+        w[:] = n
+        return w
+    # Find a break point so circular wrap-around is handled cleanly in one linear pass
+    start_idx = 0
+    for i in range(n):
+        if not adj[(i - 1) % n]:
+            start_idx = i
+            break
+    i = 0
+    while i < n:
+        idx = (start_idx + i) % n
+        if not is_obs[idx]:
+            i += 1
+            continue
+        run = 1
+        while run < n and adj[(start_idx + i + run - 1) % n]:
+            run += 1
+        for k in range(run):
+            w[(start_idx + i + k) % n] = run
+        i += run
+    return w
+
+
+class DepthDoorwayGuard(object):
+    """Sunlit-doorway repeating-texture harmonic-lock & ego-motion guard (Flight #8 sess257 fix).
+
+    Marks a persisted depth obstacle bin UNKNOWN (so 2D lidar decides in merge()) ONLY when BOTH
+    in_harm (0.70 <= d <= 3.20 m; never erases < 0.70 m) AND lid_clr (co-located 2D lidar confirms
+    clear >= 7.0 m; never suppresses obstacles when lidar is None or also sees an obstacle), AND:
+      (a) Narrow isolated spike (cw <= 2 bins) with high recent temporal jump variance
+          (>= 3 jumps > 0.40 m in last 1.5 s) that is NOT steady for the last 3 consecutive frames
+          within +-0.20 m (sub-bin yaw sway from k+-1 and single-frame dropout recoveries at the
+          same range do not count as jumps, preserving real thin vertical poles), OR
+      (b) Isolated thin horizontal strip (cw <= 2 bins AND vert_cont == False; wide horizontal
+          tabletops with cw >= 3 are NEVER erased solely for vert_cont == False), OR
+          ego-motion range-rate residual failure (r_obs stays frozen while drone advances >= 0.35 m
+          at v_toward >= 0.25 m/s; decays with tau=1.5 s below 0.25 m/s so hover EKF bias never
+          erases obstacles), OR wide (cw >= 3) multi-band harmonic oscillation (>= 3 jumps with
+          >= 2 large swings > 0.60 m and NOT steady for the last 3 consecutive frames).
+
+    Real thin vertical poles, thin-edge 0.60 m tabletops, and wide sub-lidar tables pass through
+    100% untouched while sunlit-doorway harmonic locks are cleanly rejected.
+    """
+
+    def __init__(self, jump_cm=40, jump_win_s=1.5, min_jumps=3, narrow_max_bins=2,
+                 harmonic_lo_cm=70, harmonic_hi_cm=320, lidar_clear_cm=700,
+                 ego_min_adv_m=0.35, ego_res_m=0.25, ego_close_frac=0.35,
+                 wide_jump_cm=60, steady_cm=20, steady_frames=3,
+                 ego_min_speed_mps=0.25, ego_decay_tau_s=1.5):
+        self.jump_cm = int(jump_cm)
+        self.wide_jump_cm = int(wide_jump_cm)
+        self.jump_win_s = float(jump_win_s)
+        self.min_jumps = int(min_jumps)
+        self.narrow_max_bins = int(narrow_max_bins)
+        self.steady_cm = int(steady_cm)
+        self.steady_frames = int(steady_frames)
+        self.harmonic_lo_cm = int(harmonic_lo_cm)
+        self.harmonic_hi_cm = int(harmonic_hi_cm)
+        self.lidar_clear_cm = int(lidar_clear_cm)
+        self.ego_min_adv_m = float(ego_min_adv_m)
+        self.ego_res_m = float(ego_res_m)
+        self.ego_close_frac = float(ego_close_frac)
+        self.ego_min_speed_mps = float(ego_min_speed_mps)
+        self.ego_decay_tau_s = float(ego_decay_tau_s)
+        self.reset()
+
+    def reset(self):
+        self.prev_raw = [UNKNOWN] * NB
+        self.jump_ts = [collections.deque() for _ in range(NB)]  # (t_val, delta_cm, is_drop)
+        self.last_harm = [None] * NB  # (t_val, rc_cm)
+        self.steady_cnt = [0] * NB
+        self.ego_r0 = [None] * NB
+        self.ego_adv = [0.0] * NB
+        self.last_t = None
+        self._sim_t = 0.0
+        self._yaw_accum = 0.0
+        self.last_rejected = 0
+
+    def _roll(self, shift):
+        if shift == 0:
+            return
+        s = shift % NB
+        self.prev_raw = self.prev_raw[s:] + self.prev_raw[:s]
+        self.jump_ts = self.jump_ts[s:] + self.jump_ts[:s]
+        self.last_harm = self.last_harm[s:] + self.last_harm[:s]
+        self.steady_cnt = self.steady_cnt[s:] + self.steady_cnt[:s]
+        self.ego_r0 = self.ego_r0[s:] + self.ego_r0[:s]
+        self.ego_adv = self.ego_adv[s:] + self.ego_adv[:s]
+
+    def filter(self, raw_curr, persisted, t=None, dyaw_deg=0.0, lidar=None,
+               vert_cont=None, vel_body=None):
+        """Return copy of persisted (int64[NB]) with doorway harmonic phantoms marked UNKNOWN."""
+        out = np.asarray(persisted, dtype=np.int64).copy()
+        if len(out) != NB or raw_curr is None or len(raw_curr) != NB:
+            self.last_rejected = 0
+            return out
+        if dyaw_deg is not None and math.isfinite(float(dyaw_deg)):
+            self._yaw_accum += float(dyaw_deg)
+            shift = int(round(self._yaw_accum / INC))
+            if shift != 0:
+                self._roll(shift)
+                self._yaw_accum -= shift * INC
+        if t is not None and math.isfinite(float(t)):
+            t_val = float(t)
+            if self.last_t is not None and t_val < self.last_t:
+                if t_val < self.last_t - 0.5:
+                    for k in range(NB):
+                        self.jump_ts[k].clear()
+                        self.last_harm[k] = None
+                        self.steady_cnt[k] = 0
+                        self.ego_r0[k] = None
+                        self.ego_adv[k] = 0.0
+                dt = 0.0
+            else:
+                dt = max(0.0, min(t_val - self.last_t, 1.5)) if self.last_t is not None else 0.0
+            self.last_t = t_val
+        else:
+            dt = 0.13
+            self._sim_t += dt
+            t_val = self._sim_t
+            self.last_t = t_val
+
+        # 1. Update per-bin temporal jump history on raw depth measurements (with sub-bin yaw sway,
+        #    single-frame same-range dropout recovery, and 3-frame steady-clearance protections).
+        prev_snap = list(self.prev_raw)
+        cutoff = t_val - self.jump_win_s
+        for k in range(NB):
+            dq = self.jump_ts[k]
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+            lh = self.last_harm[k]
+            if lh is not None and lh[0] < cutoff:
+                self.last_harm[k] = None
+                lh = None
+            rc = int(raw_curr[k])
+            rp = int(prev_snap[k])
+            if rc != UNKNOWN:
+                c_obs = (0 < rc < CLEAR)
+                p_obs = (0 < rp < CLEAR)
+                c_harm = (self.harmonic_lo_cm <= rc <= self.harmonic_hi_cm)
+                p_harm = (self.harmonic_lo_cm <= rp <= self.harmonic_hi_cm)
+                if c_obs and p_obs and abs(rc - rp) <= self.steady_cm:
+                    self.steady_cnt[k] = min(self.steady_cnt[k] + 1, 100)
+                elif c_obs:
+                    self.steady_cnt[k] = 1
+                else:
+                    self.steady_cnt[k] = 0
+                if self.steady_cnt[k] >= self.steady_frames:
+                    dq.clear()
+                # Sub-bin yaw sway check: on harmonic<->background/CLEAR edge transitions, skip
+                # counting a jump if an adjacent bin (k-1 or k+1) held a matching range in prev frame.
+                nbr_match = False
+                if c_obs and not (c_harm and p_harm):
+                    for d_n in (-1, 1):
+                        rn = int(prev_snap[(k + d_n) % NB])
+                        if 0 < rn < CLEAR and abs(rn - rc) <= self.jump_cm:
+                            nbr_match = True
+                            break
+                if rp != UNKNOWN and not nbr_match:
+                    if c_obs and p_obs:
+                        delta = abs(rc - rp)
+                        if delta > self.jump_cm:
+                            # Single-frame dropout to background (> harmonic_hi_cm) returning to the
+                            # same physical range as last_harm is a pole/edge recovery, not harmonic hopping.
+                            if c_harm and (not p_harm) and lh is not None and abs(rc - lh[1]) <= self.jump_cm:
+                                if dq and dq[-1][2]:
+                                    dq.pop()
+                            else:
+                                dq.append((t_val, delta, bool(p_harm and (not c_harm))))
+                    elif c_harm and rp == CLEAR:
+                        if lh is not None and abs(rc - lh[1]) <= self.jump_cm:
+                            if dq and dq[-1][2]:
+                                dq.pop()
+                        else:
+                            dq.append((t_val, max(self.wide_jump_cm + 1, 200), False))
+                    elif p_harm and rc == CLEAR:
+                        # If adjacent bin now holds the obstacle range (pole yaw sway in open room), do not count.
+                        swayed_out = False
+                        for d_n in (-1, 1):
+                            rn_c = int(raw_curr[(k + d_n) % NB])
+                            if 0 < rn_c < CLEAR and abs(rn_c - rp) <= self.jump_cm:
+                                swayed_out = True
+                                break
+                        if not swayed_out:
+                            dq.append((t_val, max(self.wide_jump_cm + 1, 200), True))
+                if c_harm:
+                    self.last_harm[k] = (t_val, rc)
+                self.prev_raw[k] = rc
+
+        # 2. Update ego-compensated range-rate tracker for bins locked in 0.70-3.20 m
+        #    Gated on meaningful closing speed (v_toward >= 0.25 m/s) with exponential decay (tau = 1.5 s)
+        #    below threshold so stationary hover EKF velocity bias never erases real obstacles.
+        vx_b = vy_b = None
+        if vel_body is not None and len(vel_body) >= 2 and dt > 0.0:
+            vx_f, vy_f = float(vel_body[0]), float(vel_body[1])
+            if math.isfinite(vx_f) and math.isfinite(vy_f):
+                vx_b, vy_b = vx_f, vy_f
+        decay = math.exp(-dt / self.ego_decay_tau_s) if (dt > 0.0 and self.ego_decay_tau_s > 0.0) else 1.0
+        for k in range(NB):
+            rv = int(out[k])
+            rc = int(raw_curr[k])
+            fresh_harm = (self.harmonic_lo_cm <= rc <= self.harmonic_hi_cm)
+            if not (self.harmonic_lo_cm <= rv <= self.harmonic_hi_cm):
+                if fresh_harm:
+                    rv = rc
+                else:
+                    self.ego_r0[k] = None
+                    self.ego_adv[k] = 0.0
+                    continue
+            r_m = rv * 0.01
+            if self.ego_r0[k] is None:
+                self.ego_r0[k] = r_m
+                self.ego_adv[k] = 0.0
+            elif vx_b is not None and fresh_harm:
+                ang = math.radians(k * INC)
+                v_toward = vx_b * math.cos(ang) + vy_b * math.sin(ang)
+                if v_toward >= self.ego_min_speed_mps:
+                    self.ego_adv[k] += v_toward * dt
+                else:
+                    self.ego_adv[k] *= decay
+                    if v_toward < -0.15 or self.ego_adv[k] < 0.02:
+                        self.ego_r0[k] = r_m
+                        self.ego_adv[k] = 0.0
+            elif dt > 0.0:
+                self.ego_adv[k] *= decay
+                if self.ego_adv[k] < 0.02:
+                    self.ego_r0[k] = r_m
+                    self.ego_adv[k] = 0.0
+
+        # 3. Evaluate narrow-spike variance (a) and lidar cross-check + continuity/ego-motion/wide-osc (b)
+        cluster_w = _cluster_widths(out)
+        has_lid = (lidar is not None and len(lidar) == NB)
+        has_vc = (vert_cont is not None and len(vert_cont) == NB)
+        n_rej = 0
+        for k in range(NB):
+            rv = int(out[k])
+            if not (0 < rv < CLEAR):
+                continue
+            in_harm = (self.harmonic_lo_cm <= rv <= self.harmonic_hi_cm)
+            lid_clr = bool(has_lid and self.lidar_clear_cm <= int(lidar[k]) < UNKNOWN)
+            if not (in_harm and lid_clr):
+                continue
+            dq = self.jump_ts[k]
+            n_jumps = len(dq)
+            n_large = sum(1 for item in dq if item[1] > self.wide_jump_cm)
+            is_steady = (self.steady_cnt[k] >= self.steady_frames)
+            cw = int(cluster_w[k])
+            ego_fail = False
+            if self.ego_r0[k] is not None and self.ego_adv[k] >= self.ego_min_adv_m:
+                r_m = rv * 0.01
+                actual_close = self.ego_r0[k] - r_m
+                res_m = (r_m - self.ego_r0[k]) + self.ego_adv[k]
+                if actual_close < self.ego_close_frac * self.ego_adv[k] and res_m >= self.ego_res_m:
+                    ego_fail = True
+            rej_a = bool(cw <= self.narrow_max_bins and n_jumps >= self.min_jumps and not is_steady)
+            vc_fail = bool(cw <= self.narrow_max_bins and has_vc and not bool(vert_cont[k]))
+            wide_harm = bool(cw > self.narrow_max_bins and n_jumps >= self.min_jumps
+                             and n_large >= 2 and not is_steady)
+            rej_b = bool(vc_fail or ego_fail or wide_harm)
+            if rej_a or rej_b:
+                out[k] = UNKNOWN
+                n_rej += 1
+        self.last_rejected = n_rej
+        return out
+
+
+def persist_depth(curr, prev, dyaw_deg=0.0, agree_cm=30, agree_frac=0.25,
+                  guard=None, t=None, lidar=None, vert_cont=None,
+                  vel_body=None, doorway_guard=True):
+    """Require an obstacle in a bin for 2 consecutive depth frames (yaw-compensated) AT THE SAME RANGE;
+    reject 1-frame spikes/clears, plus optional sunlit-doorway harmonic-lock guard (DepthDoorwayGuard).
+
+    Range agreement (2026-12-19, sess257): facing a sunlit doorway the D430 gave a different near value in
+    the same bin every frame (83 -> 152 -> 283 cm while the lidar saw 10 m), and "obstacle in both frames"
+    confirmed them, so PX4 held the drone at x = -5.8 m on full stick. A real obstacle keeps its range
+    between frames 0.13 s apart (1 m/s -> 13 cm), so both ranges must agree within
+    max(agree_cm, agree_frac * nearer); disagreeing bins become UNKNOWN, which lets the lidar's value through
+    in merge() (UNKNOWN never reads as clear)."""
     if prev is None:
-        return np.where(curr < CLEAR, UNKNOWN, curr)
+        out = np.where(curr < CLEAR, UNKNOWN, curr)
+        if guard is not None and doorway_guard:
+            out = guard.filter(curr, out, t=t, dyaw_deg=dyaw_deg, lidar=lidar,
+                               vert_cont=vert_cont, vel_body=vel_body)
+        return out
     shift = int(round(float(dyaw_deg) / INC)) if math.isfinite(dyaw_deg) else 0
     if shift != 0:
         prev = np.roll(prev, -shift)
@@ -156,11 +462,17 @@ def persist_depth(curr, prev, dyaw_deg=0.0):
     obs_c = curr < CLEAR
     obs_p = prev < CLEAR
     both = obs_c & obs_p
-    out[both] = np.maximum(curr[both], prev[both])
+    if both.any():
+        c, p = curr[both], prev[both]
+        tol = np.maximum(int(agree_cm), (float(agree_frac) * np.minimum(c, p)).astype(np.int64))
+        out[both] = np.where(np.abs(c - p) <= tol, np.maximum(c, p), UNKNOWN)
     one = obs_c & (~obs_p)
     out[one] = np.where(prev[one] == CLEAR, UNKNOWN, prev[one])
     clr_after_obs = (curr == CLEAR) & obs_p
     out[clr_after_obs] = UNKNOWN
+    if guard is not None and doorway_guard:
+        out = guard.filter(curr, out, t=t, dyaw_deg=dyaw_deg, lidar=lidar,
+                           vert_cont=vert_cont, vel_body=vel_body)
     return out
 
 
@@ -199,28 +511,40 @@ def merge(lidar, depth, max_cm=800):
 
 
 class ObstacleFilter:
-    """Yaw-stabilized 72-bin asymmetric temporal filter (fast attack, EMA hold, smooth release)."""
+    """Yaw-stabilized 72-bin asymmetric temporal filter (fast attack, EMA hold, smooth release)
+    with optional ego-compensated range-rate doorway harmonic release (doorway_guard=True)."""
 
-    def __init__(self, max_cm=800, alpha=0.45, hold_s=0.6, release_cms=250.0, snap_cm=20.0):
+    def __init__(self, max_cm=800, alpha=0.45, hold_s=0.6, release_cms=250.0, snap_cm=20.0,
+                 doorway_guard=True, ego_min_adv_m=0.35, ego_res_m=0.25,
+                 ego_min_speed_mps=0.25, ego_decay_tau_s=1.5):
         self.max_cm = float(max_cm)
         self.alpha = float(alpha)
         self.hold_s = float(hold_s)
         self.release_cms = float(release_cms)
         self.snap_cm = float(snap_cm)
+        self.doorway_guard = bool(doorway_guard)
+        self.ego_min_adv_m = float(ego_min_adv_m)
+        self.ego_res_m = float(ego_res_m)
+        self.ego_min_speed_mps = float(ego_min_speed_mps)
+        self.ego_decay_tau_s = float(ego_decay_tau_s)
         self.mem = [float(UNKNOWN)] * NB
         self.ts = [-1e9] * NB
+        self._ego_r0 = [None] * NB
+        self._ego_adv = [0.0] * NB
         self.last_yaw = None
         self.yaw_accum_deg = 0.0
         self.last_t = None
         self._last_mono = None
+        self.last_ego_released = 0
 
-    def update(self, obs_u16, yaw_rad, t):
+    def update(self, obs_u16, yaw_rad, t, vel_body=None, lidar_u16=None):
         obs_l = obs_u16.tolist() if hasattr(obs_u16, "tolist") else obs_u16
         n_obs = len(obs_l)
         max_cm = self.max_cm
         max_p1 = int(max_cm + 1.0)
         unk = float(UNKNOWN)
         unk_thr = unk - 0.5
+        self.last_ego_released = 0
         if self.hold_s <= 0.0 and self.alpha >= 1.0:
             out = [UNKNOWN] * NB
             lim = NB if n_obs >= NB else n_obs
@@ -233,6 +557,8 @@ class ObstacleFilter:
 
         m = self.mem
         ts = self.ts
+        er0 = self._ego_r0
+        eadv = self._ego_adv
         yaw_ok = yaw_rad is not None and math.isfinite(yaw_rad)
         if self.last_yaw is not None and yaw_ok:
             yaw_f = float(yaw_rad)
@@ -243,8 +569,12 @@ class ObstacleFilter:
                 s = shift % NB
                 m = m[s:] + m[:s]
                 ts = ts[s:] + ts[:s]
+                er0 = er0[s:] + er0[:s]
+                eadv = eadv[s:] + eadv[:s]
                 self.mem = m
                 self.ts = ts
+                self._ego_r0 = er0
+                self._ego_adv = eadv
                 self.yaw_accum_deg -= shift * INC
         if yaw_ok:
             self.last_yaw = float(yaw_rad)
@@ -256,6 +586,8 @@ class ObstacleFilter:
                     # timestamps so hold_exp = (t_val - self.ts) >= hold_s never freezes obstacles.
                     for i in range(NB):
                         ts[i] = t_val
+                        er0[i] = None
+                        eadv[i] = 0.0
                 else:
                     # Small backward clock step/slew: shift held timestamps back by the same delta so
                     # repeated small steps never leave self.ts arbitrarily far in the future.
@@ -275,16 +607,27 @@ class ObstacleFilter:
             t_val = (self.last_t + dt) if self.last_t is not None else 0.0
             self.last_t = t_val
 
+        vx_b = vy_b = None
+        if self.doorway_guard and vel_body is not None and len(vel_body) >= 2 and dt > 0.0:
+            vx_f, vy_f = float(vel_body[0]), float(vel_body[1])
+            if math.isfinite(vx_f) and math.isfinite(vy_f):
+                vx_b, vy_b = vx_f, vy_f
+        lid_l = (lidar_u16.tolist() if hasattr(lidar_u16, "tolist") else lidar_u16) if lidar_u16 is not None else None
+        has_lid = (lid_l is not None and len(lid_l) >= NB)
+
         alpha = self.alpha
         oma = 1.0 - alpha
         hold_s = self.hold_s
         snap_cm = self.snap_cm
         step_rel = self.release_cms * dt
+        ego_decay = math.exp(-dt / self.ego_decay_tau_s) if (dt > 0.0 and self.ego_decay_tau_s > 0.0) else 1.0
         out = [UNKNOWN] * NB
+        n_ego_rel = 0
         for i in range(NB):
             ov = float(obs_l[i]) if i < n_obs else unk
             mv = m[i]
-            if not math.isfinite(ov) or ov < 0.0 or ov >= unk_thr:
+            fresh_obs = bool(math.isfinite(ov) and 0.0 <= ov < unk_thr)
+            if not fresh_obs:
                 # Unknown observation: clear immediately if mem > max_cm, else release linearly once hold_s expired
                 if mv > max_cm:
                     mv = unk
@@ -307,9 +650,50 @@ class ObstacleFilter:
                     nxt = mv + step_rel
                     mv = ov if ov < nxt else nxt
                     m[i] = mv
+            # Ego-compensated range-rate doorway guard: release frozen harmonic phantom (0.70-3.20 m)
+            # immediately when co-located 2D lidar sees clear >= 7.0 m and drone advances >= 0.25 m/s
+            # toward it. ONLY accumulate eadv on fresh non-UNKNOWN frames (ov < unk_thr), and decay
+            # with tau = 1.5 s below 0.25 m/s so hover EKF bias or hold_s dropouts never erase tables.
+            if self.doorway_guard and 70.0 <= mv <= 320.0:
+                r_m = mv * 0.01
+                if er0[i] is None:
+                    if fresh_obs:
+                        er0[i] = r_m
+                        eadv[i] = 0.0
+                elif fresh_obs and vx_b is not None:
+                    ang = math.radians(i * INC)
+                    v_toward = vx_b * math.cos(ang) + vy_b * math.sin(ang)
+                    if v_toward >= self.ego_min_speed_mps:
+                        eadv[i] += v_toward * dt
+                        if eadv[i] >= self.ego_min_adv_m and has_lid:
+                            lv = float(lid_l[i])
+                            if math.isfinite(lv) and 700.0 <= lv < unk_thr:
+                                actual_close = er0[i] - r_m
+                                res_m = (r_m - er0[i]) + eadv[i]
+                                if actual_close < 0.35 * eadv[i] and res_m >= self.ego_res_m:
+                                    mv = min(lv, float(max_p1))
+                                    m[i] = mv
+                                    ts[i] = t_val
+                                    er0[i] = None
+                                    eadv[i] = 0.0
+                                    n_ego_rel += 1
+                    else:
+                        eadv[i] *= ego_decay
+                        if v_toward < -0.15 or eadv[i] < 0.02:
+                            er0[i] = r_m
+                            eadv[i] = 0.0
+                elif dt > 0.0:
+                    eadv[i] *= ego_decay
+                    if eadv[i] < 0.02:
+                        er0[i] = r_m if fresh_obs else None
+                        eadv[i] = 0.0
+            else:
+                er0[i] = None
+                eadv[i] = 0.0
             if mv < unk_thr:
                 rv = int(round(mv))
                 out[i] = 0 if rv < 0 else (max_p1 if rv > max_p1 else rv)
+        self.last_ego_released = n_ego_rel
         return np.array(out, dtype=np.uint16)
 
 
@@ -375,6 +759,19 @@ def main():
                     help="deg, the D430's tilt on the frame, nose down. Drone 8.6 (Kalibr 2026-12-02); --sim 0")
     ap.add_argument("--cam-z", type=float, default=None,
                     help="m, the D430 above the rangefinder. Drone 0.06 (centre -40 vs PB04 -98.5 mm); --sim 0")
+    ap.add_argument("--cam-x", type=float, default=None,
+                    help="m, the D430 forward lever arm ahead of rangefinder/CG. Drone 0.14; --sim 0")
+    ap.add_argument("--fly-grad-mm", type=int, default=250,
+                    help="flying-pixel abs gradient threshold mm (0 disables)")
+    ap.add_argument("--fly-rel-frac", type=float, default=0.12,
+                    help="flying-pixel relative depth gradient fraction")
+    ap.add_argument("--fly-min-nbrs", type=int, default=2,
+                    help="flying-pixel min agreeing 4-connected neighbors (0 disables)")
+    ap.add_argument("--floor-ransac", action="store_true",
+                    help="opt-in 3D bottom-half floor-plane RANSAC self-calib (+-3 deg, pitch_eff <= pitch+2 deg; default OFF)")
+    ap.add_argument("--no-doorway-guard", dest="doorway_guard", action="store_false",
+                    help="disable sunlit-doorway harmonic-lock & ego-motion guard (default ON)")
+    ap.set_defaults(doorway_guard=True)
     ap.add_argument("--rate", type=float, default=20.0,
                     help="max OBSTACLE_DISTANCE publish rate, Hz: only a gate, so each new depth (~7.5 Hz) or "
                          "lidar (~6 Hz) result goes out (12 Hz dropped most lidar scans on the Nano: 6-7 Hz to PX4)")
@@ -403,6 +800,8 @@ def main():
         a.cam_pitch = 0.0 if a.sim else 8.6
     if a.cam_z is None:
         a.cam_z = 0.0 if a.sim else 0.06
+    if a.cam_x is None:
+        a.cam_x = 0.0 if a.sim else 0.14
     if a.depth_rmin is None:
         a.depth_rmin = 0.2 if a.sim else 0.35
     if a.lidar_rmin is None:
@@ -425,7 +824,9 @@ def main():
     dec_att, dec_lpos = (0.0, 0.0) if poll is not None else (0.04, 0.05)
     att_parser = AttitudeParser(VehicleAttitude)
     lpos_parser = LocalPositionParser(VehicleLocalPosition)
-    st = {"roll": 0.0, "pitch": 0.0, "yaw": None, "hagl": 1.0, "lidar": None, "prev_lidar": None,
+    st = {"roll": 0.0, "pitch": 0.0, "yaw": None, "hagl": 1.0,
+          "vn": None, "ve": None, "t_vel": -1e9,
+          "lidar": None, "prev_lidar": None,
           "prev_lidar_yaw": None, "t_lidar": -1e9, "depth": None,
           "prev_depth": None, "prev_depth_yaw": None, "t_depth": -1e9, "t_pub": -1e9, "n": 0,
           "off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18,
@@ -436,9 +837,18 @@ def main():
           "h_depth_in": collections.deque(maxlen=400), "h_depth": collections.deque(maxlen=400),
           "h_gaps": collections.deque(maxlen=400)}
     filt = ObstacleFilter(max_cm=800, alpha=a.obs_alpha, hold_s=a.obs_hold,
-                          release_cms=a.obs_release * 100.0) if (a.obs_hold > 0.0 or a.obs_alpha < 1.0) else None
+                          release_cms=a.obs_release * 100.0,
+                          doorway_guard=a.doorway_guard) if (a.obs_hold > 0.0 or a.obs_alpha < 1.0) else None
+    d_guard = DepthDoorwayGuard() if a.doorway_guard else None
     if not a.no_depth:
         from depth_obstacle import Obstacles, parse_image
+
+    def body_vel(t_now):
+        if (st["yaw"] is None or st["vn"] is None or st["ve"] is None
+                or not (0.0 <= t_now - st["t_vel"] < 0.5)):
+            return None
+        cy, sy = math.cos(st["yaw"]), math.sin(st["yaw"])
+        return (st["vn"] * cy + st["ve"] * sy, -st["vn"] * sy + st["ve"] * cy)
 
     def now_s():
         return node.get_clock().now().nanoseconds * 1e-9
@@ -482,6 +892,8 @@ def main():
         st["t_lpos_w"] = w_now
         if tup[15] and math.isfinite(tup[16]) and tup[16] >= 0.0:
             st["hagl"] = tup[16]
+        if tup[4] and math.isfinite(tup[10]) and math.isfinite(tup[11]):
+            st["vn"], st["ve"], st["t_vel"] = float(tup[10]), float(tup[11]), now_s()
 
     def on_scan(m):
         st["h_lidar"].append(time.monotonic())
@@ -545,9 +957,13 @@ def main():
             st["ob"] = Obstacles(fx=fx, fy=fx, cx=w / 2.0, cy=h / 2.0, w=w, h=h,
                                  step=max(1, w // 160), rmin=a.depth_rmin, above=a.above,
                                  floor_margin=a.floor_margin, kth=a.depth_kth, min_pts=a.depth_min_pts,
-                                 mount_pitch_deg=a.cam_pitch, cam_dz=a.cam_z)
+                                 mount_pitch_deg=a.cam_pitch, cam_dz=a.cam_z, cam_dx=a.cam_x,
+                                 fly_grad_mm=a.fly_grad_mm, fly_rel_frac=a.fly_rel_frac,
+                                 fly_min_nbrs=a.fly_min_nbrs, floor_ransac=a.floor_ransac)
             st["ob_shape"] = (h, w)
             st["prev_depth"] = None
+            if d_guard is not None:
+                d_guard.reset()
         ob = st["ob"]
         d2 = ob.distances(du, st["roll"], st["pitch"], st["hagl"])
         raw_bins = rebin_depth(d2, ob.off, ob.inc, ob.n, int(ob.rmax * 100))
@@ -557,7 +973,40 @@ def main():
             dyaw_deg = math.degrees(math.atan2(math.sin(dy), math.cos(dy)))
         if t - st["t_depth"] > 1.0:
             st["prev_depth"] = None
-        st["depth"] = persist_depth(raw_bins, st["prev_depth"], dyaw_deg) if a.depth_persist > 1 else raw_bins
+        lid_fresh = st["lidar"] if 0.0 <= t - st["t_lidar"] < 0.5 else None
+        vc = None
+        if d_guard is not None and lid_fresh is not None:
+            # Compute vertical continuity lazily ONLY when a depth bin (current or persisted prev)
+            # conflicts with clear lidar (>= 7 m), using ob.last_floor_plane effective pose when active.
+            lid_ok = (lid_fresh >= d_guard.lidar_clear_cm) & (lid_fresh < UNKNOWN)
+            conflict = (raw_bins >= d_guard.harmonic_lo_cm) & (raw_bins <= d_guard.harmonic_hi_cm) & lid_ok
+            if st["prev_depth"] is not None:
+                shift_vc = int(round(float(dyaw_deg) / INC)) if math.isfinite(dyaw_deg) else 0
+                prev_vc = np.roll(st["prev_depth"], -shift_vc) if shift_vc != 0 else st["prev_depth"]
+                conflict = conflict | (
+                    (prev_vc >= d_guard.harmonic_lo_cm) & (prev_vc <= d_guard.harmonic_hi_cm) & lid_ok
+                )
+            if conflict.any():
+                fp = getattr(ob, "last_floor_plane", None)
+                if fp is not None:
+                    r_vc = float(fp["roll_eff"])
+                    p_vc = float(fp["pitch_eff"])
+                    cr_e, cp_e, sp_e = math.cos(r_vc), math.cos(p_vc), math.sin(p_vc)
+                    dz_off = (sp_e * ob.cam_dx + cp_e * cr_e * ob.cam_dz) if ob.cam_dx else ob.cam_dz
+                    h_vc = max(0.05, float(fp["h_cam"]) - dz_off)
+                else:
+                    r_vc, p_vc, h_vc = st["roll"], st["pitch"], st["hagl"]
+                vc = ob.bin_vertical_continuity(du, r_vc, p_vc, h_vc)
+        vb = body_vel(t)
+        if a.depth_persist > 1:
+            st["depth"] = persist_depth(raw_bins, st["prev_depth"], dyaw_deg,
+                                        guard=d_guard, t=t, lidar=lid_fresh, vert_cont=vc,
+                                        vel_body=vb, doorway_guard=a.doorway_guard)
+        elif d_guard is not None:
+            st["depth"] = d_guard.filter(raw_bins, raw_bins, t=t, dyaw_deg=dyaw_deg,
+                                         lidar=lid_fresh, vert_cont=vc, vel_body=vb)
+        else:
+            st["depth"] = raw_bins
         st["prev_depth"] = raw_bins
         st["prev_depth_yaw"] = st["yaw"]
         st["t_depth"] = t
@@ -579,7 +1028,7 @@ def main():
             return
         merged = merge(lid, dep)
         if filt is not None:
-            merged = filt.update(merged, st["yaw"], t)
+            merged = filt.update(merged, st["yaw"], t, vel_body=body_vel(t), lidar_u16=lid)
         msg = ObstacleDistance()
         msg.timestamp = int(t * 1e6 + st["off_us"])
         msg.frame = ObstacleDistance.MAV_FRAME_BODY_FRD

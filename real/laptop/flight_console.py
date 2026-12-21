@@ -37,6 +37,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -49,13 +50,393 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import preflight as pf  # noqa: E402
 from position_status import position_announcement, position_status, status_age, waiting_on_ground  # noqa: E402
-from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, say, video_pipe, wfb_local  # noqa: E402
+# RTH cruise height: RTH climbs to this (or keeps a higher current height, capped at 2.5 m in rth.py) before flying
+# home, so low furniture is under it (pilot request after flight #10, 2026-12-19; was 1.05 m). No upward sensor.
+RTH_HEIGHT_M = 1.5
+from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, video_pipe, wfb_local  # noqa: E402
 
 REPO = pf.REPO
 LEVEL_COL = {"ok": "#43a047", "warn": "#fb8c00", "fail": "#e53935", "info": "#0288d1"}
 UNKNOWN = 65535
 ALT_DEFAULT = pf.VIO_ALTERNATE  # "dots" checkbox; preflight.py's "Start VIO" fix uses the same (docs/flight-console.md)
 DEFAULT_LIDAR_MAP = "auto"
+
+_TTS_BACKENDS = (
+    ("spd-say", ("-r", "-10")),
+    ("espeak-ng", ("-s", "155")),
+    ("espeak", ("-s", "155")),
+)
+
+
+def _find_tts_cmd(which_fn=None):
+    """Find first available non-blocking Linux TTS backend: spd-say -> espeak-ng -> espeak."""
+    wfn = shutil.which if which_fn is None else which_fn
+    for bin_name, extra_args in _TTS_BACKENDS:
+        exe = wfn(bin_name)
+        if exe:
+            return [exe] + list(extra_args)
+    return None
+
+
+def say(text, which_fn=None, popen_fn=None):
+    """Non-blocking spoken callout using spd-say / espeak-ng / espeak fallback."""
+    if not text or os.environ.get("FLIGHT_CONSOLE_MUTE") == "1":
+        return False
+    cmd = _find_tts_cmd(which_fn=which_fn)
+    if not cmd:
+        return False
+    pfn = subprocess.Popen if popen_fn is None else popen_fn
+    try:
+        pfn(cmd + [str(text)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+def concise_rth_reason(raw_reason):
+    """Translate internal executive/RTH reason strings into short pilot-clear spoken phrases."""
+    raw = str(raw_reason or "").strip()
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    spoken = []
+    for p in parts:
+        pl = p.lower()
+        msg = None
+        if "vio_ok" in pl or "vio/supervisor" in pl:
+            if "holdover" in pl:
+                msg = "no position, holdover"
+            elif "src=none" in pl or "lost" in pl:
+                msg = "no position"
+            elif "lag=" in pl and ("200" in pl or "stale" in pl):
+                msg = "V I O stale"
+            else:
+                msg = "no position"
+        elif "airborne" in pl or "not_airborne" in pl:
+            if "disarmed" in pl:
+                msg = "disarmed"
+            elif "stale" in pl:
+                msg = "no F C status"
+            else:
+                msg = "not airborne"
+        elif "posctl_sb_mid" in pl or "not_posctl" in pl:
+            if "failsafe" in pl:
+                msg = "failsafe active"
+            elif "sb" in pl and "aux" in pl:
+                msg = "switch S B not middle"
+            else:
+                msg = "not in position mode"
+        elif "sticks_centered" in pl or "sticks_not_centered" in pl or "not centered" in pl:
+            msg = "sticks not centered"
+        elif "local_pos" in pl:
+            msg = "no local position"
+        elif "home_valid" in pl or "home_invalid" in pl or "home position not captured" in pl:
+            msg = "no home point"
+        elif "obs_fresh" in pl or "obstacle bins missing" in pl:
+            msg = "no obstacle data"
+        elif "no_critical_obstacle" in pl or "nearest obstacle" in pl:
+            msg = "obstacle too close"
+        elif "battery" in pl:
+            msg = "critical battery"
+        elif "geofence" in pl:
+            msg = "outside geofence"
+        elif "home blocked" in pl:
+            msg = "home blocked"
+        elif "route blocked" in pl or "dead end" in pl or "no clear detour" in pl:
+            msg = "path blocked"
+        elif "ekf reset" in pl or "position jump" in pl:
+            msg = "E K F reset"
+        elif "sc switch" in pl:
+            msg = "switch cancelled"
+        elif "stick" in pl and "override" in pl:
+            msg = "pilot stick override"
+        elif "mode changed" in pl or "sb switch" in pl:
+            msg = "mode changed"
+        elif "http_cancel" in pl or "operator_cancel" in pl:
+            msg = "operator cancelled"
+        elif "pad lost" in pl:
+            msg = "pad lost"
+        elif "range edge" in pl or "range unstable" in pl:
+            msg = "range jump"
+        elif "forward sector unknown" in pl:
+            msg = "forward sector unknown"
+        elif "fc heartbeat" in pl:
+            msg = "F C link lost"
+        elif "disarmed" in pl:
+            msg = "disarmed"
+        if msg and msg not in spoken:
+            spoken.append(msg)
+        if len(spoken) >= 2:
+            break
+    if spoken:
+        return ", ".join(spoken)
+    # Compact fallback: strip technical key=val clutter
+    cleaned = re.sub(r"\([^)]*\)", "", raw).strip()
+    cleaned = re.sub(r"[_:]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:48]
+
+
+class VoiceAnnouncer(object):
+    """Non-blocking, rate-limited spoken callout dispatcher with spd-say/espeak-ng/espeak fallback.
+
+    Headless-testable via injectable `speaker_fn`, `which_fn`, `popen_fn`, and `clock_fn`.
+    When `speaker_fn` is None, routes through module-level `flight_console.say` so existing
+    headless tests that patch `flight_console.say` remain 100% silent and compatible.
+    """
+
+    def __init__(self, speaker_fn=None, which_fn=None, popen_fn=None, clock_fn=None,
+                 min_repeat_s=4.0, min_gap_s=0.5, enabled=True):
+        self._speaker_fn = speaker_fn
+        self._which_fn = which_fn
+        self._popen_fn = popen_fn
+        self._clock = time.monotonic if clock_fn is None else clock_fn
+        self.min_repeat_s = float(min_repeat_s)
+        self.min_gap_s = float(min_gap_s)
+        self.enabled = bool(enabled)
+        self._lock = threading.Lock()
+        self._last_by_key = {}
+        self._last_any_t = -1e9
+        self.history = []
+
+    def speak(self, key, text, priority=False, cooldown_s=None, now=None):
+        """Speak `text` if rate limits allow. Returns True if dispatched, False if suppressed."""
+        if not self.enabled or not text:
+            return False
+        t = float(self._clock()) if now is None else float(now)
+        cd = self.min_repeat_s if cooldown_s is None else float(cooldown_s)
+        with self._lock:
+            last_k = self._last_by_key.get(key)
+            if last_k is not None and (t - last_k) < cd:
+                return False
+            if (not priority) and (t - self._last_any_t) < self.min_gap_s:
+                return False
+            self._last_by_key[key] = t
+            self._last_any_t = t
+            self.history.append((t, str(key), str(text)))
+        if self._speaker_fn is not None:
+            self._speaker_fn(str(text))
+            return True
+        if self._which_fn is not None or self._popen_fn is not None:
+            return say(str(text), which_fn=self._which_fn, popen_fn=self._popen_fn)
+        return say(str(text))
+
+
+class RthVoiceMonitor(object):
+    """Detects RTH state transitions and critical low battery from /flight snapshots (Handover #3).
+
+    Covers: started, refused (+ concise reason), holding (+ reason), resumed, cancelled, landing,
+    and sustained critical low battery. Pure Python, zero Qt dependency for clean headless tests.
+    """
+
+    def __init__(self, crit_bat_v_cell=3.50, crit_bat_clear_v_cell=3.58,
+                 crit_bat_debounce_s=1.5, crit_bat_repeat_s=10.0,
+                 crit_bat_hard_loaded_v_cell=3.30):
+        self.crit_bat_v_cell = float(crit_bat_v_cell)
+        self.crit_bat_clear_v_cell = float(crit_bat_clear_v_cell)
+        self.crit_bat_debounce_s = float(crit_bat_debounce_s)
+        self.crit_bat_repeat_s = float(crit_bat_repeat_s)
+        self.crit_bat_hard_loaded_v_cell = float(crit_bat_hard_loaded_v_cell)
+        self._last_state = "IDLE"
+        self._last_active_mode = "none"
+        self._last_target_mode = "none"
+        self._last_cmd_seq = 0
+        self._last_event_tail = None
+        self._was_rth_context = False
+        self._crit_bat_since = None
+        self._crit_bat_last_spoken = -1e9
+        self._crit_bat_active = False
+
+    @staticmethod
+    def _tail_is_rth_refusal(ev_tail):
+        if not ev_tail:
+            return False
+        el = str(ev_tail).lower()
+        return ("rth refused" in el) or ("rth entry rejected" in el)
+
+    @staticmethod
+    def _is_rth_refusal(ob):
+        events = ob.get("events") if isinstance(ob.get("events"), (list, tuple)) else []
+        for ev in reversed(events[-4:]):
+            el = str(ev).lower()
+            if "rth refused" in el or "rth entry rejected" in el:
+                return True
+            if "mission entry rejected" in el:
+                return False
+        lr = str(ob.get("last_reason") or "").lower()
+        return "rth" in lr or ("mission" not in lr)
+
+    @staticmethod
+    def _is_rth_entering(ob):
+        tm = str(ob.get("target_mode") or "").lower()
+        if tm == "rth":
+            return True
+        if tm == "mission":
+            return False
+        rc_rth = ob.get("rc_rth") if isinstance(ob.get("rc_rth"), dict) else {}
+        if rc_rth.get("active"):
+            return True
+        lr = str(ob.get("last_reason") or "").lower()
+        if "rth" in lr:
+            return True
+        events = ob.get("events") if isinstance(ob.get("events"), (list, tuple)) else []
+        for ev in reversed(events[-4:]):
+            el = str(ev).lower()
+            if "entering offboard (rth)" in el or "rth started" in el:
+                return True
+            if "entering offboard (mission)" in el:
+                return False
+        return False
+
+    def update(self, ob, v_px4, now):
+        """Process one /flight snapshot. Returns list of (key, spoken_text, priority, cooldown_s)."""
+        t = float(now)
+        out = []
+
+        # 1. RTH executive state transitions
+        if isinstance(ob, dict) and _age(ob, 0.0) < 3.5:
+            st = str(ob.get("state") or "IDLE")
+            am = str(ob.get("active_mode") or "none").lower()
+            tm = str(ob.get("target_mode") or "none").lower()
+            cseq = int(_num(ob.get("cmd_seq"), self._last_cmd_seq))
+            reason = str(ob.get("last_reason") or "")
+            dry = bool(ob.get("dry_run", False))
+            ev_list = ob.get("events") if isinstance(ob.get("events"), (list, tuple)) else []
+            ev_tail = str(ev_list[-1]) if ev_list else None
+
+            prev_st = self._last_state
+            seq_changed = (cseq != self._last_cmd_seq)
+            state_changed = (st != prev_st)
+            event_changed = (ev_tail is not None and ev_tail != self._last_event_tail)
+
+            in_rth_now = (
+                st == "ACTIVE_RTH"
+                or (st == "ENTERING" and self._is_rth_entering(ob))
+                or (st in ("HOLDING", "LANDING") and (am == "rth" or self._was_rth_context))
+            )
+
+            # Started (ENTERING RTH or direct Mission -> ACTIVE_RTH handoff)
+            if st == "ENTERING" and self._is_rth_entering(ob) and (state_changed or seq_changed):
+                tag = "Return to home dry run started." if dry else "Return to home started."
+                out.append(("rth_started", tag, True, 1.5))
+                self._was_rth_context = True
+            elif st == "ACTIVE_RTH" and state_changed:
+                if prev_st == "HOLDING":
+                    out.append(("rth_resumed", "Return to home resumed.", True, 1.5))
+                elif prev_st != "ENTERING":
+                    tag = "Return to home dry run started." if dry else "Return to home started."
+                    out.append(("rth_started", tag, True, 1.5))
+                self._was_rth_context = True
+            # Refused (PREFLIGHT_FAIL — triggers on state entry, cmd_seq increment on repeated SC flip,
+            # or a brand-new tail event explicitly reporting an RTH refusal; NEVER on unrelated tail
+            # events like disarm / LIVE toggle / home capture while state stays PREFLIGHT_FAIL!)
+            elif st == "PREFLIGHT_FAIL" and (
+                ((state_changed or seq_changed) and self._is_rth_refusal(ob))
+                or (event_changed and self._tail_is_rth_refusal(ev_tail))
+            ):
+                why = concise_rth_reason(reason)
+                msg = ("Return to home refused: %s." % why) if why else "Return to home refused."
+                out.append(("rth_refused", msg, True, 1.0))
+                self._was_rth_context = False
+            # Holding
+            elif st == "HOLDING" and state_changed and (am == "rth" or self._was_rth_context):
+                why = concise_rth_reason(reason)
+                msg = ("Return to home holding: %s." % why) if why else "Return to home holding."
+                out.append(("rth_holding", msg, True, 2.0))
+                self._was_rth_context = True
+            # Landing
+            elif st == "LANDING" and state_changed:
+                if "battery" in reason.lower():
+                    out.append(("rth_landing", "Critical battery. Landing now.", True, 2.0))
+                elif am == "rth" or self._was_rth_context:
+                    out.append(("rth_landing", "Return to home landing.", True, 2.0))
+                self._was_rth_context = False
+            # Dry-run landing completes straight to IDLE ("dry-run: would command Auto.Land here")
+            elif (st == "IDLE" and state_changed and prev_st == "ACTIVE_RTH"
+                  and "auto.land" in reason.lower()):
+                out.append(("rth_landing", "Return to home landing, dry run.", True, 2.0))
+                self._was_rth_context = False
+            # Cancelled
+            elif st == "CANCELLED" and (state_changed or seq_changed) and (
+                self._was_rth_context or prev_st in ("ENTERING", "ACTIVE_RTH", "HOLDING", "LANDING")
+            ):
+                why = concise_rth_reason(reason)
+                if why and why not in ("operator cancelled", "switch cancelled"):
+                    msg = "Return to home cancelled: %s." % why
+                else:
+                    msg = "Return to home cancelled."
+                out.append(("rth_cancelled", msg, True, 1.5))
+                self._was_rth_context = False
+            elif st in ("IDLE", "FAULT"):
+                self._was_rth_context = False
+            elif in_rth_now:
+                self._was_rth_context = True
+
+            self._last_state = st
+            self._last_active_mode = am
+            self._last_target_mode = tm
+            self._last_cmd_seq = cseq
+            self._last_event_tail = ev_tail
+
+        # 2. Critical low battery callout (debounced so 0.2 s sag spikes never false-alarm)
+        v_cell = None
+        armed = False
+        bat_warn = 0
+        if isinstance(v_px4, dict) and status_age(v_px4) < 3.5:
+            fc = v_px4.get("fc") if isinstance(v_px4.get("fc"), dict) else {}
+            stf = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+            if _age(stf, 0.0) <= 3.5:
+                armed = (stf.get("arming_state") == 2)
+            bat = fc.get("battery") if isinstance(fc.get("battery"), dict) else None
+            if bat and _age(bat, 0.0) < 5.0 and bat.get("connected"):
+                vv = _num(bat.get("voltage_v"))
+                cells = max(1, int(_num(bat.get("cell_count"), 4)))
+                if vv is not None and vv > 1.0:
+                    v_cell = vv / cells
+                bat_warn = int(_num(bat.get("warning"), 0))
+        v_cell_rest = None
+        sag_comp = False
+        if isinstance(ob, dict) and _age(ob, 0.0) < 3.5:
+            saf = ob.get("safety") if isinstance(ob.get("safety"), dict) else {}
+            ema = _num(saf.get("battery_v_cell_ema"))
+            if ema is not None:
+                v_cell = ema
+            sag_comp = bool(saf.get("bat_sag_comp_enabled", False))
+            rest_ema = _num(saf.get("battery_v_cell_rest_ema"))
+            if rest_ema is not None:
+                v_cell_rest = rest_ema
+
+        # Stay consistent with offboard_exec.py sag-compensated gating + absolute hard loaded floor.
+        if sag_comp and v_cell_rest is not None:
+            v_gate = v_cell_rest
+            hard_floor = (v_cell is not None and v_cell <= self.crit_bat_hard_loaded_v_cell)
+        else:
+            v_gate = v_cell
+            hard_floor = False
+
+        is_crit = bool(
+            (armed or bat_warn >= 2)
+            and ((v_gate is not None and v_gate <= self.crit_bat_v_cell) or hard_floor or bat_warn >= 2)
+        )
+        if is_crit:
+            if self._crit_bat_since is None or t < self._crit_bat_since:
+                self._crit_bat_since = t
+            if (t - self._crit_bat_since) >= self.crit_bat_debounce_s:
+                self._crit_bat_active = True
+                if (t - self._crit_bat_last_spoken) >= self.crit_bat_repeat_s:
+                    self._crit_bat_last_spoken = t
+                    v_say = v_cell if (hard_floor and v_cell is not None) else v_gate
+                    if v_say is not None:
+                        msg = "Critical battery, %.2f volts per cell. Land now." % v_say
+                    else:
+                        msg = "Critical battery. Land now."
+                    out.append(("critical_battery", msg, True, self.crit_bat_repeat_s))
+        else:
+            self._crit_bat_since = None
+            if (not armed) or (v_gate is not None and v_gate >= self.crit_bat_clear_v_cell):
+                self._crit_bat_active = False
+
+        return out
 
 
 def _num(v, default=None):
@@ -630,6 +1011,8 @@ class Main(QtWidgets.QWidget):
         self._airborne = False   # _update_touchdown
         self._esc_warn_spoken = None  # "warn" | "crit" | None (avoid repeating speech)
         self._staged_mission = None
+        self.announcer = VoiceAnnouncer()
+        self.voice_monitor = RthVoiceMonitor()
         self.hud = {}
 
         # --- models drawn by the stage
@@ -809,6 +1192,10 @@ class Main(QtWidgets.QWidget):
                          "Hold current position (POST /mission/pause)"), 2, 1)
         g5.addWidget(btn("mis_resume", "Resume", self.do_mission_resume,
                          "Resume paused mission (POST /mission/resume)"), 2, 2)
+        g5.addWidget(btn("rth_live", "RTH mode: DRY-RUN", self.do_live_toggle,
+                         "Dry-run: RTH / mission only log what they would command. LIVE: commands go to the FC. "
+                         "LIVE can be set only on the ground, disarmed, and lasts one flight (dry-run again at disarm)."),
+                     3, 0, 1, 3)
         self.b["rth_stop"].setStyleSheet("color:#ff9f0a;font-weight:bold")
 
         self.log = QtWidgets.QPlainTextEdit()
@@ -982,6 +1369,11 @@ class Main(QtWidgets.QWidget):
         self.b["mis_go"].setEnabled(ob_up and ob_state in ("IDLE", "CANCELLED", "HOLDING", "PREFLIGHT_FAIL", "FAULT"))
         self.b["mis_pause"].setEnabled(ob_up and ob_state == "ACTIVE_MISSION")
         self.b["mis_resume"].setEnabled(ob_up and ob_state == "HOLDING")
+        live = bool(ob_up and not (ob or {}).get("dry_run", True))
+        self.b["rth_live"].setText("RTH mode: LIVE (this flight) - commands go to the FC" if live
+                                   else "RTH mode: DRY-RUN (click to make the next flight LIVE)")
+        self.b["rth_live"].setStyleSheet("color:#ff453a;font-weight:bold" if live else "")
+        self.b["rth_live"].setEnabled(ob_up and not ob_active)
 
     # ---------- checks + fixes
     def do_checks(self):
@@ -1198,12 +1590,33 @@ class Main(QtWidgets.QWidget):
         ob = (self.fl or {}).get("offboard") or {}
         dry = " (DRY-RUN)" if ob.get("dry_run") else ""
         if not self.confirm("Start RTH%s" % dry,
-                            "Command Return-to-Home%s?\n\nRequires airborne Position mode, sticks centred, "
-                            "and SB middle. Moving sticks or flipping SB cancels immediately." % dry):
+                            "Command Return-to-Home%s?\n\nIt climbs to %.1f m (or stays higher), flies home and "
+                            "lands. Requires airborne Position mode, sticks centred, and SB middle. Moving sticks "
+                            "or flipping SB cancels immediately." % (dry, RTH_HEIGHT_M)):
             return
-        say("Starting return to home.")
+        def _done_rth(ok, msg):
+            self.msg("start RTH %s: %s" % ("OK" if ok else "FAILED", msg))
+            if not ok:
+                why = concise_rth_reason(msg)
+                spoken = ("Return to home refused: %s." % why) if why else "Return to home refused."
+                self.announcer.speak("rth_refused", spoken, priority=True, cooldown_s=1.0)
         self.run_bg("start RTH", lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
-            self._post_jetson("/rth/start", {"height_m": 1.05, "use_breadcrumbs": True})))
+            self._post_jetson("/rth/start", {"height_m": RTH_HEIGHT_M, "use_breadcrumbs": True})), _done_rth)
+
+    def do_live_toggle(self):
+        ob = (self.fl or {}).get("offboard") or {}
+        to_live = bool(ob.get("dry_run", True))
+        if to_live:
+            if not self.confirm("RTH LIVE",
+                                "Make the NEXT FLIGHT LIVE?\n\nStart RTH will then fly the drone (Offboard). Only on "
+                                "the ground, disarmed. Sticks or SB take over at once. Back to dry-run at disarm."):
+                return
+            say("R T H live for the next flight.")
+        else:
+            say("R T H dry run.")
+        self.run_bg("RTH live" if to_live else "RTH dry-run",
+                    lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+                        self._post_jetson("/live/set", {"live": to_live})))
 
     def do_autonomy_cancel(self):
         ob = (self.fl or {}).get("offboard") or {}
@@ -1371,7 +1784,7 @@ class Main(QtWidgets.QWidget):
                 f_badges.append(_pill("EKF vel!", "#ef6c00"))
             src = v.get("source")
             if src is not None:
-                src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "vio": "#2e7d32",
+                src_col = {"lidar": "#00695c", "lidar_r2": "#0277bd", "lidar_odom": "#00897b", "vio": "#2e7d32",
                            "holdover": "#ef6c00", "land": "#6a1b9a"}.get(src, "#c62828")
                 f_badges.append(_pill(pos.label, src_col if pos.state == "tracking" else "#ef6c00"))
                 if v.get("hover_hold"):
@@ -1463,6 +1876,13 @@ class Main(QtWidgets.QWidget):
             elif not rdy.get("ok") and fails:
                 detail = " | wait: " + ", ".join(str(x) for x in fails[:3])
             txt = "%s%s%s" % (ost, dry_s, detail)
+            sc = ob.get("rc_rth") if isinstance(ob.get("rc_rth"), dict) else None
+            if sc and sc.get("aux_index"):
+                a = sc.get("aux")
+                pos = ("?" if a is None else ("UP" if a >= 0.5 else ("down" if a <= -0.5 else "middle")))
+                txt += " | SC %s%s" % (pos, "" if a is None else " (aux%s %+.2f)" % (sc.get("aux_index"), a))
+                if sc.get("active"):
+                    txt += " RTH"
             col = "#e53935" if ost == "FAULT" else (
                 "#0a84ff" if ost in ("ACTIVE_MISSION", "ACTIVE_RTH", "ENTERING", "LANDING") else (
                     "#fb8c00" if ost == "HOLDING" else ("#43a047" if rdy.get("ok") else C_DIM)))
@@ -1934,6 +2354,10 @@ class Main(QtWidgets.QWidget):
                 L["obs"].setStyleSheet("color:#e53935" if running else "")
 
         ob = fl.get("offboard") if isinstance(fl.get("offboard"), dict) else None
+        for v_key, v_text, v_prio, v_cd in self.voice_monitor.update(ob, v, now_m):
+            if self.announcer.speak(v_key, v_text, priority=v_prio, cooldown_s=v_cd, now=now_m):
+                self.slog.write("voice", {"key": v_key, "text": v_text})
+                self.msg("voice: %s" % v_text)
         if ob and _age(ob) < 3.5:
             mis = ob.get("mission") if isinstance(ob.get("mission"), dict) else {}
             wps_raw = mis.get("waypoints_ned") if isinstance(mis.get("waypoints_ned"), (list, tuple)) else []

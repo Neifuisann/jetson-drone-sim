@@ -37,6 +37,10 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fc_mavlink_imu import Parser, frame_v2  # noqa: E402
+try:
+    from gpu import accel as _gpu_accel
+except Exception:
+    _gpu_accel = None
 
 CRC_OBSTACLE_DISTANCE, CRC_HEARTBEAT = 23, 50
 MAV_FRAME_BODY_FRD = 12
@@ -51,6 +55,210 @@ _ENC_BPP = {
     "rgb8": 3, "bgr8": 3,
     "rgba8": 4, "bgra8": 4,
 }
+
+_FLOOR_GRID_CACHE = {}
+_FLOOR_TRIPLET_CACHE = {}
+
+
+def _floor_grid(h, w, fx, fy, cx, cy, calib_w, calib_h, step, v_frac):
+    key = (int(h), int(w), float(fx), float(fy), float(cx), float(cy),
+           int(calib_w), int(calib_h), int(step), float(v_frac))
+    cached = _FLOOR_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sx = (float(w) / float(calib_w)) if calib_w > 0 else 1.0
+    sy = (float(h) / float(calib_h)) if calib_h > 0 else 1.0
+    fx_s, fy_s = float(fx) * sx, float(fy) * sy
+    cx_s, cy_s = float(cx) * sx, float(cy) * sy
+    v0 = max(0, min(int(h) - 1, int(math.floor(float(h) * float(v_frac)))))
+    vs = np.arange(v0, int(h), int(step), dtype=np.float32)
+    us = np.arange(0, int(w), int(step), dtype=np.float32)
+    xn = ((us - np.float32(cx_s)) / np.float32(fx_s))[None, :]
+    yn = ((vs - np.float32(cy_s)) / np.float32(fy_s))[:, None]
+    xn_2d = np.broadcast_to(xn, (vs.size, us.size)).copy()
+    yn_2d = np.broadcast_to(yn, (vs.size, us.size)).copy()
+    if len(_FLOOR_GRID_CACHE) >= 16:
+        _FLOOR_GRID_CACHE.clear()
+    cached = (v0, xn_2d, yn_2d)
+    _FLOOR_GRID_CACHE[key] = cached
+    return cached
+
+
+def _floor_triplets(n_iters, seed):
+    key = (int(n_iters), int(seed))
+    u = _FLOOR_TRIPLET_CACHE.get(key)
+    if u is None:
+        rng = np.random.RandomState(int(seed))
+        u = rng.rand(int(n_iters), 3).astype(np.float64)
+        if len(_FLOOR_TRIPLET_CACHE) >= 16:
+            _FLOOR_TRIPLET_CACHE.clear()
+        _FLOOR_TRIPLET_CACHE[key] = u
+    return u
+
+
+def estimate_floor_plane_ransac(depth_u16, fx=385.0, fy=385.0, cx=320.0, cy=240.0,
+                                calib_w=640, calib_h=480, roll=0.0, pitch=0.0,
+                                mount_pitch_deg=8.6, hagl=None, cam_dx=0.0, cam_dz=0.0,
+                                scale=0.001, step=8, v_frac=0.54, z_min=0.5, z_max=5.0,
+                                inlier_thr=0.04, max_angle_deg=3.0, max_pitch_up_deg=2.0,
+                                max_h_drop=0.12, max_h_rise=None, min_inliers=40,
+                                min_inlier_frac=0.30, n_iters=48, seed=0):
+    """Fast subsampled (::8) 3-point RANSAC on bottom-half valid depth (v >= H*0.54, 0.5 <= z <= 5.0 m).
+
+    Estimates instantaneous camera-frame downward floor normal (nx, ny, nz) and camera height h_cam,
+    strictly bounded within +-max_angle_deg (+-3 deg) of the FC attitude prior, forbidding nose-up
+    pitch shift (pitch_eff > pitch + max_pitch_up_deg = +2 deg, so <= 6 deg upward ramps can never
+    raise the distant floor plane to hide obstacles), and enforcing the asymmetric height drop guard
+    (max_h_drop=0.12 m by default when hagl is supplied; pass max_h_drop=None to override).
+
+    Returns dict {normal, h_cam, roll_eff, pitch_eff, angle_err_deg, inliers, total, inlier_frac, rms_m}
+    or None if no valid floor plane within bounds is found. Opt-in (--floor-ransac, default OFF).
+    """
+    if (depth_u16 is None or depth_u16.size == 0 or depth_u16.ndim != 2
+            or not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(mount_pitch_deg))):
+        return None
+    h_in, w_in = depth_u16.shape[:2]
+    if h_in < 16 or w_in < 16:
+        return None
+    st = max(1, int(step))
+    v0, xn_2d, yn_2d = _floor_grid(h_in, w_in, fx, fy, cx, cy, calib_w, calib_h, st, v_frac)
+    sub = depth_u16[v0::st, ::st]
+    z = sub.astype(np.float32) * np.float32(scale)
+    if sub.dtype == np.uint16:
+        ok = (z >= np.float32(z_min)) & (z <= np.float32(z_max))
+    else:
+        ok = np.isfinite(z) & (z >= np.float32(z_min)) & (z <= np.float32(z_max))
+    n_tot = int(np.count_nonzero(ok))
+    min_inl = max(12, int(min_inliers))
+    if n_tot < min_inl:
+        return None
+
+    zv = z[ok]
+    xv = zv * xn_2d[ok]
+    yv = zv * yn_2d[ok]
+    pts = np.empty((n_tot, 3), dtype=np.float32)
+    pts[:, 0] = xv
+    pts[:, 1] = yv
+    pts[:, 2] = zv
+
+    # Expected camera-frame downward unit floor normal from FC (roll, pitch) + mount_pitch_deg
+    mp = math.radians(float(mount_pitch_deg))
+    cq, sq = math.cos(mp), math.sin(mp)
+    cr, sr = math.cos(float(roll)), math.sin(float(roll))
+    cp, sp = math.cos(float(pitch)), math.sin(float(pitch))
+    n_fc = np.array([cp * sr, sp * sq + cp * cr * cq, -sp * cq + cp * cr * sq], dtype=np.float32)
+    n_fc_norm = float(np.linalg.norm(n_fc))
+    if n_fc_norm < 1e-6:
+        return None
+    n_fc /= np.float32(n_fc_norm)
+    cos_max = float(math.cos(math.radians(max(0.1, float(max_angle_deg)))))
+
+    h_cam_fc = None
+    if hagl is not None and math.isfinite(float(hagl)) and float(hagl) >= 0.0:
+        h_cam_fc = (float(hagl) + sp * float(cam_dx) + cp * cr * float(cam_dz)) if cam_dx else (float(hagl) + float(cam_dz))
+
+    # Vectorized batch 3-point hypotheses (zero Python pixel loops)
+    k_it = max(4, int(n_iters))
+    u = _floor_triplets(k_it, seed)
+    idx = (u * float(n_tot)).astype(np.int32)
+    np.clip(idx, 0, n_tot - 1, out=idx)
+    p0 = pts[idx[:, 0]]
+    p1 = pts[idx[:, 1]]
+    p2 = pts[idx[:, 2]]
+    ns = np.cross(p1 - p0, p2 - p0)
+    lens = np.linalg.norm(ns, axis=1)
+    good = lens > np.float32(1e-4)
+    if not good.any():
+        return None
+    ns = ns[good] / lens[good, None]
+    p0 = p0[good]
+    dots = ns.dot(n_fc)
+    flip = dots < np.float32(0.0)
+    if flip.any():
+        ns[flip] = -ns[flip]
+        dots = np.abs(dots)
+    ang_ok = dots >= np.float32(cos_max)
+    if max_pitch_up_deg is not None and math.isfinite(float(max_pitch_up_deg)):
+        max_p_rad = max(-math.pi * 0.499, min(math.pi * 0.499, float(pitch) + math.radians(float(max_pitch_up_deg))))
+        sp_h = np.float32(sq) * ns[:, 1] - np.float32(cq) * ns[:, 2]
+        ang_ok &= (sp_h <= np.float32(math.sin(max_p_rad) + 1e-4))
+    if not ang_ok.any():
+        return None
+    ns = ns[ang_ok]
+    p0 = p0[ang_ok]
+    hs = np.einsum("ij,ij->i", ns, p0)
+    h_ok = hs > np.float32(0.05)
+    if h_cam_fc is not None:
+        if max_h_drop is not None:
+            h_ok &= (hs >= np.float32(h_cam_fc - float(max_h_drop)))
+        if max_h_rise is not None:
+            h_ok &= (hs <= np.float32(h_cam_fc + float(max_h_rise)))
+    if not h_ok.any():
+        return None
+    ns = ns[h_ok]
+    hs = hs[h_ok]
+
+    # Single BLAS matrix multiply scores all surviving hypotheses at once
+    thr32 = np.float32(inlier_thr)
+    res = np.abs(pts.dot(ns.T) - hs[None, :])
+    counts = np.count_nonzero(res <= thr32, axis=0)
+    best_j = int(np.argmax(counts))
+    if int(counts[best_j]) < min_inl or (float(counts[best_j]) / float(n_tot)) < float(min_inlier_frac):
+        return None
+
+    # Total-least-squares PCA refinement on inliers via 3x3 covariance eigendecomposition
+    pin = pts[res[:, best_j] <= thr32]
+    mu = pin.mean(axis=0, dtype=np.float64)
+    dp = pin.astype(np.float64) - mu
+    cov = dp.T.dot(dp)
+    _evals, evecs = np.linalg.eigh(cov)
+    n_ref = evecs[:, 0]
+    if float(np.dot(n_ref, n_fc.astype(np.float64))) < 0.0:
+        n_ref = -n_ref
+    n_len = float(np.linalg.norm(n_ref))
+    if n_len < 1e-9:
+        return None
+    n_ref = n_ref / n_len
+    dot_fc = max(-1.0, min(1.0, float(np.dot(n_ref, n_fc.astype(np.float64)))))
+    ang_err_deg = math.degrees(math.acos(dot_fc))
+    if ang_err_deg > float(max_angle_deg):
+        return None
+    h_ref = float(np.dot(n_ref, mu))
+    if not math.isfinite(h_ref) or h_ref <= 0.05:
+        return None
+    if h_cam_fc is not None:
+        if max_h_drop is not None and h_ref < h_cam_fc - float(max_h_drop):
+            return None
+        if max_h_rise is not None and h_ref > h_cam_fc + float(max_h_rise):
+            return None
+
+    d_ref = np.abs(pts.dot(n_ref.astype(np.float32)) - np.float32(h_ref))
+    in_final = d_ref <= thr32
+    n_in = int(np.count_nonzero(in_final))
+    inlier_frac = float(n_in) / float(n_tot)
+    if n_in < min_inl or inlier_frac < float(min_inlier_frac):
+        return None
+    rms_m = math.sqrt(float(np.mean(d_ref[in_final].astype(np.float64) ** 2))) if n_in > 0 else 0.0
+
+    # Equivalent body-level (roll_eff, pitch_eff) producing the exact camera-frame normal (nx, ny, nz)
+    nx, ny, nz = float(n_ref[0]), float(n_ref[1]), float(n_ref[2])
+    sp_eff = max(-0.9999, min(0.9999, sq * ny - cq * nz))
+    pitch_eff = math.asin(sp_eff)
+    if (max_pitch_up_deg is not None and math.isfinite(float(max_pitch_up_deg))
+            and (pitch_eff - float(pitch)) > math.radians(float(max_pitch_up_deg))):
+        return None
+    roll_eff = math.atan2(nx, cq * ny + sq * nz)
+    return {
+        "normal": (nx, ny, nz),
+        "h_cam": h_ref,
+        "roll_eff": roll_eff,
+        "pitch_eff": pitch_eff,
+        "angle_err_deg": ang_err_deg,
+        "inliers": n_in,
+        "total": n_tot,
+        "inlier_frac": inlier_frac,
+        "rms_m": rms_m,
+    }
 
 
 def parse_image(raw):
@@ -114,7 +322,9 @@ def parse_image(raw):
 class Obstacles:
     def __init__(self, fx=385.0, fy=385.0, cx=320.0, cy=240.0, w=640, h=480, step=4, inc_deg=2.0,
                  rmin=0.35, rmax=6.0, above=0.5, floor_margin=0.25, kth=10, min_pts=12, scale=0.001,
-                 mount_pitch_deg=0.0, cam_dz=0.0, floor_slope=0.025, cam_dx=0.0):
+                 mount_pitch_deg=0.0, cam_dz=0.0, floor_slope=0.025, cam_dx=0.0,
+                 fly_grad_mm=0, fly_rel_frac=0.0, fly_min_nbrs=0, use_accel=True,
+                 floor_ransac=False, floor_ransac_max_deg=3.0):
         # mount_pitch_deg: the camera's own tilt on the frame, nose-down positive (Kakute drone:
         #   11-12 deg cradle / 8.6 deg older Kalibr). Without it a tilted camera's floor reads as a
         #   wall where the optical axis meets it (0.25 m / tan 10 deg = 1.4 m ahead, 2026-12-02).
@@ -123,10 +333,23 @@ class Obstacles:
         # floor_slope: extra range-proportional floor margin (m/m, default 0.025 ~= 1.43 deg) so
         #   D430 stereo noise and dynamic braking attitude lag do not flag far flat floor as walls
         #   while keeping 0.45-0.65 m low tables/boxes visible out to 5-6 m (0.0 disables).
+        # floor_ransac: opt-in (default OFF) 3D bottom-half floor-plane RANSAC self-calibration,
+        #   bounded to +-floor_ransac_max_deg (+-3 deg) of FC attitude, forbidding nose-up pitch shift
+        #   > +2 deg, and asymmetric height guard (max_h_drop=0.12 m) so ramps/tables are never masked.
+        self.mount_pitch_deg = float(mount_pitch_deg)
         self.mp = math.radians(mount_pitch_deg)
         self.cam_dz = float(cam_dz)
         self.cam_dx = float(cam_dx)
         self.floor_slope = max(0.0, float(floor_slope))
+        self.fly_grad_mm = int(fly_grad_mm)
+        self.fly_rel_frac = float(fly_rel_frac)
+        self.fly_min_nbrs = int(fly_min_nbrs)
+        self.use_accel = bool(use_accel)
+        self.floor_ransac = bool(floor_ransac)
+        self.floor_ransac_max_deg = float(floor_ransac_max_deg)
+        self.last_filtered_fly = 0
+        self.last_floor_plane = None
+        self.last_eff_pose = None
         self._fx = float(fx)
         self._fy = float(fy)
         self._cx = float(cx)
@@ -170,12 +393,49 @@ class Obstacles:
         self._cur_w = int(w_in)
         self._cur_h = int(h_in)
 
-    def distances(self, depth_u16, roll=0.0, pitch=0.0, hagl=1.0):
+    def distances(self, depth_u16, roll=0.0, pitch=0.0, hagl=1.0, ir_u8=None, ir_sat_thr=0):
         """72 uint16 distances (cm) for OBSTACLE_DISTANCE, element 0 at self.off degrees."""
+        self.last_filtered_fly = 0
+        self.last_floor_plane = None
+        self.last_eff_pose = None
         if (depth_u16 is None or depth_u16.size == 0 or depth_u16.ndim != 2
                 or not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(hagl))
                 or hagl < 0.0):
             return np.full(72, UNKNOWN, np.uint16)
+        roll_use, pitch_use, hagl_use = float(roll), float(pitch), float(hagl)
+        if self.floor_ransac:
+            fp = estimate_floor_plane_ransac(
+                depth_u16, fx=self._fx, fy=self._fy, cx=self._cx, cy=self._cy,
+                calib_w=self._w, calib_h=self._h, roll=roll_use, pitch=pitch_use,
+                mount_pitch_deg=self.mount_pitch_deg, hagl=hagl_use,
+                cam_dx=self.cam_dx, cam_dz=self.cam_dz, scale=self.scale,
+                max_angle_deg=self.floor_ransac_max_deg, max_h_drop=0.12, max_h_rise=0.25,
+            )
+            self.last_floor_plane = fp
+            if fp is not None:
+                roll_use = fp["roll_eff"]
+                pitch_use = fp["pitch_eff"]
+                cr_e, cp_e, sp_e = math.cos(roll_use), math.cos(pitch_use), math.sin(pitch_use)
+                dz_off = (sp_e * self.cam_dx + cp_e * cr_e * self.cam_dz) if self.cam_dx else self.cam_dz
+                hagl_use = max(0.05, fp["h_cam"] - dz_off)
+        self.last_eff_pose = (roll_use, pitch_use, hagl_use)
+        if (self.use_accel and _gpu_accel is not None
+                and _gpu_accel.get_backend() != "numpy"
+                and depth_u16.dtype == np.uint16):
+            out, n_fly = _gpu_accel.depth_obstacles(
+                depth_u16, roll=roll_use, pitch=pitch_use, hagl=hagl_use,
+                fx=self._fx, fy=self._fy, cx=self._cx, cy=self._cy,
+                calib_w=self._w, calib_h=self._h, step=self.step,
+                inc_deg=self.inc, n_bins=self.n, off_deg=self.off,
+                rmin=self.rmin, rmax=self.rmax, rmax_clear=self._rmax_clear,
+                above=self.above, floor_margin=self.floor_margin, floor_slope=self.floor_slope,
+                mount_pitch_deg=self.mount_pitch_deg, cam_dx=self.cam_dx, cam_dz=self.cam_dz,
+                scale=self.scale, kth=self.kth, min_pts=self.min_pts,
+                fly_grad_mm=self.fly_grad_mm, fly_rel_frac=self.fly_rel_frac,
+                fly_min_nbrs=self.fly_min_nbrs, ir_u8=ir_u8, ir_sat_thr=ir_sat_thr,
+            )
+            self.last_filtered_fly = n_fly
+            return out
         h_in, w_in = depth_u16.shape
         if h_in != self._cur_h or w_in != self._cur_w:
             self._build_grid(w_in, h_in)
@@ -183,23 +443,48 @@ class Obstacles:
         scale = np.float32(self.scale)
         z = sub.astype(np.float32)
         if sub.dtype == np.uint16:
-            valid = sub > 0
+            raw_pos = sub > 0
+            valid = raw_pos
         else:
             z_max_raw = np.float32(1e4 / max(self.scale, 1e-9))
-            valid = np.isfinite(z) & (z > np.float32(0.0)) & (z < z_max_raw)
+            raw_pos = np.isfinite(z) & (z > np.float32(0.0)) & (z < z_max_raw)
+            valid = raw_pos
         # body -> level frame (undo roll, then pitch): R = Ry(pitch) Rx(roll)
         # Separable rank-1 vertical projection d_l = z * ((m20*fb_y + m22*db_y)[:,None] + (m21*rb_x)[None,:])
-        cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+        cr, sr, cp, sp = math.cos(roll_use), math.sin(roll_use), math.cos(pitch_use), math.sin(pitch_use)
         dl_y = (np.float32(-sp) * self._fb_y + np.float32(cp * cr) * self._db_y) * scale
         if sr != 0.0:
             u_dl_s = dl_y[:, None] + (np.float32(cp * sr) * scale * self._rb_x)[None, :]
         else:
             u_dl_s = dl_y[:, None]
         d_l = z * u_dl_s
-        h_cam = (hagl + sp * self.cam_dx + cp * cr * self.cam_dz) if self.cam_dx else (hagl + self.cam_dz)
+        h_cam = (hagl_use + sp * self.cam_dx + cp * cr * self.cam_dz) if self.cam_dx else (hagl_use + self.cam_dz)
         h_lim = np.float32(h_cam - self.floor_margin)
         lo_lim = np.float32(-self.above)
         in_z = valid & (d_l > lo_lim) & (d_l < h_lim)
+        # Exact parity with depth_cpu.cpp / depth_cuda.cu / accel.py: count both IR-saturation and
+        # flying-pixel rejections strictly AFTER the height band (lo_lim < d_l < h_lim).
+        n_fly = 0
+        if ir_u8 is not None and ir_sat_thr > 0 and ir_u8.shape == depth_u16.shape and in_z.any():
+            sat_m = ir_u8[::self.step, ::self.step] >= int(ir_sat_thr)
+            n_fly += int(np.count_nonzero(in_z & sat_m))
+            in_z = in_z & (~sat_m)
+        if self.fly_min_nbrs > 0 and (self.fly_grad_mm > 0 or self.fly_rel_frac > 0.0) and in_z.any():
+            if sub.dtype == np.uint16:
+                zi = sub.astype(np.int32)
+            else:
+                zi = np.where(raw_pos, np.rint(z * np.float32(self.scale * 1000.0)), 0).astype(np.int32)
+            thr = np.maximum(np.float32(self.fly_grad_mm),
+                             np.float32(self.fly_rel_frac) * zi.astype(np.float32)).astype(np.int32)
+            agree = np.zeros(zi.shape, dtype=np.int32)
+            agree[:, 1:] += ((zi[:, :-1] > 0) & (np.abs(zi[:, 1:] - zi[:, :-1]) <= thr[:, 1:]))
+            agree[:, :-1] += ((zi[:, 1:] > 0) & (np.abs(zi[:, :-1] - zi[:, 1:]) <= thr[:, :-1]))
+            agree[1:, :] += ((zi[:-1, :] > 0) & (np.abs(zi[1:, :] - zi[:-1, :]) <= thr[1:, :]))
+            agree[:-1, :] += ((zi[1:, :] > 0) & (np.abs(zi[:-1, :] - zi[1:, :]) <= thr[:-1, :]))
+            fly = in_z & (agree < self.fly_min_nbrs)
+            n_fly += int(np.count_nonzero(fly))
+            in_z = in_z & (~fly)
+        self.last_filtered_fly = n_fly
         vy, vx = np.nonzero(in_z)
         if not vy.size:
             return np.full(72, UNKNOWN, np.uint16)
@@ -252,6 +537,115 @@ class Obstacles:
                     idx = start[ok] + np.minimum(self.kth - 1, cnt[ok] - 1)
                     out[:self.n][ok] = np.clip(rs[idx] * 100.0, 0.0, self._rmax_cm).astype(np.uint16)
         return out
+
+    def bin_vertical_continuity(self, depth_u16, roll=0.0, pitch=0.0, hagl=1.0,
+                                out_nb=72, out_inc_deg=5.0, min_rows=3, min_z_span=0.10,
+                                ir_u8=None, ir_sat_thr=0):
+        """Per-azimuth-bin vertical continuity mask (length out_nb, BODY_FRD clockwise from 0 deg).
+
+        Returns bool array where True means obstacle points in that bin span >= min_rows distinct
+        subsampled rows (image vertical extent) OR >= min_z_span metres in levelled height, using
+        the exact same ir_sat_thr and flying-pixel (fly_grad_mm/fly_rel_frac/fly_min_nbrs) filters
+        as distances(). Used by obstacle_px4.py's doorway guard to reject thin repeating-texture
+        harmonic strips while preserving real sub-lidar tables/boxes.
+        """
+        out = np.zeros(int(out_nb), dtype=bool)
+        if (depth_u16 is None or depth_u16.size == 0 or depth_u16.ndim != 2
+                or not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(hagl))
+                or hagl < 0.0):
+            return out
+        h_in, w_in = depth_u16.shape
+        if h_in != self._cur_h or w_in != self._cur_w:
+            self._build_grid(w_in, h_in)
+        sub = depth_u16[::self.step, ::self.step]
+        scale = np.float32(self.scale)
+        z = sub.astype(np.float32)
+        if sub.dtype == np.uint16:
+            raw_pos = sub > 0
+            valid = raw_pos
+        else:
+            z_max_raw = np.float32(1e4 / max(self.scale, 1e-9))
+            raw_pos = np.isfinite(z) & (z > np.float32(0.0)) & (z < z_max_raw)
+            valid = raw_pos
+        cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+        dl_y = (np.float32(-sp) * self._fb_y + np.float32(cp * cr) * self._db_y) * scale
+        u_dl_s = (dl_y[:, None] + (np.float32(cp * sr) * scale * self._rb_x)[None, :]) if sr != 0.0 else dl_y[:, None]
+        d_l = z * u_dl_s
+        h_cam = (hagl + sp * self.cam_dx + cp * cr * self.cam_dz) if self.cam_dx else (hagl + self.cam_dz)
+        h_lim = np.float32(h_cam - self.floor_margin)
+        in_z = valid & (d_l > np.float32(-self.above)) & (d_l < h_lim)
+        if ir_u8 is not None and ir_sat_thr > 0 and ir_u8.shape == depth_u16.shape and in_z.any():
+            sat_m = ir_u8[::self.step, ::self.step] >= int(ir_sat_thr)
+            in_z = in_z & (~sat_m)
+        if self.fly_min_nbrs > 0 and (self.fly_grad_mm > 0 or self.fly_rel_frac > 0.0) and in_z.any():
+            if sub.dtype == np.uint16:
+                zi = sub.astype(np.int32)
+            else:
+                zi = np.where(raw_pos, np.rint(z * np.float32(self.scale * 1000.0)), 0).astype(np.int32)
+            thr = np.maximum(np.float32(self.fly_grad_mm),
+                             np.float32(self.fly_rel_frac) * zi.astype(np.float32)).astype(np.int32)
+            agree = np.zeros(zi.shape, dtype=np.int32)
+            agree[:, 1:] += ((zi[:, :-1] > 0) & (np.abs(zi[:, 1:] - zi[:, :-1]) <= thr[:, 1:]))
+            agree[:, :-1] += ((zi[:, 1:] > 0) & (np.abs(zi[:, :-1] - zi[:, 1:]) <= thr[:, :-1]))
+            agree[1:, :] += ((zi[:-1, :] > 0) & (np.abs(zi[1:, :] - zi[:-1, :]) <= thr[1:, :]))
+            agree[:-1, :] += ((zi[1:, :] > 0) & (np.abs(zi[:-1, :] - zi[1:, :]) <= thr[:-1, :]))
+            in_z = in_z & (agree >= self.fly_min_nbrs)
+        vy, vx = np.nonzero(in_z)
+        if not vy.size:
+            return out
+        zv = z[vy, vx] * scale
+        fl_y = np.float32(cp) * self._fb_y + np.float32(sp * cr) * self._db_y
+        u_fl = (fl_y[vy] + np.float32(sp * sr) * self._rb_x[vx]) if (sp * sr != 0.0) else fl_y[vy]
+        u_r1 = (np.float32(cr) * self._rb_x[vx] - np.float32(sr) * self._db_y[vy]) if sr != 0.0 else (np.float32(cr) * self._rb_x[vx])
+        rng = zv * np.hypot(u_fl, u_r1)
+        dl_v = d_l[vy, vx]
+        keep = (rng > self.rmin) & (rng < self.rmax)
+        if self.floor_slope > 0.0:
+            keep &= (dl_v < (h_lim - np.float32(self.floor_slope) * rng))
+        if not keep.any():
+            return out
+        vy_k, dl_k = vy[keep], dl_v[keep]
+        az_deg = np.degrees(np.arctan2(u_r1[keep], u_fl[keep])) % 360.0
+        nb = int(out_nb)
+        bins = np.floor(az_deg / float(out_inc_deg) + 0.5).astype(np.int32) % nb
+        r_min = np.full(nb, 1000000, dtype=np.int32)
+        r_max = np.full(nb, -1, dtype=np.int32)
+        z_min = np.full(nb, np.float32(1e6), dtype=np.float32)
+        z_max = np.full(nb, np.float32(-1e6), dtype=np.float32)
+        np.minimum.at(r_min, bins, vy_k.astype(np.int32))
+        np.maximum.at(r_max, bins, vy_k.astype(np.int32))
+        np.minimum.at(z_min, bins, dl_k)
+        np.maximum.at(z_max, bins, dl_k)
+        row_span = r_max - r_min + 1
+        z_span = z_max - z_min
+        out[:] = (r_max >= r_min) & ((row_span >= int(min_rows)) | (z_span >= np.float32(min_z_span)))
+        return out
+
+    def virtual_lidar(self, depth_u16, roll=0.0, pitch=0.0, hagl=1.0,
+                      lidar_z=0.17, z_band=(-0.35, 0.35), n_rays=79, min_pts=8, rmax=5.5,
+                      fly_grad_mm=250, fly_rel_frac=0.12, fly_min_nbrs=2,
+                      ir_u8=None, ir_sat_thr=250):
+        """Extract levelled Virtual 2D LiDAR slice in yaw-only body FLU (x fwd, y left).
+
+        Returns `(pts_xy_f32 [K, 2], ranges_f32 [K], angles_f32 [K] REP-103 CCW)` ready to
+        concatenate with `scan_loc.level_scan()` when S2 Pro has sparse hits (< 20 pts).
+        """
+        if _gpu_accel is not None:
+            return _gpu_accel.depth_virtual_lidar(
+                depth_u16, roll=roll, pitch=pitch, hagl=hagl,
+                fx=self._fx, fy=self._fy, cx=self._cx, cy=self._cy,
+                calib_w=self._w, calib_h=self._h,
+                mount_pitch_deg=self.mount_pitch_deg, cam_dx=self.cam_dx, cam_dz=self.cam_dz,
+                z_band=z_band, lidar_z=lidar_z,
+                floor_margin=self.floor_margin, floor_slope=self.floor_slope,
+                rmin=self.rmin, rmax=min(float(rmax), self.rmax),
+                n_rays=n_rays, min_pts=min_pts, step=self.step, scale=self.scale,
+                fly_grad_mm=fly_grad_mm, fly_rel_frac=fly_rel_frac, fly_min_nbrs=fly_min_nbrs,
+                ir_u8=ir_u8, ir_sat_thr=ir_sat_thr,
+            )
+        return (np.zeros((0, 2), dtype=np.float32),
+                np.zeros(0, dtype=np.float32),
+                np.zeros(0, dtype=np.float32))
 
 
 def passive_stereo_depth(left_u8, right_u8, fx=385.0, baseline=0.0499, half=True, block=7, uniq=15,
@@ -337,6 +731,11 @@ def main():
     ap.add_argument("--cam-pitch", type=float, default=0.0, help="deg, camera tilt on frame, nose down")
     ap.add_argument("--cam-z", type=float, default=0.0, help="m, camera height above rangefinder")
     ap.add_argument("--cam-x", type=float, default=0.0, help="m, camera forward lever arm ahead of rangefinder")
+    ap.add_argument("--fly-grad-mm", type=int, default=0, help="flying-pixel abs gradient threshold mm (0=off)")
+    ap.add_argument("--fly-rel-frac", type=float, default=0.0, help="flying-pixel relative gradient fraction")
+    ap.add_argument("--fly-min-nbrs", type=int, default=0, help="flying-pixel min agreeing 4-neighbors (0=off)")
+    ap.add_argument("--floor-ransac", action="store_true",
+                    help="opt-in 3D bottom-half floor-plane RANSAC self-calib (+-3 deg, pitch_eff <= pitch+2 deg; default OFF)")
     a = ap.parse_args()
 
     import rclpy
@@ -370,7 +769,9 @@ def main():
                                  step=max(1, w // 160), rmin=a.rmin, rmax=a.max, above=a.above,
                                  floor_margin=a.floor_margin, kth=a.kth, min_pts=a.min_pts,
                                  mount_pitch_deg=a.cam_pitch, cam_dz=a.cam_z,
-                                 floor_slope=a.floor_slope, cam_dx=a.cam_x)
+                                 floor_slope=a.floor_slope, cam_dx=a.cam_x,
+                                 fly_grad_mm=a.fly_grad_mm, fly_rel_frac=a.fly_rel_frac,
+                                 fly_min_nbrs=a.fly_min_nbrs, floor_ransac=a.floor_ransac)
             print("depth_obstacle: %d bins of %.0f deg from %+.0f deg, %.2f-%.1f m (%dx%d)" % (
                 st["ob"].n, st["ob"].inc, st["ob"].off, st["ob"].rmin, st["ob"].rmax, w, h), flush=True)
         ob = st["ob"]

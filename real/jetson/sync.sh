@@ -59,6 +59,8 @@ SCRIPT_FILES=(
 	real/jetson/ydlidar_s2.py
 	real/jetson/scan_view.py
 	real/jetson/fc_mavlink_imu.py
+	real/jetson/flight_physics.py
+	real/jetson/home_anchor.py
 	real/jetson/rs_ir_pub.py
 	real/jetson/rs_usb_check.py
 	real/jetson/rs_alt_ae_probe.py
@@ -73,6 +75,7 @@ SCRIPT_FILES=(
 	real/jetson/vio_watchdog.py
 	real/jetson/vio_mavlink.py
 	real/jetson/depth_obstacle.py
+	real/jetson/depth_capture.py
 	real/jetson/belly_flow.py
 	real/jetson/belly_vel.py
 	real/jetson/belly_calib.json
@@ -80,9 +83,11 @@ SCRIPT_FILES=(
 	real/jetson/vio_px4.py
 	real/jetson/pos_supervisor.py
 	real/jetson/xy_fusion.py
+	real/jetson/visual_reloc.py
 	real/jetson/obstacle_px4.py
 	real/jetson/lidar_loc.py
 	real/jetson/imu_health.py
+	real/jetson/nav_primitives.py
 	real/jetson/rth.py
 	real/jetson/pad.py
 	real/jetson/pad_check.py
@@ -103,16 +108,31 @@ SCRIPT_FILES=(
 	real/jetson/vio_cpu.py
 	real/jetson/vio_depth_check.py
 	real/jetson/vio-autostart.service
+	real/jetson/drone-gpu-clock.service
 	real/jetson/harden_boot.sh
 	real/jetson/rl_policy_np.py
 	real/jetson/rl_shadow.py
+)
+
+# Python & build files under real/jetson/gpu/ (validated for Python 3.6 + zero pymavlink,
+# and synced to both ~/drone_ws/gpu/ and ~/drone_ws/scripts/gpu/ so Docker /scripts imports
+# `from gpu import accel` directly and real/jetson/gpu/Dockerfile.gpu's `COPY scripts/gpu` works cleanly).
+GPU_PY_FILES=(
+	real/jetson/gpu/__init__.py
+	real/jetson/gpu/accel.py
+	real/jetson/gpu/vpi_backend.py
+)
+GPU_REQUIRED_FILES=(
+	real/jetson/gpu/Makefile
+	real/jetson/gpu/CMakeLists.txt
+	real/jetson/gpu/include/drone_gpu_api.h
 )
 
 validate_local() {
 	local f
 	local py_files=()
 	local sh_files=()
-	for f in "${ROOT_FILES[@]}" "${SCRIPT_FILES[@]}"; do
+	for f in "${ROOT_FILES[@]}" "${SCRIPT_FILES[@]}" "${GPU_PY_FILES[@]}" "${GPU_REQUIRED_FILES[@]}"; do
 		if [ ! -f "$f" ]; then
 			echo "sync.sh: missing local file: $f" >&2
 			return 1
@@ -201,11 +221,11 @@ PY
 
 validate_local
 if [ "$MODE" = "--check" ]; then
-	echo "sync.sh --check: OK (${#ROOT_FILES[@]} root, ${#SCRIPT_FILES[@]} scripts validated for Python 3.6 / bash / JSON)"
+	echo "sync.sh --check: OK (${#ROOT_FILES[@]} root, ${#SCRIPT_FILES[@]} scripts, ${#GPU_PY_FILES[@]} gpu py validated for Python 3.6 / bash / JSON)"
 	exit 0
 fi
 
-jssh 'mkdir -p ~/drone_ws/src ~/drone_ws/scripts ~/drone_ws/pylib ~/drone_ws/firmware'
+jssh 'mkdir -p ~/drone_ws/src ~/drone_ws/scripts ~/drone_ws/scripts/gpu ~/drone_ws/gpu ~/drone_ws/pylib ~/drone_ws/firmware'
 if [ -d ros2_ws/src/px4_msgs ]; then jrsync --delete --exclude build --exclude .git ros2_ws/src/px4_msgs "$J":~/drone_ws/src/; fi
 if [ -d Micro-XRCE-DDS-Agent ]; then jrsync --delete --exclude build --exclude .git Micro-XRCE-DDS-Agent "$J":~/drone_ws/; fi
 jrsync "${ROOT_FILES[@]}" "$J":~/drone_ws/
@@ -213,6 +233,11 @@ jrsync "${ROOT_FILES[@]}" "$J":~/drone_ws/
 EXTRA_SCRIPTS=()
 if [ -f real/jetson/rl_policy.npz ]; then EXTRA_SCRIPTS+=(real/jetson/rl_policy.npz); fi
 jrsync "${SCRIPT_FILES[@]}" "${EXTRA_SCRIPTS[@]}" "$J":~/drone_ws/scripts/
+
+# Sync GPU acceleration sources & Python 3.6 package (preserve Jetson-built *.so binaries)
+# to both ~/drone_ws/gpu/ (host build location) and ~/drone_ws/scripts/gpu/ (mounted at /scripts/gpu inside Docker).
+jrsync --exclude '*.so' --exclude '*.o' --exclude '__pycache__' --exclude 'build' real/jetson/gpu/ "$J":~/drone_ws/gpu/
+jrsync --exclude '*.so' --exclude '*.o' --exclude '__pycache__' --exclude 'build' real/jetson/gpu/ "$J":~/drone_ws/scripts/gpu/
 
 # Flashing from the Jetson needs pyserial (pure Python, from this laptop) and PX4's px_uploader.py
 if [ -d /usr/lib/python3/dist-packages/serial ]; then jrsync /usr/lib/python3/dist-packages/serial "$J":~/drone_ws/pylib/; fi

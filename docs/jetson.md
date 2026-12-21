@@ -176,6 +176,41 @@ Measured 2026-12-08 (L4T R32.7.1, one 58 GB ext4 root on `mmcblk0p1`, Docker ove
 
 ## CPU budget with the flight stack running
 
+### Nano camera CUDA setup (2026-12-20)
+
+The drone uses CUDA for stereo tone mapping only. The other nodes retain their CPU
+backend. The camera runs at nice −3 with CUDA. The host monitors read Docker status
+over its local socket and USB IDs from sysfs, with command-line fallbacks.
+See the [disarmed recordings](journal/2026-12-20_long-horizon-rd.md#camera-cuda-and-cpu-load).
+
+After `real/jetson/sync.sh`, build on the Nano in a separate directory so the
+other nodes will not select CUDA automatically. Run from `~/drone_ws` while disarmed.
+
+```bash
+mkdir -p gpu/ir &&
+make -B -C gpu CUDA_ARCH=sm_53 CUDA_LIB=ir/new.so cuda &&
+mv gpu/ir/new.so gpu/ir/libdrone_gpu_cuda.so &&
+echo 1 > data/.ir_cuda
+```
+
+Apply the existing settings with the drone still and disarmed. Look for
+`IR backend: cuda_sm53` in `data/vio_live.log`. To return to CPU, write
+`echo 0 > data/.ir_cuda` and Apply again.
+
+The Nano's systemd unit raises the GPU minimum to 460.8 MHz before VIO autostart.
+It leaves a higher minimum alone and keeps the governor and maximum unchanged.
+Sync stages the unit. Install once from the laptop or repeat after changing it.
+
+```bash
+ssh -t jetson 'sudo install -m 0644 ~/drone_ws/scripts/drone-gpu-clock.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now drone-gpu-clock.service'
+ssh jetson 'systemctl is-active drone-gpu-clock.service && cat /sys/class/devfreq/57000000.gpu/min_freq'
+```
+
+To remove the boot setting, disable the unit with `sudo systemctl disable --now drone-gpu-clock.service`
+on the Nano. The current minimum remains until reboot.
+
+### Earlier CPU measurements
+
 Measured 2026-12-12 on the bench (drone disarmed, OpenVINS initialised, lidar, belly flow on, laptop console open
 over the Jetson's Wi-Fi AP), % of one core over 60 s with `/proc/<pid>/stat`; the Nano has 400 %:
 

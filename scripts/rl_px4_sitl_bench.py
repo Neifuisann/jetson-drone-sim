@@ -77,6 +77,7 @@ DEFAULT_POLICIES = (
     ("run_v4_400m", str(ROOT / "rl/runs/2026-12-17_colab_rd/run_v4/rd_nav_policy.npz")),
     ("run_v5_gru", str(ROOT / "rl/runs/2026-12-17_colab_rd/run_v5_gru/rd_v5_gru_policy.npz")),
     ("run_v5_gru_b", str(ROOT / "rl/runs/2026-12-17_colab_rd/run_v5_gru_b/rd_v5_gru_policy.npz")),
+    ("run_v6_gru", str(ROOT / "rl/general_nav_v6_gru_policy.npz")),
 )
 
 SCENARIO_NAMES = (
@@ -471,50 +472,15 @@ def resolve_controllers(policy_specs=None, include_mission=True, include_raw=Fal
 
 
 def is_recurrent_gru_npz(path):
-    """Return True if `.npz` is a recurrent GRU policy (arch in {'gru', 'gru_v5'} or gru_w_ih present)."""
+    """Return True if `.npz` is a recurrent GRU policy (gru_v5 / gru_v6 / circ_gru_v7 / gru)."""
     with np.load(path) as d:
         keys = set(d.files)
-        if "gru_w_ih" in keys:
+        if "gru_w_ih" in keys or "gru_ih_w" in keys:
             return True
         if "arch" in keys:
             arch = str(d["arch"].item()).strip().lower()
-            return arch in ("gru", "gru_v5") or arch.startswith("gru")
+            return "gru" in arch
         return False
-
-
-def _load_recurrent_gru_policy_np(path):
-    """Load pure-NumPy recurrent GRU policy (supporting arch='gru_v5' and arch='gru') with zeroed hidden state."""
-    rl_dir = str(ROOT / "rl")
-    if rl_dir not in sys.path:
-        sys.path.insert(0, rl_dir)
-    import rd_v5_policy_np as v5np  # noqa: E402
-
-    with np.load(path) as d:
-        arch = str(d["arch"].item()).strip() if "arch" in d else "gru_v5"
-        if arch == "gru_v5":
-            pol = v5np.RecurrentPolicyNP(path)
-        else:
-            pol = v5np.RecurrentPolicyNP.__new__(v5np.RecurrentPolicyNP)
-            pol.arch = arch
-            pol.mean = np.asarray(d["obs_mean"], dtype=np.float32)
-            pol.std = np.maximum(np.asarray(d["obs_std"], dtype=np.float32), 0.25)
-            pol.enc_w = np.asarray(d["enc_w"], dtype=np.float32)
-            pol.enc_b = np.asarray(d["enc_b"], dtype=np.float32)
-            pol.gru_w_ih = np.asarray(d["gru_w_ih"], dtype=np.float32)
-            pol.gru_b_ih = np.asarray(d["gru_b_ih"], dtype=np.float32)
-            pol.gru_w_hh = np.asarray(d["gru_w_hh"], dtype=np.float32)
-            pol.gru_b_hh = np.asarray(d["gru_b_hh"], dtype=np.float32)
-            pol.head_w0 = np.asarray(d["head_w0"], dtype=np.float32)
-            pol.head_b0 = np.asarray(d["head_b0"], dtype=np.float32)
-            pol.head_w1 = np.asarray(d["head_w1"], dtype=np.float32)
-            pol.head_b1 = np.asarray(d["head_b1"], dtype=np.float32)
-            pol.meta = str(d["meta"].item()) if "meta" in d else ""
-            pol.h_dim = int(pol.gru_w_hh.shape[1])
-            pol.e_dim = int(pol.enc_w.shape[0])
-            pol.h = np.zeros(pol.h_dim, dtype=np.float32)
-            pol._eh = np.empty(pol.e_dim + pol.h_dim, dtype=np.float32)
-    pol.reset()
-    return pol
 
 
 def build_controller_for_scenario(ctrl_spec, sc, home_n=0.0, home_e=0.0):
@@ -526,32 +492,6 @@ def build_controller_for_scenario(ctrl_spec, sc, home_n=0.0, home_e=0.0):
             gkind = int(g[2]) if len(g) > 2 else rp.FINAL
             goals_local.append((gn, ge, gkind))
         policy_path = ctrl_spec["policy_path"]
-        if is_recurrent_gru_npz(policy_path):
-            pol = _load_recurrent_gru_policy_np(policy_path)
-            ctl = rp.GeneralNavController.__new__(rp.GeneralNavController)
-            orig_policy_cls = rp.Policy
-            rp.Policy = lambda _p: pol
-            try:
-                rp.GeneralNavController.__init__(
-                    ctl,
-                    policy_path,
-                    goals_local,
-                    vmax=ctrl_spec["vmax"],
-                    target_h=TARGET_H,
-                    use_shield=ctrl_spec["use_shield"],
-                    shield_kw=ctrl_spec["shield_kw"],
-                )
-            finally:
-                rp.Policy = orig_policy_cls
-            pol.reset()
-
-            def _reset_recurrent():
-                pol.reset()
-                ctl.last_act = np.zeros(2, dtype=np.float32)
-                ctl.cancelled = False
-
-            ctl.reset = _reset_recurrent
-            return ctl
         return rp.GeneralNavController(
             policy_path,
             goals_local,

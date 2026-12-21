@@ -10,7 +10,10 @@ Grouped by where they bite. Each was hit at least once in this project.
   The bracket trick does not protect other processes whose command line contains the name: the VIO
   container's `docker run` carries vio_bench.sh's whole inline script, so `pgrep -f "[b]ench_ctl.py"` or
   `"[o]bstacle_px4.py"` on the Jetson also hits it and stops VIO (2026-12-03, twice). Kill a service by
-  `systemctl show -p MainPID --value <unit>`, a node by its exact PID.
+  `systemctl show -p MainPID --value <unit>`, a node by its exact PID. Inside the container too:
+  `docker exec drone-ros-vio pgrep -f "[o]ffboard_node.py"` returns PID 1 (docker-init, whose arguments are that
+  script) and its bash shells; killing them stopped the container (2026-12-19, vio-autostart restarted it in ~10 s).
+  There use `pgrep -f "^python3 /scripts/offboard_node"`.
 - **sudo needs a password** on the laptop, Jetson and Pi: hand the user a one-line command.
 - Jetson 18.04: `setsid -f` silently does nothing; use `(setsid sh -c "..." </dev/null >/dev/null 2>&1 &)`.
 - `timeout ... ros2 bag record` started from `ssh -t` stops on SIGTTIN and writes nothing: give it
@@ -23,6 +26,8 @@ Grouped by where they bite. Each was hit at least once in this project.
 - Files the containers write in `~/drone_ws/data` are root-owned: the user deletes them (sudo).
 - Recording folder names (`rec_YYYYMMDD_HHMMSS`) are UTC (container clock); the Jetson's `date`
   prints local time (UTC+7).
+- **The Jetson's clock restarts at 2026-12-09 17:36 on every boot**, so files from different boots get the same names and
+  times. Match a file to a flight by its contents, and the lidar map by the `auto-map matched` line in `vio_live.log`.
 
 ## Jetson / ROS 2 / camera
 

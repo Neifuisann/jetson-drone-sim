@@ -589,6 +589,8 @@ def run_case(case, rep, ray, art):
     vio_degraded_cap_ok = True
     pilot_cancel_latency_s = None
     pilot_extra_sp = 0
+    pilot_extra_nonzero = 0
+    pilot_posctl_cmds = 0
     pilot_injected_t = None
     ekf_reset_held = False
     cpu_ms = []
@@ -730,6 +732,13 @@ def run_case(case, rep, ray, art):
                 pilot_cancel_latency_s = t - pilot_injected_t
             if len(tr.setpoints) > n_sp_before:
                 pilot_extra_sp += (len(tr.setpoints) - n_sp_before)
+                for sp in tr.setpoints[n_sp_before:]:
+                    sp_vel = sp.get("vel_ned")
+                    if sp_vel is None or any(abs(x) > 1e-9 for x in sp_vel):
+                        pilot_extra_nonzero += 1
+            for cmd in tr.commands[n_cmd_before:]:
+                if cmd["command"] == oe.CMD_DO_SET_MODE and tuple(cmd["params"][:3]) == oe.PX4_MODE_POSCTL:
+                    pilot_posctl_cmds += 1
             if (t - pilot_injected_t) >= 1.5:
                 break
 
@@ -807,9 +816,14 @@ def run_case(case, rep, ray, art):
         note = "auto_rth_t=%.1f s land_err=%.4f m" % (rth_started_t or -1.0, land_err or -1.0)
     elif case == "pilot_takeover":
         ok_case = (ex.state == oe.STATE_CANCELLED and pilot_cancel_latency_s is not None
-                   and pilot_cancel_latency_s <= 0.051 and pilot_extra_sp == 0 and contacts == 0)
-        note = "cancel_lat=%.3f s extra_sp=%d" % (
-            pilot_cancel_latency_s if pilot_cancel_latency_s is not None else -1.0, pilot_extra_sp)
+                   and pilot_cancel_latency_s <= 0.051 and contacts == 0
+                   # 2026-12-19: on a stick takeover still in Offboard the executive sends DO_SET_MODE
+                   # Position once, instead of letting PX4 fly the last setpoint for COM_OF_LOSS_T = 1.0 s;
+                   # no setpoint may be streamed after the cancel.
+                   and pilot_extra_sp == 0 and pilot_extra_nonzero == 0 and pilot_posctl_cmds == 1)
+        note = "cancel_lat=%.3f s extra_sp=%d posctl_cmds=%d" % (
+            pilot_cancel_latency_s if pilot_cancel_latency_s is not None else -1.0, pilot_extra_sp,
+            pilot_posctl_cmds)
     elif case == "vio_ekf_degrade":
         # Also verify EKF reset jump triggers immediate HOLDING
         e_rst = oe.OffboardExecutive(config=oe.ExecConfig(dry_run=False), transport=oe.MockTransport())

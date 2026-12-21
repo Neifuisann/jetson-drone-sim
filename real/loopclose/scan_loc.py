@@ -5,8 +5,9 @@ against it (scan-to-map ICP with the VIO pose as the prior) and fuse the fixes i
   source /opt/ros/jazzy/setup.bash
   python3 real/loopclose/scan_loc.py extract <bag dir> <run.npz> [--vio-est est.txt]
   python3 real/loopclose/scan_loc.py map <run.npz> <map.npz> [--poses slam|vio|truth] [--emulate-real]
-  python3 real/loopclose/scan_loc.py loc <run.npz> <map.npz> [--emulate-real] [--drift-scale 0.02
+  python3 real/loopclose/scan_loc.py loc <run.npz> <map.npz> [--emulate-real] [--window 5] [--drift-scale 0.02
                                          --drift-yaw 1.0] [--every 1] [--outage A-B] [--csv out.csv]
+  python3 real/loopclose/scan_loc.py merge <out_map.npz> <src1.npz|bag> <src2.npz|bag> ... [--close-loop]
 
 Why this shape:
   map = occupancy grid, 5 cm cells, a cell counts once >= --min-hits (2) scans hit it. For matching it is
@@ -19,12 +20,30 @@ Why this shape:
                A long straight corridor does not constrain motion along it: the 3x3 information matrix
                is split into eigen-directions and only those with eigenvalue >= --lam-min are corrected;
                the fix's covariance is near-infinite along the others (VIO carries that axis).
-               --search (0.6 m, 6 deg) runs a correlative grid search first (exact Cartographer-style
-               vectorized BnBPyramid branch-and-bound for wide searches >= 1.2 m or >= 15 deg).
-               Also provides BnBPyramidU8 (uint8 4-10x RAM-cut pyramid) and opt-in SubmapAutoMap
-               (Cartographer two-active-submap overlap, spatial-novelty spawn guard >= 4.5 m or
-               inl < 0.65, hit/miss bystander carving, lc.solve_pose_graph_4dof PCM+GNC-TLS,
-               atomic .npz save/reload, and 360-deg global relocalization).
+               --search (0.6 m, 6 deg) runs a correlative grid search first (Olson ICRA 2009; exact
+               Cartographer-style vectorized BnBPyramid branch-and-bound, Hess et al. ICRA 2016, for wide
+               searches >= 1.2 m or >= 15 deg; optional CUDA/C++ hook via real/jetson/gpu/accel.py).
+               Also provides:
+               - BnBPyramidU8 (uint8 4-10x RAM-cut pyramid) and opt-in SubmapAutoMap (Cartographer two-active-
+                 submap overlap, spatial-novelty spawn guard, hit/miss bystander carving, PCM+GNC-TLS,
+                 atomic .npz save/reload, and 360-deg global relocalization).
+               - ScanWindowBuffer & voxel_downsample_2d (KISS-ICP double-subsampling principle, Vizzo et al.
+                 RA-L 2023): adaptively accumulates 3-5 deskewed scans when a single 6-12 m S2 Pro scan is
+                 sparse (< 36 pts) and 2D-voxel-downsamples at 6 cm so stochastic angular dropout becomes a
+                 45-80 voxel super-scan without artificially inflating Hessian eigenvalues on duplicate hits.
+               - merge_virtual_lidar: fuses D430 forward depth virtual 2D lidar rays when S2 Pro has < 20 hits.
+               - AdaptiveGate (KISS-ICP Eq. 10-12) & LocalSubmapOdom (KISS-ICP local voxel map + Hector SLAM
+                 Kohlbrecher et al. SSRR 2011 spatial-keyframe scan-to-local-submap odometry with rank-2
+                 corridor bridging and rigid submap export for global relocalization).
+               - C++14 Kernel E acceleration via real/jetson/gpu/accel.py (zero CUDA context RAM; exact
+                 Felzenszwalb-Huttenlocher 2D EDT + PCA normals, thick-wall tables, point-to-line ICP,
+                 72-bin polar pierce metrics, and coarse-to-fine multi-hypothesis icp_multihyp; set
+                 SCAN_LOC_NO_GPU_ICP=1 to force pure-Python fallback for parity tests).
+               - accept_partial_overlap & relocalize_submap_to_global: boundary partial-overlap lock
+                 acceptance (n_d10 / inl_vis / med_res / polar_pierce) and submap-to-global relock.
+               - merge_sessions_to_map / `scan_loc.py merge` (SLAM Toolbox lifelong multi-session mapping,
+                 Macenski & Jambrecic JOSS 2021): yaw-deskewed, tilt/yaw-rate filtered, hit/miss ray-carved
+                 multi-session alignment via 360-deg BnB + multi-probe polar consensus + pose-graph closure.
   points       each beam is levelled with the pose's roll/pitch; beams that come within --floor-clear
                (0.25 m) of the floor are dropped: at 1.5 m height and 15 deg pitch the beam meets the floor
                5.8 m out and would look like a wall.
@@ -100,6 +119,70 @@ def level_scan(ranges, a0, da, roll, pitch, mount, rmin=0.15, rmax=11.5, height=
     if height is not None:
         keep &= (L[:, 2] + height) > floor_clear
     return L[keep, :2], a[keep]
+
+
+def deskew_scan_yaw(L, beam_angles, wz_ned, scan_time, yaw_off=0.0, ref_frac=0.5):
+    """Un-skew a clockwise YDLIDAR S2 revolution in FLU body frame using gyro/EKF yaw rate.
+
+    ydlidar_s2.py stamps each scan at the revolution's first packet (lidar 0 deg mark) and sweeps
+    clockwise over scan_time (~0.167 s at 6 Hz), publishing CCW angles a = -rad(cw_deg) + yaw_off.
+    Rotating each beam by d_yaw_flu = (-wz_ned) * (frac - ref_frac) * scan_time projects all beams
+    to the body FLU frame at t_ref = t_start + ref_frac * scan_time (Python 3.6 + NumPy)."""
+    if L is None or len(L) == 0:
+        return L
+    try:
+        wz_f = float(wz_ned)
+        st_f = float(scan_time)
+    except (TypeError, ValueError):
+        return L
+    if not (math.isfinite(wz_f) and math.isfinite(st_f)) or st_f <= 0.0:
+        return L
+    st = max(0.03, min(0.50, st_f))
+    wz = max(-3.5, min(3.5, wz_f))
+    if abs(wz) * st < math.radians(0.5):
+        return L
+    ang = np.asarray(beam_angles, dtype=np.float64)
+    if len(ang) != len(L):
+        return L
+    frac = (-(ang - float(yaw_off)) / (2.0 * math.pi)) % 1.0
+    d_yaw_flu = (-wz) * (frac - float(ref_frac)) * st
+    c = np.cos(d_yaw_flu)
+    s = np.sin(d_yaw_flu)
+    return np.column_stack((c * L[:, 0] - s * L[:, 1], s * L[:, 0] + c * L[:, 1]))
+
+
+_GPU_ICP_ACCEL_CACHE = [False, None]  # [probed, module_or_None]
+
+
+def _get_gpu_icp_accel():
+    """Lazily load native C++14 Kernel E accelerator (real/jetson/gpu/accel.py).
+    Dynamically honors SCAN_LOC_NO_GPU_ICP=1 and mid-process DRONE_GPU_BACKEND switches on every call
+    so parity tests can toggle backends with zero risk of fallback recursion."""
+    if os.environ.get("SCAN_LOC_NO_GPU_ICP", "0") == "1":
+        return None
+    if not _GPU_ICP_ACCEL_CACHE[0]:
+        _GPU_ICP_ACCEL_CACHE[0] = True
+        try:
+            jetson_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jetson"))
+            if jetson_dir not in sys.path and os.path.isdir(os.path.join(jetson_dir, "gpu")):
+                sys.path.insert(0, jetson_dir)
+            from gpu import accel as _acc  # noqa: E402
+            if hasattr(_acc, "csm_icp_2d"):
+                _GPU_ICP_ACCEL_CACHE[1] = _acc
+        except Exception:  # noqa: BLE001
+            _GPU_ICP_ACCEL_CACHE[1] = None
+    acc = _GPU_ICP_ACCEL_CACHE[1]
+    if acc is None:
+        return None
+    try:
+        if hasattr(acc, "_resolve_lib"):
+            if acc._resolve_lib(None)[0] is None:
+                return None
+        elif hasattr(acc, "get_backend") and acc.get_backend() in ("numpy", "", None):
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return acc
 
 
 # ---------------------------------------------------------------- map
@@ -272,8 +355,19 @@ class GridMap:
             linear = np.zeros((ny, nx), dtype=bool)
             return GridMap(lo, res, occ, dist, near, normal, linear, cellpt)
 
-        # Prefer OpenCV EDT + float32 boxFilter (present on both laptop and Jetson Nano, ~4.5x faster
-        # than scipy.ndimage + full-grid float64 PCA, identical ICP results to 0.0000 mm).
+        # Prefer C++14 Kernel E exact Felzenszwalb-Huttenlocher 2D EDT + float64 PCA normals
+        # (0.000 m EDT error vs OpenCV's 0.16-0.35 m chamfer error, ~4x faster, zero scipy/CUDA RAM).
+        acc = _get_gpu_icp_accel()
+        if acc is not None and hasattr(acc, "gridmap_edt_normals"):
+            try:
+                nr_f = float(normal_r)
+                if math.isfinite(nr_f) and nr_f >= 0.0:
+                    dist, near, normal, linear = acc.gridmap_edt_normals(occ, res, normal_r=nr_f)
+                    return GridMap(lo, res, occ, dist, near, normal, linear, cellpt)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Fallback: OpenCV EDT + float32 boxFilter (present on both laptop and Jetson Nano)
         cv2 = _get_cv2()
         oy, ox = np.nonzero(occ)
         k = max(1, 2 * int(round(normal_r / res)) + 1)
@@ -441,18 +535,34 @@ def _thick_wall_tables(m):
     if ny == 0 or nx == 0:
         m._thick_tables = (np.zeros((ny, nx, 2), dtype=np.float64), np.zeros((ny, nx), dtype=bool))
         return m._thick_tables
+    acc = _get_gpu_icp_accel()
+    if acc is not None and hasattr(acc, "gridmap_thick_wall_tables"):
+        try:
+            q_tab, wall_lin = acc.gridmap_thick_wall_tables(
+                m.occ, m.normal, m.linear, m.origin, m.res, cellpt=getattr(m, "cellpt", None),
+            )
+            m._thick_tables = (q_tab, wall_lin)
+            if hasattr(m, "_icp_cache"):
+                delattr(m, "_icp_cache")
+            if hasattr(m, "_gpu_icp_view_cache"):
+                delattr(m, "_gpu_icp_view_cache")
+            return m._thick_tables
+        except Exception:  # noqa: BLE001
+            pass
     if m.cellpt is not None:
         q_tab = m.cellpt.astype(np.float64).copy()
     else:
         yy, xx = np.mgrid[0:ny, 0:nx]
         q_tab = np.stack([m.origin[0] + (xx + 0.5) * m.res, m.origin[1] + (yy + 0.5) * m.res], 2)
-    oy, ox = np.nonzero(m.occ)
+    occ_b = np.asarray(m.occ, dtype=bool)
+    lin_b = np.asarray(m.linear, dtype=bool)
+    oy, ox = np.nonzero(occ_b)
     if len(oy) == 0:
-        m._thick_tables = (q_tab, m.linear.copy())
+        m._thick_tables = (q_tab, lin_b.copy())
         return m._thick_tables
     nx_m = m.normal[..., 0].astype(np.float32)
     ny_m = m.normal[..., 1].astype(np.float32)
-    has_no = m.occ & (np.hypot(nx_m, ny_m) > 0.5)
+    has_no = occ_b & (np.hypot(nx_m, ny_m) > 0.5)
     h_f = has_no.astype(np.float32)
     c2 = np.where(has_no, nx_m * nx_m - ny_m * ny_m, np.float32(0.0))
     s2 = np.where(has_no, np.float32(2.0) * nx_m * ny_m, np.float32(0.0))
@@ -475,7 +585,7 @@ def _thick_wall_tables(m):
     coh4_o = np.hypot(c2_4[oy, ox], s2_4[oy, ox]) / np.maximum(nc4_o, 1.0)
     nc2_o = nc2[oy, ox]
     coh2_o = np.hypot(c2_2[oy, ox], s2_2[oy, ox]) / np.maximum(nc2_o, 1.0)
-    wall_lin = m.linear.copy()
+    wall_lin = lin_b.copy()
     wall_lin[oy, ox] |= (nc4_o >= 12) & (coh4_o >= 0.85)
     nx0 = nx_m[oy, ox].astype(np.float64)
     ny0 = ny_m[oy, ox].astype(np.float64)
@@ -494,7 +604,7 @@ def _thick_wall_tables(m):
             ix_c = np.clip(ix_s, 0, nx - 1)
             iy_c = np.clip(iy_s, 0, ny - 1)
             dot = np.abs(nx0 * nx_m[iy_c, ix_c] + ny0 * ny_m[iy_c, ix_c])
-            ok_s = inb & m.occ[iy_c, ix_c] & (dot > 0.7)
+            ok_s = inb & occ_b[iy_c, ix_c] & (dot > 0.7)
             sx[ok_s] += q_tab[iy_c[ok_s], ix_c[ok_s], 0]
             sy[ok_s] += q_tab[iy_c[ok_s], ix_c[ok_s], 1]
             cnt[ok_s] += 1
@@ -511,6 +621,8 @@ def _thick_wall_tables(m):
     m._thick_tables = (q_tab, wall_lin)
     if hasattr(m, "_icp_cache"):
         delattr(m, "_icp_cache")
+    if hasattr(m, "_gpu_icp_view_cache"):
+        delattr(m, "_gpu_icp_view_cache")
     return m._thick_tables
 
 
@@ -562,10 +674,69 @@ def _search_lut_padded(m, sigma, min_pad):
     return entry
 
 
+_GPU_ACCEL_CACHE = [False, None]  # [loaded, module_or_None]
+
+
+def _get_gpu_accel():
+    """Lazily load optional CUDA/C++ CSM accelerator (real/jetson/gpu/accel.py) if native backend is active."""
+    if os.environ.get("SCAN_LOC_NO_GPU_CSM", "0") == "1":
+        return None
+    if _GPU_ACCEL_CACHE[0]:
+        return _GPU_ACCEL_CACHE[1]
+    _GPU_ACCEL_CACHE[0] = True
+    try:
+        jetson_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jetson"))
+        if jetson_dir not in sys.path and os.path.isdir(os.path.join(jetson_dir, "gpu")):
+            sys.path.insert(0, jetson_dir)
+        from gpu import accel as _acc  # noqa: E402
+        bk = _acc.get_backend() if hasattr(_acc, "get_backend") else ("native" if getattr(_acc, "HAS_NATIVE", False) else "numpy")
+        if hasattr(_acc, "csm_search_grid") and bk not in ("numpy", "", None):
+            _GPU_ACCEL_CACHE[1] = _acc
+    except Exception:  # noqa: BLE001
+        _GPU_ACCEL_CACHE[1] = None
+    return _GPU_ACCEL_CACHE[1]
+
+
+def _gpu_csm_handle_for_map(acc, m, sigma):
+    """Lazily create and cache a persistent CsmMapHandle on GridMap m for dense CSM grid search."""
+    handles = getattr(m, "_gpu_csm_handles", None)
+    if handles is None:
+        handles = {}
+        m._gpu_csm_handles = handles
+    sig = float(sigma)
+    if not math.isfinite(sig) or abs(sig) < 1e-4:
+        sig = 1e-4
+    key = round(abs(sig), 4)
+    mh = handles.get(key)
+    if mh is None:
+        lut = _dist_exp_lut(m, key)
+        mh = acc.CsmMapHandle(lut, (float(m.origin[0]), float(m.origin[1])), float(m.res), max_depth=0)
+        handles[key] = mh
+    return mh
+
+
+def _gpu_csm_handle_for_pyr(acc, pyr):
+    """Lazily create and cache a persistent CsmMapHandle matching BnBPyramid / BnBPyramidU8."""
+    handle = getattr(pyr, "_gpu_handle", None)
+    if handle is not None:
+        return handle
+    if not hasattr(acc, "CsmMapHandle") or not getattr(pyr, "levels_flat", None) or pyr.nx <= 0 or pyr.ny <= 0:
+        return None
+    p = int(pyr.pad)
+    base = pyr.levels_flat[0][:-1].reshape(pyr.ny_p, pyr.nx_p)[p:p + pyr.ny, p:p + pyr.nx]
+    handle = acc.CsmMapHandle(
+        np.ascontiguousarray(base), (float(pyr.origin[0]), float(pyr.origin[1])),
+        float(pyr.res), max_depth=int(pyr.max_depth), score_scale=float(getattr(pyr, "score_scale", 1.0)),
+    )
+    pyr._gpu_handle = handle
+    return handle
+
+
 def _search_vol(m, L, center, xs, ys, yaws, sigma=0.15):
     """Vectorized correlative search volume over (yaws, xs*ys) around center (x, y, yaw).
-    Uses batched 1D zero-padded LUT indexing when xs/ys align with integer map cells (~4-5x faster,
-    0.0000 mm difference), with an exact float fallback for fractional steps or extreme search radii."""
+    Uses optional CUDA/C++ CSM accelerator when available (bit-exact with NumPy), batched 1D zero-padded
+    LUT indexing when xs/ys align with integer map cells (~4-5x faster, 0.0000 mm difference), with an
+    exact float fallback for fractional steps or extreme search radii."""
     nx, ny = int(m.nx), int(m.ny)
     L_arr = np.asarray(L, dtype=np.float32)
     if L_arr.ndim == 2 and L_arr.shape[1] >= 2:
@@ -586,6 +757,22 @@ def _search_vol(m, L, center, xs, ys, yaws, sigma=0.15):
     dx = (cx + np.repeat(xs_f, len(ys_f))).astype(np.float32)
     dy = (cy + np.tile(ys_f, len(xs_f))).astype(np.float32)
     angs = (cyaw + yaws_f + math.pi) % (2.0 * math.pi) - math.pi
+
+    # Optional CUDA/C++ CSM accelerator for wide search volumes (falls back silently on any mismatch)
+    if len(yaws_f) * len(dx) * len(L32) >= 65536:
+        acc = _get_gpu_accel()
+        if acc is not None:
+            try:
+                mh = _gpu_csm_handle_for_map(acc, m, sigma)
+                res_gpu = acc.csm_search_grid(
+                    mh._lut, (ox, oy), float(m.res), np.ascontiguousarray(L32, dtype=np.float32),
+                    (cx, cy, cyaw), xs_f, ys_f, yaws_f, topk=0, map_handle=mh,
+                )
+                vol_g = res_gpu[0] if isinstance(res_gpu, tuple) else res_gpu
+                if vol_g is not None and vol_g.shape == (len(angs), len(dx)):
+                    return np.asarray(vol_g, dtype=np.float32), dx, dy, angs
+            except Exception:  # noqa: BLE001
+                pass
 
     # Fast integer-cell 1D padded LUT path (exact whenever xs, ys are multiples of m.res)
     rx_f = xs_f * inv_res
@@ -748,6 +935,17 @@ def _bnb_precompute_scans(pyr, L, angs):
 
 
 def _bnb_score_nodes(pyr, h, ix_pts, iy_pts, ia_arr, bx_arr, by_arr):
+    if len(ia_arr) * ix_pts.shape[1] >= 32768:
+        acc = _get_gpu_accel()
+        if acc is not None and hasattr(acc, "csm_bnb_score_nodes"):
+            try:
+                handle = _gpu_csm_handle_for_pyr(acc, pyr)
+                if handle is not None:
+                    res = acc.csm_bnb_score_nodes(handle, int(h), ix_pts, iy_pts, ia_arr, bx_arr, by_arr)
+                    if res is not None and len(res) == len(ia_arr):
+                        return res
+            except Exception:  # noqa: BLE001
+                pass
     px = ix_pts[ia_arr] + bx_arr[:, None]
     py = iy_pts[ia_arr] + by_arr[:, None]
     ok = (px >= 0) & (px < pyr.nx_p) & (py >= 0) & (py < pyr.ny_p)
@@ -982,19 +1180,32 @@ def search(m, L, prior, xy=0.6, yaw_deg=6.0, step=0.1, yaw_step_deg=1.5, topk=12
     if len(L32) == 0:
         return np.array(prior, float), 0.0
     if (xy >= 1.2 or (yaw_deg >= 15.0 and xy >= 0.4)) and (m.nx * m.ny <= 400000):
-        # Cartographer-style exact vectorized Branch-and-Bound for wide relocalization (1.9-2.6x faster)
+        # Cartographer-style exact Branch-and-Bound for wide relocalization.
+        # Prefer uint8 pyramid + native C++14/CUDA csm_bnb_search (releases GIL, ~12x faster
+        # and prevents Flight #12's 1059.8 ms init_wait / 954 ms EV gap); fall back to float32.
         h_leaf = 0 if step <= m.res * 1.5 else (1 if step <= m.res * 3.0 else 2)
         max_d = 5 if xy > 3.0 else 4
         if h_leaf > max_d:
             max_d = h_leaf
-        pyr = bnb_pyramid(m, sigma=0.20, max_depth=max_d)
         L_bnb = L32[::max(1, len(L32) // 120)] if len(L32) > 160 else L32
         ang_s = max(float(yaw_step_deg), 2.5 if yaw_deg <= 35.0 else 4.0)
-        rb = bnb_search_batched(pyr, L_bnb, prior, xy=xy, yaw_deg=yaw_deg, ang_step_deg=ang_s,
-                                h_leaf=h_leaf, h_root=max_d, min_score_frac=0.15)
+        rb = None
+        try:
+            pyr_u8 = bnb_pyramid_u8(m, sigma=0.20, max_depth=max_d)
+            rb = bnb_u8_search(pyr_u8, L_bnb, prior, xy=xy, yaw_deg=yaw_deg, ang_step_deg=ang_s,
+                               h_leaf=h_leaf, min_score_frac=0.15)
+            if rb is None or not rb["matched"]:
+                rb = bnb_u8_search(pyr_u8, L_bnb, prior, xy=xy, yaw_deg=yaw_deg, ang_step_deg=ang_s,
+                                   h_leaf=h_leaf, min_score_frac=0.0)
+        except Exception:  # noqa: BLE001 - safe fallback to float32 Python BnB
+            rb = None
         if rb is None or not rb["matched"]:
+            pyr = bnb_pyramid(m, sigma=0.20, max_depth=max_d)
             rb = bnb_search_batched(pyr, L_bnb, prior, xy=xy, yaw_deg=yaw_deg, ang_step_deg=ang_s,
-                                    h_leaf=h_leaf, h_root=max_d, min_score_frac=0.0)
+                                    h_leaf=h_leaf, h_root=max_d, min_score_frac=0.15)
+            if rb is None or not rb["matched"]:
+                rb = bnb_search_batched(pyr, L_bnb, prior, xy=xy, yaw_deg=yaw_deg, ang_step_deg=ang_s,
+                                        h_leaf=h_leaf, h_root=max_d, min_score_frac=0.0)
         if rb is not None and rb["matched"]:
             p_b = rb["pose"]
             leaf_r = float(1 << h_leaf) * float(m.res)
@@ -1203,7 +1414,9 @@ def _icp_cache(m):
     n_ok = n_norm > 0.5
     nnx = np.where(n_ok, nx_a / np.where(n_ok, n_norm, 1.0), 0.0)
     nny = np.where(n_ok, ny_a / np.where(n_ok, n_norm, 1.0), 0.0)
-    lu_base = np.ascontiguousarray(m.linear[oy, ox] | (n_ok & wall_lin[oy, ox]), dtype=bool)
+    lin_b = np.asarray(m.linear, dtype=bool)
+    wlin_b = np.asarray(wall_lin, dtype=bool)
+    lu_base = np.ascontiguousarray(lin_b[oy, ox] | (n_ok & wlin_b[oy, ox]), dtype=bool)
     cached = (dist_flat, oid_flat, qx, qy, nx_a, ny_a, n_ok, nnx, nny, lu_base)
     m._icp_cache = cached
     return cached
@@ -1230,13 +1443,13 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
         lm_f = None if lam_min is None else float(lam_min)
     except (TypeError, ValueError):
         return None
-    if (m.nx <= 0 or m.ny <= 0 or not (math.isfinite(res_f) and res_f > 0.0)
+    if (m.nx <= 0 or m.ny <= 0 or not np.any(m.occ) or not (math.isfinite(res_f) and res_f > 0.0)
             or len(L) == 0 or int(iters) < 1
             or not (math.isfinite(gate_f) and gate_f > 0.0)
             or not (math.isfinite(c_f) and c_f > 0.0)
             or not (math.isfinite(sr_f) and sr_f >= 0.0)
             or not (math.isfinite(lc_f) and lc_f > 0.0)
-            or (lm_f is not None and not (math.isfinite(lm_f) and lm_f >= 0.0))):
+            or (lm_f is not None and not (math.isfinite(lm_f) and lm_f > 0.0))):
         return None
     gate = gate_f
     c = c_f
@@ -1258,6 +1471,26 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
         return None
     if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
         return None
+
+    # Prefer C++14 Kernel E point-to-line ICP (parity <= 1e-4 m / 1e-4 rad; SCAN_LOC_NO_GPU_ICP=1 disables)
+    acc = _get_gpu_icp_accel()
+    if acc is not None:
+        try:
+            if not hasattr(m, "_gpu_icp_view_cache"):
+                _icp_cache(m)
+            res = acc.csm_icp_2d(
+                m, L, (px, py, pyaw),
+                iters=int(iters), gate=gate, c=c, lam_min=lm_f,
+                sigma_r=sigma_r, l_char=l_char, min_pts=int(min_pts),
+                kernel=kernel, zhang_remap=zhang_remap,
+            )
+            if res is None:
+                return None
+            res["inl_vis"] = float(res["n_d10"]) / float(max(int(res["n_d50"]), 1))
+            return res
+        except Exception:  # noqa: BLE001
+            pass
+
     p0x, p0y, p0yaw = px, py, pyaw
     use_gm = (str(kernel).lower() == "gm")
     k_target = (0.085 if abs(float(c) - 0.1) < 1e-9 else float(c)) if use_gm else float(c)
@@ -1272,6 +1505,7 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
     cols = None
     h00 = h01 = h02 = h11 = h12 = h22 = 0.0
     n_use = 0
+    iters_done = 0
     twopi = 2.0 * math.pi
     for it in range(int(iters)):
         cs, sn = math.cos(pyaw), math.sin(pyaw)
@@ -1436,6 +1670,7 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
         py += s1
         pyaw = (pyaw + st2 + math.pi) % twopi - math.pi
         gate = 0.2 if gate * 0.7 < 0.2 else gate * 0.7
+        iters_done = it + 1
         if math.hypot(s0, s1) < 1e-3 and abs(st2) < 1e-4:
             break
     cs, sn = math.cos(pyaw), math.sin(pyaw)
@@ -1443,7 +1678,20 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
     fy = np.floor((sn * Lx + cs * Ly + py - oy) * inv_res)
     ok = (fx >= 0.0) & (fx < nx_m) & (fy >= 0.0) & (fy < ny_m)
     fi = fy[ok].astype(np.int32) * nx_m + fx[ok].astype(np.int32)
-    inl = float((dist_flat[fi] < 0.1).sum()) / float(n_L)
+    d_ok = dist_flat[fi]
+    n_d10 = int((d_ok < np.float32(0.1)).sum())
+    inl = float(n_d10) / float(n_L)
+    d_ok64 = d_ok.astype(np.float64)
+    m50 = np.isfinite(d_ok64) & (d_ok64 < 0.50)
+    n_d50 = int(m50.sum())
+    if n_d50 > 0:
+        d50 = d_ok64[m50]
+        med_res = float(np.median(d50))
+        rmse = float(math.sqrt(float(np.dot(d50, d50)) / float(n_d50)))
+    else:
+        med_res = 1e9
+        rmse = 1e9
+    inl_vis = float(n_d10) / float(max(n_d50, 1))
     lam = np.array([cols[0][0], cols[1][0], cols[2][0]], dtype=np.float64)
     V = np.array([
         [cols[0][1], cols[1][1], cols[2][1]],
@@ -1483,8 +1731,246 @@ def icp(m, L, prior, iters=15, gate=0.5, c=0.1, lam_min=None, sigma_r=0.03, l_ch
                 dx_, dy_ = lxy1 - h11, h01
             dn = math.hypot(dx_, dy_) + 1e-15
             u_perp = np.array([dx_ / dn, dy_ / dn], dtype=np.float64)
-    return {"pose": np.array([px, py, pyaw]), "cov": cov, "n": n_use, "inl": inl, "rank": rank,
-            "lam": lam, "u_perp": u_perp, "lxy": lxy, "thr": thr}
+    return {
+        "ok": True,
+        "pose": np.array([px, py, pyaw]), "cov": cov, "n": n_use,
+        "inl": inl, "inl10": inl,
+        "n_d10": n_d10, "n_d50": n_d50, "inl_vis": inl_vis,
+        "med_res": med_res, "rmse": rmse,
+        "rank": rank, "lam": lam, "u_perp": u_perp, "lxy": lxy, "thr": thr,
+        "iters": iters_done,
+    }
+
+
+def accept_partial_overlap(res, polar=None, min_inl=0.50, min_n_d10=14, min_inl_vis=0.65,
+                           max_pierce=0.20, max_med_res=0.075, min_rank=2):
+    """Accept an ICP result under full overlap OR verified boundary partial overlap (Py3.6.9).
+
+    Returns True iff res is valid and finite, rank >= min_rank, 0 <= med_res <= max_med_res,
+    (polar is None or finite pierce <= max_pierce — fail-closed if pierce key is missing), and either:
+      - res["inl"] >= min_inl (standard full-overlap criterion), OR
+      - partial-overlap criterion: n_d10 >= min_n_d10 AND inl_vis >= min_inl_vis.
+    Guards strictly against NaN/Inf in all metrics and thresholds."""
+    if res is None or not isinstance(res, dict):
+        return False
+    try:
+        min_inl_f = float(min_inl)
+        min_nd10_f = float(min_n_d10)
+        min_iv_f = float(min_inl_vis)
+        max_p_f = float(max_pierce)
+        max_mr_f = float(max_med_res)
+        min_rk_f = float(min_rank)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(min_inl_f) and math.isfinite(min_nd10_f) and math.isfinite(min_iv_f)
+            and math.isfinite(max_p_f) and math.isfinite(max_mr_f) and math.isfinite(min_rk_f)):
+        return False
+    pose = res.get("pose")
+    if pose is not None:
+        try:
+            if len(pose) < 3 or not all(math.isfinite(float(v)) for v in pose[:3]):
+                return False
+        except (TypeError, ValueError):
+            return False
+    try:
+        rank = float(res.get("rank", 0))
+        inl = float(res.get("inl", float("nan")))
+        med_res = float(res.get("med_res", float("inf")))
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(rank) and math.isfinite(inl) and math.isfinite(med_res)):
+        return False
+    if rank < min_rk_f or med_res < 0.0 or med_res > max_mr_f:
+        return False
+    if polar is not None:
+        if not isinstance(polar, dict):
+            return False
+        if "pierce" in polar:
+            p_raw = polar["pierce"]
+        elif "polar_pierce" in polar:
+            p_raw = polar["polar_pierce"]
+        else:
+            p_raw = 1.0  # fail-closed when pierce metric is absent
+        try:
+            p_val = float(p_raw)
+        except (TypeError, ValueError):
+            return False
+        if (not math.isfinite(p_val)) or p_val < 0.0 or p_val > max_p_f:
+            return False
+    if inl >= min_inl_f:
+        return True
+    try:
+        n_d10 = float(res.get("n_d10", 0))
+        n_d50 = float(res.get("n_d50", 0))
+        if "inl_vis" in res:
+            inl_vis = float(res["inl_vis"])
+        else:
+            inl_vis = n_d10 / max(n_d50, 1.0)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(n_d10) and math.isfinite(n_d50) and math.isfinite(inl_vis)):
+        return False
+    if n_d10 < min_nd10_f or inl_vis < min_iv_f:
+        return False
+    return True
+
+
+_DEFAULT_MULTIHYP_OFFSETS = (
+    (0.0, 0.0, 0.0),
+    (0.30, 0.0, 0.0),
+    (-0.30, 0.0, 0.0),
+    (0.0, 0.30, 0.0),
+    (0.0, -0.30, 0.0),
+    (0.0, 0.0, math.radians(5.0)),
+    (0.0, 0.0, math.radians(-5.0)),
+)
+
+
+def icp_multihyp(pts, gmap, pose_prior, hyp_offsets=None, gates=(0.90, 0.45, 0.20),
+                 kernel="gm", l_char=2.0, compute_polar=True, lam_pierce=0.45, **kw):
+    """Multi-hypothesis coarse-to-fine 2D point-to-line ICP with polar pierce scoring (Py3.6.9).
+
+    Evaluates K pose hypotheses around pose_prior (default: 7 seeds covering +-0.30 m XY and +-5 deg yaw)
+    through staged gates (default 0.90 -> 0.45 -> 0.20 m) via C++14 accel.csm_icp_multihyp_2d (< 0.6 ms
+    laptop, zero CUDA RAM; respects SCAN_LOC_NO_GPU_ICP=1 with exact Python fallback).
+    Returns dict with exact icp() schema plus 'polar' (with 'pierce' alias) and 'hyp_idx', or None."""
+    if gmap is None or pts is None or pose_prior is None:
+        return None
+    if gmap.nx <= 0 or gmap.ny <= 0 or not np.any(gmap.occ) or not math.isfinite(float(gmap.res)) or float(gmap.res) <= 0.0:
+        return None
+    L = _clean_scan_2d(pts, dtype=np.float64)
+    min_pts = int(kw.get("min_pts", 16))
+    if len(L) < min_pts:
+        return None
+    try:
+        pr = np.asarray(pose_prior, dtype=np.float64).reshape(3)
+    except (TypeError, ValueError):
+        return None
+    if not np.all(np.isfinite(pr)):
+        return None
+
+    offs = _DEFAULT_MULTIHYP_OFFSETS if hyp_offsets is None else tuple(hyp_offsets)
+    if len(offs) == 0:
+        return None
+    hyps = np.empty((len(offs), 3), dtype=np.float64)
+    for k, off in enumerate(offs):
+        try:
+            dx, dy, dyaw = float(off[0]), float(off[1]), float(off[2])
+        except (TypeError, ValueError, IndexError):
+            return None
+        hyps[k, 0] = float(pr[0]) + dx
+        hyps[k, 1] = float(pr[1]) + dy
+        hyps[k, 2] = _wrap_scalar(float(pr[2]) + dyaw)
+
+    iters = int(kw.get("iters", 15))
+    gate = float(kw.get("gate", 0.5))
+    c_val = float(kw.get("c", 0.1))
+    lam_min = kw.get("lam_min", None)
+    sigma_r = float(kw.get("sigma_r", 0.03))
+    zhang_remap = bool(kw.get("zhang_remap", True))
+    polar_bins = int(kw.get("polar_bins", 72))
+    min_rank = int(kw.get("min_rank", 2))
+    max_polar_pierce = float(kw.get("max_polar_pierce", 0.0))
+    use_c2f = (gates is not None and len(gates) > 0)
+    sg_list = tuple(float(g) for g in gates) if use_c2f else None
+    si_arg = kw.get("stage_iters", None)
+    if use_c2f:
+        if si_arg is not None:
+            si_list = tuple(int(v) for v in si_arg)
+        elif len(sg_list) == 3:
+            si_list = (5, 5, 10)
+        else:
+            si_list = tuple([5] * max(0, len(sg_list) - 1) + [10])
+    else:
+        si_list = None
+
+    acc = _get_gpu_icp_accel()
+    if acc is not None and hasattr(acc, "csm_icp_multihyp_2d"):
+        try:
+            if not hasattr(gmap, "_gpu_icp_view_cache"):
+                _icp_cache(gmap)
+            mh = acc.csm_icp_multihyp_2d(
+                gmap, L, hyps,
+                iters=iters, gate=gate, c=c_val, lam_min=lam_min, sigma_r=sigma_r,
+                l_char=float(l_char), min_pts=min_pts, kernel=kernel, zhang_remap=zhang_remap,
+                coarse_to_fine=use_c2f, stage_gates=sg_list, stage_iters=si_list,
+                compute_polar=bool(compute_polar), polar_bins=polar_bins,
+                min_rank=min_rank, polar_pierce_weight=float(lam_pierce),
+                max_polar_pierce=max_polar_pierce,
+            )
+            bi = int(mh.get("best_idx", -1))
+            best = mh.get("best")
+            if bi < 0 or best is None:
+                return None
+            out = dict(best)
+            out["inl_vis"] = float(out["n_d10"]) / float(max(int(out["n_d50"]), 1))
+            pm = mh["polar"][bi] if (compute_polar and bi < len(mh["polar"])) else None
+            if pm is not None:
+                pm = dict(pm)
+                pm["pierce"] = float(pm["polar_pierce"])
+            out["polar"] = pm
+            out["hyp_idx"] = bi
+            return out
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Pure-Python exact fallback matching drone_csm_icp_multihyp_2d()
+    best_idx = -1
+    best_sc = -1e18
+    best_fx = None
+    best_pm = None
+    stages = list(zip(sg_list, si_list)) if use_c2f else None
+    for k in range(len(hyps)):
+        if not use_c2f:
+            fx = icp(gmap, L, hyps[k], iters=iters, gate=gate, c=c_val, lam_min=lam_min,
+                     sigma_r=sigma_r, l_char=float(l_char), min_pts=min_pts,
+                     kernel=kernel, zhang_remap=zhang_remap)
+        else:
+            cur_p = hyps[k]
+            fx = None
+            tot_it = 0
+            for st_i, (sg, si) in enumerate(stages):
+                sk = "cauchy" if (st_i == 0 and sg > 0.50) else kernel
+                fx = icp(gmap, L, cur_p, iters=si, gate=sg, c=c_val, lam_min=lam_min,
+                         sigma_r=sigma_r, l_char=float(l_char), min_pts=min_pts,
+                         kernel=sk, zhang_remap=zhang_remap)
+                if fx is None:
+                    break
+                cur_p = fx["pose"]
+                tot_it += int(fx.get("iters", 0))
+            if fx is not None:
+                fx = dict(fx)
+                fx["iters"] = tot_it
+        if fx is None:
+            continue
+        pm = _scan_polar_metrics(gmap, L, fx["pose"], n_bins=polar_bins) if compute_polar else None
+        if pm is not None:
+            sc = pm["chamfer_gm"] + 0.35 * fx["inl"] - 0.20 * pm["oob_frac"]
+            if pm["polar_nb"] >= 8:
+                sc -= float(lam_pierce) * pm["polar_pierce"] + 0.15 * pm["polar_short"]
+        else:
+            sc = float(fx["inl"])
+        if fx["rank"] == 3:
+            sc += 0.05
+        elig = (fx["rank"] >= min_rank)
+        if (elig and max_polar_pierce > 0.0 and pm is not None
+                and pm["polar_nb"] >= 8 and pm["polar_pierce"] > max_polar_pierce):
+            elig = False
+        if elig and sc > best_sc:
+            best_sc = sc
+            best_idx = k
+            best_fx = fx
+            best_pm = pm
+    if best_idx < 0 or best_fx is None:
+        return None
+    out = dict(best_fx)
+    out["inl_vis"] = float(out["n_d10"]) / float(max(int(out["n_d50"]), 1))
+    if best_pm is not None:
+        best_pm = dict(best_pm)
+        best_pm["pierce"] = float(best_pm["polar_pierce"])
+    out["polar"] = best_pm
+    out["hyp_idx"] = best_idx
+    return out
 
 
 # ---------------------------------------------------------------- fusion
@@ -1649,6 +2135,14 @@ def _scan_polar_metrics(m, L, pose, n_bins=72):
     n_L = len(L_arr)
     if n_L == 0:
         return empty
+    acc = _get_gpu_icp_accel()
+    if acc is not None and hasattr(acc, "scan_polar_metrics"):
+        try:
+            pm = acc.scan_polar_metrics(m, L_arr, (px, py, pyaw), n_bins=int(n_bins))
+            if pm is not None:
+                return pm
+        except Exception:  # noqa: BLE001
+            pass
     c, s = math.cos(pyaw), math.sin(pyaw)
     rx = c * L_arr[:, 0] - s * L_arr[:, 1]
     ry = s * L_arr[:, 0] + c * L_arr[:, 1]
@@ -1722,7 +2216,14 @@ def _scan_polar_metrics(m, L, pose, n_bins=72):
         r_sc_b = r_sc[both]
         dr = r_sc_b - r_map_b
         r_map_min3 = np.minimum(r_map, np.minimum(np.roll(r_map, 1), np.roll(r_map, -1)))
-        r_map_max3 = np.maximum(r_map, np.maximum(np.roll(r_map, 1), np.roll(r_map, -1)))
+        # Replace non-finite (inf) gaps with 0.0 before taking 3-neighbor max so an empty 5-deg gap
+        # never blinds adjacent solid wall bins k+-1 to rays piercing straight through the wall.
+        r_map_fin = np.where(np.isfinite(r_map), r_map, 0.0)
+        r_map_max3 = np.where(
+            np.isfinite(r_map),
+            np.maximum(r_map_fin, np.maximum(np.roll(r_map_fin, 1), np.roll(r_map_fin, -1))),
+            np.inf,
+        )
         polar_agree = float((np.abs(dr) <= 0.20).mean())
         polar_pierce = float((r_sc_b > (r_map_max3[both] + 0.55)).mean())
         polar_short = float((r_sc_b < (r_map_min3[both] - 0.55)).mean())
@@ -1846,6 +2347,46 @@ def bnb_u8_search(pyr, L, prior, xy=3.2, yaw_deg=45.0, ang_step_deg=3.0,
         return {"matched": False, "pose": pr.copy(), "score": 0.0, "ms": 0.0, "topk_poses": []}
 
     h_l = max(0, min(int(h_leaf), pyr.max_depth))
+    if ang_step_deg is not None:
+        try:
+            ang_d_chk = float(ang_step_deg)
+        except (TypeError, ValueError):
+            return {"matched": False, "pose": pr.copy(), "score": 0.0, "ms": 0.0, "topk_poses": []}
+        if not math.isfinite(ang_d_chk) or ang_d_chk <= 0.0:
+            return {"matched": False, "pose": pr.copy(), "score": 0.0, "ms": 0.0, "topk_poses": []}
+
+    # Fast native C++/CUDA multi-level BnB path when active (respects SCAN_LOC_NO_GPU_CSM=1)
+    acc_bnb = _get_gpu_accel()
+    if acc_bnb is not None and hasattr(acc_bnb, "csm_bnb_search"):
+        try:
+            handle_bnb = _gpu_csm_handle_for_pyr(acc_bnb, pyr)
+            if handle_bnb is not None:
+                res_c = acc_bnb.csm_bnb_search(
+                    handle_bnb, L_arr.astype(np.float32), pr,
+                    xy=xy_f, yaw_deg=yaw_f,
+                    ang_step_deg=None if ang_step_deg is None else float(ang_step_deg),
+                    h_leaf=h_l, h_root=pyr.max_depth, min_score_frac=min_sf,
+                    k_probe=int(k_probe), return_topk=int(return_topk),
+                    topk_margin=tkm_f, nms_xy=nxy_f, nms_yaw_deg=nyw_f,
+                )
+                if res_c is not None:
+                    tk_raw = res_c.get("topk_poses", None)
+                    if tk_raw is not None:
+                        tk_list = [np.array(p, dtype=np.float64) for p in tk_raw]
+                    elif res_c.get("matched", False):
+                        tk_list = [np.asarray(res_c["pose"], dtype=np.float64).copy()]
+                    else:
+                        tk_list = []
+                    return {
+                        "matched": bool(res_c.get("matched", False)),
+                        "pose": np.asarray(res_c["pose"], dtype=np.float64).copy() if res_c.get("matched", False) else pr.copy(),
+                        "score": float(res_c.get("score", 0.0)),
+                        "ms": float(res_c.get("ms", (time.time() - t0) * 1e3)),
+                        "topk_poses": tk_list,
+                    }
+        except Exception:  # noqa: BLE001
+            pass
+
     if ang_step_deg is None:
         leaf_res = float(1 << h_l) * pyr.res
         d_max = min(8.0, max(1.5, float(np.hypot(L_arr[:, 0], L_arr[:, 1]).max())))
@@ -1902,7 +2443,17 @@ def bnb_u8_search(pyr, L, prior, xy=3.2, yaw_deg=45.0, ang_step_deg=3.0,
     if not math.isfinite(pyr_scale) or pyr_scale <= 0.0:
         return {"matched": False, "pose": pr.copy(), "score": 0.0, "ms": (time.time() - t0) * 1e3, "topk_poses": []}
 
+    acc_u8 = _get_gpu_accel()
+    handle_u8 = _gpu_csm_handle_for_pyr(acc_u8, pyr) if (acc_u8 is not None and hasattr(acc_u8, "csm_bnb_score_nodes")) else None
+
     def _score(h_lv, ia_a, bx_a, by_a):
+        if handle_u8 is not None and len(ia_a) * n_pts >= 32768:
+            try:
+                res = acc_u8.csm_bnb_score_nodes(handle_u8, int(h_lv), ix_pts, iy_pts, ia_a, bx_a, by_a)
+                if res is not None and len(res) == len(ia_a):
+                    return res
+            except Exception:  # noqa: BLE001
+                pass
         px = ix_pts[ia_a] + bx_a[:, None]
         py = iy_pts[ia_a] + by_a[:, None]
         ok = (px >= 0) & (px < nx_p) & (py >= 0) & (py < ny_p)
@@ -2701,6 +3252,723 @@ class SubmapAutoMap(object):
         return out
 
 
+# ---------------------------------------------------------------- sparse super-scan & local submap odom
+
+
+def voxel_downsample_2d(pts, voxel_size=0.06):
+    """KISS-ICP style 2D voxel subsampling retaining the first (newest) original coordinate per voxel.
+
+    Avoids grid-center quantization error and prevents hovering multi-scan accumulation from
+    artificially multiplying Hessian eigenvalues on repeated wall cells (Vizzo et al., RA-L 2023).
+    Pure NumPy, Python 3.6 compatible."""
+    P = _clean_scan_2d(pts, dtype=np.float64)
+    if len(P) == 0:
+        return P
+    vs = float(voxel_size)
+    if not math.isfinite(vs) or vs <= 0.0:
+        return P
+    inv_v = 1.0 / vs
+    # Clamp cell indices to +-1e7 so 1D int64 packing cannot overflow even on extreme coordinates
+    gx = np.clip(np.floor(P[:, 0] * inv_v), -1e7, 1e7).astype(np.int64)
+    gy = np.clip(np.floor(P[:, 1] * inv_v), -1e7, 1e7).astype(np.int64)
+    keys = gx * np.int64(20000003) + gy
+    _, idx = np.unique(keys, return_index=True)
+    idx.sort()
+    return np.ascontiguousarray(P[idx], dtype=np.float64)
+
+
+def merge_virtual_lidar(L_lidar, L_virt, max_range=5.5, min_range=0.35, bin_deg=3.0, sparse_thr=20):
+    """Augment a sparse 2D S2 Pro scan (< sparse_thr pts) with forward D430 virtual 2D lidar rays.
+
+    Both L_lidar and L_virt are (N, 2) yaw-only body-FLU arrays (x fwd, y left; matches level_scan()
+    and real/jetson/gpu/accel.py depth_virtual_lidar()). Real lidar always takes precedence in any
+    angular bin where it has an echo; virtual depth rays are capped at max_range (default 5.5 m,
+    inside the D430 50 mm stereo baseline's accurate region). Returns (L_merged, n_virt_added)."""
+    L_lid = _clean_scan_2d(L_lidar, dtype=np.float64)
+    if L_virt is None or len(L_lid) >= int(sparse_thr):
+        return L_lid, 0
+    L_v = _clean_scan_2d(L_virt, dtype=np.float64)
+    if len(L_v) == 0:
+        return L_lid, 0
+    r_v = np.hypot(L_v[:, 0], L_v[:, 1])
+    ok_r = np.isfinite(r_v) & (r_v >= float(min_range)) & (r_v <= float(max_range))
+    if not np.any(ok_r):
+        return L_lid, 0
+    L_v = L_v[ok_r]
+    bd = max(0.5, float(bin_deg))
+    n_bins = max(1, int(round(360.0 / bd)))
+    if len(L_lid) > 0:
+        ang_l = np.arctan2(L_lid[:, 1], L_lid[:, 0])
+        bl = np.floor((ang_l + math.pi) / (2.0 * math.pi) * float(n_bins)).astype(np.int32) % n_bins
+        occ_bins = np.zeros(n_bins, dtype=bool)
+        occ_bins[bl] = True
+        ang_v = np.arctan2(L_v[:, 1], L_v[:, 0])
+        bv = np.floor((ang_v + math.pi) / (2.0 * math.pi) * float(n_bins)).astype(np.int32) % n_bins
+        keep_v = ~occ_bins[bv]
+        L_v = L_v[keep_v]
+    n_add = len(L_v)
+    if n_add == 0:
+        return L_lid, 0
+    if len(L_lid) == 0:
+        return np.ascontiguousarray(L_v, dtype=np.float64), n_add
+    return np.ascontiguousarray(np.vstack([L_lid, L_v]), dtype=np.float64), n_add
+
+
+class AdaptiveGate(object):
+    """KISS-ICP adaptive correspondence threshold (Vizzo et al., RA-L 2023, Eq. 10-12).
+
+    Tracks running RMS pose innovation sigma_t across scans and returns tau_t = clip(3*sigma_t,
+    gate_min, gate_max). Tight during smooth locked tracking, widens cleanly after gaps."""
+
+    def __init__(self, initial_sigma=0.18, min_motion_m=0.03, gate_min=0.45, gate_max=0.95, alpha=0.85):
+        self.initial_sigma = max(0.05, float(initial_sigma))
+        self.min_motion_m = max(0.0, float(min_motion_m))
+        self.gate_min = max(0.15, float(gate_min))
+        self.gate_max = max(self.gate_min, float(gate_max))
+        self.alpha = max(0.0, min(0.99, float(alpha)))
+        self.sigma2 = self.initial_sigma * self.initial_sigma
+
+    def reset(self):
+        self.sigma2 = self.initial_sigma * self.initial_sigma
+
+    def update(self, d_pos_m, d_yaw_rad=0.0, r_max=8.0):
+        try:
+            dp = float(d_pos_m)
+            dy = float(d_yaw_rad)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(dp) and math.isfinite(dy)):
+            return
+        # KISS-ICP combined translational + rotational point displacement bound
+        d_model = abs(dp) + 2.0 * float(r_max) * math.sin(min(0.5 * abs(dy), 0.5 * math.pi))
+        if d_model >= self.min_motion_m:
+            d_cap = min(d_model, self.gate_max)
+            self.sigma2 = self.alpha * self.sigma2 + (1.0 - self.alpha) * (d_cap * d_cap)
+
+    def gate(self):
+        return max(self.gate_min, min(self.gate_max, 3.0 * math.sqrt(max(self.sigma2, 1e-6))))
+
+
+class ScanWindowBuffer(object):
+    """Adaptive sliding-window deskewed super-scan accumulator (Python 3.6 + NumPy).
+
+    Solves YDLIDAR S2 Pro stochastic angular dropout past 4-6 m (Flight #11: single scans had 10-18
+    hits while 5 consecutive scans cover 45-65 distinct 6 cm wall voxels across 5 azimuth sectors).
+    When len(L_cur) >= dense_thr (default 36), returns L_cur directly with zero extra CPU/blurring.
+    Otherwise projects up to max_scans recent scans (<= max_age_s, same epoch, bounded motion) into
+    the current scan's body FLU frame and 2D-voxel-downsamples at voxel_size (KISS-ICP principle)."""
+
+    def __init__(self, max_scans=5, max_age_s=1.0, dense_thr=36, voxel_size=0.06,
+                 max_disp_m=1.6, max_dyaw_rad=1.2):
+        self.max_scans = max(1, int(max_scans))
+        self.max_age_s = max(0.05, float(max_age_s))
+        self.dense_thr = max(0, int(dense_thr))
+        self.voxel_size = max(0.0, float(voxel_size))
+        self.max_disp_m = max(0.1, float(max_disp_m))
+        self.max_dyaw_rad = max(0.1, float(max_dyaw_rad))
+        self._buf = deque(maxlen=self.max_scans)  # (t, L_f64, (x, y, yaw), epoch)
+        self._last_t = None
+        self._last_epoch = None
+
+    def reset(self):
+        self._buf.clear()
+        self._last_t = None
+        self._last_epoch = None
+
+    def push_and_build(self, t, L_body, pose_xyyaw, epoch=0):
+        """Record scan at timestamp t with odometry pose (x, y, yaw) in FLU and return (L_out, meta)."""
+        L_cur = _clean_scan_2d(L_body, dtype=np.float64)
+        n_single = len(L_cur)
+        try:
+            t_f = float(t)
+            px, py, pyaw = float(pose_xyyaw[0]), float(pose_xyyaw[1]), float(pose_xyyaw[2])
+        except (TypeError, ValueError, IndexError):
+            return L_cur, {"n_single": n_single, "n_super": n_single, "n_scans": 1 if n_single else 0, "used_window": False}
+        if not (math.isfinite(t_f) and math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
+            return L_cur, {"n_single": n_single, "n_super": n_single, "n_scans": 1 if n_single else 0, "used_window": False}
+
+        # Clear buffer on backward clock jump, EKF reset epoch change, or unphysical pose jump
+        if self._last_t is not None:
+            if t_f < self._last_t - 0.10 or epoch != self._last_epoch:
+                self._buf.clear()
+            elif self._buf:
+                _, _, lp, _ = self._buf[-1]
+                if (math.hypot(px - lp[0], py - lp[1]) > self.max_disp_m
+                        or abs(_wrap_scalar(pyaw - lp[2])) > self.max_dyaw_rad):
+                    self._buf.clear()
+        self._last_t = t_f
+        self._last_epoch = epoch
+
+        pose_cur = (px, py, pyaw)
+        if n_single > 0:
+            self._buf.append((t_f, L_cur, pose_cur, epoch))
+
+        if self.max_scans <= 1 or n_single >= self.dense_thr:
+            return L_cur, {
+                "n_single": n_single, "n_super": n_single,
+                "n_scans": 1 if n_single else 0, "used_window": False,
+            }
+
+        # Project recent scans newest-first into current scan's body FLU frame
+        chunks = []
+        n_used = 0
+        c0, s0 = math.cos(-pyaw), math.sin(-pyaw)
+        for tb, Lb, pb, ep in reversed(self._buf):
+            if ep != epoch:
+                continue
+            dt = t_f - tb
+            if dt < -0.02 or dt > self.max_age_s:
+                continue
+            if math.hypot(px - pb[0], py - pb[1]) > self.max_disp_m:
+                continue
+            if n_used == 0 and tb == t_f and pb == pose_cur:
+                chunks.append(Lb)
+            else:
+                cb, sb = math.cos(pb[2]), math.sin(pb[2])
+                wx = cb * Lb[:, 0] - sb * Lb[:, 1] + (pb[0] - px)
+                wy = sb * Lb[:, 0] + cb * Lb[:, 1] + (pb[1] - py)
+                chunks.append(np.column_stack((c0 * wx - s0 * wy, s0 * wx + c0 * wy)))
+            n_used += 1
+            if n_used >= self.max_scans:
+                break
+
+        if not chunks:
+            return L_cur, {"n_single": n_single, "n_super": 0, "n_scans": 0, "used_window": False}
+        if n_used == 1:
+            L_out = chunks[0]
+        else:
+            L_cat = np.concatenate(chunks, axis=0)
+            L_out = voxel_downsample_2d(L_cat, self.voxel_size) if self.voxel_size > 0.0 else L_cat
+        return L_out, {
+            "n_single": n_single, "n_super": len(L_out),
+            "n_scans": n_used, "used_window": n_used > 1,
+        }
+
+
+class LocalSubmapOdom(object):
+    """Spatial-keyframe 2D scan-to-local-submap odometry (KISS-ICP + Cartographer + Hector SLAM).
+
+    Bridges extended out-of-map VIO blackouts (e.g. Flight #11 RTH 2 at 9.4 m) in ~2 ms/scan laptop
+    (< 15 ms Nano, < 0.5 MB RAM). Retains spatial anchor keyframes instead of time-FIFO eviction so
+    hovering or slowly turning in an unmapped room stays locked to the initial room walls with
+    centimetre-level drift, while moving into new space shifts the local keyframe window smoothly.
+    Python 3.6 compatible (NumPy + GridMap)."""
+
+    def __init__(self, res=0.05, max_kf=50, kf_dist=0.25, kf_yaw_deg=10.0, win_scans=5,
+                 voxel_size=0.06, dense_thr=36, min_pts=16, min_inl=0.45, max_step=0.35,
+                 max_dyaw_deg=4.5, rebuild_every_kf=3):
+        self.res = max(0.02, float(res))
+        self.max_kf = max(8, int(max_kf))
+        self.kf_dist = max(0.05, float(kf_dist))
+        self.kf_yaw = math.radians(max(1.0, float(kf_yaw_deg)))
+        self.min_pts = max(8, int(min_pts))
+        self.min_inl = max(0.25, min(0.95, float(min_inl)))
+        self.max_step = max(0.10, float(max_step))
+        self.max_dyaw = math.radians(max(1.0, float(max_dyaw_deg)))
+        self.rebuild_every_kf = max(1, int(rebuild_every_kf))
+        self.window = ScanWindowBuffer(
+            max_scans=win_scans, max_age_s=1.2, dense_thr=dense_thr, voxel_size=voxel_size,
+        )
+        self.gate = AdaptiveGate(initial_sigma=0.18, gate_min=0.40, gate_max=0.85)
+        self.reset()
+
+    def reset(self):
+        self.window.reset()
+        self.gate.reset()
+        self.kfs = []             # list of (t, W_f32 (N, 2), pose (3,), pinned bool)
+        self.grid = None
+        self.cur_pose = None
+        self.last_odom = None
+        self.last_kf_pose = None
+        self.anchor_t = None
+        self.dist_m = 0.0
+        self._eff_dist = 0.0
+        self._eff_time = 0.0
+        self.sigma_xy = 0.35
+        self._n_new_kf = 0
+        self._last_t = None
+        self._epoch = None
+
+    @property
+    def last_pose(self):
+        """Alias for cur_pose (body pose in local submap frame)."""
+        return self.cur_pose
+
+    @last_pose.setter
+    def last_pose(self, value):
+        self.cur_pose = value
+
+    def export_rigid_submap(self, pose_now=None, max_pts=360, voxel_m=0.06):
+        """Export rigid local submap occupied points into current body FLU frame, voxel-downsampled <= max_pts.
+
+        Returns contiguous float64 ndarray of shape (M, 2) with M <= max_pts (empty (0, 2) if unanchored)."""
+        ref_pose = self.cur_pose if pose_now is None else pose_now
+        if ref_pose is None:
+            return np.zeros((0, 2), dtype=np.float64)
+        try:
+            px, py, pyaw = float(ref_pose[0]), float(ref_pose[1]), float(ref_pose[2])
+        except (TypeError, ValueError, IndexError):
+            return np.zeros((0, 2), dtype=np.float64)
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
+            return np.zeros((0, 2), dtype=np.float64)
+
+        W = None
+        if self.grid is not None and int(self.grid.occ.sum()) > 0:
+            oy, ox = np.nonzero(self.grid.occ)
+            if self.grid.cellpt is not None:
+                W = self.grid.cellpt[oy, ox].astype(np.float64)
+            else:
+                W = _grid_occ_pts(self.grid, dtype=np.float64)
+        elif self.kfs:
+            W = np.concatenate([kf[1].astype(np.float64) for kf in self.kfs], axis=0)
+        if W is None or len(W) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        W = _clean_scan_2d(W, dtype=np.float64)
+        if len(W) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+
+        dx = W[:, 0] - px
+        dy = W[:, 1] - py
+        c, s = math.cos(-pyaw), math.sin(-pyaw)
+        L_sub = np.column_stack((c * dx - s * dy, s * dx + c * dy))
+        vm = float(voxel_m)
+        if math.isfinite(vm) and vm > 0.0:
+            L_sub = voxel_downsample_2d(L_sub, voxel_size=vm)
+        mp = int(max_pts)
+        if mp > 0 and len(L_sub) > mp:
+            # Sort by azimuth before uniform striding so 360-deg wall geometry is preserved evenly
+            ang = np.arctan2(L_sub[:, 1], L_sub[:, 0])
+            order = np.argsort(ang)
+            sel = order[np.linspace(0, len(order) - 1, mp, dtype=np.int64)]
+            L_sub = L_sub[sel]
+        return np.ascontiguousarray(L_sub, dtype=np.float64)
+
+    def _add_kf(self, t, L_cur, pose, force=False, pinned=False):
+        if len(L_cur) == 0:
+            return False
+        if not force and len(self.kfs) >= 4:
+            # Spatial keyframe deduplication across ALL retained KFs (not just last_kf_pose):
+            # hovering or oscillating over already-covered poses never churns KFs or bakes
+            # moving bystanders into ghost interior walls, while frontier travel adds cleanly.
+            px, py, pyaw = float(pose[0]), float(pose[1]), float(pose[2])
+            for kf in self.kfs:
+                kp = kf[2]
+                if (math.hypot(px - float(kp[0]), py - float(kp[1])) < self.kf_dist
+                        and abs(_wrap_scalar(pyaw - float(kp[2]))) < self.kf_yaw):
+                    return False
+        W = _pts_world_2d(L_cur, pose).astype(np.float32)
+        if len(W) == 0:
+            return False
+        self.kfs.append((float(t), W, pose.copy(), bool(pinned)))
+        self.last_kf_pose = pose.copy()
+        self._n_new_kf += 1
+        if len(self.kfs) > self.max_kf:
+            # Evict the spatially farthest UNPINNED older keyframe so pinned clean anchor walls survive
+            cand_idx = [i for i in range(len(self.kfs) - 1) if not self.kfs[i][3]]
+            if cand_idx:
+                evict_i = max(
+                    cand_idx,
+                    key=lambda i: math.hypot(self.kfs[i][2][0] - pose[0], self.kfs[i][2][1] - pose[1]),
+                )
+                self.kfs.pop(evict_i)
+            else:
+                self.kfs.pop(-1)
+        return True
+
+    def _rebuild_grid(self):
+        if not self.kfs:
+            self.grid = None
+            return
+        pts = np.concatenate([kf[1] for kf in self.kfs], axis=0)
+        if len(pts) < 8:
+            self.grid = None
+            return
+        pts64 = pts.astype(np.float64)
+        # Adaptive min_hits: only promote to min_hits=2 when points are dense enough that
+        # multi-hit cells retain >= 55% of all hit cells (prevents sparse 6-10 m submaps from
+        # collapsing 467 -> 87 cells while still pruning single-hit noise in dense hover submaps).
+        if len(self.kfs) >= 14 and len(pts64) >= 450:
+            ix_c = np.floor(pts64[:, 0] / self.res).astype(np.int64)
+            iy_c = np.floor(pts64[:, 1] / self.res).astype(np.int64)
+            keys = (iy_c << np.int64(32)) | (ix_c & np.int64(0xFFFFFFFF))
+            _, cnts = np.unique(keys, return_counts=True)
+            occ1 = int(len(cnts))
+            occ2 = int(np.count_nonzero(cnts >= 2))
+            prev_occ = int(self.grid.occ.sum()) if self.grid is not None else 0
+            if occ2 >= 120 and occ2 >= int(0.55 * occ1) and occ2 >= int(0.60 * prev_occ):
+                self.grid = GridMap.build(pts64, res=self.res, min_hits=2)
+                self._n_new_kf = 0
+                return
+        self.grid = GridMap.build(pts64, res=self.res, min_hits=1)
+        self._n_new_kf = 0
+
+    def anchor(self, t, pose_world, odom_pose, L_body=None, epoch=0):
+        """Anchor local submap silently to a trusted global lidar/VIO pose (0 ms ICP while locked)."""
+        try:
+            t_f = float(t)
+            pw = np.asarray(pose_world, dtype=np.float64).reshape(3)
+            od = np.asarray(odom_pose, dtype=np.float64).reshape(3)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(t_f) and np.all(np.isfinite(pw)) and np.all(np.isfinite(od))):
+            return
+        if self._last_t is not None and (t_f < self._last_t - 0.10 or epoch != self._epoch):
+            self.reset()
+        elif self.cur_pose is not None and math.hypot(pw[0] - self.cur_pose[0], pw[1] - self.cur_pose[1]) > 1.5:
+            self.reset()
+        self._last_t = t_f
+        self._epoch = epoch
+        self.cur_pose = pw.copy()
+        self.last_odom = od.copy()
+        self.anchor_t = t_f
+        self.dist_m = 0.0
+        self._eff_dist = 0.0
+        self._eff_time = 0.0
+        self.sigma_xy = 0.35
+        self.gate.reset()
+        if L_body is not None:
+            L_cur = _clean_scan_2d(L_body, dtype=np.float64)
+            self.window.push_and_build(t_f, L_cur, od, epoch=epoch)
+            if len(L_cur) > 0:
+                n_pin = sum(1 for kf in self.kfs if kf[3])
+                pin_cap = min(6, max(1, self.max_kf - 2))
+                need_init = (len(self.kfs) < 6)
+                self._add_kf(t_f, L_cur, pw, force=need_init, pinned=(n_pin < pin_cap))
+                # Mark grid dirty so it rebuilds lazily on the first actual bridging step()
+                self.grid = None
+
+    def step(self, t, L_body, odom_pose, epoch=0):
+        """Advance local-submap odometry by one scan. Returns fix dict or None if unanchored."""
+        try:
+            t_f = float(t)
+            od = np.asarray(odom_pose, dtype=np.float64).reshape(3)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(t_f) and np.all(np.isfinite(od))):
+            return None
+        if self.cur_pose is None or self.last_odom is None:
+            return None
+        if self._last_t is not None and (t_f < self._last_t - 0.10 or epoch != self._epoch):
+            self.reset()
+            return None
+
+        L_cur = _clean_scan_2d(L_body, dtype=np.float64)
+        L_sup, wmeta = self.window.push_and_build(t_f, L_cur, od, epoch=epoch)
+        d_odom = _se2_rel(self.last_odom, od)
+        step_m = math.hypot(float(d_odom[0]), float(d_odom[1]))
+        if step_m > 1.5:
+            # Unphysical odometry jump -> do not corrupt local map
+            self.reset()
+            return None
+        prior = _se2_compose(self.cur_pose, d_odom)
+        prev_t = self._last_t
+        self.last_odom = od.copy()
+        self._last_t = t_f
+        self._epoch = epoch
+
+        if self.grid is None and len(self.kfs) >= 2:
+            self._rebuild_grid()
+
+        rk = 0
+        inl = 0.0
+        n_m = 0
+        n_d10 = 0
+        n_d50 = 0
+        inl_vis = 0.0
+        med_res = 1e9
+        u_perp = None
+        dxy_step = 0.0
+        da_step = 0.0
+        if self.grid is not None and len(L_sup) >= self.min_pts:
+            fx = icp(self.grid, L_sup, prior, min_pts=self.min_pts, gate=self.gate.gate(),
+                     kernel="gm", zhang_remap=True)
+            if fx is not None and fx["rank"] >= 2 and fx["inl"] >= self.min_inl:
+                u_p = fx.get("u_perp")
+                if fx["rank"] == 2 and u_p is not None and len(u_p) == 2:
+                    ux, uy = float(u_p[0]), float(u_p[1])
+                    if math.isfinite(ux) and math.isfinite(uy):
+                        # Corridor rank-2: apply cross-track correction along u_perp + yaw,
+                        # strictly preserving along-track EKF/VIO increment in the nullspace.
+                        d_perp = (float(fx["pose"][0]) - float(prior[0])) * ux + (float(fx["pose"][1]) - float(prior[1])) * uy
+                        cand_pose = np.array([
+                            float(prior[0]) + d_perp * ux,
+                            float(prior[1]) + d_perp * uy,
+                            float(fx["pose"][2]),
+                        ], dtype=np.float64)
+                    else:
+                        cand_pose = fx["pose"].copy()
+                else:
+                    cand_pose = fx["pose"].copy()
+                dxy = math.hypot(float(cand_pose[0]) - float(prior[0]), float(cand_pose[1]) - float(prior[1]))
+                da = abs(_wrap_scalar(float(cand_pose[2]) - float(prior[2])))
+                if dxy <= self.max_step and da <= self.max_dyaw:
+                    prior = cand_pose
+                    rk = int(fx["rank"])
+                    inl = float(fx["inl"])
+                    n_m = int(fx["n"])
+                    n_d10 = int(fx.get("n_d10", 0))
+                    n_d50 = int(fx.get("n_d50", 0))
+                    inl_vis = float(fx.get("inl_vis", 0.0))
+                    med_res = float(fx.get("med_res", 1e9))
+                    u_perp = u_p
+                    dxy_step = dxy
+                    da_step = da
+                    self.gate.update(dxy, da)
+
+        move_m = math.hypot(float(prior[0]) - float(self.cur_pose[0]), float(prior[1]) - float(self.cur_pose[1]))
+        self.dist_m += move_m
+        self.cur_pose = prior
+        age_s = max(0.0, t_f - self.anchor_t) if self.anchor_t is not None else 0.0
+        dt_step = max(0.0, t_f - prev_t) if prev_t is not None else age_s
+        # Strictly monotonic uncertainty growth: integrate per-step weighted distance & time
+        # so switching rk=0/2 -> rk=3 slows future growth without ever dropping sigma_xy.
+        r_dist = 0.035 if rk == 3 else (0.050 if rk == 2 else 0.070)
+        r_time = 0.012 if rk == 3 else 0.022
+        self._eff_dist += r_dist * move_m
+        self._eff_time += r_time * dt_step
+        sig_new = math.sqrt(0.35 * 0.35 + self._eff_dist * self._eff_dist + self._eff_time * self._eff_time)
+        self.sigma_xy = max(self.sigma_xy, sig_new)
+
+        # Guard against ghost-wall keyframe poisoning: ONLY insert keyframes on initial bootstrap,
+        # high-confidence rank == 3 (inl >= 0.55, med_res <= 0.075 — permits 1-diagonal-cell
+        # sqrt(2)*0.05 = 0.0707 m quantization on real 5 cm grids while blocking 2-cell clutter),
+        # or well-anchored corridor rank == 2 (valid u_perp, inl >= 0.65, med_res <= 0.050).
+        r3_safe = (
+            rk == 3
+            and inl >= max(self.min_inl, 0.55)
+            and math.isfinite(med_res) and med_res <= 0.075
+        )
+        r2_safe = (
+            rk == 2 and u_perp is not None
+            and inl >= max(self.min_inl + 0.15, 0.65)
+            and math.isfinite(med_res) and med_res <= 0.050
+            and dxy_step <= 0.15 and da_step <= math.radians(2.5)
+        )
+        if len(L_cur) > 0 and (r3_safe or r2_safe or self.grid is None):
+            force = (len(self.kfs) < 4)
+            added = self._add_kf(t_f, L_cur, self.cur_pose, force=force)
+            if added and (self.grid is None or len(self.kfs) <= 10 or self._n_new_kf >= self.rebuild_every_kf):
+                self._rebuild_grid()
+
+        return {
+            "t": t_f,
+            "pose": self.cur_pose.copy(),
+            "rank": rk,
+            "inl": inl,
+            "n": n_m,
+            "n_d10": n_d10,
+            "n_d50": n_d50,
+            "inl_vis": inl_vis,
+            "med_res": med_res,
+            "n_single": wmeta["n_single"],
+            "n_sup": wmeta["n_super"],
+            "u_perp": u_perp,
+            "sigma_xy": self.sigma_xy,
+            "dist_m": self.dist_m,
+            "age_s": age_s,
+            "matched": rk >= 2,
+        }
+
+
+def _scan_polar_pierce_strict_detail(m, L, pose, n_bins=72):
+    """Exact un-dilated polar pierce fraction AND max circular contiguous pierced bin run.
+    Prevents 3-neighbor dilation from hiding solid wall piercing through sparse/gapped walls
+    and catches contiguous missing-4th-wall wedges on 3-wall room / 180-deg doorway aliases."""
+    nb_i = int(n_bins)
+    if m is None or nb_i < 1 or len(L) == 0:
+        return 1.0, max(1, nb_i)
+    px, py, pyaw = float(pose[0]), float(pose[1]), float(pose[2])
+    c, s = math.cos(pyaw), math.sin(pyaw)
+    pts_w = _grid_occ_pts(m, dtype=np.float64)
+    r_map = np.full(nb_i, np.inf, dtype=np.float64)
+    if len(pts_w) > 0:
+        dmx = pts_w[:, 0] - px
+        dmy = pts_w[:, 1] - py
+        bmx = c * dmx + s * dmy
+        bmy = -s * dmx + c * dmy
+        rm = np.hypot(bmx, bmy)
+        okm = (rm >= 0.35) & (rm <= 11.5)
+        if np.any(okm):
+            am = np.arctan2(bmy[okm], bmx[okm])
+            bm = np.floor((am + math.pi) / (2.0 * math.pi) * float(nb_i)).astype(np.int32) % nb_i
+            np.minimum.at(r_map, bm, rm[okm])
+    rs = np.hypot(L[:, 0], L[:, 1])
+    oks = np.isfinite(rs) & (rs >= 0.35) & (rs <= 11.5)
+    r_sc = np.full(nb_i, np.inf, dtype=np.float64)
+    if np.any(oks):
+        as_ = np.arctan2(L[oks, 1], L[oks, 0])
+        bs = np.floor((as_ + math.pi) / (2.0 * math.pi) * float(nb_i)).astype(np.int32) % nb_i
+        np.minimum.at(r_sc, bs, rs[oks])
+    both = np.isfinite(r_map) & np.isfinite(r_sc)
+    if int(both.sum()) < 8:
+        return 1.0, nb_i
+    pierced = both & (r_sc > (r_map + 0.55))
+    best_run = 0
+    cur = 0
+    for k in range(2 * nb_i):
+        if pierced[k % nb_i]:
+            cur += 1
+            if cur > best_run:
+                best_run = cur
+        else:
+            cur = 0
+    best_run = min(best_run, nb_i)
+    return float(pierced[both].mean()), int(best_run)
+
+
+def _scan_polar_pierce_strict(m, L, pose, n_bins=72):
+    """Exact un-dilated polar pierce fraction (r_sc > r_map + 0.55) over shared finite bins."""
+    return _scan_polar_pierce_strict_detail(m, L, pose, n_bins=n_bins)[0]
+
+
+def relocalize_submap_to_global(submap_pts, gmap, prior_pose, xy_win=2.4, yaw_win_deg=30.0, **kw):
+    """Relocalize a rigid 100-400 pt local submap against global GridMap via BnB top-3 + icp_multihyp + polar gate.
+
+    Pipeline (Py3.6.9):
+      1. C++ BnB top-3 search (`bnb_u8_search(..., return_topk=3)`) over `bnb_pyramid_u8(gmap)`
+      2. `icp_multihyp` coarse-to-fine refinement over the BnB top-3 seeds (+ prior if distinct)
+      3. Strict verification: `rank == 3` AND `_scan_polar_metrics` `pierce <= max_pierce` (default 0.14)
+         AND un-dilated `pierce_strict <= max_pierce_strict` (default max_pierce + 0.04)
+         AND `accept_partial_overlap(...)`!
+    Returns verified global pose dict (with `icp()` keys + `polar` + `bnb_score` + `relock_ms`) or None."""
+    t0 = time.time()
+    if gmap is None or submap_pts is None or prior_pose is None:
+        return None
+    if gmap.nx <= 0 or gmap.ny <= 0 or int(gmap.occ.sum()) < 20:
+        return None
+    pts = _clean_scan_2d(submap_pts, dtype=np.float64)
+    min_pts = int(kw.get("min_pts", 16))
+    if len(pts) < min_pts:
+        return None
+    try:
+        pr = np.asarray(prior_pose, dtype=np.float64).reshape(3)
+        xy_f = float(xy_win)
+        yaw_f = float(yaw_win_deg)
+        max_pierce = float(kw.get("max_pierce", 0.14))
+        max_pierce_strict = float(kw.get("max_pierce_strict", max_pierce + 0.04))
+    except (TypeError, ValueError):
+        return None
+    if not (np.all(np.isfinite(pr)) and math.isfinite(xy_f) and xy_f >= 0.0
+            and math.isfinite(yaw_f) and yaw_f >= 0.0
+            and math.isfinite(max_pierce) and max_pierce >= 0.0
+            and math.isfinite(max_pierce_strict) and max_pierce_strict >= 0.0):
+        return None
+
+    pyr = bnb_pyramid_u8(
+        gmap,
+        sigma=float(kw.get("pyr_sigma", 0.22)),
+        max_depth=int(kw.get("pyr_depth", 4)),
+    )
+    L_c = pts[::max(1, len(pts) // 120)] if len(pts) > 150 else pts
+    ang_step = float(kw.get("ang_step_deg", 3.0 if yaw_f <= 60.0 else 5.0))
+    h_leaf = int(kw.get("h_leaf", 1 if xy_f <= 3.5 else 2))
+    min_sf = float(kw.get("min_score_frac", 0.25))
+    rb = bnb_u8_search(
+        pyr, L_c, pr,
+        xy=xy_f, yaw_deg=yaw_f, ang_step_deg=ang_step,
+        h_leaf=h_leaf, min_score_frac=min_sf,
+        return_topk=int(kw.get("return_topk", 3)),
+        topk_margin=float(kw.get("topk_margin", 0.85)),
+        nms_xy=float(kw.get("nms_xy", 0.45)),
+        nms_yaw_deg=float(kw.get("nms_yaw_deg", 15.0)),
+    )
+    if (rb is None or not rb.get("matched", False)) and min_sf > 0.15:
+        rb = bnb_u8_search(
+            pyr, L_c, pr,
+            xy=xy_f, yaw_deg=yaw_f, ang_step_deg=ang_step,
+            h_leaf=h_leaf, min_score_frac=0.15,
+            return_topk=int(kw.get("return_topk", 3)),
+            topk_margin=float(kw.get("topk_margin", 0.85)),
+            nms_xy=float(kw.get("nms_xy", 0.45)),
+            nms_yaw_deg=float(kw.get("nms_yaw_deg", 15.0)),
+        )
+
+    seeds = []
+    if rb is not None and rb.get("matched", False):
+        for p_s in rb.get("topk_poses", (rb["pose"],)):
+            pa = np.asarray(p_s, dtype=np.float64).reshape(3)
+            if np.all(np.isfinite(pa)):
+                seeds.append(pa)
+    # Include prior_pose itself if no BnB seed is already close to it
+    if not any(math.hypot(s[0] - pr[0], s[1] - pr[1]) < 0.35 and abs(_wrap_scalar(s[2] - pr[2])) < math.radians(6.0)
+               for s in seeds):
+        seeds.append(pr.copy())
+    if not seeds:
+        return None
+
+    hyp_offsets = [
+        (float(s[0] - pr[0]), float(s[1] - pr[1]), _wrap_scalar(float(s[2] - pr[2])))
+        for s in seeds
+    ]
+    gates = kw.get("gates", (0.90, 0.45, 0.20))
+    fx = icp_multihyp(
+        pts, gmap, pr,
+        hyp_offsets=hyp_offsets,
+        gates=gates,
+        kernel=kw.get("kernel", "gm"),
+        l_char=float(kw.get("l_char", 2.0)),
+        compute_polar=True,
+        lam_pierce=float(kw.get("lam_pierce", 0.45)),
+        min_pts=min_pts,
+        min_rank=3,
+        max_polar_pierce=max_pierce,
+        lam_min=kw.get("lam_min", None),
+    )
+    if fx is None or int(fx.get("rank", 0)) != 3:
+        return None
+
+    pm = fx.get("polar")
+    if pm is None:
+        pm = dict(_scan_polar_metrics(gmap, pts, fx["pose"], n_bins=int(kw.get("polar_bins", 72))))
+        pm["pierce"] = float(pm["polar_pierce"])
+    else:
+        pm = dict(pm)
+        pm["pierce"] = float(pm.get("pierce", pm.get("polar_pierce", 1.0)))
+
+    # Strict global relock gate: require rank == 3, sufficient polar overlap, low wall pierce
+    # (both 3-bin dilated and exact un-dilated strict pierce), non-degenerate horizontal Hessian,
+    # multi-sector coverage, and submap-scaled partial-overlap verification
+    if int(pm.get("polar_nb", 0)) < int(kw.get("min_polar_nb", 8)):
+        return None
+    if (not math.isfinite(pm["pierce"])) or pm["pierce"] > max_pierce:
+        return None
+    p_strict, p_contig = _scan_polar_pierce_strict_detail(gmap, pts, fx["pose"], n_bins=int(kw.get("polar_bins", 72)))
+    max_contig = int(kw.get("max_contig_pierce", 4))
+    if (not math.isfinite(p_strict)) or p_strict > max_pierce_strict or p_contig > max_contig:
+        return None
+    pm["pierce_strict"] = p_strict
+    pm["pierce_contig_bins"] = p_contig
+    lxy = fx.get("lxy")
+    lxy0 = float(lxy[0]) if (lxy is not None and len(lxy) >= 1 and math.isfinite(float(lxy[0]))) else 0.0
+    if lxy0 < float(kw.get("min_lxy0", 10.0)):
+        return None
+    if int(pm.get("az_sectors", 0)) < int(kw.get("min_az_sectors", 4)):
+        return None
+    max_mr = float(kw.get("max_med_res", 0.075))
+    fx_mr = float(fx.get("med_res", float("inf")))
+    if (not math.isfinite(fx_mr)) or fx_mr > max_mr:
+        return None
+    # Scale min_n_d10 with rigid submap size so a 14-pt graze on a 300-pt submap cannot trigger a false relock
+    base_nd10 = int(kw.get("min_n_d10", 14))
+    sub_nd10 = max(base_nd10, min(36, int(0.25 * float(len(pts)))))
+    if not accept_partial_overlap(
+        fx, polar=pm,
+        min_inl=float(kw.get("min_inl", 0.50)),
+        min_n_d10=sub_nd10,
+        min_inl_vis=float(kw.get("min_inl_vis", 0.65)),
+        max_pierce=max_pierce,
+        max_med_res=max_mr,
+    ):
+        return None
+
+    out = dict(fx)
+    out["polar"] = pm
+    out["bnb_score"] = float(rb.get("score", 0.0)) if rb is not None else 0.0
+    out["bnb_ms"] = float(rb.get("ms", 0.0)) if rb is not None else 0.0
+    out["relock_ms"] = (time.time() - t0) * 1e3
+    return out
+
+
 # ---------------------------------------------------------------- data
 
 
@@ -2861,8 +4129,10 @@ def load_run(path, a, rng):
 # ---------------------------------------------------------------- commands
 
 
-def _close_pose_graph(U, L_list, step_kf=15):
-    """2D pose-graph loop closure over scan poses U (M, 4: t, x, y, yaw) and levelled scans L_list."""
+def _close_pose_graph(U, L_list, step_kf=15, window_scans=1):
+    """2D pose-graph loop closure over scan poses U (M, 4: t, x, y, yaw) and levelled scans L_list.
+    When window_scans > 1, accumulates a 6 cm voxel-downsampled super-scan around each query keyframe
+    so sparse 6-12 m hall flights (10-18 pts/scan) still establish crisp rank-3 loop constraints."""
     from scipy.optimize import least_squares
     from scipy.sparse import lil_matrix
     kf_idx = list(range(0, len(U), step_kf))
@@ -2872,13 +4142,18 @@ def _close_pose_graph(U, L_list, step_kf=15):
     if nk < 6:
         return U, 0
     X0 = U[kf_idx, 1:4].copy()
+    w_s = max(1, int(window_scans))
+    half_w = w_s // 2
     loops = []
     for a_k in range(0, nk - 4, 2):
         ia = kf_idx[a_k]
         # Build local submap around keyframe a_k (+-10 scans)
         sub_pts = []
         for s in range(max(0, ia - 10), min(len(U), ia + 11)):
-            sub_pts.append(L_list[s] @ rot2(U[s, 3]).T + U[s, 1:3])
+            if len(L_list[s]) > 0:
+                sub_pts.append(L_list[s] @ rot2(U[s, 3]).T + U[s, 1:3])
+        if not sub_pts:
+            continue
         sub_m = GridMap.build(np.concatenate(sub_pts, 0), min_hits=1)
         for b_k in range(a_k + 4, nk):
             ib = kf_idx[b_k]
@@ -2886,7 +4161,21 @@ def _close_pose_graph(U, L_list, step_kf=15):
                 continue
             if np.hypot(X0[b_k, 0] - X0[a_k, 0], X0[b_k, 1] - X0[a_k, 1]) > 2.5:
                 continue
-            Lb = L_list[ib]
+            if w_s > 1 and len(L_list[ib]) < 36:
+                chunks = []
+                cb0, sb0 = math.cos(-U[ib, 3]), math.sin(-U[ib, 3])
+                for s in range(max(0, ib - half_w), min(len(U), ib + half_w + 1)):
+                    if len(L_list[s]) == 0 or abs(U[s, 0] - U[ib, 0]) > 1.2:
+                        continue
+                    if s == ib:
+                        chunks.append(L_list[s])
+                    else:
+                        Ws = L_list[s] @ rot2(U[s, 3]).T + U[s, 1:3]
+                        dw = Ws - U[ib, 1:3]
+                        chunks.append(np.column_stack((cb0 * dw[:, 0] - sb0 * dw[:, 1], sb0 * dw[:, 0] + cb0 * dw[:, 1])))
+                Lb = voxel_downsample_2d(np.concatenate(chunks, 0), 0.06) if chunks else L_list[ib]
+            else:
+                Lb = L_list[ib]
             if len(Lb) < 20:
                 continue
             f = icp(sub_m, Lb, X0[b_k], min_pts=16)
@@ -3027,7 +4316,7 @@ def cmd_map(a):
     U = np.array(used)
     n_loops = 0
     if a.close_loop and len(U) >= 30:
-        U, n_loops = _close_pose_graph(U, L_used)
+        U, n_loops = _close_pose_graph(U, L_used, window_scans=getattr(a, "window", 1))
         if n_loops > 0:
             pts = [L_used[k] @ rot2(U[k, 3]).T + U[k, 1:3] for k in range(len(U))]
     m = GridMap.build(np.concatenate(pts, 0), min_hits=a.min_hits)
@@ -3062,10 +4351,17 @@ def cmd_loc(a):
     PT = interp_pose(t[idx], Tt, Xt)
     out_lo, out_hi = (float(x) for x in a.outage.split("-")) if a.outage else (1e18, -1e18)
     fz = Fuser(q_p=a.q_p, q_yaw_deg=a.q_yaw)
+    win_n = max(1, int(getattr(a, "window", 1)))
+    win_buf = ScanWindowBuffer(max_scans=win_n, max_age_s=1.0, dense_thr=36, voxel_size=0.06) if win_n > 1 else None
+    use_multihyp = bool(getattr(a, "multihyp", False))
+    use_partial = bool(getattr(a, "partial_overlap", False))
+    use_submap_relock = bool(getattr(a, "submap_relock", False))
+    submap_odom = LocalSubmapOdom(win_scans=win_n) if use_submap_relock else None
     T0 = None  # VIO-only: transform frozen at the first fix
     rows = []
-    stats = {"fix": 0, "ok": 0, "rej": 0, "reset": 0, "rank": [], "ms": [], "search_ms": []}
+    stats = {"fix": 0, "ok": 0, "rej": 0, "reset": 0, "mh_rec": 0, "sub_relock": 0, "rank": [], "ms": [], "search_ms": []}
     need_search = True
+    lost_streak = 0
     import time
     t_first = None
     for j, i in enumerate(idx):
@@ -3079,19 +4375,79 @@ def cmd_loc(a):
         rel_t = t[i] - t_first
         in_outage = out_lo <= rel_t <= out_hi
         if j % a.every == 0 and not in_outage:
-            L = scan_points(run, i, PV[j], a.mount, h,
-                            deskew=(run["frac"], 1.0 / 6, pose_fn) if (run["frac"] is not None and not a.no_deskew)
-                            else None, rmax=rmax)
+            L_raw = scan_points(run, i, PV[j], a.mount, h,
+                                deskew=(run["frac"], 1.0 / 6, pose_fn) if (run["frac"] is not None and not a.no_deskew)
+                                else None, rmax=rmax)
+            if win_buf is not None:
+                L, _ = win_buf.push_and_build(t[i], L_raw, vp)
+            else:
+                L = L_raw
             c0 = time.time()
-            prior = fz.apply(vp) if fz.x is not None else (a.init_pose if a.init_pose is not None else vp)
+            prior_orig = np.asarray(
+                fz.apply(vp) if fz.x is not None else (a.init_pose if a.init_pose is not None else vp),
+                dtype=np.float64,
+            ).copy()
+            icp_prior = prior_orig
             if need_search:
-                sp, _ = search(m, L, prior, xy=a.search_xy, yaw_deg=a.search_yaw)
-                prior = sp
+                sp, _ = search(m, L, prior_orig, xy=a.search_xy, yaw_deg=a.search_yaw)
+                icp_prior = sp
                 stats["search_ms"].append((time.time() - c0) * 1e3)
             c1 = time.time()
-            fix = icp(m, L, prior, lam_min=a.lam_min)
+            fix = icp(m, L, icp_prior, lam_min=a.lam_min)
+            pm = None
+            accepted = False
+            method = "icp"
+            if fix is not None:
+                if fix["inl"] >= a.min_inl:
+                    accepted = True
+                elif use_partial:
+                    pm = _scan_polar_metrics(m, L, fix["pose"])
+                    accepted = accept_partial_overlap(fix, polar=pm, min_inl=a.min_inl)
+                    if accepted:
+                        method = "partial"
+            if (not accepted) and use_multihyp and len(L) >= 16:
+                mh_fix = icp_multihyp(L, m, prior_orig, lam_min=a.lam_min, compute_polar=True)
+                if mh_fix is not None:
+                    mh_pm = mh_fix.get("polar")
+                    mh_ok = (accept_partial_overlap(mh_fix, polar=mh_pm, min_inl=a.min_inl)
+                             if use_partial else (mh_fix["inl"] >= a.min_inl))
+                    mh_pierce = (
+                        mh_pm.get("pierce", mh_pm.get("polar_pierce", 1.0))
+                        if isinstance(mh_pm, dict) else 1.0
+                    )
+                    dxy_m = math.hypot(float(mh_fix["pose"][0]) - float(prior_orig[0]),
+                                       float(mh_fix["pose"][1]) - float(prior_orig[1]))
+                    da_m = abs(_wrap_scalar(float(mh_fix["pose"][2]) - float(prior_orig[2])))
+                    if (mh_ok and dxy_m <= 1.15 and da_m <= math.radians(18.0)
+                            and math.isfinite(float(mh_pierce)) and float(mh_pierce) <= 0.20):
+                        fix = mh_fix
+                        accepted = True
+                        method = "multihyp"
+                        stats["mh_rec"] += 1
+            if (not accepted) and submap_odom is not None and submap_odom.cur_pose is not None:
+                submap_odom.step(t[i], L_raw, vp)
+                if lost_streak >= 5 and lost_streak % 5 == 0 and len(submap_odom.kfs) >= 4:
+                    sub_pts = submap_odom.export_rigid_submap()
+                    if len(sub_pts) >= 32:
+                        rel = relocalize_submap_to_global(
+                            sub_pts, m, prior_orig,
+                            xy_win=max(2.4, float(a.search_xy)),
+                            yaw_win_deg=max(30.0, float(a.search_yaw)),
+                            min_inl=a.min_inl,
+                        )
+                        if rel is not None:
+                            live_ok = True
+                            if len(L) >= 16:
+                                pm_live = _scan_polar_metrics(m, L, rel["pose"])
+                                if pm_live["polar_nb"] >= 8 and pm_live["polar_pierce"] > 0.25:
+                                    live_ok = False
+                            if live_ok:
+                                fix = rel
+                                accepted = True
+                                method = "submap_relock"
+                                stats["sub_relock"] += 1
             stats["ms"].append((time.time() - c1) * 1e3)
-            if fix is not None and fix["inl"] >= a.min_inl:
+            if fix is not None and accepted:
                 stats["fix"] += 1
                 stats["rank"].append(fix["rank"])
                 if fz.x is None:
@@ -3101,13 +4457,24 @@ def cmd_loc(a):
                     r = "init"
                 else:
                     r = fz.update(t[i], fix, vp)
-                    if r == "reset":
+                    if method == "submap_relock" and r in ("rejected", "reset"):
+                        fz.init(fix["pose"], vp, t[i])
+                        need_search = False
+                        r = "init"
+                    elif r == "reset":
                         fz.x = None
                         need_search = True
                         stats["reset"] += 1
                 stats["ok" if r in ("ok", "init") else "rej"] += 1
+                if r in ("ok", "init"):
+                    lost_streak = 0
+                    if submap_odom is not None and fix["rank"] == 3:
+                        submap_odom.anchor(t[i], fix["pose"], vp, L_body=L_raw)
+                else:
+                    lost_streak += 1
             else:
                 fix = None
+                lost_streak += 1
         if fz.x is None:
             continue
         fused = fz.apply(vp)
@@ -3151,6 +4518,655 @@ def cmd_loc(a):
                    header="t,rel_t,truth_x,truth_y,fused_x,fused_y,vio_x,vio_y,fix_x,fix_y,outage,rank", comments="")
 
 
+def _extract_bag_session(bag_dir, mount=(-0.01, 0.0, 0.07), rmin=0.35, rmax=12.5, min_hagl=0.4,
+                         max_tilt_deg=12.0, max_wz_deg=25.0, deskew=True):
+    """Load airborne levelled, yaw-deskewed, anti-smear filtered scans [(t, L_f64, pose_xyyaw), ...] from ROS 2 bag.
+
+    Filters out high-tilt (|roll|,|pitch| > max_tilt_deg) and high-spin (|wz| > max_wz_deg) frames that
+    smear multi-session maps, and deskews remaining clockwise S2 Pro 167 ms revolutions with local yaw rate."""
+    import rosbag2_py
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=bag_dir, storage_id=""), rosbag2_py.ConverterOptions("", ""))
+    types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+    lpos_topics = [x for x in ("/fmu/out/vehicle_local_position_v1", "/fmu/out/vehicle_local_position") if x in types]
+    att_topics = [x for x in ("/fmu/out/vehicle_attitude",) if x in types]
+    want = [x for x in ("/scan",) if x in types] + lpos_topics[:1] + att_topics[:1]
+    cls = {k: get_message(types[k]) for k in want}
+    reader.set_filter(rosbag2_py.StorageFilter(topics=want))
+    scans, ekf = [], []
+    last_att = None
+    while reader.has_next():
+        topic, data, rx_ns = reader.read_next()
+        if topic not in cls:
+            continue
+        m = deserialize_message(data, cls[topic])
+        if hasattr(m, "header"):
+            t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+        else:
+            ts = float(getattr(m, "timestamp", 0))
+            t = ts * 1e-6 if ts > 1e15 else rx_ns * 1e-9
+        if topic == "/scan":
+            st = float(getattr(m, "scan_time", 0.0))
+            scans.append((t, np.array(m.ranges, np.float32), float(m.angle_min), float(m.angle_increment), st))
+        elif topic in att_topics:
+            qw, qx, qy, qz = [float(v) for v in m.q]
+            last_att = (qx, -qy, -qz, qw)
+        elif topic in lpos_topics and last_att is not None:
+            if getattr(m, "xy_valid", True):
+                hagl = float(m.dist_bottom) if getattr(m, "dist_bottom_valid", False) else max(0.0, -float(m.z))
+                ekf.append((t, float(m.x), -float(m.y), hagl) + last_att)
+    if not scans or not ekf:
+        return []
+    ekf_arr = np.asarray(ekf, dtype=np.float64)
+    Te, Xe = poses_of(ekf_arr)
+    ts = np.array([s[0] for s in scans], dtype=np.float64)
+    st_arr = np.array([s[4] for s in scans], dtype=np.float64)
+    if deskew:
+        valid_st = np.where(np.isfinite(st_arr) & (st_arr > 0.03) & (st_arr < 0.50), st_arr, 0.0)
+    else:
+        valid_st = np.zeros_like(st_arr)
+    # Match deskew_scan_yaw(..., ref_frac=0.5): interpolate EKF pose at mid-scan time ts + 0.5 * valid_st
+    t_ref = ts + 0.5 * valid_st
+    Pe = interp_pose(t_ref, Te, Xe)
+    yaw_u = np.unwrap(Xe[:, 5])  # FLU yaw
+    max_tilt = math.radians(float(max_tilt_deg)) if (max_tilt_deg is not None and float(max_tilt_deg) > 0.0) else None
+    max_wz = math.radians(float(max_wz_deg)) if (max_wz_deg is not None and float(max_wz_deg) > 0.0) else None
+    t_lo, t_hi = float(Te[0]) - 0.10, float(Te[-1]) + 0.10
+    out = []
+    for i, (_t, r, a0, da, st) in enumerate(scans):
+        tr = float(t_ref[i])
+        if tr < t_lo or tr > t_hi or Pe[i, 2] < float(min_hagl):
+            continue
+        if max_tilt is not None and (abs(float(Pe[i, 3])) > max_tilt or abs(float(Pe[i, 4])) > max_tilt):
+            continue
+        t0_w = max(float(Te[0]), tr - 0.08)
+        t1_w = min(float(Te[-1]), tr + 0.08)
+        wz_flu = (float(np.interp(t1_w, Te, yaw_u)) - float(np.interp(t0_w, Te, yaw_u))) / max(t1_w - t0_w, 1e-3)
+        if max_wz is not None and abs(wz_flu) > max_wz:
+            continue
+        L, beam_a = level_scan(r, a0, da, Pe[i, 3], Pe[i, 4], mount, rmin=rmin, rmax=rmax, height=Pe[i, 2])
+        if len(L) > 0:
+            if deskew and 0.03 < st < 0.50:
+                L = deskew_scan_yaw(L, beam_a, -wz_flu, st, yaw_off=0.0, ref_frac=0.5)
+            out.append((tr, L, np.array([Pe[i, 0], Pe[i, 1], Pe[i, 5]], dtype=np.float64)))
+    return out
+
+
+def _extract_run_npz_session(path, mount=(-0.01, 0.0, 0.07), rmin=0.35, rmax=12.5,
+                             min_hagl=0.4, poses_mode="ekf"):
+    """Load airborne levelled scans [(t, L_f64, pose_xyyaw), ...] from an extracted scan_loc run .npz."""
+    with np.load(path) as z:
+        run = {k: z[k] for k in z.files}
+    ref_arr, odom_arr, has_truth = _resolve_ref_and_odom(run, poses_mode)
+    Tt, Xt = poses_of(ref_arr)
+    Tv, Xv = poses_of(odom_arr)
+    t = run["scan_t"]
+    idx = np.nonzero((t > max(Tv[0], Tt[0]) + 0.5) & (t < min(Tv[-1], Tt[-1])))[0]
+    if len(idx) == 0:
+        return []
+    PV = interp_pose(t[idx], Tv, Xv)
+    PT = interp_pose(t[idx], Tt, Xt)
+    rm_in = 0.15 if has_truth else float(rmin)
+    out = []
+    for j, i in enumerate(idx):
+        h = PT[j, 2]
+        if h < float(min_hagl):
+            continue
+        L, _ = level_scan(run["scans"][i], float(run["angle_min"]), float(run["angle_inc"]),
+                          PV[j, 3], PV[j, 4], mount, rmin=rm_in, rmax=rmax, height=h)
+        if len(L) > 0:
+            out.append((float(t[i]), L, np.array([PV[j, 0], PV[j, 1], PV[j, 5]], dtype=np.float64)))
+    return out
+
+
+def _farthest_anchors(gmap, max_anchors=8, min_sep=2.8):
+    """Select up to max_anchors spatially diverse anchor poses inside GridMap gmap."""
+    anchors = []
+    poses_ex = (getattr(gmap, "extra", None) or {}).get("poses")
+    if poses_ex is not None and len(poses_ex) > 0:
+        pa = np.asarray(poses_ex, dtype=np.float64)
+        if pa.ndim == 2 and pa.shape[1] >= 4:
+            fin = np.isfinite(pa[:, 1:4]).all(axis=1)
+            vp = pa[fin, 1:4]
+            if len(vp) > 0:
+                sub = vp[::max(1, len(vp) // 120)]
+                anchors.append((float(sub[0, 0]), float(sub[0, 1]), float(sub[0, 2])))
+                dmin = np.hypot(sub[:, 0] - anchors[0][0], sub[:, 1] - anchors[0][1])
+                while len(anchors) < int(max_anchors):
+                    i_far = int(np.argmax(dmin))
+                    if float(dmin[i_far]) < float(min_sep):
+                        break
+                    ap = (float(sub[i_far, 0]), float(sub[i_far, 1]), float(sub[i_far, 2]))
+                    anchors.append(ap)
+                    dmin = np.minimum(dmin, np.hypot(sub[:, 0] - ap[0], sub[:, 1] - ap[1]))
+    if not anchors:
+        oy, ox = np.nonzero(gmap.occ)
+        if len(ox) > 0:
+            cx = float(gmap.origin[0] + (ox.mean() + 0.5) * gmap.res)
+            cy = float(gmap.origin[1] + (oy.mean() + 0.5) * gmap.res)
+            anchors.append((cx, cy, 0.0))
+        else:
+            anchors.append((0.0, 0.0, 0.0))
+    return anchors
+
+
+def _carve_gridmap_occ(g, ray_scans, min_occ_prob=0.45, hit_margin=0.45, miss_weight=0.40,
+                       min_hits=2, max_ray_scans=600, clear_r=0.35, protected_pts=None):
+    """Cartographer hit/miss free-space ray carving for global multi-session GridMaps (Py3.6.9).
+
+    Extends Submap2D._carve_static_occ across all merged session poses:
+      - Steps along each beam at grid resolution (step=res) stopping hit_margin (0.45 m) before the
+        endpoint so cross-session alignment jitter (10-30 cm) never erodes real static walls while
+        rays shooting past transient bystanders, turn smears, and interior ghosts carve them out.
+      - Clears the quadcopter's own swept airborne body corridor (radius clear_r=0.35 m) where no
+        static wall can physically exist, preserving sub-cell cellpt precision on remaining walls.
+      - Protects pre-existing GridMap seed cells (`protected_pts`) from miss-carving so glancing
+        rays from newer sessions never erase static seed walls that had 0 raw-ray hits."""
+    if g is None or int(g.occ.sum()) == 0 or not ray_scans or len(ray_scans) < 6:
+        return g
+    ox, oy = float(g.origin[0]), float(g.origin[1])
+    res_f = float(g.res)
+    inv_res = 1.0 / res_f
+    nx, ny = int(g.nx), int(g.ny)
+    hits = np.zeros((ny, nx), dtype=np.int32)
+    misses = np.zeros((ny, nx), dtype=np.int32)
+    body_clear = np.zeros((ny, nx), dtype=bool)
+    seed_mask = np.zeros((ny, nx), dtype=bool)
+    if protected_pts is not None and len(protected_pts) > 0:
+        pp = _clean_scan_2d(protected_pts, dtype=np.float64)
+        if len(pp) > 0:
+            fx_s = np.floor((pp[:, 0] - ox) / res_f)
+            fy_s = np.floor((pp[:, 1] - oy) / res_f)
+            ok_s = np.isfinite(fx_s) & np.isfinite(fy_s) & (fx_s >= 0.0) & (fx_s < nx) & (fy_s >= 0.0) & (fy_s < ny)
+            if np.any(ok_s):
+                seed_mask[fy_s[ok_s].astype(np.int32), fx_s[ok_s].astype(np.int32)] = True
+    cr_cells = max(0, int(round(float(clear_r) * inv_res)))
+
+    n_ray = len(ray_scans)
+    step_s = max(1, n_ray // max(1, int(max_ray_scans)))
+    s_grid = np.arange(res_f, 12.2, res_f, dtype=np.float64)
+    hm = float(hit_margin)
+    for T_w, L_b in ray_scans[::step_s]:
+        L = _clean_scan_2d(L_b, dtype=np.float64)
+        if len(L) == 0:
+            continue
+        px, py, pyaw = float(T_w[0]), float(T_w[1]), float(T_w[2])
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pyaw)):
+            continue
+        if cr_cells > 0:
+            cx_i = int(math.floor((px - ox) * inv_res))
+            cy_i = int(math.floor((py - oy) * inv_res))
+            y0, y1 = max(0, cy_i - cr_cells), min(ny, cy_i + cr_cells + 1)
+            x0, x1 = max(0, cx_i - cr_cells), min(nx, cx_i + cr_cells + 1)
+            if y0 < y1 and x0 < x1:
+                body_clear[y0:y1, x0:x1] = True
+        c, s = math.cos(pyaw), math.sin(pyaw)
+        rx = c * L[:, 0] - s * L[:, 1]
+        ry = s * L[:, 0] + c * L[:, 1]
+        fx_h = np.floor((rx + px - ox) * inv_res)
+        fy_h = np.floor((ry + py - oy) * inv_res)
+        ok_h = np.isfinite(fx_h) & np.isfinite(fy_h) & (fx_h >= 0.0) & (fx_h < nx) & (fy_h >= 0.0) & (fy_h < ny)
+        if np.any(ok_h):
+            np.add.at(hits, (fy_h[ok_h].astype(np.int32), fx_h[ok_h].astype(np.int32)), 1)
+        r = np.hypot(rx, ry)
+        long_m = (r >= hm + 0.15) & (r <= 12.5)
+        if np.any(long_m):
+            rl = r[long_m]
+            ux = rx[long_m] / rl
+            uy = ry[long_m] / rl
+            valid = s_grid[None, :] <= (rl[:, None] - hm)
+            sx = px + ux[:, None] * s_grid[None, :]
+            sy = py + uy[:, None] * s_grid[None, :]
+            fx_m = np.floor((sx - ox) * inv_res)
+            fy_m = np.floor((sy - oy) * inv_res)
+            inb = valid & np.isfinite(fx_m) & np.isfinite(fy_m) & (fx_m >= 0.0) & (fx_m < nx) & (fy_m >= 0.0) & (fy_m < ny)
+            if np.any(inb):
+                np.add.at(misses, (fy_m[inb].astype(np.int32), fx_m[inb].astype(np.int32)), 1)
+
+    occ_y, occ_x = np.nonzero(g.occ)
+    h_v = hits[occ_y, occ_x].astype(np.float64)
+    m_v = misses[occ_y, occ_x].astype(np.float64)
+    bc_v = body_clear[occ_y, occ_x]
+    seed_v = seed_mask[occ_y, occ_x]
+    prob = h_v / np.maximum(h_v + float(miss_weight) * m_v, 1e-6)
+    keep = (~bc_v) & (seed_v | (m_v <= 2.0) | (prob >= float(min_occ_prob)))
+    if int(keep.sum()) < 24 or int(keep.sum()) == len(occ_y):
+        return g
+    if g.cellpt is not None:
+        pts_keep = g.cellpt[occ_y[keep], occ_x[keep]].astype(np.float64)
+    else:
+        pts_keep = _grid_occ_pts(g, dtype=np.float64)[keep]
+    mh = max(1, int(min_hits))
+    g_out = GridMap.build(np.repeat(pts_keep, mh, axis=0), res=g.res, min_hits=mh)
+    if hasattr(g, "extra"):
+        g_out.extra = dict(g.extra)
+    return g_out
+
+
+def _select_spatial_probes(sup_scans, max_probes=14, min_pts=28):
+    """Select up to max_probes spatially diverse dense scans via farthest-point XY sampling.
+
+    Prevents long hovers in a single corner (e.g. 74% of Flight #11) from placing 10/14 probes at the
+    exact same spot where a symmetric corner alias could rack up spurious probe consensus."""
+    dense = [i for i, (_t, L, _p) in enumerate(sup_scans) if len(L) >= int(min_pts)]
+    if len(dense) < 4:
+        dense = sorted(range(len(sup_scans)), key=lambda i: len(sup_scans[i][1]), reverse=True)[:16]
+        dense.sort()
+    if not dense:
+        return []
+    mp = max(1, int(max_probes))
+    if len(dense) <= mp:
+        return list(dense)
+    pts = np.array([[float(sup_scans[i][2][0]), float(sup_scans[i][2][1])] for i in dense], dtype=np.float64)
+    chosen = [0]
+    dmin = np.hypot(pts[:, 0] - pts[0, 0], pts[:, 1] - pts[0, 1])
+    while len(chosen) < mp:
+        nxt = int(np.argmax(dmin))
+        if float(dmin[nxt]) < 0.25:
+            break
+        chosen.append(nxt)
+        dmin = np.minimum(dmin, np.hypot(pts[:, 0] - pts[nxt, 0], pts[:, 1] - pts[nxt, 1]))
+    if len(chosen) < min(mp, len(dense)):
+        need = min(mp, len(dense))
+        even = [int(round(k * (len(dense) - 1) / max(need - 1, 1))) for k in range(need)]
+        for ei in even:
+            if ei not in chosen:
+                chosen.append(ei)
+                if len(chosen) >= need:
+                    break
+    chosen.sort()
+    return [dense[c] for c in chosen]
+
+
+def _align_session_to_map(g_global, scans_sess, min_inl=0.50, min_agree=2):
+    """Align a scan session [(t, L, pose_xyyaw), ...] into g_global via 360-deg BnB + multi-scan polar consensus."""
+    if g_global is None or int(g_global.occ.sum()) < 30 or not scans_sess:
+        return None, 0.0, 0
+    # Build super-scans for sparse frames so cross-session overlap works even in 4-12 m sparse wings
+    wb = ScanWindowBuffer(max_scans=5, max_age_s=1.0, dense_thr=36, voxel_size=0.06)
+    sup_scans = []
+    for (t_s, L_s, P_s) in scans_sess:
+        L_sup, _ = wb.push_and_build(t_s, L_s, P_s)
+        sup_scans.append((t_s, L_sup, P_s))
+    probe_idx = _select_spatial_probes(sup_scans, max_probes=14, min_pts=28)
+    if not probe_idx:
+        return None, 0.0, 0
+    # Build hover-invariant spatial verification set: at most 1 densest scan per 0.75 m XY cell
+    # so a 55 s hover in one corner gets 1 vote while every distinct visited room/corridor votes
+    cell_best = {}
+    for i_s, (_t, L_s, P_s) in enumerate(sup_scans):
+        n_s = len(L_s)
+        if n_s < 24:
+            continue
+        ck = (int(math.floor(float(P_s[0]) / 0.75)), int(math.floor(float(P_s[1]) / 0.75)))
+        prev = cell_best.get(ck)
+        if prev is None or n_s > prev[0]:
+            cell_best[ck] = (n_s, i_s)
+    v_set = set(probe_idx)
+    if cell_best:
+        # Cap at 28 cells prioritizing densest scans across distinct spatial cells
+        top_cells = sorted(cell_best.values(), key=lambda x: x[0], reverse=True)[:28]
+        for _n, i_s in top_cells:
+            v_set.add(i_s)
+    verify_idx = sorted(v_set)
+    anchors = _farthest_anchors(g_global, max_anchors=10, min_sep=2.6)
+    pyr = bnb_pyramid_u8(g_global, sigma=0.22, max_depth=4)
+
+    # Search ALL spatially-diverse seed probes spanning the session (a session may start in an
+    # unmapped wing and fly back into the mapped room near the end, as in Flight #10/#11 RTH!).
+    best = None  # (score, T_g_from_s, mean_inl, n_agree)
+    for pi in probe_idx:
+        _, L0, P0 = sup_scans[pi]
+        if len(L0) < 18:
+            continue
+        L0_c = L0[::max(1, len(L0) // 100)]
+        seeds = []
+        for anc in anchors:
+            rb = bnb_u8_search(
+                pyr, L0_c, anc, xy=3.8, yaw_deg=180.0, ang_step_deg=6.0,
+                h_leaf=2, min_score_frac=0.30, return_topk=3,
+                topk_margin=0.90, nms_xy=0.45, nms_yaw_deg=15.0,
+            )
+            if rb is not None and rb["matched"]:
+                for sp in rb.get("topk_poses", (tuple(rb["pose"]),)):
+                    seeds.append(sp)
+        for sp in seeds:
+            fx0 = icp(g_global, L0, sp, min_pts=16, kernel="cauchy", zhang_remap=True)
+            if fx0 is None or fx0["rank"] != 3:
+                continue
+            mt0 = _scan_polar_metrics(g_global, L0, fx0["pose"])
+            # Allow higher pierce only on crisp matches (inl >= 0.70, med_res <= 0.045) for legacy uncarved maps
+            p0_lim = 0.65 if (fx0["inl"] >= 0.70 and mt0["med_res"] <= 0.045) else 0.35
+            if mt0["med_res"] > 0.085 or (mt0["polar_nb"] >= 8 and mt0["polar_pierce"] > p0_lim):
+                continue
+            if not accept_partial_overlap(fx0, polar=mt0, min_inl=min_inl, max_pierce=p0_lim, max_med_res=0.085):
+                continue
+            T_al = _se2_compose(fx0["pose"], _se2_inv(P0))
+            p0_val = float(mt0["polar_pierce"]) if mt0["polar_nb"] >= 8 else 0.0
+            inls = [float(mt0["inl10"])]
+            pierces = [p0_val]
+            ag_xy = [(float(fx0["pose"][0]), float(fx0["pose"][1]))]
+            T_r3_list = [T_al]
+            n_r3 = 1
+            for pj in verify_idx:
+                if pj == pi:
+                    continue
+                _, Lj, Pj = sup_scans[pj]
+                if len(Lj) < 16:
+                    continue
+                prj = _se2_compose(T_al, Pj)
+                fxj = icp(g_global, Lj, prj, min_pts=16, kernel="gm", zhang_remap=True)
+                if fxj is None or fxj["rank"] < 2:
+                    continue
+                dxy = math.hypot(float(fxj["pose"][0]) - float(prj[0]), float(fxj["pose"][1]) - float(prj[1]))
+                da = abs(_wrap_scalar(float(fxj["pose"][2]) - float(prj[2])))
+                if dxy > 0.45 or da > math.radians(8.0):
+                    continue
+                mtj = _scan_polar_metrics(g_global, Lj, fxj["pose"])
+                pj_lim = 0.65 if (fxj["inl"] >= 0.70 and mtj["med_res"] <= 0.045) else 0.35
+                if mtj["polar_nb"] >= 8 and mtj["polar_pierce"] > pj_lim:
+                    continue
+                if not accept_partial_overlap(fxj, polar=mtj, min_inl=max(0.35, min_inl - 0.05),
+                                              max_pierce=pj_lim, max_med_res=0.085):
+                    continue
+                inls.append(float(fxj["inl"]))
+                pierces.append(float(mtj["polar_pierce"]) if mtj["polar_nb"] >= 8 else 0.0)
+                ag_xy.append((float(fxj["pose"][0]), float(fxj["pose"][1])))
+                if fxj["rank"] == 3:
+                    n_r3 += 1
+                    T_r3_list.append(_se2_compose(fxj["pose"], _se2_inv(Pj)))
+            n_ag = len(inls)
+            if n_ag >= min(int(min_agree), len(verify_idx)):
+                mean_inl = float(np.mean(inls))
+                mean_pierce = float(np.mean(pierces))
+                if len(ag_xy) >= 2:
+                    axy = np.asarray(ag_xy, dtype=np.float64)
+                    span_m = float(math.hypot(float(axy[:, 0].max() - axy[:, 0].min()),
+                                              float(axy[:, 1].max() - axy[:, 1].min())))
+                else:
+                    span_m = 0.0
+                net_vote = sum(max(0.05 * iv, iv - 1.35 * pv) for iv, pv in zip(inls, pierces))
+                sc = (float(net_vote) + 0.15 * float(n_r3) + 0.15 * min(span_m, 8.0)
+                      - 2.0 * mean_pierce - 1.5 * float(mt0["med_res"]))
+                if best is None or sc > best[0]:
+                    # Refine transform via coordinate-wise median across agreeing rank-3 scans
+                    # (eliminates single-probe EKF jitter on cross-session multi-flight merges).
+                    if len(T_r3_list) >= 3:
+                        Ta = np.asarray(T_r3_list, dtype=np.float64)
+                        y0 = float(T_al[2])
+                        dy = np.array([_wrap_scalar(float(a) - y0) for a in Ta[:, 2]], dtype=np.float64)
+                        T_ref = np.array([
+                            float(np.median(Ta[:, 0])),
+                            float(np.median(Ta[:, 1])),
+                            _wrap_scalar(y0 + float(np.median(dy))),
+                        ], dtype=np.float64)
+                    else:
+                        T_ref = T_al
+                    best = (sc, T_ref, mean_inl, n_ag)
+        if best is not None and best[3] >= max(12, len(verify_idx) - 4) and best[2] >= 0.72:
+            break
+    if best is None:
+        return None, 0.0, 0
+    return best[1], best[2], best[3]
+
+
+def _align_gridmap_to_map(g_global, g_other, min_inl=0.45):
+    """Align a second GridMap g_other into g_global via 360-deg BnB search on occupied wall points."""
+    pts_o = _grid_occ_pts(g_other, dtype=np.float64)
+    if len(pts_o) < 30 or g_global is None or int(g_global.occ.sum()) < 30:
+        return None, 0.0
+    p0 = _farthest_anchors(g_other, max_anchors=1)[0]
+    c0, s0 = math.cos(-p0[2]), math.sin(-p0[2])
+    dx = pts_o[:, 0] - p0[0]
+    dy = pts_o[:, 1] - p0[1]
+    L_rel = np.column_stack((c0 * dx - s0 * dy, s0 * dx + c0 * dy))
+    # Subsample to <= 180 points for fast BnB, <= 600 points for ICP
+    L_c = L_rel[::max(1, len(L_rel) // 160)]
+    L_f = L_rel[::max(1, len(L_rel) // 600)]
+    pyr = bnb_pyramid(g_global, sigma=0.22, max_depth=4)
+    anchors = _farthest_anchors(g_global, max_anchors=6, min_sep=3.0)
+    best = None
+    for anc in anchors:
+        rb = bnb_search_batched(
+            pyr, L_c, anc, xy=4.0, yaw_deg=180.0, ang_step_deg=5.0,
+            h_leaf=2, h_root=4, min_score_frac=0.25, return_topk=3,
+            topk_margin=0.88, nms_xy=0.50, nms_yaw_deg=15.0,
+        )
+        if rb is None or not rb["matched"]:
+            continue
+        for sp in rb.get("topk_poses", (tuple(rb["pose"]),)):
+            fx = icp(g_global, L_f, sp, min_pts=20, gate=0.6, kernel="cauchy", zhang_remap=True)
+            if fx is None or fx["rank"] != 3 or fx["inl"] < min_inl:
+                continue
+            sc = float(fx["inl"])
+            if best is None or sc > best[0]:
+                T_al = _se2_compose(fx["pose"], _se2_inv(p0))
+                best = (sc, T_al)
+    if best is None:
+        return None, 0.0
+    return best[1], best[0]
+
+
+def merge_sessions_to_map(sources, out_path=None, res=0.05, min_hits=2, rmax=12.5,
+                          mount=(-0.01, 0.0, 0.07), close_loop=True, window_scans=5,
+                          poses_mode="ekf", verbose=False, carve=True):
+    """Multi-session pose-graph map builder & merger (SLAM Toolbox lifelong mapping, Macenski 2021).
+
+    Each item in `sources` may be:
+      - a GridMap object,
+      - a dict {"scans": [(t, L_body, pose_xyyaw), ...], "label": str},
+      - a path to a GridMap .npz, an extracted run .npz, or a ROS 2 bag directory.
+    Aligns every subsequent session into source[0]'s frame via 360-deg BnB + multi-scan polar consensus,
+    refines each session's trajectory against the growing global map using ScanWindowBuffer + Fuser
+    (+ optional 2D pose-graph loop closure), applies Cartographer hit/miss free-space ray carving
+    (when carve=True, default) to erase transient bystanders/turn smears/interior ghosts, and merges
+    all static walls into one unified GridMap. Returns (g_merged, summary_dict)."""
+    if not sources:
+        raise ValueError("merge_sessions_to_map requires at least one source")
+    t0 = time.time()
+    res_f = float(res)
+    mh = max(1, int(min_hits))
+    rm_f = float(rmax)
+
+    world_chunks = []
+    grid_seed_chunks = []  # world wall points from kind=="grid" seed maps protected from miss-carving
+    all_poses = []
+    ray_scans = []  # (pose_xyyaw, L_body) across all merged scan sessions for global hit/miss carving
+    g_cur = None
+    sess_reports = []
+    n_merged = 0
+
+    for idx_s, src in enumerate(sources):
+        kind = None
+        label = "src_%d" % idx_s
+        g_in = None
+        scans_in = None
+
+        if isinstance(src, GridMap):
+            kind = "grid"
+            g_in = src
+            label = "grid_%d" % idx_s
+        elif isinstance(src, dict) and "scans" in src:
+            kind = "scans"
+            scans_in = src["scans"]
+            label = str(src.get("label", label))
+        elif isinstance(src, str):
+            label = os.path.basename(src.rstrip("/"))
+            if os.path.isdir(src):
+                kind = "scans"
+                scans_in = _extract_bag_session(src, mount=mount, rmax=rm_f)
+            elif os.path.isfile(src):
+                with np.load(src) as z:
+                    files = set(z.files)
+                if "occ" in files:
+                    kind = "grid"
+                    g_in = GridMap.load(src, precompute_tables=False)
+                elif "scans" in files:
+                    kind = "scans"
+                    scans_in = _extract_run_npz_session(src, mount=mount, rmax=rm_f, poses_mode=poses_mode)
+                else:
+                    raise ValueError("unrecognized .npz source: %s" % src)
+            else:
+                raise ValueError("source not found: %s" % src)
+        else:
+            raise ValueError("unsupported source type at index %d" % idx_s)
+
+        if kind == "grid":
+            pts_o = _grid_occ_pts(g_in, dtype=np.float64)
+            if len(pts_o) == 0:
+                sess_reports.append({"label": label, "kind": "grid", "merged": False, "reason": "empty"})
+                continue
+            if g_cur is None:
+                T_al = np.zeros(3, dtype=np.float64)
+                inl_al = 1.0
+            else:
+                T_al, inl_al = _align_gridmap_to_map(g_cur, g_in)
+                if T_al is None:
+                    sess_reports.append({"label": label, "kind": "grid", "merged": False, "reason": "align_failed"})
+                    continue
+            pts_w = _pts_world_2d(pts_o, T_al)
+            grid_seed_chunks.append(pts_w)
+            world_chunks.append(np.repeat(pts_w, mh, axis=0))
+            poses_ex = (getattr(g_in, "extra", None) or {}).get("poses")
+            if poses_ex is not None and len(poses_ex) > 0:
+                pa = np.asarray(poses_ex, dtype=np.float64)
+                if pa.ndim == 2 and pa.shape[1] >= 4:
+                    p_tr = np.empty((len(pa), 4), dtype=np.float64)
+                    p_tr[:, 0] = pa[:, 0]
+                    for r_i in range(len(pa)):
+                        pw = _se2_compose(T_al, pa[r_i, 1:4])
+                        p_tr[r_i, 1:4] = pw
+                    all_poses.append(p_tr)
+            g_cur = GridMap.build(np.concatenate(world_chunks, axis=0), res=res_f, min_hits=mh)
+            if all_poses:
+                g_cur.extra = {"poses": np.concatenate(all_poses, axis=0), "rmax": np.array(rm_f)}
+            n_merged += 1
+            sess_reports.append({
+                "label": label, "kind": "grid", "merged": True, "align_inl": round(inl_al, 3),
+                "T_align": [round(float(v), 4) for v in T_al], "occ_after": int(g_cur.occ.sum()),
+            })
+            if verbose:
+                print("merge [%s] grid: inl=%.2f occ=%d" % (label, inl_al, int(g_cur.occ.sum())), flush=True)
+            continue
+
+        # Scan session
+        if not scans_in:
+            sess_reports.append({"label": label, "kind": "scans", "merged": False, "reason": "empty"})
+            continue
+
+        # Optional per-session intra-flight pose-graph loop closure first
+        U_s = np.array([[t, float(p[0]), float(p[1]), float(p[2])] for (t, _L, p) in scans_in], dtype=np.float64)
+        L_s = [_clean_scan_2d(L, dtype=np.float64) for (_t, L, _p) in scans_in]
+        n_loops = 0
+        if close_loop and len(U_s) >= 30:
+            try:
+                U_s, n_loops = _close_pose_graph(U_s, L_s, step_kf=15, window_scans=window_scans)
+            except ImportError:
+                n_loops = 0
+
+        if g_cur is None:
+            T_al = np.zeros(3, dtype=np.float64)
+            inl_al = 1.0
+            n_ag = len(U_s)
+            U_global = U_s.copy()
+        else:
+            scans_opt = [(float(U_s[k, 0]), L_s[k], U_s[k, 1:4]) for k in range(len(U_s))]
+            T_al, inl_al, n_ag = _align_session_to_map(g_cur, scans_opt)
+            if T_al is None:
+                sess_reports.append({"label": label, "kind": "scans", "merged": False, "reason": "align_failed"})
+                continue
+            # Refine session trajectory against g_cur via ScanWindowBuffer + Fuser (anchors overlap while
+            # letting unmapped frontier wings track smoothly from the aligned odometry without snaps)
+            U_global = np.empty_like(U_s)
+            fz = Fuser(q_p=0.05, q_yaw_deg=0.25, reset_after=8)
+            wb = ScanWindowBuffer(max_scans=max(1, int(window_scans)), max_age_s=1.0, dense_thr=36, voxel_size=0.06)
+            p_init_g = _se2_compose(T_al, U_s[0, 1:4])
+            fz.init(p_init_g, U_s[0, 1:4], float(U_s[0, 0]))
+            for k in range(len(U_s)):
+                tk = float(U_s[k, 0])
+                vp = U_s[k, 1:4]
+                L_sup, _ = wb.push_and_build(tk, L_s[k], vp)
+                prior = fz.apply(vp)
+                if len(L_sup) >= 16:
+                    fx = icp(g_cur, L_sup, prior, min_pts=16, kernel="gm", zhang_remap=True)
+                    if fx is not None and fx["rank"] == 3 and fx["inl"] >= 0.55:
+                        dxy = math.hypot(float(fx["pose"][0]) - float(prior[0]), float(fx["pose"][1]) - float(prior[1]))
+                        da = abs(_wrap_scalar(float(fx["pose"][2]) - float(prior[2])))
+                        if dxy <= 0.35 and da <= math.radians(6.0):
+                            mt_k = _scan_polar_metrics(g_cur, L_sup, fx["pose"])
+                            if mt_k["polar_nb"] < 8 or mt_k["polar_pierce"] <= 0.22:
+                                fz.update(tk, fx, vp)
+                pg = fz.apply(vp)
+                U_global[k, 0] = tk
+                U_global[k, 1:4] = pg
+
+        pts_sess = [_pts_world_2d(L_s[k], U_global[k, 1:4]) for k in range(len(U_global)) if len(L_s[k]) > 0]
+        if pts_sess:
+            world_chunks.append(np.concatenate(pts_sess, axis=0))
+        all_poses.append(U_global)
+        # Keep proportional rays from this session for cross-session free-space carving
+        for k in range(0, len(U_global), 2):
+            if len(L_s[k]) > 0:
+                ray_scans.append((U_global[k, 1:4].copy(), L_s[k]))
+        g_cur = GridMap.build(np.concatenate(world_chunks, axis=0), res=res_f, min_hits=mh)
+        if carve and len(ray_scans) >= 6:
+            prot = np.concatenate(grid_seed_chunks, axis=0) if grid_seed_chunks else None
+            g_cur = _carve_gridmap_occ(g_cur, ray_scans, min_hits=mh, max_ray_scans=600, protected_pts=prot)
+        poses_cat = np.concatenate(all_poses, axis=0)
+        if len(poses_cat) > 2000:
+            poses_cat = poses_cat[np.linspace(0, len(poses_cat) - 1, 2000, dtype=int)]
+        g_cur.extra = {"poses": poses_cat, "rmax": np.array(rm_f), "n_sessions": np.array(n_merged + 1)}
+        n_merged += 1
+        sess_reports.append({
+            "label": label, "kind": "scans", "merged": True, "n_scans": len(U_s),
+            "n_loops": n_loops, "align_inl": round(inl_al, 3), "n_agree": n_ag,
+            "T_align": [round(float(v), 4) for v in T_al], "occ_after": int(g_cur.occ.sum()),
+        })
+        if verbose:
+            print("merge [%s] %d scans (loops=%d, inl=%.2f, agree=%d) -> %dx%d, %d occ" % (
+                label, len(U_s), n_loops, inl_al, n_ag, g_cur.nx, g_cur.ny, int(g_cur.occ.sum())), flush=True)
+
+    if g_cur is None:
+        raise RuntimeError("merge_sessions_to_map: no valid source could be merged")
+
+    poses_final = np.concatenate(all_poses, axis=0) if all_poses else np.zeros((0, 4), dtype=np.float64)
+    if len(poses_final) > 2000:
+        poses_final = poses_final[np.linspace(0, len(poses_final) - 1, 2000, dtype=int)]
+    g_cur.extra = {"poses": poses_final, "rmax": np.array(rm_f), "n_sessions": np.array(n_merged)}
+    if out_path:
+        tmp = out_path + ".tmp.npz"
+        try:
+            g_cur.save(tmp, poses=poses_final, rmax=np.array(rm_f, float), n_sessions=np.array(n_merged, int))
+            os.replace(tmp, out_path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    summary = {
+        "n_merged": n_merged,
+        "nx": int(g_cur.nx),
+        "ny": int(g_cur.ny),
+        "occ": int(g_cur.occ.sum()),
+        "elapsed_s": round(time.time() - t0, 2),
+        "sessions": sess_reports,
+    }
+    return g_cur, summary
+
+
+def cmd_merge(a):
+    g, info = merge_sessions_to_map(
+        a.sources, out_path=a.out, res=a.res, min_hits=a.min_hits, rmax=a.rmax,
+        mount=tuple(a.mount), close_loop=a.close_loop, window_scans=a.window,
+        poses_mode=a.poses, verbose=True, carve=a.carve,
+    )
+    print("merged %d source(s) -> %s (%dx%d cells, %d occupied, %.1f s)" % (
+        info["n_merged"], a.out, info["nx"], info["ny"], info["occ"], info["elapsed_s"]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -3172,6 +5188,8 @@ def main():
         p.add_argument("--q-yaw", type=float, default=0.2)
         p.add_argument("--lam-min", type=float, default=40.0)
         p.add_argument("--every", type=int, default=1, help="use every Nth scan")
+        p.add_argument("--window", type=int, default=1,
+                       help="adaptive sliding-window scan count for sparse scans (< 36 pts; 1 = single scan)")
     p = sub.choices["map"]
     p.add_argument("--poses", choices=("slam", "vio", "ekf", "truth"), default="slam")
     p.add_argument("--min-hits", type=int, default=2)
@@ -3187,7 +5205,25 @@ def main():
     p.add_argument("--init-pose", type=float, nargs=3, default=None)
     p.add_argument("--height-truth", action="store_true")
     p.add_argument("--outage", help="A-B s after the first fix: no fixes (VIO alone)")
+    p.add_argument("--partial-overlap", action="store_true",
+                   help="accept verified partial-overlap fixes at map boundaries (accept_partial_overlap)")
+    p.add_argument("--multihyp", action="store_true",
+                   help="recover prior-drift ICP misses via coarse-to-fine icp_multihyp")
+    p.add_argument("--submap-relock", action="store_true",
+                   help="run LocalSubmapOdom during blackouts and relock via relocalize_submap_to_global")
     p.add_argument("--csv")
+    mg = sub.add_parser("merge")
+    mg.add_argument("out", help="output unified GridMap .npz")
+    mg.add_argument("sources", nargs="+", help="input GridMap .npz, extracted run .npz, or ROS 2 bag dirs")
+    mg.add_argument("--mount", type=float, nargs=3, default=[-0.01, 0.0, 0.07], help="lidar mount in body FLU")
+    mg.add_argument("--poses", choices=("ekf", "vio", "truth"), default="ekf")
+    mg.add_argument("--res", type=float, default=0.05)
+    mg.add_argument("--min-hits", type=int, default=2)
+    mg.add_argument("--rmax", type=float, default=12.5)
+    mg.add_argument("--window", type=int, default=5)
+    mg.add_argument("--no-close-loop", dest="close_loop", action="store_false", default=True)
+    mg.add_argument("--no-carve", dest="carve", action="store_false", default=True,
+                    help="disable Cartographer hit/miss free-space ray carving during merge")
     a = ap.parse_args()
     if a.cmd == "extract":
         extract(a.bag, a.out, a.vio_est)
@@ -3195,6 +5231,8 @@ def main():
         cmd_map(a)
     elif a.cmd == "loc":
         cmd_loc(a)
+    elif a.cmd == "merge":
+        cmd_merge(a)
     else:
         ap.print_help()
 

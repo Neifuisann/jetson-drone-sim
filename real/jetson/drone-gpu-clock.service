@@ -1,0 +1,14 @@
+# Jetson Nano A02. Keep camera CUDA kernels responsive between 15 Hz frames.
+# Only raise the minimum. Leave the power mode, governor and thermal limits alone.
+[Unit]
+Description=Set Nano GPU minimum to 460.8 MHz for stereo processing
+After=nv.service nvpmodel.service
+Before=vio-autostart.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'cd /sys/class/devfreq/57000000.gpu; grep -qw 460800000 available_frequencies; if [ "$(cat min_freq)" -lt 460800000 ]; then echo 460800000 > min_freq; fi; test "$(cat min_freq)" -ge 460800000'
+
+[Install]
+WantedBy=multi-user.target

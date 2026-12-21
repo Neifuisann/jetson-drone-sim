@@ -508,6 +508,14 @@ clean on the bench (props off, `dshot status` errors) and the motor 2 signal wir
 
 ---
 
+### RTH switch SC on AUX1 (applied 2026-12-19 20:17)
+
+`RC_MAP_AUX1 7` (`real/params/kakuteh7_px4_rc_aux1_sc.params`, backup
+`fc_backup/kakuteh7_px4_1180_20261219_2017_pre_rc_aux1_sc.params`): RadioMaster Pocket `SC` (ch7, RC7 1000/1500/2000,
+not reversed) reaches the Jetson as `manual_control_setpoint.aux1`; `offboard_exec.py` starts RTH on SC up and cancels
+on SC leaving up ([rth-precision-land.md](rth-precision-land.md)). PX4 itself uses no AUX1 function here. SC = ch7 is
+the Pocket default; checked on the bench 2026-12-19 ~20:30: SC up read `aux1 +1.00` on the Jetson.
+
 ## Previous: ArduPilot Firmware (2026-11-23 to 2026-11-25)
 
 Previous USB ID: `/dev/serial/by-id/usb-ArduPilot_KakuteH7_3A001D000251333338333038-if00` (1209:5741).
