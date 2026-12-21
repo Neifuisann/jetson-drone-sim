@@ -7345,7 +7345,7 @@ def main():
             "submap_relock_n": sr_n,
             "tech": {
                 "fusion_ekf": bool(a.fusion_ekf),
-                "online_cal": bool(belly_cal_active),
+                "online_cal": bool(belly is not None and getattr(belly, "online_cal", False)),
                 "depth_vlidar": bool(a.depth_vlidar),
                 "lidar_window": int(a.lidar_window),
                 "home_anchor": bool(not a.no_home_anchor),
