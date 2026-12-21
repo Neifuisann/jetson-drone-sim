@@ -1537,5 +1537,76 @@ class TestMilestone3UnifiedNavHardening(unittest.TestCase):
         self.assertGreater(float(act["vn"]), 0.35, "goto->goto stalled on transition: %s" % act)
 
 
+class TestRdDefaultsAndDashboard(unittest.TestCase):
+    def test_vio_autostart_defaults_auto_map(self):
+        import vio_autostart as va
+        self.assertEqual(va.DEFAULT["lidar_map"], "auto")
+
+    def test_bench_ctl_flight_state_includes_ir_texture_and_pad_fix(self):
+        import bench_ctl as bc
+        st = bc.flight_state()
+        self.assertIn("ir_texture", st)
+        self.assertIn("pad_fix", st)
+
+    def test_offboard_node_has_bat_sag_comp_flag(self):
+        node_py = os.path.join(REPO, "real", "jetson", "offboard_node.py")
+        txt = open(node_py).read()
+        self.assertIn('"--bat-sag-comp"', txt)
+        self.assertIn("bat_sag_comp_enabled=bool(args.bat_sag_comp)", txt)
+
+    def test_flight_console_renders_tech_stack_and_ocv(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt5 import QtCore, QtWidgets
+        import flight_console as fc
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        bg_classes = (fc.FrameSource, fc.Poller, fc.IrPoller, fc.FlightPoller)
+        patches = [mock.patch.object(c, "start", lambda self: None) for c in bg_classes]
+        for p in patches:
+            p.start()
+        try:
+            w = fc.Main()
+            try:
+                for timer in w.findChildren(QtCore.QTimer):
+                    timer.stop()
+                self.assertIn("tech", w.lbl)
+                self.assertIn("pad_toggle", w.b)
+                w.fl = {
+                    "vio_px4": {
+                        "age": 0.1, "source": "lidar", "q": 95, "rate_hz": 10.0,
+                        "fusion_s_belly": 0.96, "fusion_theta_belly_deg": -5.2,
+                        "tech": {
+                            "fusion_ekf": True, "online_cal": True,
+                            "depth_vlidar": True, "lidar_window": 5, "home_anchor": True,
+                        },
+                        "home_anchor": {"ready": True, "ok": True},
+                        "fc": {
+                            "status": {"age": 0.1, "arming_state": 1, "nav_state": 2},
+                            "battery": {"age": 0.1, "connected": True, "voltage_v": 14.2, "cell_count": 4, "current_a": 20.0},
+                        },
+                    },
+                    "offboard": {
+                        "age": 0.1, "state": "IDLE", "dry_run": True,
+                        "safety": {"battery_v_cell_rest": 3.76, "bat_sag_comp_enabled": True},
+                        "rth": {"pad_guidance_enabled": True, "yaw_mode": "crabbing"},
+                        "ready": {"ok": True, "failures": []},
+                    },
+                    "ir_texture": {"age": 0.2, "backend": "cuda_sm53", "texture_score": 42.3},
+                    "pad_fix": {"age": 0.2, "locked": True},
+                }
+                w._update_fc_hud(w.fl["vio_px4"], True)
+                self.assertIn("OCV 3.76 V/c", w.lbl["bat"].text())
+                self.assertIn("sag-comp", w.lbl["bat"].text())
+                tech_html = w.lbl["tech"].text()
+                for tok in ("CUDA", "FusionEKF", "BellyCal", "DepthVLidar", "HomeAnchor", "SagComp", "Pad:LOCK"):
+                    self.assertIn(tok, tech_html)
+                self.assertEqual(w.b["pad_toggle"].text(), "Pad guide: ON")
+            finally:
+                w.close()
+                app.processEvents()
+        finally:
+            for p in patches:
+                p.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

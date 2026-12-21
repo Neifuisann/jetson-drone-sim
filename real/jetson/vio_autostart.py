@@ -54,7 +54,7 @@ APPLY_MARK = "/run/lock/vio_apply_t"
 CTL = "http://127.0.0.1:8093"
 CONTAINER = "drone-ros-vio"
 DEPTH_LOCK = os.path.expanduser("~/.cache/ps4cam/startup.lock")
-DEFAULT = {"mode": "flight", "lidar": True, "supervisor": True, "lidar_map": "", "depth": True,
+DEFAULT = {"mode": "flight", "lidar": True, "supervisor": True, "lidar_map": "auto", "depth": True,
            "alternate": True, "exposure": 0}
 APPLY_KEYS = ("mode", "lidar", "supervisor", "lidar_map", "depth", "alternate", "exposure", "gain", "calib")
 BACKOFF = (30, 60, 120)

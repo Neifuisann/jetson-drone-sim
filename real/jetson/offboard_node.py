@@ -624,6 +624,8 @@ def main():
                     help="rs_ir_pub.py IR visual texture JSON for active perception yaw")
     ap.add_argument("--enable-pad-guidance", action="store_true",
                     help="opt-in gated A3 belly precision-pad terminal guidance (auto-fallback if no pad seen)")
+    ap.add_argument("--bat-sag-comp", action="store_true",
+                    help="enable bounded R_int battery sag compensation for low/crit gating (3.30 V/c hard floor)")
     ap.add_argument("--obs-topic", action="store_true",
                     help="Also subscribe directly to /fmu/in/obstacle_distance (useful in SITL)")
     ap.add_argument("--no-vio-req", action="store_true", help="Allow running without VIO supervisor (flow-only SITL)")
@@ -694,6 +696,7 @@ def main():
         max_agl_m=args.max_agl,
         dry_run_shadow_follow=bool(args.shadow_follow),
         pad_guidance_enabled=bool(args.enable_pad_guidance),
+        bat_sag_comp_enabled=bool(args.bat_sag_comp),
     )
     transport = Ros2DdsTransport(node, now_us)
     executive = OffboardExecutive(config=cfg, transport=transport)

@@ -1390,6 +1390,8 @@ def flight_state():
         bf = None
     return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
             "offboard": state_file(".offboard.json"),
+            "ir_texture": state_file(".ir_texture.json"),
+            "pad_fix": state_file(".pad_fix.json"),
             "belly_flow": bf,
             "jetson_clock_s": round(time.time(), 3),
             "vio_args": read_json(os.path.join(DATA, ".vio_args.json")), "running": st["running"],

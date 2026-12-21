@@ -89,8 +89,10 @@
 #             the old stamps: replay those with 0.0148 - E/2. OpenVINS uses it fixed
 #             (calib_cam_timeoffset false). Re-measure (docs/calibration.md) after changing the FC, its
 #             filters or the IMU message.
-# For a camera-only CUDA trial, put libdrone_gpu_cuda.so in gpu/ir/ and write 1 to
-# data/.ir_cuda before Apply. Write 0 and Apply to revert. Other nodes keep their backend.
+# CUDA sm_53 IR backend is ON by default whenever gpu/ir/libdrone_gpu_cuda.so is readable.
+# Write 0 to data/.ir_cuda before Apply to revert to CPU. Set NO_RD_TECH=1 to disable the
+# Flight #13 default-on R&D flags (--adaptive-clahe, --online-cal, --fusion-ekf, --depth-vlidar,
+# --floor-ransac, --bat-sag-comp, --enable-pad-guidance).
 # --rs "..."  extra rs_ir_pub.py options; default "--exposure 0 --alternate" (updated 2026-12-04):
 #             30 fps on USB 3 with the projector on every other frame; OpenVINS gets 15 Hz of clean
 #             exposure-compensated log tone-mapped IR (--tone-map, default on), depth comes from the
@@ -375,12 +377,20 @@ CAM_READY=/dev/shm/drone_vio/.camera_ready
 mkdir -p /dev/shm/drone_vio; rm -f "$CAM_READY"
 IR_LIB_DIR=
 IR_NICE=()
-if [ "$(cat /data/.ir_cuda 2>/dev/null)" = 1 ] && [ -r /opt/drone_gpu/ir/libdrone_gpu_cuda.so ]; then
+if [ "$(cat /data/.ir_cuda 2>/dev/null)" != 0 ] && [ -r /opt/drone_gpu/ir/libdrone_gpu_cuda.so ]; then
     IR_LIB_DIR=/opt/drone_gpu/ir
     RS_ARR+=(--profile-ir)
     # Keep the 66.7 ms clean frame deadline during bag discovery. Normal CFS
     # scheduling only, below the real-time DDS agent. No host priority change.
     IR_NICE=(nice -n -3)
+fi
+RD_TECH=1
+[ "${NO_RD_TECH:-0}" = 1 ] && RD_TECH=0
+if [ "$RD_TECH" = 1 ]; then
+    case " $RS_ARGS " in
+        *[[:space:]]--no-tone-map[[:space:]]*|*[[:space:]]--no-adaptive-clahe[[:space:]]*|*[[:space:]]--adaptive-clahe[[:space:]]*) ;;
+        *) RS_ARR+=(--adaptive-clahe) ;;
+    esac
 fi
 DRONE_GPU_LIB_DIR="$IR_LIB_DIR" ${IR_NICE[@]+"${IR_NICE[@]}"} python3 /scripts/rs_ir_pub.py ${RS_RESET[@]+"${RS_RESET[@]}"} --ready-file "$CAM_READY" ${RS_ARR[@]+"${RS_ARR[@]}"} &
 RS_PID=$!
@@ -419,7 +429,12 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		else
 			SUP_MAP=(--no-lidar)
 		fi
-		python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} ${SHADOW:+"$SHADOW"} ${WARM_MAP:+"$WARM_MAP"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		SUP_TECH=()
+		if [ "$RD_TECH" = 1 ]; then
+			SUP_TECH=(--online-cal --fusion-ekf)
+			case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) SUP_TECH+=(--depth-vlidar) ;; esac
+		fi
+		python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} ${SUP_TECH[@]+"${SUP_TECH[@]}"} ${SHADOW:+"$SHADOW"} ${WARM_MAP:+"$WARM_MAP"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
@@ -433,13 +448,18 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		[ "$LIDAR" = 1 ] || OBST+=(--no-lidar)
 		case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) OBST+=(--no-depth) ;; esac
 		if [ "${#OBST[@]}" -lt 2 ]; then
+			if [ "$RD_TECH" = 1 ]; then
+				case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) OBST+=(--floor-ransac) ;; esac
+			fi
 			python3 /scripts/obstacle_px4.py ${OBST[@]+"${OBST[@]}"} --state-file /dev/shm/drone_vio/.obstacles.json &
 		fi
 	fi
 	if [ "$OFFBOARD" = 1 ]; then
 		# Dry-run unless OFFBOARD_ARGS has --enable-live (header). Word-split on purpose: plain options only.
+		OFF_TECH=()
+		[ "$RD_TECH" = 1 ] && OFF_TECH=(--bat-sag-comp --enable-pad-guidance)
 		# shellcheck disable=SC2086
-		python3 /scripts/offboard_node.py $OFFBOARD_ARGS --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json &
+		python3 /scripts/offboard_node.py $OFFBOARD_ARGS ${OFF_TECH[@]+"${OFF_TECH[@]}"} --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json &
 	fi
 fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then

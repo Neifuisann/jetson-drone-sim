@@ -7343,6 +7343,13 @@ def main():
                                    if (vr_last_t is not None and math.isfinite(float(now_ros_s))) else None),
             "visual_reloc_n": vr_n,
             "submap_relock_n": sr_n,
+            "tech": {
+                "fusion_ekf": bool(a.fusion_ekf),
+                "online_cal": bool(belly_cal_active),
+                "depth_vlidar": bool(a.depth_vlidar),
+                "lidar_window": int(a.lidar_window),
+                "home_anchor": bool(not a.no_home_anchor),
+            },
         }
         if self_map is not None:
             o["self_map"] = self_map.status()

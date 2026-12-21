@@ -1035,6 +1035,7 @@ class Main(QtWidgets.QWidget):
             ("esc", "ESCs"),
             ("fc_state", "FC state / RC"),
             ("autonomy", "Autonomy"),
+            ("tech", "Tech stack"),
             ("auto_map", "Lidar map"),
             ("vio", "OpenVINS"),
             ("fc", "VIO -> FC"),
@@ -1050,6 +1051,7 @@ class Main(QtWidgets.QWidget):
             self.lbl[k].setWordWrap(True)
             grid.addWidget(self.lbl[k], i, 1)
         self.lbl["fc_state"].setTextFormat(QtCore.Qt.RichText)
+        self.lbl["tech"].setTextFormat(QtCore.Qt.RichText)
         grid.setColumnStretch(1, 1)
         grid.setRowStretch(len(rows), 1)
         self.lbl["sess"].setText(os.path.relpath(self.slog.dir, REPO))
@@ -1195,7 +1197,10 @@ class Main(QtWidgets.QWidget):
         g5.addWidget(btn("rth_live", "RTH mode: DRY-RUN", self.do_live_toggle,
                          "Dry-run: RTH / mission only log what they would command. LIVE: commands go to the FC. "
                          "LIVE can be set only on the ground, disarmed, and lasts one flight (dry-run again at disarm)."),
-                     3, 0, 1, 3)
+                     3, 0, 1, 2)
+        g5.addWidget(btn("pad_toggle", "Pad guide: OFF", self.do_pad_toggle,
+                         "Toggle gated A3 belly precision-pad terminal guidance (POST /pad/set; auto-fallback if no pad seen)"),
+                     3, 2, 1, 1)
         self.b["rth_stop"].setStyleSheet("color:#ff9f0a;font-weight:bold")
 
         self.log = QtWidgets.QPlainTextEdit()
@@ -1618,6 +1623,14 @@ class Main(QtWidgets.QWidget):
                     lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
                         self._post_jetson("/live/set", {"live": to_live})))
 
+    def do_pad_toggle(self):
+        ob = (self.fl or {}).get("offboard") or {}
+        rth_d = ob.get("rth") if isinstance(ob.get("rth"), dict) else {}
+        to_en = not bool(rth_d.get("pad_guidance_enabled", False))
+        self.run_bg("pad guidance ON" if to_en else "pad guidance OFF",
+                    lambda: (lambda r: (bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)))(
+                        self._post_jetson("/pad/set", {"enabled": to_en})))
+
     def do_autonomy_cancel(self):
         ob = (self.fl or {}).get("offboard") or {}
         path = "/rth/cancel" if ob.get("active_mode") == "rth" or ob.get("state") == "ACTIVE_RTH" else "/mission/cancel"
@@ -1715,7 +1728,12 @@ class Main(QtWidgets.QWidget):
         st_tmp = fc.get("status") if (v_fresh and isinstance(fc.get("status"), dict)) else None
         armed_now = bool(st_tmp and _age(st_tmp) <= 3.5 and st_tmp.get("arming_state") == 2)
 
-        # 1. Battery row
+        # 1. Battery row (with resting OCV / sag-compensation readout when offboard telemetry is fresh)
+        ob_bat = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
+        saf_bat = (ob_bat.get("safety") if (isinstance(ob_bat, dict) and _age(ob_bat) < 3.5
+                                            and isinstance(ob_bat.get("safety"), dict)) else {})
+        v_rest = _num(saf_bat.get("battery_v_cell_rest"))
+        sag_on = bool(saf_bat.get("bat_sag_comp_enabled", False))
         bat = fc.get("battery") if (v_fresh and isinstance(fc.get("battery"), dict)) else None
         bat_vv = _num(bat.get("voltage_v")) if bat else None
         if bat and _age(bat) < 5.0 and bat.get("connected") and bat_vv is not None and bat_vv > 1.0:
@@ -1728,8 +1746,12 @@ class Main(QtWidgets.QWidget):
                 rem_s = ", %.0f %%" % pct
             else:
                 rem_s = ""
-            L["bat"].setText("%.2f V = %.2f V/cell (%dS), %s%s" % (bat_vv, per, cells, cur_s, rem_s))
-            L["bat"].setStyleSheet("color:#43a047" if per >= 3.85 else ("color:#fb8c00" if per >= 3.70 else "color:#e53935"))
+            ocv_s = ""
+            if v_rest is not None and v_rest > 1.0:
+                ocv_s = " | OCV %.2f V/c%s" % (v_rest, " [sag-comp]" if sag_on else "")
+            L["bat"].setText("%.2f V = %.2f V/cell (%dS), %s%s%s" % (bat_vv, per, cells, cur_s, rem_s, ocv_s))
+            v_col = v_rest if (sag_on and v_rest is not None and per >= 3.35) else per
+            L["bat"].setStyleSheet("color:#43a047" if v_col >= 3.85 else ("color:#fb8c00" if v_col >= 3.70 else "color:#e53935"))
         elif v_fresh and fc:
             L["bat"].setText("no battery voltage (flight battery disconnected?)")
             L["bat"].setStyleSheet("color:#e53935")
@@ -1843,9 +1865,11 @@ class Main(QtWidgets.QWidget):
             rth_d = ob.get("rth") if isinstance(ob.get("rth"), dict) else {}
             detail = ""
             if ost == "ACTIVE_RTH":
-                detail = " | RTH %s (%.1f m%s)" % (
+                ym = rth_d.get("yaw_mode")
+                ym_s = (", yaw:%s" % ym) if (ym and ym != "normal") else ""
+                detail = " | RTH %s (%.1f m%s%s)" % (
                     rth_d.get("phase") or "?", _num(rth_d.get("home_dist_m"), 0.0),
-                    ", pad" if rth_d.get("pad_locked") else "")
+                    ", pad" if rth_d.get("pad_locked") else "", ym_s)
             elif ost == "ACTIVE_MISSION":
                 tc = int(_num(mis.get("task_count"), 0))
                 ti = int(_num(mis.get("task_idx"), 0))
@@ -1889,14 +1913,61 @@ class Main(QtWidgets.QWidget):
             if "autonomy" in L:
                 L["autonomy"].setText(txt)
                 L["autonomy"].setStyleSheet("color:%s" % col)
+            if "pad_toggle" in self.b:
+                pad_en = bool(rth_d.get("pad_guidance_enabled", False))
+                self.b["pad_toggle"].setText("Pad guide: ON" if pad_en else "Pad guide: OFF")
+                self.b["pad_toggle"].setStyleSheet("color:#43a047;font-weight:bold" if pad_en else "")
             self.aut_lbl.setText(txt)
             self.aut_lbl.setStyleSheet("color:%s;font-weight:bold" % col)
         else:
             if "autonomy" in L:
                 L["autonomy"].setText("offboard_node offline")
                 L["autonomy"].setStyleSheet("")
+            if "pad_toggle" in self.b:
+                self.b["pad_toggle"].setText("Pad guide: -")
+                self.b["pad_toggle"].setStyleSheet("")
             self.aut_lbl.setText("offboard_node offline (manual flight)")
             self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+
+        # 4b. R&D Tech Stack status pills
+        if "tech" in L:
+            fl_d = self.fl if isinstance(self.fl, dict) else {}
+            tech_d = (v.get("tech") if (v_fresh and isinstance(v.get("tech"), dict)) else {}) if v else {}
+            ir_tex = fl_d.get("ir_texture") if isinstance(fl_d.get("ir_texture"), dict) else None
+            pad_fix = fl_d.get("pad_fix") if isinstance(fl_d.get("pad_fix"), dict) else None
+            ob_ok = isinstance(ob, dict) and _age(ob) < 3.5
+            rth_t = (ob.get("rth") if (ob_ok and isinstance(ob.get("rth"), dict)) else {})
+            saf_t = (ob.get("safety") if (ob_ok and isinstance(ob.get("safety"), dict)) else {})
+            t_badges = []
+            if ir_tex and _age(ir_tex) < 5.0:
+                bk = str(ir_tex.get("backend") or "")
+                ts = _num(ir_tex.get("texture_score"))
+                ir_lbl = "CUDA" if "cuda" in bk.lower() else ("IR:%s" % bk if bk else "IR")
+                if ts is not None:
+                    ir_lbl += " tex %.0f" % ts
+                t_badges.append(_pill(ir_lbl, "#00695c" if "cuda" in bk.lower() else "#0277bd"))
+            if tech_d.get("fusion_ekf"):
+                t_badges.append(_pill("FusionEKF", "#2e7d32"))
+            if tech_d.get("online_cal"):
+                sb = _num(v.get("fusion_s_belly")) if v else None
+                tb = _num(v.get("fusion_theta_belly_deg")) if v else None
+                bc_lbl = ("BellyCal %.2f/%.1f°" % (sb, tb)) if (sb is not None and tb is not None) else "BellyCal"
+                t_badges.append(_pill(bc_lbl, "#2e7d32"))
+            if tech_d.get("depth_vlidar"):
+                t_badges.append(_pill("DepthVLidar", "#0277bd"))
+            if v_fresh and v and (_num(v.get("lidar_odom_age_s"), 0.0) > 0 or v.get("source") == "lidar_odom"):
+                t_badges.append(_pill("LidarOdom", "#00897b"))
+            ha_d = v.get("home_anchor") if (v_fresh and v and isinstance(v.get("home_anchor"), dict)) else None
+            if ha_d and ha_d.get("ready"):
+                t_badges.append(_pill("HomeAnchor", "#2e7d32" if ha_d.get("ok") else "#ef6c00"))
+            elif tech_d.get("home_anchor"):
+                t_badges.append(_pill("HomeAnchor", "#546e7a", "#eceff1", False))
+            if saf_t.get("bat_sag_comp_enabled"):
+                t_badges.append(_pill("SagComp", "#2e7d32"))
+            if rth_t.get("pad_guidance_enabled"):
+                pf_locked = bool(pad_fix and _age(pad_fix) < 1.5 and pad_fix.get("locked"))
+                t_badges.append(_pill("Pad:LOCK" if pf_locked else "Pad:ON", "#2e7d32" if pf_locked else "#0277bd"))
+            L["tech"].setText(" ".join(t_badges) if t_badges else "-")
 
         # 5. Auto-Map / Lidar map status row
         if "auto_map" in L:

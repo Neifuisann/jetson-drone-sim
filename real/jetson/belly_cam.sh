@@ -49,6 +49,7 @@
 #   BELLY_FLOW_FPS=15    frames tracked per second. With the full flight stack running (OpenVINS starting, lidar,
 #                        depth, supervisor) the Nano had 10 % CPU idle; tracking all 30 fps took it to 3 %
 #                        (bench 2026-12-12), 15 fps halves that. Outputs go to the FC at 8 Hz anyway.
+#   BELLY_PAD_SHM=1      RTH/landing-gated A3 precision-pad detector publishing .pad_fix.json (0 to disable).
 # The branch sits behind a 1-buffer leaky queue: a busy tracker drops flow frames, never the live video.
 [ -f /etc/default/wfb-link ] && . /etc/default/wfb-link
 V4L2CTL=${V4L2CTL:-$HOME/bin/v4l2-ctl}
@@ -67,6 +68,7 @@ FLOW=${BELLY_FLOW:-1}
 FLOW_PORT=${BELLY_FLOW_PORT:-5612}
 FLOW_SIZE=${BELLY_FLOW_SIZE:-640x360}
 FLOW_FPS=${BELLY_FLOW_FPS:-15}
+PAD_SHM=${BELLY_PAD_SHM:-1}
 FW=${FLOW_SIZE%x*}; FH=${FLOW_SIZE#*x}
 HERE=$(cd "$(dirname "$0")" && pwd)
 flow_branch() {
@@ -75,9 +77,11 @@ flow_branch() {
        "! videorate drop-only=true ! video/x-raw,framerate=$FLOW_FPS/1 ! gdppay ! tcpserversink host=127.0.0.1 port=$FLOW_PORT sync=false async=false"
 }
 if [ "$FLOW" = 1 ] && [ -f "$HERE/belly_flow.py" ]; then
+  PAD_ARG=""
+  [ "$PAD_SHM" = 1 ] && PAD_ARG="--pad-shm"
   # one tracker for the life of this script; flock keeps a second copy (service restart) from starting
   (setsid flock -n /run/lock/belly_flow.lock sh -c "while true; do python3 '$HERE/belly_flow.py' --port '$FLOW_PORT' \
-      --size '$FLOW_SIZE'; sleep 2; done" </dev/null >/run/lock/belly_flow.log 2>&1 &)
+      --size '$FLOW_SIZE' $PAD_ARG; sleep 2; done" </dev/null >/run/lock/belly_flow.log 2>&1 &)
 fi
 rec_branch() {
   # prints the tee branch that records, or nothing
