@@ -92,7 +92,7 @@
 # CUDA sm_53 IR backend is ON by default whenever gpu/ir/libdrone_gpu_cuda.so is readable.
 # Write 0 to data/.ir_cuda before Apply to revert to CPU. Set NO_RD_TECH=1 to disable the
 # Flight #13 default-on R&D flags (--adaptive-clahe, --online-cal, --fusion-ekf, --depth-vlidar,
-# --floor-ransac, --bat-sag-comp, --enable-pad-guidance).
+# --floor-ransac, --bat-sag-comp; --enable-pad-guidance is opt-in via --offboard-args).
 # --rs "..."  extra rs_ir_pub.py options; default "--exposure 0 --alternate" (updated 2026-12-04):
 #             30 fps on USB 3 with the projector on every other frame; OpenVINS gets 15 Hz of clean
 #             exposure-compensated log tone-mapped IR (--tone-map, default on), depth comes from the
@@ -457,7 +457,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 	if [ "$OFFBOARD" = 1 ]; then
 		# Dry-run unless OFFBOARD_ARGS has --enable-live (header). Word-split on purpose: plain options only.
 		OFF_TECH=()
-		[ "$RD_TECH" = 1 ] && OFF_TECH=(--bat-sag-comp --enable-pad-guidance)
+		[ "$RD_TECH" = 1 ] && OFF_TECH=(--bat-sag-comp)
 		# shellcheck disable=SC2086
 		python3 /scripts/offboard_node.py $OFFBOARD_ARGS ${OFF_TECH[@]+"${OFF_TECH[@]}"} --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json &
 	fi

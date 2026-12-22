@@ -41,6 +41,7 @@ DEFAULTS = {
     "cap_min_scans": 12,       # ~2 s at 6 Hz
     "cap_max_scans": 30,       # ~5 s: more adds no new view from one spot
     "match_radius_m": 1.5,     # m (EKF - lock): RTH 3's EKF was 1.1-1.2 m off at home; farther out the fit is biased
+    "match_max_speed": 0.35,   # m/s: reject fast-approach smeared scans (sess262 locked at 0.52-0.55 m/s)
     "match_hz": 4.0,           # Hz: ICP ~6-12 ms on the Nano -> < 5 % of a core while near home
     "search_xy_m": 1.5,        # m: covers the 1.1 m error of RTH 3 plus margin
     "search_yaw_deg": 12.0,    # deg: EKF yaw was 5-8 deg off on return in all 3 flights
@@ -101,7 +102,9 @@ class HomeScanAnchor(object):
         self._pts = []
         self.n_cap = 0
         self.fixes = []             # (t, err_n, err_e, inl, n)
+        self._yaw_fixes = []        # (t, err_yaw)
         self.err = None             # (err_n, err_e) published
+        self.err_yaw = 0.0          # rad, _wrap(-yaw - matched_yaw)
         self.t_err = None
         self.locked = False
         self._last_match_t = -1e9
@@ -130,7 +133,7 @@ class HomeScanAnchor(object):
             return "skip"
         if self.grid is None:
             return self._capture(t, L, n, e, yaw, hagl, speed)
-        return self._match(t, L, n, e, yaw, hagl)
+        return self._match(t, L, n, e, yaw, hagl, speed=speed)
 
     def _capture(self, t, L, n, e, yaw, hagl, speed):
         c = self.cfg
@@ -178,7 +181,7 @@ class HomeScanAnchor(object):
         P = np.vstack([w[1] for w in self._win]) - np.array([n, -e])
         return P.dot(Rw)
 
-    def _match(self, t, L, n, e, yaw, hagl):
+    def _match(self, t, L, n, e, yaw, hagl, speed=0.0):
         c = self.cfg
         en0, ee0 = self.err if self.err is not None else (0.0, 0.0)
         # radius by the corrected position: after RTH flies to the corrected home the EKF reads up to max_err_m out
@@ -187,19 +190,24 @@ class HomeScanAnchor(object):
             # (flight #12 RTH 1 outbound: 0 -> 0.45 m over 1.4 m), and an old lock says nothing about now.
             self._win = []
             self.fixes = []
+            self._yaw_fixes = []
             self.err = None
+            self.err_yaw = 0.0
             self.t_err = None
             self.locked = False
             self.inside = False
             return "far"
         self.inside = True
+        if not (math.isfinite(speed) and speed <= c["match_max_speed"]):
+            self.last = {"t": t, "st": "fast"}
+            return "fast"
         Lm = self._merge(t, L, n, e, yaw)
         if t - self._last_match_t < 1.0 / c["match_hz"]:
             return "skip"
         self._last_match_t = t
         self.stats["match"] += 1
         en, ee = self.err if self.err is not None else (0.0, 0.0)
-        prior = np.array([n - en, -(e - ee), -yaw], float)
+        prior = np.array([n - en, -(e - ee), _wrap(-yaw - self.err_yaw)], float)
         fix_near = self._icp(self.grid, Lm, prior)
         fix = fix_near
         if (not self.locked or t - self._last_search_t >= c["search_period_s"]):
@@ -216,11 +224,12 @@ class HomeScanAnchor(object):
         # "EKF is right" hypothesis on the same merged scan: a correction must explain the scan clearly better
         # (flight #12 RTH 1: the hall near home has two ICP minima ~0.5 m apart along north)
         prior0 = np.array([n, -e, -yaw], float)
-        fix0 = fix_near if self.err is None else self._icp(self.grid, Lm, prior0)
+        fix0 = fix_near if (self.err is None and self.err_yaw == 0.0) else self._icp(self.grid, Lm, prior0)
         nd0 = int(fix0.get("n_d10", 0)) if fix0 is not None else 0
         p0 = fix0["pose"] if fix0 is not None else prior0
-        mx, my, _ = [float(v) for v in fix["pose"]]
+        mx, my, myaw = [float(v) for v in fix["pose"]]
         err_n, err_e = n - mx, e - (-my)
+        ey = _wrap(-yaw - myaw)
         self.last = {"t": t, "inl": float(fix["inl"]), "n": int(fix["n"]), "rank": int(fix["rank"]),
                      "inl_vis": float(fix.get("inl_vis", NAN)), "n_d10": int(fix.get("n_d10", 0)),
                      "med_res": float(fix.get("med_res", NAN)), "err_n": err_n, "err_e": err_e, "n_d10_ekf": nd0}
@@ -241,12 +250,16 @@ class HomeScanAnchor(object):
         self.stats["acc"] += 1
         self.fixes.append((t, err_n, err_e, float(fix["inl"]), int(fix["n"])))
         self.fixes = [f for f in self.fixes if t - f[0] <= c["lock_window_s"]][-int(c["lock_n"]) * 3:]
+        self._yaw_fixes.append((t, ey))
+        self._yaw_fixes = [f for f in self._yaw_fixes if t - f[0] <= c["lock_window_s"]][-int(c["lock_n"]) * 3:]
         k = int(c["lock_n"])
         if len(self.fixes) >= k:
             last = np.array([[f[1], f[2]] for f in self.fixes[-k:]])
             med = np.median(last, axis=0)
             if float(np.max(np.hypot(last[:, 0] - med[0], last[:, 1] - med[1]))) <= c["lock_agree_m"]:
                 self.err = (float(med[0]), float(med[1]))
+                ys = np.array([f[1] for f in self._yaw_fixes[-k:]], float)
+                self.err_yaw = _wrap(float(ys[-1]) + float(np.median([_wrap(float(y - ys[-1])) for y in ys])))
                 self.t_err = t
                 self.locked = True
                 self.last["st"] = "lock"

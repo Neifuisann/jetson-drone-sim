@@ -144,11 +144,11 @@ RTH_DEFAULTS = {
     'perception_aware_yaw': True,
     'yaw_q_high': 75,
     'yaw_q_low': 50,
-    'yaw_feat_high': 14,
+    'yaw_feat_high': 9,
     'yaw_feat_low': 6,
     'yaw_min_scale': 0.35,
     'crab_max_yaw_err_rad': math.radians(38.0),
-    'crab_speed_ms': 0.40,
+    'crab_speed_ms': 0.50,
     # EGO-Planner (Zhou et al. RA-L 2021) ESDF-free repulsive gradient waypoint nudging + DWA tangential local glide
     # around tight detour corners / S-bends (strictly enforcing >= standoff_m clearance).
     'ego_smooth_iters': 2,
@@ -183,6 +183,7 @@ RTH_DEFAULTS = {
     'height_reach_m': 0.12,
     'face_yaw_tol_rad': 0.15,
     'move_yaw_tol_rad': 0.34,
+    'retrace_yaw_tol_rad': math.radians(75.0),
     'align_yaw_tol_rad': 0.06,
     'center_tol_m': 0.07,
     'soft_weight': 4.0,
@@ -206,10 +207,11 @@ RTH_DEFAULTS = {
     # In 'acquire' (before descending) with home farther than this: back to 'return' and fly there at cruise
     # speed. Tier 3 lands only within clear_home_max_err_m (0.30 m) and centring creeps at land_xy_speed_ms
     # (0.14 m/s), so a 1.2 m correction arriving on arrival would otherwise stop with 'no pad or map' (hold).
-    'home_reshift_m': 0.25,
+    'home_reshift_m': 0.35,
     # While the snapshot is matching but not locked (obs['home_pending']), wait in 'acquire' this long before
     # the Tier 3 descent. Flight #12 RTH 2 locked 2.4 s after arrival (0.37 m correction), RTH 3 at arrival.
     'home_anchor_wait_s': 3.0,
+    'home_shift_deadband_m': 0.08,
 }
 
 # Precompute 72 unit-bin angles in body FRD (bin 0 ahead, CW positive).
@@ -1304,6 +1306,8 @@ class Return(object):
         self._pad_available = bool(cfg['pad_available'])
         self._t3_desc = False             # Tier 3 descent under RTH control has started
         self._home_shift = np.zeros(2, dtype=np.float64)  # EKF error at home from the lidar snapshot (N, E)
+        self._home_shift_locked = False
+        self._acquire_home_shift = None
         self._home_pending = False        # snapshot matching but not locked yet
         with _WORKER_LOCK:
             _OWNER_SEQ[0] += 1
@@ -1436,8 +1440,9 @@ class Return(object):
         """Hysteretic S1 yaw-rate command with L1 richness-guided large-turn direction.
 
         Latches a monotonic turn direction (+1 CW / -1 CCW) when |err| >= 2.35 rad (135 deg)
-        or >= 2.00 rad (115 deg) with fresh texture richness, breaking the +-180 deg branch
-        cut toward the richer visual hemisphere instead of blank walls.
+        or >= 2.00 rad (115 deg) with fresh texture richness; choose_turn_dir takes the
+        shortest turn for |err| < turn_branch_deg (160 deg) and only breaks the +-180 deg
+        branch cut toward the richer visual hemisphere at >= 160 deg.
         """
         try:
             err_f = float(err)
@@ -1721,6 +1726,7 @@ class Return(object):
                     self._emit('range stable and pad relocked, resuming acquire')
                     self.phase = 'acquire'
                     self.arrival = t
+                    self._acquire_home_shift = self._home_shift.copy()
                 else:
                     return self.stop('range edge, no central floor lock')
             return np.zeros(4, dtype=np.float64)
@@ -1871,8 +1877,14 @@ class Return(object):
         # Home moved away while waiting over it (lidar home correction on arrival, or EKF drift): fly back to it
         # at cruise speed instead of creeping at land_xy_speed_ms into 'no pad or map' / a centring timeout.
         # Not below fallback_min_hover_h_m: there an uncentred drone holds (low-altitude rule), never flies about.
+        shift_changed = (
+            self._acquire_home_shift is not None
+            and float(np.linalg.norm(self._home_shift - self._acquire_home_shift)) > 0.05
+        )
         if (self.phase == 'acquire' and not self._t3_desc and self.lock is None
-                and not self._pos_blind_active and distance > cfg['home_reshift_m']
+                and not self._pos_blind_active
+                and (distance > cfg['home_reshift_m']
+                     or (shift_changed and distance > cfg['clear_home_max_err_m']))
                 and h >= cfg['fallback_min_hover_h_m']):
             self._emit('home %.2f m away while over it: flying back to it' % distance)
             self.phase = 'return'
@@ -2032,6 +2044,7 @@ class Return(object):
                         self._emit('over home (%.2f m), checking for pad before fallback land' % distance)
                     self.phase = 'acquire'
                     self.arrival = t
+                    self._acquire_home_shift = self._home_shift.copy()
                     self._align_start_t = None
                     self._turn_target = None
                     self._prev_vxy = np.zeros(2, dtype=np.float64)
@@ -2186,23 +2199,26 @@ class Return(object):
                 step_vec = step_target - cur
                 step_dist = float(np.linalg.norm(step_vec))
                 if step_dist > 0.05:
-                    # Near verified-clear home (<= 0.75 m, e.g. after lidar-map drift snap),
-                    # creep gently onto home while pre-aligning to landing heading rather than
-                    # burning 13 s on an in-place 180-deg turn. Still protected by direct_clear,
+                    # Near verified-clear home: with a locked pad (<= 0.75 m), creep gently onto
+                    # home while pre-aligning to landing heading; without a locked pad
+                    # (<= near_home_hold_yaw_m = 1.0 m), hold current yaw (v[3] = 0.0) and slide
+                    # at <= near_home_speed_ms (0.30 m/s). Still protected by direct_clear,
                     # persistent depth memory, and the 20 Hz swept-corridor safety shield.
-                    if self._pad_available:
+                    at_home_target = (crumb_wp is None or self._crumb_idx == 0)
+                    if self._pad_available and self.last_pad_locked:
                         near_home_creep = (
-                            self.phase in ('return', 'retrace') and crumb_wp is None
+                            self.phase in ('return', 'retrace') and at_home_target
                             and direct_clear and not direct_unk and distance <= 0.75
                         )
                     else:
                         near_home_creep = (
-                            self.phase in ('face', 'return', 'retrace') and direct_clear and not direct_unk
+                            self.phase in ('face', 'return', 'retrace') and at_home_target
+                            and direct_clear and not direct_unk
                             and distance <= cfg['near_home_hold_yaw_m']
                         )
                     if near_home_creep:
                         err_h = wrap(self.heading - yaw)
-                        if not self._pad_available:
+                        if not (self._pad_available and self.last_pad_locked):
                             v[3] = 0.0
                             if abs(v[2]) < 0.08 and not (pos_blind and src_l == 'none'):
                                 if self.phase == 'face':
@@ -2234,8 +2250,15 @@ class Return(object):
                             self.last_yaw_bias_deg = math.degrees(bias_rad)
                         err = wrap(wanted - yaw)
                         err_travel = wrap(travel_bearing - yaw)
-                        yaw_gate = (cfg['face_yaw_tol_rad'] if self.phase == 'face'
-                                    else cfg['move_yaw_tol_rad'])
+                        known_bins = (bins_arr != UNKNOWN_CM)
+                        min_obs = float(np.min(clear[known_bins])) if np.any(known_bins) else 0.0
+                        retrace_relaxed = (
+                            self.phase == 'retrace' and direct_clear and not direct_unk and min_obs >= 2.5
+                        )
+                        yaw_gate = (
+                            cfg['face_yaw_tol_rad'] if self.phase == 'face'
+                            else (cfg['retrace_yaw_tol_rad'] if retrace_relaxed else cfg['move_yaw_tol_rad'])
+                        )
                         base_spd = (cfg['detour_speed_ms'] if self.phase == 'detour'
                                     else (cfg['retrace_speed_ms'] if self.phase == 'retrace'
                                           else cfg['cruise_speed_ms']))
@@ -2258,7 +2281,8 @@ class Return(object):
                             # L4 / Handover #2: zero yaw slew while blind (holdover/none/land).
                             v[3] = 0.0
                             if (self.phase != 'face' and src_l == 'holdover'
-                                    and abs(err_travel) < yaw_gate and abs(v[2]) < 0.08 and not direct_unk):
+                                    and abs(err_travel) < cfg['move_yaw_tol_rad']
+                                    and abs(v[2]) < 0.08 and not direct_unk):
                                 spd = min(base_spd, 0.30) * max(0.35, math.cos(err_travel))
                                 v[:2] = limit(step_vec * 0.90, spd)
                         elif (vio_marginal and self.phase in ('face', 'return', 'retrace')
@@ -2277,7 +2301,9 @@ class Return(object):
                             if self.phase == 'face':
                                 self.phase = ('retrace' if (crumb_wp is not None and self._crumb_idx > 0)
                                               else 'return')
-                            spd = min(base_spd, cfg['crab_speed_ms']) * max(0.55, math.cos(err_travel))
+                            crab_cap = (cfg['crab_speed_ms'] if min_obs >= 2.0
+                                        else min(cfg['crab_speed_ms'], 0.40))
+                            spd = min(base_spd, crab_cap) * max(0.55, math.cos(err_travel))
                             v[:2] = limit(step_vec * 0.90, spd)
                         else:
                             v[3] = self._yaw_cmd_with_hysteresis(
@@ -2326,6 +2352,7 @@ class Return(object):
             if abs(err) < cfg['align_yaw_tol_rad'] and abs(h - self.height) < cfg['height_reach_m']:
                 self.phase = 'acquire'
                 self.arrival = t
+                self._acquire_home_shift = self._home_shift.copy()
                 self._align_start_t = None
                 self._turn_dir = 0
                 self._turn_target = None
@@ -2337,8 +2364,8 @@ class Return(object):
         #     without ever lingering/hovering below fallback_min_hover_h_m (0.55 m).
         #   Tier 3 (No pad & no map, clear spot): if allow_clear_home_land, all 72 bins
         #     (including remembered depth-only cells) known & >= standoff_m for >= spot_verify_s,
-        #     h >= 0.50 m, and |home_vec| <= 0.30 m -> center at >= 0.55 m and commit straight
-        #     to continuous AUTO_LAND on EKF home without hovering low.
+        #     h >= 0.50 m, and |home_vec| <= 0.35 m (home_reshift_m) -> center at >= 0.55 m and
+        #     descend/commit straight to continuous AUTO_LAND on EKF home once <= 0.30 m (clear_home_max_err_m).
         if self.phase in ('acquire', 'descend'):
             all_clear = bool(np.all((bins_arr != UNKNOWN_CM) & (clear >= cfg['standoff_m'])))
             if not all_clear:
@@ -2424,9 +2451,15 @@ class Return(object):
                         self._prev_vxy = np.zeros(2, dtype=np.float64)
                         return v
                 home_err = float(np.linalg.norm(home_vec))
+                t3_max_err = max(cfg['clear_home_max_err_m'], cfg['home_reshift_m'])
+                in_t3_range = (
+                    home_err <= cfg['clear_home_max_err_m']
+                    or (h >= cfg['fallback_min_hover_h_m']
+                        and (home_err <= t3_max_err or self._t3_desc))
+                )
                 if (cfg['allow_clear_home_land'] and all_clear
                         and h >= cfg['clear_home_min_h_m']
-                        and home_err <= cfg['clear_home_max_err_m']):
+                        and in_t3_range):
                     # Tier 3: No pad/map, verified clear 360-deg spot near EKF home ->
                     # center at safe height (>= 0.55 m) and commit straight to AUTO_LAND.
                     if not self._ekf_home_fallback:
@@ -2622,6 +2655,8 @@ class Return(object):
         if not np.isfinite(s).all() or float(np.linalg.norm(s)) > self.cfg['home_shift_max_m']:
             return
         jump = float(np.linalg.norm(s - self._home_shift))
+        if self._home_shift_locked and jump < self.cfg['home_shift_deadband_m']:
+            return
         if jump > 0.05:
             self._emit('home corrected by the lidar home snapshot: N %+.2f E %+.2f m' % (s[0], s[1]))
         if jump > 0.30:
@@ -2629,6 +2664,7 @@ class Return(object):
             self._map.cells.clear()
             self._last_plan_t = -1e9
         self._home_shift = s
+        self._home_shift_locked = True
 
     def step_exec(self, obs):
         """Shared Offboard Executive adapter matching contract #8.

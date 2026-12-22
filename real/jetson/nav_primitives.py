@@ -19,7 +19,7 @@ Single source of truth imported by BOTH real/jetson/rth.py and real/jetson/missi
 
 Why each default is what it is:
   ir_tex_max_age_s=1.0     Matches rs_ir_pub.py .ir_texture.json staleness threshold.
-  turn_branch_deg=115.0    Matches the +-115 deg hysteresis release window for 180 deg turns.
+  turn_branch_deg=160.0    Only override shortest-way turn direction when |err| >= 160 deg.
   tex_yaw_high=30.0        Proactively scales yaw rate down before OpenVINS n_feat collapses.
   tex_speed_high=22.0      Gently caps cruise speed over low-texture scenes (down to 0.50x).
   info_bias_max_deg=20.0   Info-gain bias toward richer side, clamped inside +-35 deg D430 cone.
@@ -1426,7 +1426,7 @@ class ActivePerceptionYaw(object):
     Layers:
       L1 (Optimal Large-Turn Direction + 24x15 deg World Richness Ring):
          Maintains a lightweight 24x15 deg world-frame texture richness ring updated whenever
-         obs["ir_tex"] is fresh. When |err| >= 115 deg, breaks the CW/CCW branch cut toward
+         obs["ir_tex"] is fresh. When |err| >= 160 deg, breaks the CW/CCW branch cut toward
          the richer hemisphere using live (R - L) + learned ring.
       L2 (Predictive Yaw-Rate & Speed Throttle):
          Computes directional richness R_turn = R (CW, yaw_rate > 0) or L (CCW, yaw_rate < 0).
@@ -1444,11 +1444,11 @@ class ActivePerceptionYaw(object):
     RING_STEP_RAD = math.radians(15.0)
     BLIND_SOURCES = ("holdover", "none", "land")
 
-    def __init__(self, yaw_q_high=75.0, yaw_q_low=50.0, yaw_feat_high=14.0, yaw_feat_low=6.0,
+    def __init__(self, yaw_q_high=75.0, yaw_q_low=50.0, yaw_feat_high=9.0, yaw_feat_low=6.0,
                  yaw_min_scale=0.35, lidar_odom_yaw_cap=0.55, ir_tex_max_age_s=1.0,
                  tex_yaw_high=30.0, tex_yaw_low=8.0, tex_speed_high=22.0, tex_speed_low=6.0,
                  speed_min_scale=0.50, k_info_deg=35.0, max_bias_deg=20.0, max_cone_deg=35.0,
-                 turn_branch_deg=115.0, ring_ema_alpha=0.25):
+                 turn_branch_deg=160.0, ring_ema_alpha=0.25):
         self.yaw_q_high = float(yaw_q_high)
         self.yaw_q_low = float(yaw_q_low)
         self.yaw_feat_high = float(yaw_feat_high)
@@ -1569,7 +1569,7 @@ class ActivePerceptionYaw(object):
         return total / w_sum
 
     def choose_turn_dir(self, yaw, err, ir_tex=None, now_t=None):
-        """L1: choose optimal CW (+1) or CCW (-1) direction for large turns (|err| >= 115 deg)."""
+        """L1: choose optimal CW (+1) or CCW (-1) direction for large turns (|err| >= turn_branch_deg)."""
         if not _finite(yaw, err):
             return 1
         err_f = float(err)
@@ -1711,8 +1711,12 @@ class ActivePerceptionYaw(object):
             except (TypeError, ValueError):
                 eff_f = None
 
-        s_q = self._ramp_scale(eff_q, self.yaw_q_low, self.yaw_q_high, self.yaw_min_scale)
-        s_f = self._ramp_scale(eff_f, self.yaw_feat_low, self.yaw_feat_high, self.yaw_min_scale)
+        eff_min_scale = self.yaw_min_scale
+        if clean_tex is not None and clean_tex.get("tex") is not None and clean_tex["tex"] >= 20.0:
+            eff_min_scale = max(eff_min_scale, 0.55)
+
+        s_q = self._ramp_scale(eff_q, self.yaw_q_low, self.yaw_q_high, eff_min_scale)
+        s_f = self._ramp_scale(eff_f, self.yaw_feat_low, self.yaw_feat_high, eff_min_scale)
         vio_scale = min(s_q, s_f)
 
         is_lidar = src_l in ("lidar", "lidar_r2")
@@ -1746,7 +1750,7 @@ class ActivePerceptionYaw(object):
                 dir_rich = min(cands)
                 if not is_lidar:
                     tex_yaw_scale = self._ramp_scale(
-                        dir_rich, self.tex_yaw_low, self.tex_yaw_high, self.yaw_min_scale
+                        dir_rich, self.tex_yaw_low, self.tex_yaw_high, eff_min_scale
                     )
             if tex_val is not None and not is_lidar:
                 speed_scale = self._ramp_scale(
