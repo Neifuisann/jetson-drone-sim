@@ -163,6 +163,7 @@ def ingest_vio_json(executive, vj, t_sample):
         ekf_vel_suspect=bool(vj.get("ekf_vel_suspect")),
         vio_q=raw_vq,
         n_feat=n_feat,
+        vel_src=vj.get("vel_src"),
     )
     if hasattr(executive, "update_home_anchor"):
         executive.update_home_anchor(t_sample, vj.get("home_anchor"))

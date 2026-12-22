@@ -228,7 +228,7 @@ correcting drift slowly:
   `bench_ctl.py`, and `flight_console.py` (manual `<file>.npz` and `none` stay available as overrides). All map
   loading, candidate matching, fresh builds, online extensions, and atomic `.npz` saves run **100 % off-GIL** inside
   `_SelfMapWorker` (`nice 10`, forked pre-`rclpy`):
-  1. Scans saved `*.npz` maps in `--map-dir` (default `/data`, newest first, capped at `--auto-map-max-candidates 8`,
+  1. Scans saved `*.npz` maps in `--map-dir` (default `/data`, newest first, capped at `--auto-map-max-candidates 5`, the largest always included,
      skipping hidden/temp/tiny `< 2 KB` or `> 25 MB` files).
   2. Buffers `4` steady probe scans (`>= 0.4 s` apart, `tilt <= 12 deg`, `>= 24` pts) in parallel with SelfMap
      collection, runs 360-deg multi-orientation coarse-to-fine search + strict multi-scan EKF-motion consensus
@@ -246,6 +246,12 @@ correcting drift slowly:
      (`TestAutoMapOffGil` in `test_flight_stack_opt.py`): 135-deg rotated match `pos_err = 0.002 m`, `score = 1.000`,
      50 Hz loop `max_gap = 20.1 ms` (2 runs), new-room `0` false locks -> built & matched on next flight, extension `465 -> 711`
      occ with `100 %` original wall preservation and `+500 m` outlier rejection. Not verified on physical Jetson Nano yet.
+  6. **Fuller map first (2026-12-22, flight #13, not flown)**: flight #13 took a 581-cell map over the 4,892-cell hall map
+     and lost lidar position ~4 m from home. Now the 4 probe scans are joined for the search. Of two matching maps the one
+     with `>= 1.5x` the wall cells wins unless its inlier share is `> 0.20` lower (`_fuller_map_wins`). A lone small match
+     is kept aside up to `fuller_wait_s 12 s` while the fuller maps are retried. `max_search_attempts 8` (was 2),
+     `retry_gap_s 1.0` (was 10 s or 1.5 m), and the SelfMap waits for the tries (`search_hold_s 30`). Replay, both maps
+     offered: hall map in 20/20 take-off moments at laptop speed, 19/20 with matching 10x slower, no wrong place.
 - **Optional `/fmu/out/esc_status` DDS telemetry (2026-12-16)**: `pos_supervisor.py` subscribes gracefully to
   `/fmu/out/esc_status` (requires `real/firmware/px4_kakuteh7/uxrce_esc_status_v1.18.0.patch`, since stock PX4 v1.18 omits it),
   handles both v1.17 (8 ESCs) and v1.18 (12 ESCs) layouts, cross-checks `esc_voltage` against FC `battery_status.voltage_v`

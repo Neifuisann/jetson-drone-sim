@@ -69,3 +69,6 @@ pcb/*/outputs/schematic/*.net
 
 # Vietnamese manual PDF (generated from docs/HUONG_DAN_DU_AN_JETSON_DRONE.md)
 docs/HUONG_DAN_DU_AN_JETSON_DRONE.pdf
+
+# Local backups of the desktop launcher
+real/laptop/*.desktop.*

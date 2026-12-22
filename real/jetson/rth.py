@@ -71,6 +71,10 @@ RTH_DEFAULTS = {
     'max_accel_xy_ms2': 1.20,
     'climb_speed_ms': 0.20,
     'descend_speed_ms': 0.16,
+    # No position source but belly velocity feeds the EKF (offboard_exec vel_aid_max_s, 2026-12-22): turn and fly on at
+    # these limits instead of freezing. 0.5 x yaw_rate_max_rads = 7 deg/s.
+    'vel_aided_speed_ms': 0.30,
+    'vel_aided_yaw_scale': 0.5,
     'yaw_rate_max_rads': 0.244,
     'cruise_height_m': 1.05,
     'land_handoff_h_m': 0.30,
@@ -1337,6 +1341,8 @@ class Return(object):
         self.last_tex_fresh = False
         self.last_corridor_mode = 'open'
         self._pos_blind_active = False
+        self._vel_aided = False
+        self._vel_aided_prev = False
         self._crab_announced = False
         self._prev_vxy = np.zeros(2, dtype=np.float64)
         self._prev_t = None
@@ -1378,7 +1384,7 @@ class Return(object):
         )
 
     def _compute_yaw_policy(self, pos_source, vio_quality, n_feat,
-                            ir_tex=None, now_t=None, yaw=None, yaw_rate_hint=0.0):
+                            ir_tex=None, now_t=None, yaw=None, yaw_rate_hint=0.0, vel_aided=False):
         """Perception-aware yaw policy via shared ActivePerceptionYaw + Handover #2 blind-turn freeze.
 
         Returns (pos_blind, src_lower, yaw_scale, vio_marginal).
@@ -1396,6 +1402,10 @@ class Return(object):
             perception_aware=bool(cfg['perception_aware_yaw']),
             freeze_on_loss=bool(cfg['freeze_yaw_on_pos_loss']),
         )
+        self._vel_aided = bool(vel_aided and ap['pos_blind'] and ap['src_l'] in ('none', 'holdover'))
+        if self._vel_aided:
+            ap = dict(ap, pos_blind=False, vio_marginal=False, tex_fresh=False,
+                      yaw_scale=float(cfg['vel_aided_yaw_scale']))
         self._last_ap = ap
         return ap['pos_blind'], ap['src_l'], float(ap['yaw_scale']), bool(ap['vio_marginal'])
 
@@ -1645,7 +1655,7 @@ class Return(object):
 
     def step(self, t, home, yaw, h, bins, mapped=None, fix=None, fresh=True,
              pilot=False, overhead=False, pos_source=None, vio_quality=None, n_feat=None,
-             ir_tex=None, dynamic_obs=None):
+             ir_tex=None, dynamic_obs=None, vel_aided=False):
         """Compute 20 Hz NED velocity command [vn, ve, vd, yaw_rate].
 
         home and mapped point from current IMU to home in N,E metres.
@@ -1852,7 +1862,11 @@ class Return(object):
         # Compute perception-aware yaw authority and Handover #2 blind-turn freeze state.
         pos_blind, src_l, yaw_scale, vio_marginal = self._compute_yaw_policy(
             pos_source, vio_quality, n_feat,
-            ir_tex=ir_tex, now_t=t, yaw=yaw, yaw_rate_hint=float(self._turn_dir))
+            ir_tex=ir_tex, now_t=t, yaw=yaw, yaw_rate_hint=float(self._turn_dir), vel_aided=vel_aided)
+        if self._vel_aided != self._vel_aided_prev:
+            self._vel_aided_prev = self._vel_aided
+            if self._vel_aided:
+                self._emit('position lost (%s): going on slowly on belly velocity' % src_l)
         eff_yaw_max = cfg['yaw_rate_max_rads'] * yaw_scale
         self.last_yaw_scale = yaw_scale
         self.last_tex_fresh = bool(self._last_ap.get('tex_fresh', False))
@@ -2266,6 +2280,8 @@ class Return(object):
                         base_spd *= float(self._last_ap.get('speed_scale', 1.0))
                         if src_l == 'lidar_odom':
                             base_spd = min(base_spd, 0.38)
+                        if self._vel_aided:
+                            base_spd = min(base_spd, cfg['vel_aided_speed_ms'])
                         # L2: refine eff_yaw_max using actual turn direction R_turn = R (CW) / L (CCW)
                         if not pos_blind and self._last_ap.get('tex_fresh', False):
                             turn_hint = self._turn_dir if self._turn_dir != 0 else (1.0 if err >= 0.0 else -1.0)
@@ -2722,6 +2738,7 @@ class Return(object):
             n_feat=obs.get('vio_n_feat'),
             ir_tex=obs.get('ir_tex'),
             dynamic_obs=obs.get('dynamic_obs'),
+            vel_aided=bool(obs.get('vel_aided', False)),
         )
 
         if self.phase == 'cancel':

@@ -57,6 +57,20 @@ valid, home set). A refused start is logged ("SC up: RTH refused: ...") and stay
 shows `SC UP / middle / down (aux1 +1.00)`. Bench check 2026-12-19: SC up = `aux1 +1.00` (ch7 confirmed); if the
 transmitter layout changes, find SC's channel and change `RC_MAP_AUX1`. Turn it off with `rc_rth_aux_index None` in `offboard_exec.py`.
 
+## Position lost during RTH: going on with belly velocity (2026-12-22, not flown)
+
+In flight #13 RTH stood still for 35.6 s and 22.7 s with source `none` / `holdover`, while the belly camera's velocity
+still reached the EKF. Now `offboard_exec.py` lets RTH go on in that state (`vel_src: belly` in `.vio_px4.json`):
+
+- `rth.py` flies at `vel_aided_speed_ms` 0.30 m/s at most and turns at `vel_aided_yaw_scale` 0.5 (7 deg/s).
+- Allowance `vel_aid_max_s` 30 s of outage, given back at 3x in healthy time. After it, or when belly velocity stops for more than
+  `vel_aid_gap_s` 1.0 s, RTH freezes, and holds after the usual 5 s. `vel_aid_max_s 0` turns it off.
+- Never in missions, with `ekf_vel_suspect`, or without belly velocity. `pos_supervisor.py` still sends no position.
+- Why 30 s: belly velocity added up against hall-map lidar on flight #13 was off by p90 0.6-0.8 m after 20 s, 0.8-0.9 m after
+  40 s, worst 1.4 m. The home snapshot below corrects up to 1.5 m.
+
+Log replay: longest stop 35.6 -> 2.3 s (RTH 1) and 22.7 -> 2.5 s (RTH 2a). Tests: `TestFlight13Fixes`.
+
 ## Lidar home snapshot: landing on the real take-off spot (2026-12-21, not flown)
 
 Flight #12 (2026-12-20, `sess261/log100-102`, [journal](journal/2026-12_rth.md#2026-12-20-flight-12-three-sc-rths-rth-3-landed-12-m-off))

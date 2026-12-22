@@ -33,6 +33,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -3532,6 +3533,265 @@ class TestHomeAnchorFlight12(unittest.TestCase):
         ex.cfg.home_anchor_enabled = False
         ex.update_home_anchor(10.0, ha)
         self.assertEqual(ex._home_anchor_obs(10.1), (None, False))
+
+
+class TestFlight13Fixes(unittest.TestCase):
+    """2026-12-21 flight #13 (sess262/log100-101): Auto-Map took a 581-cell map over the 4892-cell hall map, lidar
+    position ended ~4 m from home and RTH stood still 38 s and 16.5 s with only belly velocity left. Fixtures: both
+    maps and the first 9 s of scans of both flights (EKF poses, map frame FLU)."""
+
+    FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "flight13_automap.npz")
+
+    @classmethod
+    def setUpClass(cls):
+        TestHomeAnchorFlight12.setUpClass.__func__(cls)
+        import nav_primitives
+        import offboard_node
+        import pos_supervisor
+        from scan_loc import GridMap
+        cls.nav, cls.node, cls.ps = nav_primitives, offboard_node, pos_supervisor
+        cls.D = np.load(cls.FIX)
+        cls.tmp = tempfile.mkdtemp()
+        for name, mt in (("hall", 1000.0), ("small", 2000.0)):  # the small map is the newest, as in the flight
+            g = GridMap.build(np.repeat(cls.D[name + "_mm"] * 1e-3, 3, axis=0), res=0.05, min_hits=2)
+            q = cls.D[name + "_poses"].astype(float)
+            p = os.path.join(cls.tmp, name + ".npz")
+            cls.ps._atomic_save_grid(g, p, poses=np.column_stack([np.arange(len(q)), q]))
+            os.utime(p, (mt, mt))
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _scans(self, k):
+        rows, mm = self.D["f%d_rows" % k], self.D["f%d_mm" % k]
+        i = np.concatenate([[0], np.cumsum(rows[:, 5].astype(int))])
+        for j, r in enumerate(rows):
+            ek = (r[1], -r[2], -r[4], 0.0, 0.0, 0.0, 0.0, 0.0, -r[3], r[4])
+            yield float(r[0]), (mm[i[j]:i[j + 1]] * 1e-3).astype(np.float32), ek
+
+    def _auto(self, k, t_from, **kw):
+        am = self.ps.AutoMap(mode="auto", map_dir=self.tmp, **kw)
+        for t, L, ek in self._scans(k):
+            if t < t_from:
+                continue
+            am.add_probe(t, L, ek)
+            if am.probe_ready(t):
+                am.run_match()
+                if am.status != "searching":
+                    break
+        return am
+
+    # --- Auto-Map --------------------------------------------------------------------------------
+
+    def test_hall_map_wins_over_the_newer_small_map(self):
+        for k in (1, 2):
+            for t_from in (0.0, 0.5, 1.0, 2.0):
+                am = self._auto(k, t_from)
+                self.assertEqual((am.status, am.active_map), ("matched", "hall.npz"), (k, t_from, am.info))
+                x, y, yaw = am.prior_from_hint((0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 1.0))
+                self.assertLess(math.hypot(x + 0.4, y + 0.1), 0.8, (k, t_from, x, y))
+                self.assertLess(abs(self.ps.wrap_pi(yaw - math.radians(186.0))), math.radians(10.0), (k, t_from, yaw))
+
+    def test_small_map_is_kept_aside_then_taken(self):
+        ps = self.ps
+        am = ps.AutoMap(mode="auto", map_dir=self.tmp)
+        small, hall = [os.path.join(self.tmp, n) for n in ("small.npz", "hall.npz")]
+        asked = []
+
+        def fake(paths, scans, ekfs, **kw):
+            asked.append(list(paths))
+            if small not in paths:
+                return {"matched": False, "candidates_checked": 1, "elapsed": 0.1}
+            return {"matched": True, "path": small, "pose0": [0, 0, 0], "ekf0": [0, 0, 0], "match_score": 0.85,
+                    "fuller_paths": [hall], "candidates_checked": 2, "elapsed": 0.1}
+
+        ek = (0.0, 0.0, -1.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.1)
+        L = np.ones((40, 2), np.float32)
+        with mock.patch.object(ps, "_worker_match_candidates", fake), \
+                mock.patch.object(ps, "_payload_to_grid", lambda r: "grid"):
+            t = 0.0
+            while am.status == "searching" and t < 60.0:
+                t += 0.2
+                if am.pending_due(t):
+                    am.adopt_pending()
+                    break
+                am.add_probe(t, L, ek)
+                if am.probe_ready(t):
+                    am.run_match()
+                self.assertTrue(am.status != "searching" or am.hold_self_map(t))
+        self.assertEqual((am.status, am.active_map), ("matched", "small.npz"))
+        self.assertLess(t, 16.0)
+        self.assertEqual(asked[0], [small, hall])
+        self.assertTrue(len(asked) > 2 and all(a == [hall] for a in asked[1:]), asked)
+
+    def test_new_small_map_waits_for_the_saved_ones_but_not_forever(self):
+        am = self.ps.AutoMap(mode="auto", map_dir=self.tmp)
+        self.assertTrue(am.hold_self_map(100.0))      # nothing tried yet
+        am._first_search_t, am._search_attempts = 100.0, 3
+        self.assertTrue(am.hold_self_map(120.0))
+        self.assertFalse(am.hold_self_map(131.0))     # search_hold_s used up
+        am._search_attempts = am.max_search_attempts
+        self.assertFalse(am.hold_self_map(101.0))
+
+    def test_largest_map_never_drops_out_of_the_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            for i, size in enumerate((90000, 5000, 5000, 5000, 5000, 5000, 5000)):  # the largest is the oldest
+                p = os.path.join(td, "m%d.npz" % i)
+                with open(p, "wb") as f:
+                    f.write(b"x" * size)
+                os.utime(p, (1000.0 + i, 1000.0 + i))
+            got = [os.path.basename(p) for p in self.ps.discover_candidate_maps(td, max_candidates=5)]
+        self.assertEqual(got, ["m6.npz", "m5.npz", "m4.npz", "m3.npz", "m0.npz"])
+
+    def test_fuller_map_rule(self):
+        w = self.ps._fuller_map_wins
+        self.assertTrue(w(4892, 0.70, 0.9, 781, 0.85, 1.2))
+        self.assertFalse(w(781, 0.85, 1.2, 4892, 0.70, 0.9))
+        self.assertFalse(w(4892, 0.60, 0.9, 781, 0.85, 1.2))  # too much worse: probably another place
+        self.assertTrue(w(1000, 0.80, 1.1, 900, 0.85, 1.0))   # similar size: by score, as before
+
+    # --- RTH on belly velocity -------------------------------------------------------------------
+
+    def _move(self, ex, t):
+        """Telemetry of a drone that flies the last command exactly."""
+        lp, c = ex._lpos, ex._last_cmd_out
+        v, w = (c["vel_ned"], c["yawspeed"] or 0.0) if c and c["vel_ned"] else ((0.0, 0.0, 0.0), 0.0)
+        pos = [lp[k] + v[i] * 0.05 for i, k in enumerate("xyz")]
+        self.adv._refresh_telem(ex, t, pos=pos, vel=v, yaw=self.rth.wrap(lp["heading"] + w * 0.05), h=-pos[2],
+                                bins=np.full(72, 1200, dtype=np.uint16))  # open hall
+
+    def _outage(self, ex, t, secs, vel_src="belly", source="none", suspect=False):
+        """Position lost for `secs`; stops when the executive leaves RTH."""
+        cmds = []
+        for _ in range(int(round(secs / 0.05))):
+            t += 0.05
+            self._move(ex, t)
+            ex.update_vio(t, quality=0, lag_ms=0.0, source=source, vel_src=vel_src, ekf_vel_suspect=suspect)
+            ex.step(t)
+            cmds.append(ex._last_cmd_out)
+            if ex.state != self.oe.STATE_ACTIVE_RTH:
+                break
+        return t, cmds
+
+    def _rth(self):
+        ex, t = TestFlight10Fixes._live_rth(self, (6.0, 0.0, -1.5))
+        ex.rth_ctrl = self.rth.Return(0.0, height=1.5)  # drop the 5 m ring _live_rth put round the drone
+        for _ in range(20):
+            t += 0.05
+            self._move(ex, t)
+            ex.step(t)
+        self.assertEqual(ex.state, self.oe.STATE_ACTIVE_RTH)
+        return ex, t
+
+    def test_rth_goes_on_slowly_on_belly_velocity_then_holds(self):
+        ex, t0 = self._rth()
+        t, cmds = self._outage(ex, t0, 60.0)
+        self.assertEqual(ex.state, self.oe.STATE_HOLDING, ex.last_reason)
+        # 30 s of allowance, then the usual 5 s drop timeout
+        self.assertAlmostEqual(t - t0, 35.0, delta=1.0)
+        aided = cmds[20:int(29.0 / 0.05)]
+        speed = [math.hypot(*c["vel_ned"][:2]) for c in aided]
+        self.assertLessEqual(max(speed), 0.30 + 1e-6)
+        self.assertTrue(max(speed) > 0.1 or max(abs(c["yawspeed"]) for c in aided) > 0.05, "RTH stood still")
+        self.assertLessEqual(max(abs(c["yawspeed"]) for c in aided), 0.5 * 0.244 + 1e-6)
+        end = [math.hypot(*c["vel_ned"][:2]) for c in cmds[-60:]]
+        self.assertLess(max(end), 0.05, "still moving after the allowance ran out")
+
+    def test_no_belly_velocity_or_a_suspect_ekf_still_holds(self):
+        for kw in ({"vel_src": "none"}, {"vel_src": "vio"}, {"suspect": True}, {"source": "land"}):
+            ex, t0 = self._rth()
+            t, cmds = self._outage(ex, t0, 20.0, **kw)
+            self.assertEqual(ex.state, self.oe.STATE_HOLDING, kw)
+            self.assertLess(t - t0, 6.0, kw)
+
+    def test_mission_never_goes_on_with_belly_velocity(self):
+        ex, t = self._rth()
+        ex.state = self.oe.STATE_ACTIVE_MISSION
+        for _ in range(int(6.0 / 0.05)):
+            t += 0.05
+            ex.update_vio(t, quality=0, source="none", vel_src="belly")
+            ex._check_vio_health(t)
+        self.assertEqual(ex.state, self.oe.STATE_HOLDING)
+
+    def test_flickering_position_does_not_renew_the_allowance(self):
+        ex, t = self._rth()
+        for _ in range(6):
+            t, _ = self._outage(ex, t, 9.0)
+            if ex.state != self.oe.STATE_ACTIVE_RTH:
+                break
+            t += 0.05
+            self._move(ex, t)   # one healthy tick
+            ex.step(t)
+        self.assertEqual(ex.state, self.oe.STATE_HOLDING)
+        self.assertGreater(ex._vel_aid_used, 29.0)
+
+    def test_vel_src_comes_from_the_supervisor_file(self):
+        ex = self.oe.OffboardExecutive(self.oe.ExecConfig())
+        self.node.ingest_vio_json(ex, {"q": 0, "lag_ms": 5.0, "source": "none", "vel_src": "belly"}, 50.0)
+        self.assertTrue(ex._vel_aided(50.1))
+        self.assertFalse(ex._vel_aided(51.5))
+        self.node.ingest_vio_json(ex, {"q": 0, "lag_ms": 5.0, "source": "none", "vel_src": "none"}, 51.5)
+        self.assertFalse(ex._vel_aided(51.5))
+
+    # --- commit 6a95e1c (same flight) --------------------------------------------------------------
+
+    def test_near_home_yaw_held_with_breadcrumbs_and_pad_guidance_on(self):
+        """The target at crumb 0 is home itself; it used to switch the near-home yaw hold off (150-230 deg spins)."""
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": True})
+        ctrl.set_breadcrumbs([(0.0, 0.0), (0.4, 0.2), (0.7, 0.3)], home_ne=(0.0, 0.0))
+        pos, yaw, turn = np.array([0.7, 0.3]), 2.0, 0.0
+        for i in range(600):
+            v = ctrl.step(i * 0.05, -pos, yaw, 1.5, self.adv._raycast_72_bins(pos, yaw, []), fresh=True)
+            if ctrl.phase not in ("face", "return", "retrace"):
+                break
+            turn += abs(v[3]) * 0.05
+            pos, yaw = pos + v[:2] * 0.05, self.rth.wrap(yaw + v[3] * 0.05)
+        self.assertIn(ctrl.phase, ("acquire", "align"), ctrl.reason)
+        self.assertLess(math.degrees(turn), 5.0)
+
+    def test_no_acquire_return_ping_pong_at_30_cm(self):
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+        ctrl.phase, ctrl.arrival, ctrl._acquire_home_shift = "acquire", 0.0, np.zeros(2)
+        clear = self.adv._raycast_72_bins((0.0, 0.0), 0.0, [])
+        ctrl.step(0.05, np.array([0.28, 0.0]), 0.0, 1.5, clear, fresh=True)
+        self.assertNotEqual(ctrl.phase, "return")
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+        ctrl.phase, ctrl.arrival, ctrl._acquire_home_shift = "acquire", 0.0, np.zeros(2)
+        ctrl.step(0.05, np.array([0.50, 0.0]), 0.0, 1.5, clear, fresh=True)
+        self.assertEqual(ctrl.phase, "return")
+
+    def test_turn_takes_the_short_way_below_160_deg(self):
+        ap = self.nav.ActivePerceptionYaw()
+        tex = {"t": 1.0, "tex": 25.0, "L": 5.0, "C": 25.0, "R": 60.0}  # richer to the right
+        for deg in (-120.0, -150.0, -158.0):
+            self.assertEqual(ap.choose_turn_dir(0.0, math.radians(deg), ir_tex=tex, now_t=1.05), -1, deg)
+        self.assertEqual(ap.choose_turn_dir(0.0, math.radians(150.0), ir_tex=dict(tex, L=60.0, R=5.0), now_t=1.05), 1)
+
+    def test_textured_scene_keeps_the_turn_rate_up(self):
+        ap = self.nav.ActivePerceptionYaw()
+        tex = {"t": 1.0, "tex": 30.0, "L": 40.0, "C": 40.0, "R": 40.0}
+        kw = dict(pos_source="vio", vio_quality=50, n_feat=5, now_t=1.05)
+        self.assertGreaterEqual(ap.evaluate(ir_tex=tex, **kw)["yaw_scale"], 0.55 - 1e-9)
+        self.assertLess(ap.evaluate(ir_tex=dict(tex, tex=10.0), **kw)["yaw_scale"], 0.40)
+
+    def test_home_anchor_ignores_fast_scans(self):
+        A = self.ha.HomeScanAnchor()
+        A.grid, A.centre = object(), (0.0, 0.0)
+        L = np.ones((80, 2))
+        self.assertEqual(A.on_scan(1.0, L, (0.0, 0.0), 0.0, 1.0, 0.50, True), "fast")
+        self.assertEqual(A.stats["match"], 0)
+
+    def test_home_shift_deadband_once_locked(self):
+        ctrl = self.rth.Return(0.0, height=1.5, params={"pad_available": False})
+        ctrl._update_home_shift(0.0, (0.40, 0.0), False)
+        s0 = ctrl._home_shift.copy()
+        self.assertAlmostEqual(float(s0[0]), 0.40, delta=0.01)
+        ctrl._update_home_shift(0.1, (0.45, 0.0), False)   # 5 cm jitter
+        self.assertEqual(list(ctrl._home_shift), list(s0))
+        ctrl._update_home_shift(0.2, (0.60, 0.0), False)
+        self.assertGreater(float(ctrl._home_shift[0]), 0.41)
 
 
 if __name__ == "__main__":

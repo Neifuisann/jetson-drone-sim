@@ -321,7 +321,9 @@ def _atomic_save_grid(g, path, poses=None, rmax=11.5):
 
 
 def discover_candidate_maps(map_dir, max_candidates=8, min_bytes=2048, max_bytes=25 * 1024 * 1024):
-    """Scan map_dir for valid saved .npz maps, newest first, capped at max_candidates so Nano RAM/CPU stay lean."""
+    """Scan map_dir for valid saved .npz maps, newest first, capped at max_candidates so Nano RAM/CPU stay lean.
+    The largest file always keeps a slot (the last one), so a run of small new auto_map_*.npz files never pushes the
+    full merged map out of the search (flight #13, 2026-12-21)."""
     if not map_dir or not os.path.isdir(map_dir):
         return []
     found = []
@@ -341,9 +343,53 @@ def discover_candidate_maps(map_dir, max_candidates=8, min_bytes=2048, max_bytes
             continue
         if st.st_size < min_bytes or st.st_size > max_bytes:
             continue
-        found.append((st.st_mtime, p))
+        found.append((st.st_mtime, p, st.st_size))
     found.sort(key=lambda x: x[0], reverse=True)
-    return [p for _, p in found[:int(max(1, max_candidates))]]
+    cap = int(max(1, max_candidates))
+    top = found[:cap]
+    if cap >= 2 and len(found) > cap:
+        big = max(found, key=lambda x: x[2])
+        if big not in top:
+            top[-1] = big
+    return [f[1] for f in top]
+
+
+def _probe_union(scans_body, ekf_poses, cell=0.06):
+    """All probe scans in the body frame of scan 0 (moved by the EKF between them), one point per cell.
+    One S2 scan in the hall has only 40-60 points; the joined scan finds the right place more often (2026-12-22)."""
+    x0, y0, h0 = [float(v) for v in ekf_poses[0][:3]]
+    c0, s0 = math.cos(h0), math.sin(h0)
+    out = []
+    for L, ek in zip(scans_body, ekf_poses):
+        L = np.asarray(L, dtype=np.float64)
+        L = L[np.isfinite(L).all(axis=1)] if len(L) else L
+        if len(L) == 0 or not all(math.isfinite(float(v)) for v in ek[:3]):
+            continue
+        dx, dy, dh = float(ek[0]) - x0, float(ek[1]) - y0, float(ek[2]) - h0
+        ch, sh = math.cos(dh), math.sin(dh)
+        out.append(np.column_stack([
+            ch * L[:, 0] - sh * L[:, 1] + c0 * dx + s0 * dy,
+            sh * L[:, 0] + ch * L[:, 1] - s0 * dx + c0 * dy]))
+    if not out:
+        return np.zeros((0, 2))
+    P = np.concatenate(out, axis=0)
+    _, idx = np.unique(np.round(P / cell).astype(np.int64), axis=0, return_index=True)
+    return P[np.sort(idx)]
+
+
+# A saved map with this many times the wall cells of another counts as the fuller map of the place, and wins when both
+# match, unless its mean inlier share is more than MAP_COVER_INL_SLACK lower.
+MAP_COVER_RATIO = 1.5
+MAP_COVER_INL_SLACK = 0.20
+
+
+def _fuller_map_wins(new_occ, new_inl, new_sc, old_occ, old_inl, old_sc):
+    """True when the new match replaces the old one: a much fuller map wins, similar maps compare by score."""
+    if new_occ >= MAP_COVER_RATIO * old_occ:
+        return new_inl >= old_inl - MAP_COVER_INL_SLACK
+    if old_occ >= MAP_COVER_RATIO * new_occ:
+        return new_inl > old_inl + MAP_COVER_INL_SLACK
+    return new_sc > old_sc
 
 
 def _grid_to_payload(g, tw, elapsed, save_note="", extra=None):
@@ -553,7 +599,10 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
     """Off-GIL multi-orientation search + multi-scan EKF-motion consensus across saved candidate maps.
     Uses Cartographer-style vectorized BnBPyramid search for fast 360-deg multi-anchor matching and a
     Dual-Tier Polar-Envelope Visibility Gate (Tier 1 clutter-tolerant high-inlier lock; Tier 2 partial-overlap
-    cross-flight lock when default min_inl <= 0.62) + EKF-motion consensus (<= 0.25 m, <= 6 deg)."""
+    cross-flight lock when default min_inl <= 0.62) + EKF-motion consensus (<= 0.25 m, <= 6 deg).
+    The first scan searched is all probe scans joined; the others must then agree one by one. When several maps match,
+    the fuller one wins (_fuller_map_wins): flight #13 took a 581-cell map over the 4892-cell hall map and lost lidar
+    position beyond ~4 m from home."""
     from scan_loc import (
         GridMap, _search_vol, _thick_wall_tables, bnb_pyramid, bnb_search_batched, icp, map_rmax,
     )
@@ -563,7 +612,9 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
     if K == 0 or not map_paths:
         return {"matched": False, "candidates_checked": 0, "elapsed": time.time() - t0}
     need_agree = min(int(min_agree), K)
-    L0 = np.asarray(scans_body[0], dtype=np.float64)
+    if len(scans_body[0]) < min_pts:
+        return {"matched": False, "candidates_checked": 0, "elapsed": time.time() - t0}
+    L0 = _probe_union(scans_body, ekf_poses)
     if len(L0) < min_pts:
         return {"matched": False, "candidates_checked": 0, "elapsed": time.time() - t0}
     # Subsample L0 to <= 120 beams for fast coarse search; full L0 used in ICP refinement
@@ -589,8 +640,20 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
 
     best_win = None  # (score, payload_dict)
     checked = 0
+    occ_n = {}
+    if len(map_paths) > 1:
+        for path in map_paths:
+            try:
+                with np.load(path, allow_pickle=False) as z:
+                    occ_n[path] = int(z["occ"].sum())
+            except Exception:  # noqa: BLE001
+                occ_n[path] = 0
 
+    strong = False
     for path in map_paths:
+        # After a strong match only a much fuller map is still worth checking
+        if strong and occ_n.get(path, 0) < MAP_COVER_RATIO * best_win[1]["map_occ"]:
+            continue
         try:
             m = GridMap.load(path, precompute_tables=False)
         except Exception:  # noqa: BLE001
@@ -598,6 +661,7 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
         if m.nx == 0 or m.ny == 0 or int(m.occ.sum()) < 40:
             continue
         checked += 1
+        m_occ = int(m.occ.sum())
 
         # AM-05: Build up to 8 farthest-point spatial anchor poses starting from poses[0]
         # (preserves fast takeoff anchor at index 0 while covering distant multi-wing maps).
@@ -711,7 +775,9 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
                     mean_inl = float(np.mean(agree_inls))
                     mean_res = float(np.mean(agree_res))
                     mean_conf = float(np.mean(agree_conf))
-                    if cur_best is None or mean_sc > cur_best[0]:
+                    if cur_best is None or _fuller_map_wins(
+                            m_occ, mean_inl, mean_sc,
+                            cur_best[1]["map_occ"], cur_best[1]["match_score"], cur_best[0]):
                         tw = _thick_wall_tables(m)
                         rm = float(map_rmax(m))
                         ex_out = {"rmax": np.array(rm)}
@@ -728,12 +794,13 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
                             "mean_res_m": round(mean_res, 4),
                             "mean_polar_conflict": round(mean_conf, 3),
                             "n_agree": len(agree_inls),
+                            "map_occ": m_occ,
                             "rmax": rm,
                         })
                         cur_best = (mean_sc, pl)
                     if mean_inl >= max(0.80, min_inl + 0.08) and len(agree_inls) >= K and mean_res <= max_res_m:
                         verified_strong = True
-                if (cur_best is not None and cur_best[1]["match_score"] >= 0.84
+                if (cur_best is not None and cur_best[1]["path"] == path and cur_best[1]["match_score"] >= 0.84
                         and cur_best[1]["n_agree"] >= K and cur_best[1]["mean_res_m"] <= max_res_m):
                     verified_strong = True
                     break
@@ -835,12 +902,13 @@ def _worker_match_candidates(map_paths, scans_body, ekf_poses, min_inl=0.60, min
 
         if (best_win is not None and best_win[1]["match_score"] >= 0.84
                 and best_win[1]["n_agree"] >= K and best_win[1]["mean_res_m"] <= max_res_m):
-            break
+            strong = True
 
     if best_win is None:
         return {"matched": False, "candidates_checked": checked, "elapsed": time.time() - t0}
     res_pl = best_win[1]
     res_pl["candidates_checked"] = checked
+    res_pl["fuller_paths"] = [p for p in map_paths if occ_n.get(p, 0) >= MAP_COVER_RATIO * res_pl["map_occ"]]
     res_pl["elapsed"] = time.time() - t0
     return res_pl
 
@@ -1418,10 +1486,10 @@ class AutoMap(object):
 
     def __init__(self, mode="auto", map_dir="", manual_path="", max_candidates=5,
                  probe_scans=4, probe_dt=0.4, min_inl=0.60, min_pts=24, max_res_m=0.055, min_agree=3,
-                 extend_period_s=8.0, extend_min_scans=8, extend_min_novel_pts=40, max_search_attempts=2,
+                 extend_period_s=8.0, extend_min_scans=8, extend_min_novel_pts=40, max_search_attempts=8,
                  max_ext_scans=120, probe_min_hagl=0.75, probe_max_vz=0.30,
                  extend_min_inl=0.55, extend_min_lxy0=12.0, extend_min_hits=3, max_occ=8000,
-                 extend_min_new_cells=None):
+                 extend_min_new_cells=None, retry_gap_s=1.0, search_hold_s=30.0, fuller_wait_s=12.0):
         self.mode = str(mode)
         self.map_dir = str(map_dir or "")
         self.max_candidates = int(max_candidates)
@@ -1442,7 +1510,17 @@ class AutoMap(object):
             int(max(1, extend_min_new_cells)) if extend_min_new_cells is not None
             else max(2, int(self.extend_min_novel_pts // 6))
         )
+        # 2026-12-22: one try locks the hall map only ~60 % of the time just after take-off, so try up to 8 times,
+        # retry_gap_s + 4 new scans apart, and keep the fresh self-map waiting until the tries or search_hold_s
+        # (from the first try) are used up. Before: 2 tries, 10 s or 1.5 m apart.
         self.max_search_attempts = int(max_search_attempts)
+        self.retry_gap_s = float(retry_gap_s)
+        self.search_hold_s = float(search_hold_s)
+        # A small map matched but a much fuller saved map did not: keep the match aside and try the fuller map(s) alone
+        # until the tries or fuller_wait_s run out, then take the small map. Position holds on VIO meanwhile.
+        self.fuller_wait_s = float(fuller_wait_s)
+        self._pending = None  # (res_obj, gmap)
+        self._first_search_t = None
         self.max_ext_scans = int(max(extend_min_scans, max_ext_scans))
         self.probe_min_hagl = float(probe_min_hagl)
         self.probe_max_vz = float(probe_max_vz)
@@ -1460,7 +1538,6 @@ class AutoMap(object):
         self._probes = []        # list of (t, L_f32, (mx, my, myaw))
         self._last_probe_t = -1e18
         self._last_search_t = -1e18
-        self._last_search_xy = None
         self._search_attempts = 0
         self.searching_bg = False
         self.map_to_ekf_hint = None  # (pose0_map, ekf0_map) for immediate local ICP lock after adopt
@@ -1497,8 +1574,9 @@ class AutoMap(object):
             self.info = "no saved maps in %s; building new map" % (self.map_dir or "(none)")
 
     def add_probe(self, t, L, ek):
-        """Buffer well-spaced steady levelled lidar scans for off-GIL candidate matching."""
-        if self.mode != "auto" or self.status != "searching" or self.searching_bg:
+        """Buffer well-spaced steady levelled lidar scans for off-GIL candidate matching. Also while a match runs
+        (1.5-5 s on the Nano), so the next try can start on fresh scans at once."""
+        if self.mode != "auto" or self.status != "searching":
             return False
         if ek is None or len(L) < self.min_pts or not math.isfinite(float(t)):
             return False
@@ -1538,63 +1616,73 @@ class AutoMap(object):
         if self._search_attempts >= self.max_search_attempts:
             return False
         if self._search_attempts > 0:
-            # Retry only after >= 10 s OR >= 1.5 m movement from the failed search spot
-            p_now = self._probes[-1][2]
-            moved = (math.hypot(p_now[0] - self._last_search_xy[0], p_now[1] - self._last_search_xy[1])
-                     if self._last_search_xy is not None else 0.0)
-            if (t - self._last_search_t) < 10.0 and moved < 1.5:
+            if 0.0 <= (t - self._last_search_t) < self.retry_gap_s and self._pending is None:
                 return False
         return True
+
+    def hold_self_map(self, t):
+        """True while saved maps still get their tries, so a new small map must not be built yet."""
+        if self.mode != "auto" or self.status != "searching":
+            return False
+        if self._first_search_t is None or self._pending is not None:
+            return True
+        return (self._search_attempts < self.max_search_attempts
+                and 0.0 <= t - self._first_search_t < self.search_hold_s)
 
     def run_match(self, worker=None):
         """Run off-GIL candidate matching on buffered probe scans. Returns (matched, gmap, res_obj)."""
         if not self._probes or not self.candidates:
             self.status = "building"
             return False, None, {"matched": False, "candidates_checked": 0}
-        scans = [p[1] for p in self._probes]
-        ekfs = [p[2] for p in self._probes]
-        t_ref = self._probes[-1][0]
-        xy_ref = self._probes[-1][2][:2]
+        probes = list(self._probes)
+        scans = [p[1] for p in probes]
+        ekfs = [p[2] for p in probes]
+        t_ref = probes[-1][0]
+        cands = self._pending[0]["fuller_paths"] if self._pending is not None else self.candidates
         self._search_attempts += 1
+        if self._first_search_t is None or t_ref < self._first_search_t:
+            self._first_search_t = t_ref
         self._last_search_t = t_ref
-        self._last_search_xy = xy_ref
         try:
             if worker is not None and worker.alive():
                 res_obj, g = worker.match_candidates(
-                    self.candidates, scans, ekfs,
+                    cands, scans, ekfs,
                     min_inl=self.min_inl, min_pts=self.min_pts,
                     max_res_m=self.max_res_m, min_agree=self.min_agree,
                 )
             else:
                 res_obj = _worker_match_candidates(
-                    self.candidates, scans, ekfs,
+                    cands, scans, ekfs,
                     min_inl=self.min_inl, min_pts=self.min_pts,
                     max_res_m=self.max_res_m, min_agree=self.min_agree,
                 )
                 g = _payload_to_grid(res_obj) if res_obj.get("matched") else None
         except Exception as e:  # noqa: BLE001
             self.info = "match error: %r" % e
+            self._probes = [p for p in self._probes if p[0] > t_ref]
             if self._search_attempts >= self.max_search_attempts:
+                if self._pending is not None:
+                    return self._adopt(*self._pending)
                 self.status = "building"
             return False, None, {"matched": False, "error": repr(e)}
 
         self.candidates_checked = max(self.candidates_checked, int(res_obj.get("candidates_checked", 0)))
         if res_obj.get("matched") and g is not None:
-            self.active_map_path = str(res_obj["path"])
-            self.active_map = os.path.basename(self.active_map_path)
-            self.match_score = float(res_obj.get("match_score", 0.0))
-            self._rmax = float(res_obj.get("rmax", 11.5))
-            self.map_to_ekf_hint = (tuple(res_obj["pose0"]), tuple(res_obj["ekf0"]))
-            self.status = "matched"
-            self.info = "matched %s (inl %.2f, res %.1f cm, %d/%d scans, %.1f s)" % (
-                self.active_map, self.match_score, 100.0 * float(res_obj.get("mean_res_m", 0.0)),
-                int(res_obj.get("n_agree", 0)), len(scans), float(res_obj.get("elapsed", 0.0)))
-            self._probes = []
-            return True, g, res_obj
+            if (res_obj.get("fuller_paths") and self._search_attempts < self.max_search_attempts
+                    and t_ref - self._first_search_t < self.fuller_wait_s):
+                self._pending = (res_obj, g)
+                self.info = "matched %s; trying %d fuller map(s) first" % (
+                    os.path.basename(str(res_obj["path"])), len(res_obj["fuller_paths"]))
+                self._probes = [p for p in self._probes if p[0] > t_ref]
+                self._last_search_t = t_ref
+                return False, None, res_obj
+            return self._adopt(res_obj, g)
+        if self._pending is not None and self._search_attempts >= self.max_search_attempts:
+            return self._adopt(*self._pending)
 
-        # Clear stale probe scans on failure & advance _last_search_t by match elapsed time so
-        # attempt #2 always collects fresh hover scans instead of immediately reusing failed climb scans (log20).
-        self._probes = []
+        # Drop the scans just searched & advance _last_search_t by match elapsed time so
+        # the next try always uses fresh hover scans instead of failed climb scans (log20).
+        self._probes = [p for p in self._probes if p[0] > t_ref]
         self._last_search_t = t_ref + float(res_obj.get("elapsed", 0.0))
         if self._search_attempts >= self.max_search_attempts:
             self.status = "building"
@@ -1604,6 +1692,28 @@ class AutoMap(object):
             self.info = "no match yet (%d map(s), %.1f s); will retry or build" % (
                 self.candidates_checked, float(res_obj.get("elapsed", 0.0)))
         return False, None, res_obj
+
+    def pending_due(self, t):
+        """True once the fuller maps had their time (also when too few scans came to retry): adopt the kept match."""
+        return (self._pending is not None and not self.searching_bg and self.status == "searching"
+                and not 0.0 <= t - self._first_search_t < self.fuller_wait_s)
+
+    def adopt_pending(self):
+        return self._adopt(*self._pending)
+
+    def _adopt(self, res_obj, g):
+        self._pending = None
+        self.active_map_path = str(res_obj["path"])
+        self.active_map = os.path.basename(self.active_map_path)
+        self.match_score = float(res_obj.get("match_score", 0.0))
+        self._rmax = float(res_obj.get("rmax", 11.5))
+        self.map_to_ekf_hint = (tuple(res_obj["pose0"]), tuple(res_obj["ekf0"]))
+        self.status = "matched"
+        self.info = "matched %s (inl %.2f, res %.1f cm, %d/%d scans, %.1f s)" % (
+            self.active_map, self.match_score, 100.0 * float(res_obj.get("mean_res_m", 0.0)),
+            int(res_obj.get("n_agree", 0)), self.probe_scans, float(res_obj.get("elapsed", 0.0)))
+        self._probes = []
+        return True, g, res_obj
 
     def prior_from_hint(self, ek):
         """Compute initial map pose prior from matched (pose0, ekf0) + current EKF tuple ek."""
@@ -5805,7 +5915,7 @@ def main():
     ap.add_argument("--map-dir", default="",
                     help="directory of saved *.npz maps for --lidar-map auto (default: /data if present else dirname(--log))")
     ap.add_argument("--auto-map-max-candidates", type=int, default=5,
-                    help="max saved *.npz maps checked in --lidar-map auto (newest first)")
+                    help="max saved *.npz maps checked in --lidar-map auto (newest first; the largest always included)")
     ap.add_argument("--map-init", type=float, nargs=3, default=None,
                     help="initial map pose x y yaw_deg (default: poses[0] in map or 0 0 0)")
     ap.add_argument("--lidar-mount", type=float, nargs=3, default=[0.0, 0.0, 0.23],
@@ -6472,9 +6582,12 @@ def main():
         except Exception:  # noqa: BLE001
             pass
 
-    def match_auto_map():
+    def match_auto_map(pending=False):
         try:
-            matched, g, _res = auto_map.run_match(worker=self_map_worker)
+            if pending:
+                matched, g, _res = auto_map.adopt_pending()
+            else:
+                matched, g, _res = auto_map.run_match(worker=self_map_worker)
             if matched and g is not None:
                 _prewarm_map_search(g)
                 with lock:
@@ -6614,16 +6727,18 @@ def main():
                 if deskew_dt > 0.0 and len(L):
                     L = deskew_scan_yaw(L, beam_a, wz_scan, deskew_dt, yaw_off=yaw_off, ref_frac=0.5)
                 update_home_anchor(t_scan, L, ek)
-                if auto_map.mode == "auto" and auto_map.status == "searching" and not auto_map.searching_bg:
+                if auto_map.mode == "auto" and auto_map.status == "searching":
                     auto_map.add_probe(t_scan, L, ek)
-                    if auto_map.probe_ready(t_scan):
+                    if auto_map.pending_due(t_scan):
+                        auto_map.searching_bg = True
+                        threading.Thread(target=match_auto_map, kwargs={"pending": True}, daemon=True).start()
+                    elif auto_map.probe_ready(t_scan):
                         auto_map.searching_bg = True
                         threading.Thread(target=match_auto_map, daemon=True).start()
                 if self_map is not None and sm_active and self_map.state == "collecting":
                     self_map.add(t_scan, L, ek)
-                    auto_waiting_first = (auto_map.mode == "auto" and auto_map.status == "searching"
-                                          and auto_map._search_attempts == 0)
-                    if self_map.ready(t_scan) and not auto_map.searching_bg and not auto_waiting_first:
+                    if (self_map.ready(t_scan) and not auto_map.searching_bg
+                            and not auto_map.hold_self_map(t_scan)):
                         self_map.state = "building"
                         if auto_map.mode == "auto":
                             auto_map.status = "building"

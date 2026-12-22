@@ -1638,3 +1638,19 @@ pair (ESC 0, 1) spins 3-7 % faster (props differ?). Battery 311 W median (20.8 A
 74 C for ESC 1 at 16 kHz + auto advance; the flight peaked 85 C, so the PWM change gave ~-4 C, not -10 C.
 The remaining lever is the thermal path (model: -40 % R_th = -16 C): ESC out of the closed stack or into prop wash,
 or a thermal pad + small heatsink.
+
+## 2026-12-21 19:28: Flight #13 (`sess262/log100-101`), two of three RTHs landed, stops from a too-small lidar map
+
+Bags `rec_20261221_122849`, `rec_20261221_123258`, session `20261221_192500`. Full write-up: [handoff-2026-12-22.md](../handoff-2026-12-22.md).
+
+- RTH 1 from 12.0 m and RTH 2b from 10.5 m landed 0.12 and 0.09 m from the corrected home. RTH 2a from 10.9 m was cancelled.
+- Auto-Map matched `auto_map_20261219_124037.npz` (581 cells). Scans matched: 95 % at 0-2 m, 67 % at 2-4 m, 10 % at 4-6 m,
+  0 % beyond 8 m. With VIO at 1-4 features this left no position source for 38 s in RTH 1 and 16.5 s in RTH 2a.
+- `hall_merged_20261220.npz` (4,892 cells) replayed over the same scans: 100 % fixes in the RTH 2a stop, 15 % and 48 % in the
+  two parts of the RTH 1 stop (7-10 points per scan there).
+- Belly velocity reached the EKF for most of both stops.
+
+Fixes (2026-12-22, not flown): near-home yaw hold and `acquire` / `return` bounce (`6a95e1c`); fuller map first and more tries in
+Auto-Map; RTH on belly velocity for up to 30 s. Fixture `real/laptop/fixtures/flight13_automap.npz`, tests `TestFlight13Fixes`.
+Joined probe scans against one scan at a time, hall map only, one try per window over the first 40 s: 11 against 8 locks of 36 (log100)
+and 9 against 3 of 63 (log101). Retrying each scan in turn gave one wrong place (3.7 m, 70 deg off), so it was not used.

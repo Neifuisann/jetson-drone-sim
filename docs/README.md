@@ -37,7 +37,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Hand reading/drafting to Gemini (`scripts/gemini.sh`), GPU jobs on Colab | [gemini-colab.md](gemini-colab.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |
 | Whole project in Vietnamese (snapshot of 2026-12-07, FC lines updated 2026-12-13) | [HUONG_DAN_DU_AN_JETSON_DRONE.md](HUONG_DAN_DU_AN_JETSON_DRONE.md) |
-| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md), [handoff-2026-12-19.md](handoff-2026-12-19.md), [R&D handoff](handoff-2026-12-20.md) |
+| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md), [handoff-2026-12-19.md](handoff-2026-12-19.md), [R&D handoff](handoff-2026-12-20.md), [flight #13 check and goal map](handoff-2026-12-22.md) (**newest**) |
 | Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
 | ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |

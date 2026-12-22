@@ -2236,8 +2236,8 @@ class TestCoupledMonteCarloStress(unittest.TestCase):
             v = r_nh.step(t, np.array([0.55, 0.0]), yaw, 1.05, raw_clear)
             self.assertTrue(np.all(np.isfinite(v)))
             yr_nh.append(float(v[3]))
-        self.assertTrue(all(x > 0.1 for x in yr_nh) or all(x < -0.1 for x in yr_nh),
-                        "MC-W4-BUG-3 near_home_creep +-180 deg branch-cut flip-flopped yaw_rate: %r" % yr_nh[:8])
+        # Since 6a95e1c the yaw is held here without a locked pad (flight #13: 150-230 deg spins over home)
+        self.assertEqual(yr_nh, [0.0] * 16, "near_home_creep turned without a locked pad: %r" % yr_nh[:8])
 
         # 3. align phase over home facing 180 deg opposite landing heading
         r_al = rth_mod.Return(math.pi, height=1.05)

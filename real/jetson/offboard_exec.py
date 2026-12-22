@@ -29,6 +29,8 @@ Why each default is what it is:
                          max_z_dn=0.30 m/s (= MPC_LAND_SPEED), max_yaw_rate=20 deg/s (OpenVINS margin).
   min_entry_v_cell=3.75  Flight console warns < 3.85 V/cell and fails < 3.70 V/cell; low_bat_rth
                          at 3.65 V/cell (debounced 2.0 s) triggers seamless Mission -> RTH handoff.
+  vel_aid_max_s=30 s     RTH goes on slowly on belly velocity when position is lost (flight #13 stood still 36 s);
+                         dead reckoning on it was off by p90 0.8 m after 20 s, worst 1.4 m after 40 s.
   state JSON in /dev/shm Atomic write to /dev/shm/drone_vio/.offboard.json (tmpfs RAM, never SD
                          card, avoiding the 37 s dirty-page stalls seen in log85).
 """
@@ -279,6 +281,13 @@ class ExecConfig(object):
         # VIO / EKF / FC health (log13/sess229: brief vio_q<50 dips ok while EKF+flow+lidar hold)
         "vio_drop_timeout_s": 5.0,
         "vio_loss_action": "hold",  # "hold" or "rth"
+        # RTH on belly velocity (2026-12-22): with no position source, PX4 still gets the belly camera's velocity and its
+        # EKF keeps dead-reckoning. RTH may go on slowly (rth.py vel_aided_*) for this many seconds of outage before it
+        # holds as before. Flight #13: belly velocity against hall-map lidar was off by p90 0.6-0.8 m after 20 s,
+        # 0.8-0.9 m after 40 s, worst 1.4 m, while RTH stood still 38 s (RTH 1) and 16.5 s (RTH 2) in such outages.
+        # Healthy time gives the allowance back at 3 x. 0 = off. Missions never use it.
+        "vel_aid_max_s": 30.0,
+        "vel_aid_gap_s": 1.0,  # longest gap in the belly velocity that still counts as fed
         # Position lost > vio_drop_timeout_s while RTH is already over home on a spot it checked clear: land
         # instead of HOLDING (flight #10, 2026-12-19: 19 s hover over home). Elsewhere it still holds.
         # RTH from the transmitter (pilot request 2026-12-19): SC on the RadioMaster Pocket = ch7, mapped to AUX1 on the
@@ -731,6 +740,10 @@ class OffboardExecutive(object):
         self._ir_tex = {"t": -1e9, "data": None}
         self._home_anchor = {"t": -1e9, "data": None}
         self._obs = {"t": -1e9, "bins": None}
+        self._vel_aid_t = -1e9      # last belly velocity reported as sent to the EKF
+        self._vel_aid_last = -1e9   # last tick RTH was allowed to go on with it
+        self._vel_aid_used = 0.0
+        self._vel_aid_tick = None
         self._mapped = None
         self._pad_fix = None
         self._pad_fix_t = None
@@ -1270,11 +1283,33 @@ class OffboardExecutive(object):
         if _finite(roll, pitch):
             self._att = {"t": t, "roll": float(roll), "pitch": float(pitch)}
 
+    def _vel_aided(self, t):
+        """True when there is no position source but fresh belly velocity feeds the EKF and allowance is left."""
+        vo = self._vio
+        return (self.cfg.vel_aid_max_s > 0.0
+                and str(vo.get("source") or "none").lower() in ("none", "holdover")
+                and not vo.get("ekf_vel_suspect")
+                and _age_ok(t, vo["t"], self.cfg.max_vio_age_s)
+                and vo["lag_ms"] <= self.cfg.max_vio_lag_ms
+                and _age_ok(t, self._vel_aid_t, self.cfg.vel_aid_gap_s)
+                and self._vel_aid_used < self.cfg.vel_aid_max_s)
+
+    def _update_vel_aid(self, t, bad):
+        """Count outage time against vel_aid_max_s; healthy time gives it back at 3 x."""
+        dt = 0.0 if self._vel_aid_tick is None else min(0.25, max(0.0, t - self._vel_aid_tick))
+        self._vel_aid_tick = t
+        if bad:
+            self._vel_aid_used = min(self.cfg.vel_aid_max_s, self._vel_aid_used + dt)
+        else:
+            self._vel_aid_used = max(0.0, self._vel_aid_used - 3.0 * dt)
+
     def update_vio(self, t, quality, lag_ms=0.0, source="vio", ekf_vel_suspect=False,
-                   vio_q=None, n_feat=None):
+                   vio_q=None, n_feat=None, vel_src=None):
         t = _valid_t(t)
         if t is None:
             return
+        if str(vel_src or "").lower() == "belly":
+            self._vel_aid_t = t
         try:
             q_val = int(float(quality)) if (quality is not None and _finite(quality)) else 0
         except (TypeError, ValueError):
@@ -2023,6 +2058,7 @@ class OffboardExecutive(object):
             "vio_q": self._vio.get("vio_q"),
             "vio_n_feat": self._vio.get("n_feat"),
             "vio_source": self._vio["source"],
+            "vel_aided": self._vel_aided(t),
             "vio_required": bool(self.cfg.require_vio),
             "ir_tex": ir_tex_out,
             "breadcrumbs": self.breadcrumbs.as_list(),
@@ -2469,14 +2505,21 @@ class OffboardExecutive(object):
         # Per Dec 14-15 logs (#12): fresh source='lidar' is healthy even when OpenVINS q<50;
         # degrade when supervisor drops to none / stale / high lag / ekf_vel_suspect or vio q < min_vio_quality.
         bad = not self._supervisor_ok(t)
+        self._update_vel_aid(t, bad)
+        aided = bad and self._vel_aided(t)
+        if aided:
+            self._vel_aid_last = t
         if bad:
-            self._vio_ok_since = None
+            if not aided:
+                self._vio_ok_since = None
             src = str(vo.get("source") or "none").lower()
             if self._vio_bad_since is None:
                 self._vio_bad_since = t
                 self._log_event(t, "VIO/supervisor degraded (q=%d, src=%s, lag=%.0f ms, ekf_pois=%s): capping speed to %.2f m/s" % (
                     vo["quality"], vo["source"], vo["lag_ms"], bool(vo.get("ekf_vel_suspect")),
                     self.cfg.vio_degraded_speed_ms))
+            elif self.state == STATE_ACTIVE_RTH and 0.0 <= (t - self._vel_aid_last) < self.cfg.vio_drop_timeout_s:
+                pass  # RTH goes on slowly on belly velocity; the drop timeout runs from the end of the aiding
             elif (t - self._vio_bad_since) >= self.cfg.vio_drop_timeout_s:
                 if self.state == STATE_ACTIVE_MISSION:
                     reason = "VIO/supervisor degraded > %.1f s (q=%d, src=%s, ekf_pois=%s)" % (
@@ -2505,6 +2548,7 @@ class OffboardExecutive(object):
                         self._rth_paused_by_vio = True
         else:
             self._vio_bad_since = None
+        if not bad or (aided and self.cfg.vel_aid_max_s - self._vel_aid_used >= 5.0):
             if (self.state == STATE_HOLDING and self._rth_paused_by_vio
                     and not self._pilot_override_flag and not self._ekf_reset_detected):
                 if self._vio_ok_since is None or t < self._vio_ok_since:

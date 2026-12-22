@@ -1461,7 +1461,7 @@ class TestHttpIpcAndAdapterParity(unittest.TestCase):
         pos = np.array([1.2, 0.0, -1.05], dtype=np.float64)
         yaw = math.pi
         t = 0.0
-        for _ in range(400):
+        for _ in range(500):  # 25 s: since 6a95e1c the turn to the landing heading waits for 'align' (lands at 21.2 s)
             t = round(t + 0.05, 4)
             obs = {
                 "t": t, "dt": 0.05, "pos_ned": tuple(pos), "vel_ned": (0.0, 0.0, 0.0),
@@ -1795,7 +1795,7 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
         self.assertEqual(len(wrec), 0)
         self.assertTrue(all(math.isfinite(act_b[k]) for k in ("vn", "ve", "vd", "yaw_rate")))
 
-        # MC-W4-BUG-3 + RT3-03b: rth near_home_creep +-180 deg hysteresis & finite yaw_cmd guard
+        # MC-W4-BUG-3 + RT3-03b: rth near_home_creep holds yaw without a locked pad (6a95e1c) & finite yaw_cmd guard
         ret = rth.Return(math.pi, height=1.05)
         self.assertEqual(ret._yaw_cmd_with_hysteresis(float("nan"), 0.6), 0.0)
         self.assertEqual(ret._yaw_cmd_with_hysteresis(0.5, float("nan")), 0.0)
@@ -1804,7 +1804,7 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
         yrs = [float(ret.step(200.0 + 0.05 * k, np.array([0.55, 0.0]),
                               0.02 if k % 2 == 0 else -0.02, 1.05, raw_clear)[3])
                for k in range(16)]
-        self.assertTrue(all(x > 0.1 for x in yrs) or all(x < -0.1 for x in yrs))
+        self.assertEqual(yrs, [0.0] * 16)
 
     def test_wave5_low_table_slalom_far_splash_and_blocked_goal_yaw_carve(self):
         """Regression for Wave-4 live-3D SITL low_table_slalom failure (`blocked > 3.5 s`):

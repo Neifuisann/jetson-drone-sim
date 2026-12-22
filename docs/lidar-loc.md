@@ -1,6 +1,6 @@
 # Lidar as a loop closer, and lidar + depth as one obstacle map
 
-The 5-scan lidar window is the supervisor default. The 6-bag hall map is staged outside the auto-map search path. Its coverage in flight is unverified. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
+The 5-scan lidar window is the supervisor default. The 6-bag hall map is on the Jetson, and since 2026-12-22 Auto-Map prefers it over smaller maps ([vio-px4.md](vio-px4.md), Auto-Map step 6). Its coverage in flight is unverified. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
 
 The YDLIDAR S2 Pro ([lidar.md](lidar.md)) used for two things beyond the viewer. State: built and tested
 in PX4 SITL, offline on sim recordings (2026-12-02), and on real airborne Kakute H7 scans from
