@@ -41,6 +41,7 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | PX4 firmware change for the filtered IMU over DDS | [../real/firmware/README.md](../real/firmware/README.md) |
 | Pi camera stream | [../real/camera/README.md](../real/camera/README.md) |
 | Hand reading/drafting to Gemini (`scripts/gemini.sh`), GPU jobs on Colab | [gemini-colab.md](gemini-colab.md) |
+| Prompt for an outside AI to research better ideas (goal, hardware, numbers, what already failed) | [../prompts/duet_brainstorm.md](../prompts/duet_brainstorm.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |
 | Whole project in Vietnamese (snapshot of 2026-12-07, FC lines updated 2026-12-13) | [HUONG_DAN_DU_AN_JETSON_DRONE.md](HUONG_DAN_DU_AN_JETSON_DRONE.md) |
 

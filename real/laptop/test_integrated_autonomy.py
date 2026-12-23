@@ -56,6 +56,22 @@ def _strict_json_loads(raw_text):
     return json.loads(raw_text, parse_constant=_bad_const)
 
 
+class HomeHeadingFrame(unittest.TestCase):
+    def test_goto_and_headings_follow_the_nose_at_arming(self):
+        """Flight log 2026-12-20..23: 4 of 14 armings had the nose 150-180 deg from EKF north, so home_ned would fly backwards."""
+        m = {"frame": "home_heading", "tasks": [{"type": "goto", "n": 6.0, "e": 1.0, "yaw_policy": "fixed", "yaw_deg": 90.0}]}
+        for frame, yaw, want, head in (("home_heading", 0.0, (7.0, 3.0), 90.0), ("home_heading", 180.0, (-5.0, 1.0), -90.0),
+                                       ("home_heading", 90.0, (0.0, 8.0), 180.0), ("home_ned", 180.0, (7.0, 3.0), 90.0)):
+            ok, err, norm = mn.validate_mission(dict(m, frame=frame))
+            self.assertTrue(ok, err)
+            nav = mn.MissionNav(norm)
+            home = {"n": 1.0, "e": 2.0, "yaw": math.radians(yaw)}
+            np.testing.assert_allclose(nav._task_goal_ned(nav.tasks[0], home), want, atol=1e-9)
+            np.testing.assert_allclose(nav._waypoints_ned_preview(home), [want], atol=1e-3)
+            d = mn.wrap_pi(nav._task_yaw(90.0, home) - math.radians(head))
+            self.assertAlmostEqual(d, 0.0, places=6)
+
+
 def _make_shm_tmpdir(prefix="int_auto_"):
     base = "/dev/shm/tmp" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
     os.makedirs(base, exist_ok=True)
@@ -1854,7 +1870,7 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
         home = {"n": 0.0, "e": 0.0, "d": 0.0, "h_ground": 0.196, "valid": True}
         clear_bins = np.full(oe.OBS_NB, 600, dtype=np.uint16)
         # without the smaller margins (2026-12-23), which would pass the phantom before it blocks anything
-        nav = mn.MissionNav(spec, planner_cfg={"squeeze_margins_m": ()})
+        nav = mn.MissionNav(spec, planner_cfg={"squeeze_margins_m": (), "wp_near_wall_m": 0.0})
         # Initialize grid at live-SITL failure pose (5.34, -3.04), yaw=+25 deg (goal at +68 deg!)
         pos = np.array([5.34, -3.04], dtype=np.float64)
         yaw = math.radians(25.0)

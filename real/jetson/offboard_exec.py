@@ -43,6 +43,10 @@ import time
 import numpy as np
 
 try:
+    from rth import SeenGround
+except ImportError:      # rth.py not beside this file
+    SeenGround = None
+try:
     from flight_physics import OnlineBatteryModel, OnlineFlightPhysics
 except ImportError:
     OnlineBatteryModel = None
@@ -707,6 +711,7 @@ class OffboardExecutive(object):
 
         # Persistent home & outbound breadcrumbs
         self.home = make_home_record(h_ground=self.cfg.h_ground_default_m, valid=False, source="none")
+        self.seen_ground = SeenGround() if SeenGround is not None else None
         self.breadcrumbs = BreadcrumbTrail(
             spacing_m=self.cfg.breadcrumb_spacing_m,
             min_clearance_m=self.cfg.breadcrumb_min_clearance_m,
@@ -840,6 +845,8 @@ class OffboardExecutive(object):
             if self._land["landed"] or not self.home["valid"]:
                 self.home = make_home_record(h_ground=self.cfg.h_ground_default_m, valid=False, source="none")
                 self.breadcrumbs.reset()
+                if self.seen_ground is not None:
+                    self.seen_ground.reset()
                 self._try_capture_home(t, source="arming")
         elif not armed and self._armed_prev:
             self._airborne = False
@@ -932,6 +939,9 @@ class OffboardExecutive(object):
                 self._ekf_reset_step_m = max(self._ekf_reset_step_m, step_m)
                 self._log_event(t, "EKF sudden position jump %.2f m detected" % step_m)
 
+            if self.seen_ground is not None and (hdg_changed or step_m > self.cfg.max_ekf_reset_step_m):
+                self.seen_ground.reset()        # what was seen before the jump now lies somewhere else
+
         hdg_ok = _finite(heading)
         self._lpos = {
             "t": t,
@@ -966,6 +976,11 @@ class OffboardExecutive(object):
         if armed and self._airborne and xy_valid and _finite(x, y) and self.state != STATE_ACTIVE_RTH:
             if self._obs["bins"] is not None and _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s):
                 self.breadcrumbs.maybe_record(x, y, self._obs["bins"], home=self.home)
+        # Ground the depth camera has seen since take-off: RTH may fly over it with any heading (rth.py SeenGround)
+        if (armed and self._airborne and xy_valid and self.seen_ground is not None and _finite(x, y, h, self._lpos["heading"])
+                and self._obs["bins"] is not None and _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s)
+                and str(self._vio.get("source")) not in ("none", "holdover")):
+            self.seen_ground.update(t, (x, y), self._lpos["heading"], h, self._obs["bins"])
         # Step OnlineFlightPhysics automatically only when real motor outputs u were supplied recently
         acc_est = None
         if v_xy_valid and v_z_valid and _finite(vx, vy, vz):
@@ -2093,6 +2108,7 @@ class OffboardExecutive(object):
             "vio_required": bool(self.cfg.require_vio),
             "ir_tex": ir_tex_out,
             "breadcrumbs": self.breadcrumbs.as_list(),
+            "seen_ground": self.seen_ground,
         }
 
     # ------------------------------------------------------------------

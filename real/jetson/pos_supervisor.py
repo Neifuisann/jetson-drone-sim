@@ -229,6 +229,21 @@ def cloud_count(b):
         return 0
 
 
+GYRO_GAP_MAX_S = 2.0
+
+
+def yaw_over_gap(dt, yaw0, yaw1, rate0, rate1, reset):
+    """Heading change (rad) over a gap of dt s in the FC data, from the FC's own attitude before and after it.
+    The turn inside a gap used to be dropped: 8 deg at the median, 21 deg at the 95th percentile for 0.6 s while turning (8 flights,
+    2026-12-23). The attitude gives it within 0.3 deg. reset: the EKF reset something meanwhile. If that moved the heading,
+    the attitude says nothing about the turn, so then the mean turn rate is used (2 deg at the 95th percentile)."""
+    d = wrap_pi(yaw1 - yaw0)
+    r = 0.5 * (rate0 + rate1) * dt
+    if reset and abs(wrap_pi(d - r)) > math.radians(5.0):
+        return r
+    return d
+
+
 def rpy_from_q_wxyz(w, x, y, z):
     """Hamilton quaternion (w, x, y, z) -> (roll, pitch, yaw) rad (ZYX intrinsic)."""
     roll = math.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
@@ -2944,7 +2959,7 @@ class PositionSupervisor(object):
             return
         if self.gyro_t is not None:
             dt = t - self.gyro_t
-            if 0.0 < dt < 0.5:
+            if 0.0 < dt < GYRO_GAP_MAX_S + 0.1:   # long ones: yaw_over_gap() filled them
                 self.gyro_yaw += float(d_yaw) - self.gyro_bias * dt
                 prev_yr = self.ekf_yaw_rate if math.isfinite(self.ekf_yaw_rate) else 0.0
                 self.ekf_yaw_rate = 0.3 * float(yaw_rate) + 0.7 * prev_yr
@@ -6547,7 +6562,8 @@ def main():
         "vio_age": [],
         "icp_ms": [],
     }
-    st_gyro = {"prev_tss": None, "dpsi": 0.0, "has_dpsi": False, "last_flush": -1e9}
+    st_gyro = {"prev_tss": None, "dpsi": 0.0, "has_dpsi": False, "last_flush": -1e9,
+               "yaw": None, "rate": 0.0, "rst": None}
     fcs = {}
     ha_snap = [None]  # (arm epoch, monotonic, t_scan, HomeScanAnchor.status()) from the lidar worker
 
@@ -6581,7 +6597,7 @@ def main():
             st["ts_ok"] = abs(ts - n * 1e6) < 2e6
         q_wxyz = (qw, qx, qy, qz)
         st["att"] = (tss, q_wxyz)
-        roll, pitch, _ = rpy_from_q_wxyz(*q_wxyz)
+        roll, pitch, yaw_q = rpy_from_q_wxyz(*q_wxyz)
         st["rp"] = (roll, pitch)
         if belly is not None:
             with lock:
@@ -6591,15 +6607,20 @@ def main():
         psi_dot = 0.0
         prev_tss = st_gyro["prev_tss"]
         st_gyro["prev_tss"] = tss
+        rst = odom_parser.reset_counter(raw)
         if prev_tss is not None and math.isfinite(gy) and math.isfinite(gz):
             dt_tss = (tss - prev_tss) * 1e-6
-            if 0.0 < dt_tss <= 0.1:
+            if 0.0 < dt_tss <= GYRO_GAP_MAX_S:
                 cos_p = math.cos(pitch)
                 if abs(cos_p) < 0.25:
                     cos_p = math.copysign(0.25, cos_p)
                 psi_dot = (gy * math.sin(roll) + gz * math.cos(roll)) / cos_p
-                st_gyro["dpsi"] += psi_dot * dt_tss
+                if dt_tss <= 0.1 or st_gyro["yaw"] is None:
+                    st_gyro["dpsi"] += psi_dot * min(dt_tss, 0.1)
+                else:
+                    st_gyro["dpsi"] += yaw_over_gap(dt_tss, st_gyro["yaw"], yaw_q, st_gyro["rate"], psi_dot, rst != st_gyro["rst"])
                 st_gyro["has_dpsi"] = True
+        st_gyro["yaw"], st_gyro["rate"], st_gyro["rst"] = yaw_q, psi_dot, rst
 
         if n - st_gyro["last_flush"] >= 0.02 or st_gyro["last_flush"] < 0.0:
             dpsi = st_gyro["dpsi"]

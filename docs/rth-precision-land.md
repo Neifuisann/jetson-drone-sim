@@ -57,6 +57,26 @@ valid, home set). A refused start is logged ("SC up: RTH refused: ...") and stay
 shows `SC UP / middle / down (aux1 +1.00)`. Bench check 2026-12-19: SC up = `aux1 +1.00` (ch7 confirmed); if the
 transmitter layout changes, find SC's channel and change `RC_MAP_AUX1`. Turn it off with `rc_rth_aux_index None` in `offboard_exec.py`.
 
+## Flying while turning (2026-12-23, not flown)
+
+Until flight #16 RTH stood still until the nose pointed along the way, so that the depth camera leads: it is the only sensor that sees things below the
+lidar. In the four RTHs of flight #16 that cost 52 s, with yaw at 14 deg/s (the VIO limit, unchanged). For 49 of the 52 s the camera had already seen the
+ground ahead earlier in the flight.
+
+- `SeenGround` in `rth.py` remembers, from take-off on, which 0.20 m cells the camera has seen clear (1.35-3.2 m ahead, 0.30 m before the nearest return)
+  or the drone has flown over. It is forgotten after 180 s, on arming on the ground, and on an EKF jump over 0.30 m or a heading reset. A cell does not
+  count for flying more than 0.20 m lower than it was seen from. `offboard_exec.py` fills it.
+- If the next 1.20 m are seen over 0.6 m width, RTH moves at once with any heading, at 0.40 m/s or more, and turns on the way.
+- **Ground nobody has looked at still needs the nose first**, so it still stops there.
+- The nose aims 1.5 m along the way, not at the next waypoint, and RTH slows down only for the end of the way. While the planner works (0.6 s at most)
+  it goes on at 0.30 m/s if the lidar sees 0.6 m clear.
+- The obstacle shield is unchanged and still acts last.
+- What it cannot know: a low thing put on seen ground after the camera passed. Something the lidar sees (a person, a chair back) still stops it.
+- Same day: home counts as blocked only when judged from within 4 m (`home_blocked_judge_m`). A far echo had made RTH give up 8.6 m out in SITL.
+- A plan that turns back and is much longer than the last one must stay the only way for 1.5 s (`turn_back_wait_s`). Without it RTH went back and forth for 60 s in front of a 2.24 m gap in SITL.
+- Off: `fly_while_turning` False in `RTH_DEFAULTS`. Test: `real/laptop/test_rth_fly_through.py` (run as a script with an old `rth.py`: table old/new).
+  Evidence: [journal](journal/2026-12-22_map-lock-and-vio.md), section 14.
+
 ## Position lost during RTH: going on with belly velocity (2026-12-22, not flown)
 
 In flight #13 RTH stood still for 35.6 s and 22.7 s with source `none` / `holdover`, while the belly camera's velocity
@@ -188,7 +208,7 @@ randomized CUDA flights (`rl/mc_opt_rth_mission_20261216.json`):
   When no detour is found RTH hovers, looks to both sides and plans again for 34 s before it holds (`dead_end_patience_s`, 2 s until 2026-12-23; section 8).
   Beside the breadcrumbs by up to 3 % of the way flown (2.5-5 m) counts as drift, and when the line lies behind a wall RTH follows the corridor it sees
   (`_in_sight_beside`, `squeeze_margins_m`; section 9).
-- **Cruise & reactive shield**: `cruise_speed_ms = 0.55`, `detour_speed_ms = 0.48`,
+- **Cruise & reactive shield**: `cruise_speed_ms = 0.85`, `detour_speed_ms = 0.70` (0.55 / 0.48 up to flight #17, 2026-12-23),
   `max_accel_xy_ms2 = 1.20`, `yaw_rate_max_rads = 0.244` (14 deg/s for OpenVINS
   tracking), gentle `0.24 m/s` omni final creep when `<= 0.75 m` from verified-
   clear home, and an unconditional 20 Hz swept-corridor reactive safety shield

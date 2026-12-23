@@ -413,6 +413,8 @@ fi
 IR_TAP_ARGS=(--raw)
 case " $RS_ARGS " in *[[:space:]]--no-tone-map[[:space:]]*) IR_TAP_ARGS=() ;; esac
 python3 /scripts/ir_tap.py ${IR_TAP_ARGS[@]+"${IR_TAP_ARGS[@]}"} &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
+# images of the flight for offline vision work, in RAM until landing. On only with ~/drone_ws/data/.ir_ram (ir_ram_rec.py)
+if [ -f /data/.ir_ram ]; then nice -n 10 python3 /scripts/ir_ram_rec.py > /dev/shm/drone_vio/ir_rec.log 2>&1 & fi
 if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 	# Live state JSONs live in /dev/shm (tmpfs RAM, shared with host via --ipc host -v /dev:/dev):
 	# writing /data/.obstacles.json synchronously on the SD card stalled obstacle_px4.py up to 2.05 s

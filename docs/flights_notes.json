@@ -1,4 +1,24 @@
 {
+ "sess267/log100": {
+  "flight": "#16.1",
+  "what": "RTH from 4.4 m: landed under 1 m (user), 0.04 m by the EKF; stood still 10.7 s to turn",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_18_51_19": {
+  "flight": "#16.2",
+  "what": "RTH from 8.4 m: landed under 1 m (user), 0.59 m by the EKF; stood still 7.2 s to turn",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_18_53_02": {
+  "flight": "#16.3",
+  "what": "RTH from 6.8 m: landed under 1 m (user), 0.22 m by the EKF; stood still 20.1 s to turn",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_18_54_50": {
+  "flight": "#16.4",
+  "what": "RTH from 5.9 m: landed under 1 m (user), 0.12 m by the EKF; stood still 14.1 s to turn",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
  "sess266/log100": {
   "what": "Armed 8 s on the ground, no take-off"
  },
@@ -336,5 +356,15 @@
  },
  "2026-12-12 18:31:13": {
   "what": "Armed 10 s on the ground, just before log145"
+ },
+ "sess268/log100": {
+  "flight": "#17.1",
+  "what": "RTH from 10.8 m in 36 s, flying while turning: 0.42 m by the EKF at touchdown; stood still 3.4 s",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_20_34_34": {
+  "flight": "#17.2",
+  "what": "RTH from 14.6 m in 62 s: 0.17 m by the EKF at touchdown; stood still 4.5 s. All ESCs silent after disarm (parameter flash erase): third arming refused",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
  }
 }

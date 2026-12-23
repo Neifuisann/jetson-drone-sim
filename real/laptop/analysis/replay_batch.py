@@ -127,7 +127,7 @@ def main():
     q = sp.add_parser("run")
     q.add_argument("--bags", nargs="+", required=True)
     q.add_argument("--truth", required=True)
-    q.add_argument("--maps", nargs="+", required=True)
+    q.add_argument("--maps", nargs="*", default=[])
     q.add_argument("--sup", action="append", metavar="NAME=PATH")
     q.add_argument("--out", required=True)
     q.add_argument("--repeat", type=int, default=3)

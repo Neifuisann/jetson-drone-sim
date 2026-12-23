@@ -188,10 +188,11 @@ def keyframes(run, step_s=0.5, min_h=0.4):
     return kf
 
 
-def solve(run, mpath, step_s=0.5, min_h=0.4, procs=10):
+def solve(run, mpath, step_s=0.5, min_h=0.4, procs=10, near_start=None):
     E, kf = run["ekf"], keyframes(run, step_s, min_h)
+    gk = [i for i in kf if near_start is None or math.hypot(*(E[i, :2] - E[kf[0], :2])) <= near_start]
     with mp.Pool(procs, _init, (mpath, run)) as pool:
-        g = [x for x in pool.map(_global, kf[2:-2:max(1, len(kf) // 24)], chunksize=1) if x]
+        g = [x for x in pool.map(_global, gk[2:-2:max(1, len(gk) // 24)], chunksize=1) if x]
         # vote: the transform most others agree with (it moves by the EKF drift, so allow 1.2 m / 12 deg)
         votes = [sum(o[0] for o in g if math.hypot(*(o[1][:2] - a[1][:2])) < 1.2
                      and abs(sl.wrap(o[1][2] - a[1][2])) < 0.21) for a in g]
@@ -275,11 +276,13 @@ def main():
     ap.add_argument("--procs", type=int, default=10)
     ap.add_argument("--vio", help="vio_offline.py csv: take the motion between keyframes from it, not from the EKF (hand-carried "
                                   "walks, where the EKF drifts faster)")
+    ap.add_argument("--near-start", type=float, metavar="M", help="first search only on scans within M metres of the take-off. For a "
+                    "flight that goes past the map's edge: the hall repeats itself, and the far scans agree on a wrong place (flight #15: 11 m off)")
     a = ap.parse_args()
     run = load(a.bag, a.mount)
     if a.vio:
         run = with_vio(run, a.vio)
-    r = solve(run, a.map, procs=a.procs)
+    r = solve(run, a.map, procs=a.procs, near_start=a.near_start)
     np.savez_compressed(a.out, map=os.path.abspath(a.map), bag=os.path.abspath(a.bag), **r)
     g = r["good"]
     d = np.array([math.hypot(*(p[:2] - compose(r["T0"], e)[:2])) for p, e in zip(r["pose"], r["ekf"])])

@@ -4,6 +4,9 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
 
 ## On the FC now: PX4 v1.18.0 port (since 2026-12-08)
 
+- **Image flashed 2026-12-23 17:55** (first flown in flight #16 the same day): `px4_v1.18.0_kakuteh7_port12_crsf_rx_fix_only_gcc10_20261223.px4`
+  (1,629,388 B, 88.79 %): the image of 2026-12-16 plus only `crsf_rx_overrun_v1.18.0.patch`. All 990 params were unchanged after it. `ver all` still shows
+  the Dec 16 13:50:51 build time. No copy of the 2026-12-16 image itself exists: to go back, build without that patch, or flash the image below.
 - **Image flashed 2026-12-12** (first flown in log142 the same day):
   `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %),
   built with gcc 10 in the scratch tree `~/src/px4_v118_test` (stock `v1.18.0` `935addf1d6`). `ver all` still shows
@@ -137,9 +140,16 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
   60-90 deg/s: wander during the turn `0.23-0.26 -> 0.12-0.13 m`. Use 1 indoors, 0 in wind. Image
   `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %).
   Journal 2026-12-11 "why the drone wanders when it yaws in place".
-- `crsf_rx_overrun_v1.18.0.patch` (2026-12-23, on top of `crsf_telem_tof_v1.18.0.patch`; **built, not flashed**): `rc_input` reads up to 256 bytes
+- `crsf_rx_overrun_v1.18.0.patch` (2026-12-23, on top of `crsf_telem_tof_v1.18.0.patch`; **on the FC since 2026-12-23**): `rc_input` reads up to 256 bytes
   per 4 ms cycle instead of 37, and the CRSF parser rejects a frame that holds another frame's header. Without it a 500 Hz ELRS link loses 30 % of
   the bytes and wrong channel values reach PX4 (docs/kakute-h7.md "Receiver bytes lost").
+- `param_two_sectors_v1.18.0.patch` (2026-12-23; **built, not flashed**): parameters use flash sectors 15 and 14 (128 KB each) instead of 15 alone. The unused one is
+  erased at boot, so a full sector continues in it after a landing without the 1 s erase that makes the ESCs drop out (docs/gotchas.md "All four ESCs silent").
+  The old copy is retired only after the new one is complete. Image `px4_v1.18.0_kakuteh7_port12_crsf_rx_param2_gcc10_20261223.px4` (1,629,684 B, 95.64 % of the
+  1,664 KB now left for the firmware) = the image on the FC plus only this; its build without the patch differs from the flashed one in the build dates only.
+  - Test on the laptop: `param_flash_test/run.sh`, PX4's own flash code on emulated flash. Erases after boot in 200 boots with 6 saves each: 200 with one sector, 0 with two
+    (none up to 7 saves per boot; 66 at 8). Power cut at every write of a boot that has to erase: parameters lost at 1,306 of 1,308 points with one sector, 0 of 1,317 with two.
+  - **Going back to an older image loses all parameters if they are in sector 14 at that time.** Dump them before any flash and restore them after.
 - `tko_xy_lock_v1.18.0.patch` (2026-12-14, on top of `mpc_xy_i_hdg_v1.18.0.patch`, i.e. the flashed `ihdg` tree;
   **built, not flashed**): new param `MPC_TKO_XY_LOCK` (bool, default 0 = stock). In the take-off climb below 1 m
   the horizontal trajectory stays at the lift-off point (zero velocity and acceleration) instead of re-seeding from

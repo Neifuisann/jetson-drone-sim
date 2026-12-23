@@ -64,6 +64,8 @@ CASES = [
     "geofence_clamp",
     "deadlock_abort",
     "pos_vel_mode",
+    "hall_forward",
+    "waypoint_near_wall",
 ]
 
 
@@ -442,6 +444,21 @@ def scenario_spec(case):
         m = mn.load_mission(str(ROOT / "sim/missions/indoor_square_rth.json"))
         return m, room_boxes(), {}, {}, np.array([0.28, -0.22])
 
+    if case == "hall_forward":
+        # sim/missions/hall_forward_6m.json armed with the nose at 175 deg (see the start yaw in run_case): it must fly nose-first
+        obs = room_boxes()
+        obs[:, 0] *= -1.0
+        return mn.load_mission(str(ROOT / "sim/missions/hall_forward_6m.json")), obs, {}, {}, np.array([0.20, -0.15])
+
+    if case == "waypoint_near_wall":
+        # The far waypoint is 0.55 m from the wall at n = 8.45: closer than the way may go. Fly as near as is safe, then go on.
+        m = {"id": "waypoint_near_wall", "name": "Waypoint near a wall", "frame": "home_ned",
+             "defaults": {"speed_ms": 0.60, "abort_policy": "rth"}, "geofence": {"radius_m": 12.0, "min_agl_m": 0.30, "max_agl_m": 2.5},
+             "tasks": [{"type": "goto", "n": 7.9, "e": 0.0, "agl": 1.05},
+                       {"type": "deliver_hover", "agl": 0.85, "settle_s": 0.8, "duration_s": 2.0, "action_name": "release_payload"},
+                       {"type": "rth", "height_m": 1.05, "use_breadcrumbs": True}]}
+        return m, room_boxes(), {}, {}, np.array([0.05, -0.05])
+
     if case == "obstacle_detour":
         # Wide blocking wall directly on the leg (0,0)->(5.2,0) plus side wall -> requires full A* detour
         obs = room_boxes([
@@ -547,7 +564,9 @@ def run_case(case, rep, ray, art):
     # True kinematic state (NED meters, yaw rad, AGL h m)
     p = np.array([0.0, 0.0], dtype=float)
     vel = np.zeros(4, dtype=float)  # [vn, ve, vd, yaw_rate]
-    yaw = 0.0
+    yaw = math.radians(175.0) if case == "hall_forward" else 0.0
+    nose0 = np.array([math.cos(yaw), math.sin(yaw)])
+    fwd_max, side_max = 0.0, 0.0
     h = 0.196
     h_ground = 0.196
     nav_state = oe.NAV_POSCTL
@@ -616,7 +635,7 @@ def run_case(case, rep, ray, art):
             h = max(h_ground, h - vel[2] * dt)
             if h >= 1.0 and home_map is None:
                 r0 = ray_scan(p, yaw, obs_boxes[obs_boxes[:, 4] > h + 0.07], angles)
-                home_map = HomeMap(scan_cloud(r0, angles))
+                home_map = HomeMap(scan_cloud(r0, angles + yaw))  # map in NED axes; offset() expects the pose in them
         else:
             armed = True
 
@@ -794,6 +813,8 @@ def run_case(case, rep, ray, art):
                 h = max(h_ground, h - vel[2] * dt)
                 max_speed_seen = max(max_speed_seen, float(np.hypot(vel[0], vel[1])))
                 max_geofence_r = max(max_geofence_r, float(np.linalg.norm(p)))
+                fwd_max = max(fwd_max, float(p @ nose0))
+                side_max = max(side_max, abs(float(p[1] * nose0[0] - p[0] * nose0[1])))
 
     # Evaluate scenario-specific pass criteria
     ok_case = False
@@ -802,10 +823,19 @@ def run_case(case, rep, ray, art):
     if case in ("patrol_rth", "pos_vel_mode"):
         ok_case = (landed and contacts == 0 and nearest_clr >= 0.45 and land_err is not None and land_err < 0.08)
         note = "land_err=%.4f m" % (land_err or -1.0)
+    elif case == "hall_forward":
+        ok_case = (landed and contacts == 0 and nearest_clr >= 0.45 and land_err is not None and land_err < 0.08
+                   and 5.5 <= fwd_max <= 6.5 and side_max < 0.6)
+        note = "forward=%.2f m side=%.2f m land_err=%.4f m" % (fwd_max, side_max, land_err or -1.0)
     elif case in ("obstacle_detour", "obstacle_slalom_table"):
         ok_case = (landed and detour_seen and contacts == 0 and nearest_clr >= 0.45
                    and land_err is not None and land_err < 0.08)
         note = "detour=%s land_err=%.4f m bc=%d" % (detour_seen, land_err or -1.0, len(ex.breadcrumbs.points))
+    elif case == "waypoint_near_wall":
+        off = abs(hook_calls[0]["n"] - 7.9) if hook_calls else 9.9
+        ok_case = (landed and len(hook_calls) == 1 and off <= 0.9 and contacts == 0 and nearest_clr >= 0.45
+                   and land_err is not None and land_err < 0.08)
+        note = "hooks=%d %.2f m short of the waypoint land_err=%.4f m" % (len(hook_calls), off, land_err or -1.0)
     elif case == "inspect_deliver":
         ok_case = (landed and len(hook_calls) == 1 and contacts == 0 and nearest_clr >= 0.45
                    and land_err is not None and land_err < 0.08)

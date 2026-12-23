@@ -11,6 +11,8 @@ Design rationale (2026-12-16):
 - Yaw rate capped at 0.244 rad/s (14 deg/s) so OpenVINS VIO keeps tracking
   during turns, and the vehicle turns to face travel legs so the forward D430
   depth cone sweeps low obstacles (tables) ahead of motion.
+  Since 2026-12-23 it flies while it turns over ground the camera has already
+  seen (SeenGround, fly_while_turning); unseen ground still needs the nose first.
 - Two-layer navigation:
   1. Outbound safe breadcrumb retracing with live line-of-sight shortcutting.
   2. Sparse timestamped 2D occupancy map (0.20 m cells, 30 s decay, forward
@@ -69,9 +71,12 @@ RTH_DEFAULTS = {
     # 0.92 m, and the 20 Hz shield does not change: it is the far marks that may be wrong (2026-12-23, as in mission_nav.py).
     'squeeze_margins_m': (0.80, 0.70),
     'squeeze_near_m': 2.0,
-    'cruise_speed_ms': 0.55,
-    'detour_speed_ms': 0.48,
-    'retrace_speed_ms': 0.55,
+    # 0.55 / 0.48 until flight #17 (2026-12-23), which flew at the cap nearly all the way home. Up to 1.0 m/s flown by hand the EKF
+    # rejects no more VIO or lidar fixes than at 0.5. Simulated in the room: 45 -> 37 s, same distance to walls (1.08 m); a person
+    # who appears 1.6 m ahead is passed at 1.11 m (1.20 m at 0.55). 1.0 saves 2 s more; offboard_exec.py stops at 0.85 anyway.
+    'cruise_speed_ms': 0.85,
+    'detour_speed_ms': 0.70,
+    'retrace_speed_ms': 0.85,
     'land_xy_speed_ms': 0.14,
     'max_accel_xy_ms2': 1.20,
     'climb_speed_ms': 0.20,
@@ -116,6 +121,9 @@ RTH_DEFAULTS = {
     # Enter only after home stayed blocked this long, leave only once clear by min_standoff_m + this margin:
     # flight #8's pad had cells at 1.00-1.08 m and the state flickered every few ticks without it.
     'home_blocked_enter_s': 1.0,
+    # Home is judged only from this close. SITL 2026-12-23: a return 7.8 m away (at 1.1 m height 8 deg of tilt puts the lidar on
+    # the floor there) lay 0.7 m from home, and RTH gave up 8.6 m out. A real thing at home is seen again from here.
+    'home_blocked_judge_m': 4.0,
     # --- Flight #10 (2026-12-19, sess259, first live RTHs) -----------------------------------------------------------
     # Cruise at the higher of the requested height and the height RTH starts at (capped): flown at 1.2 m with 1.05 m
     # requested, RTH first sank to 1.05 m. Translation already waits until the height is reached (|vz| < 0.08 m/s),
@@ -235,6 +243,22 @@ RTH_DEFAULTS = {
     # the Tier 3 descent. Flight #12 RTH 2 locked 2.4 s after arrival (0.37 m correction), RTH 3 at arrival.
     'home_anchor_wait_s': 3.0,
     'home_shift_deadband_m': 0.08,
+    # Fly while turning (2026-12-23). RTH stood still until the nose pointed along the way, so that the depth camera leads:
+    # 52 s in the 4 RTHs of 18:49-18:55 at 14 deg/s. For most of that time the camera had already seen the ground ahead. Over
+    # ground it has seen clear, or the drone has flown over (SeenGround), RTH now moves with any heading at fly_turn_speed_ms or
+    # more, and turns on the way. Ground nobody has looked at still needs the nose first. False = as before.
+    'fly_while_turning': True,
+    'fly_turn_speed_ms': 0.40,
+    'seen_look_m': 1.20,         # this far ahead must have been seen (0.40 m/s stops within 0.3 m)
+    # Aim the nose this far along the way, not at the next waypoint: one 0.26 m away swung the heading 100 deg and held RTH 3
+    # for 5 s.
+    'yaw_lookahead_m': 1.50,
+    # Go on at this speed, if the lidar sees the way clear, for at most this long while the planner works.
+    'plan_coast_ms': 0.30,
+    # A new plan that turns back and is much longer than the last one must stay the only way this long. In a 2.24 m gap single
+    # noisy scans closed the way for a moment, and RTH went back and forth in front of it for 60 s (SITL 2026-12-23).
+    'turn_back_wait_s': 1.5,
+    'plan_coast_s': 0.60,
 }
 
 # Precompute 72 unit-bin angles in body FRD (bin 0 ahead, CW positive).
@@ -496,6 +520,82 @@ class BreadcrumbTrail(object):
         return list(self._pts)
 
 
+class SeenGround(object):
+    """Ground the D430 has seen clear, or the drone has flown over, during this flight (local NED, 0.20 m cells).
+
+    The lidar sees walls and people all round, but only the forward depth camera sees low things. offboard_exec.py feeds this
+    from take-off on, so RTH knows the way out. A cell counts from near_m on (closer, the tilted camera looks over low things)
+    up to 0.30 m before the nearest return, and only for a flight height that is not lower than when it was seen.
+    """
+
+    RES = 0.20
+
+    def __init__(self, near_m=1.35, far_m=3.2, half_deg=40.0, body_m=0.40, ttl_s=180.0, down_m=0.20, period_s=0.14):
+        self.ttl_s, self.down_m, self.period_s = float(ttl_s), float(down_m), float(period_s)
+        self.cells = {}                 # (ix, iy) -> (time, lowest height it was seen from)
+        self.last_t = -1e9
+        a = np.radians(np.arange(-half_deg, half_deg + 0.1, 2.5))
+        deg = np.degrees(a) / 5.0
+        self._a = a
+        self._k0 = np.floor(deg + 1e-9).astype(int) % NB
+        self._k1 = np.ceil(deg - 1e-9).astype(int) % NB
+        self._r = np.arange(near_m, far_m + 0.01, 0.15)
+        g = np.arange(-2, 3) * self.RES
+        gx, gy = np.meshgrid(g, g)
+        ok = np.hypot(gx, gy) <= body_m + 0.01
+        self._bx, self._by = gx[ok], gy[ok]
+
+    def reset(self):
+        self.cells = {}
+        self.last_t = -1e9
+
+    def update(self, t, pos, yaw, h, bins):
+        if t < self.last_t - 0.5:       # clock went back
+            self.reset()
+        if t - self.last_t < self.period_s or bins is None or len(bins) != NB:
+            return
+        if not np.isfinite([float(t), float(pos[0]), float(pos[1]), float(yaw), float(h)]).all():
+            return
+        self.last_t = float(t)
+        b = np.asarray(bins, dtype=np.float64)
+        d = np.where(b >= UNKNOWN_CM, 0.0, b * 0.01)
+        lim = np.minimum(d[self._k0], d[self._k1]) - 0.30
+        ok = self._r[:, None] <= lim[None, :]
+        x = float(pos[0]) + np.concatenate([(self._r[:, None] * np.cos(self._a + yaw)[None, :])[ok], self._bx])
+        y = float(pos[1]) + np.concatenate([(self._r[:, None] * np.sin(self._a + yaw)[None, :])[ok], self._by])
+        now = (float(t), float(h))
+        cut = t - self.ttl_s
+        for c in set(zip(np.round(x / self.RES).astype(int).tolist(), np.round(y / self.RES).astype(int).tolist())):
+            old = self.cells.get(c)
+            self.cells[c] = now if old is None or old[0] < cut or old[1] >= h else (now[0], old[1])
+        if len(self.cells) > 20000:
+            self.cells = {c: v for c, v in self.cells.items() if v[0] >= cut}
+
+    def clear_ahead(self, t, pos, u, look_m, h):
+        """True if the drone's width along unit vector u was seen clear for look_m from pos."""
+        x, y, ux, uy = float(pos[0]), float(pos[1]), float(u[0]), float(u[1])
+        cut = float(t) - self.ttl_s
+        for d in np.arange(0.40, max(0.40, float(look_m)) + 0.01, 0.20).tolist():
+            for s in (-0.30, 0.0, 0.30):
+                c = self.cells.get((int(round((x + ux * d - uy * s) / self.RES)), int(round((y + uy * d + ux * s) / self.RES))))
+                if c is None or c[0] < cut or h < c[1] - self.down_m:
+                    return False
+        return True
+
+
+def point_along(cur, wps, dist):
+    """The point dist metres along the way cur -> wps[0] -> wps[1] ...; its end if the way is shorter."""
+    p, left = np.asarray(cur, dtype=np.float64), float(dist)
+    for w in wps:
+        w = np.asarray(w, dtype=np.float64)
+        d = float(np.linalg.norm(w - p))
+        if d >= left:
+            return p + (w - p) * (left / max(d, 1e-9))
+        left -= d
+        p = w
+    return p
+
+
 class _ObstacleMap(object):
     """Sparse timestamped 2D occupancy map + fast stamped distance-field A*.
 
@@ -654,6 +754,14 @@ class _ObstacleMap(object):
         for c in drop:
             del self.cells[c]
         return len(drop)
+
+    def drop_near(self, p, r):
+        """Forget every cell within r of p (home, while it is too far away to judge: home_blocked_judge_m)."""
+        x0, y0, r2 = float(p[0]), float(p[1]), float(r) * float(r)
+        for c in [c for c, v in self.cells.items()
+                  if ((v[4] if len(v) >= 6 else c[0] * self.res) - x0) ** 2
+                  + ((v[5] if len(v) >= 6 else c[1] * self.res) - y0) ** 2 < r2]:
+            del self.cells[c]
 
     def carve_dynamic_trail(self, trail_pts, extra_r=0.28):
         """Remove pre-confirmation ghost cells left along confirmed moving bystanders' paths."""
@@ -1420,6 +1528,12 @@ class Return(object):
         self._map = _ObstacleMap(
             res=cfg['grid_res_m'], ttl=cfg['grid_ttl_s'], soft_r=cfg['soft_standoff_m'])
         self._detour_wps = []
+        self._seen = SeenGround()         # offboard_exec passes its own, filled since take-off (obs['seen_ground'])
+        self._seen_shared = False
+        self._seen_pos = None             # position in the frame of self._seen
+        self._plan_last = None            # (unit vector of its first leg, metres to the target) of the last plan taken
+        self._turn_back_t = None          # only plans that turn back since
+        self._stall_t = None              # waiting for the planner since
         self._last_plan_t = -1e9
         self._plan_seq = 0
         self._home_blk_active = False
@@ -1530,6 +1644,27 @@ class Return(object):
                       yaw_scale=float(cfg['vel_aided_yaw_scale']))
         self._last_ap = ap
         return ap['pos_blind'], ap['src_l'], float(ap['yaw_scale']), bool(ap['vio_marginal'])
+
+    def _note_plan(self, cur, wps, tgt):
+        d = np.asarray(wps[0], dtype=np.float64)[:2] - cur
+        n = float(np.linalg.norm(d))
+        if n > 0.10:
+            self._plan_last = (d / n, _way_m(cur, wps) + float(np.linalg.norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt)))
+            self._turn_back_t = None
+
+    def _turns_back(self, t, cur, wps, tgt):
+        """True while a plan that turns back and is much longer than the last one has to wait (turn_back_wait_s)."""
+        wait = float(self.cfg['turn_back_wait_s'])
+        if wait <= 0.0 or self._plan_last is None:
+            return False
+        u, length = self._plan_last
+        way = _way_m(cur, wps) + float(np.linalg.norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt))
+        # by its first 0.6 m: the first waypoint can be one cell away
+        if float(np.dot(u, point_along(cur, wps, 0.60) - cur)) >= 0.0 or way < 1.5 * length + 1.0:
+            return False
+        if self._turn_back_t is None or t < self._turn_back_t:
+            self._turn_back_t = t
+        return t - self._turn_back_t < wait
 
     def _dwa_local_glide(self, step_vec, spd, dirs, bins_arr, clear, standoff):
         """DWA-style 7-ray forward tangential glide when a detour corner pinches straight clearance.
@@ -1988,6 +2123,10 @@ class Return(object):
         if self.phase in ('face', 'retrace', 'return', 'detour', 'climb_over', 'align', 'acquire', 'descend'):
             bins_arr, clear = self._map.merge_depth_memory(t, cur, yaw, bins_arr, clear)
 
+        if not self._seen_shared:
+            self._seen_pos = cur
+            self._seen.update(t, cur, yaw, h, bins_for_map)
+
         # Controlled climb-over phase (only reachable when overhead=True).
         if self.phase == 'climb_over':
             if not overhead:
@@ -2074,6 +2213,8 @@ class Return(object):
             self.last_corridor_mode = 'narrow' if is_narrow_corr else 'open'
             # Home blocked (see RTH_DEFAULTS home_blocked_*): navigate to a free waiting point near home instead.
             self._map.drop_shadows_near(goal_pos, standoff + cfg['plan_margin_m'] + 0.20)
+            if float(np.linalg.norm(goal_pos - cur)) > cfg['home_blocked_judge_m'] and not self._home_blk_active:
+                self._map.drop_near(goal_pos, cfg['min_standoff_m'] + cfg['home_blocked_exit_margin_m'])
             hits = self._map._hit_centres()
             # Blocked = a real measured return inside min_standoff_m of home.
             home_clr = self._map.clearance_at(goal_pos, self._map._hit_centres(real_only=True))
@@ -2283,6 +2424,15 @@ class Return(object):
                     while (self._detour_wps
                            and float(np.linalg.norm(self._detour_wps[0] - cur)) < cfg['detour_reach_m']):
                         self._detour_wps.pop(0)
+                    # Near a waypoint with the one after it in the clear: round the corner instead of flying up to it.
+                    if cfg['fly_while_turning'] and len(self._detour_wps) > 1:
+                        d2 = self._detour_wps[1] - cur
+                        n2 = float(np.linalg.norm(d2))
+                        if float(np.linalg.norm(self._detour_wps[0] - cur)) < 0.80 and n2 > 0.10:
+                            s2, unk2 = corridor_clearance(dirs, bins_arr, clear, d2 / n2, eff_standoff)
+                            if (not unk2 and s2 >= min(n2 - 0.05, 2.8)
+                                    and self._map.segment_clear(cur, self._detour_wps[1], eff_standoff, max_dist=n2)):
+                                self._detour_wps.pop(0)
 
                     # Align leg_blocked with min_standoff_m / eff_standoff (and debounce transient
                     # grid-quantization flickers) so 2.20-2.38 m corridors never 20 Hz replan-storm.
@@ -2346,8 +2496,12 @@ class Return(object):
                             self._dead_end_t = None
                             # Hysteresis: on a periodic refresh while current leg is still clear,
                             # do not flip to the opposite side of a symmetric obstacle.
-                            if leg_blocked or not self._detour_wps or _swap_plan(cur, self._detour_wps, wps, plan_tgt):
+                            if leg_blocked and self._turns_back(t, cur, wps, plan_tgt):
+                                self._detour_wps = []
+                                plan_stalled = True
+                            elif leg_blocked or not self._detour_wps or _swap_plan(cur, self._detour_wps, wps, plan_tgt):
                                 self._detour_wps = wps
+                                self._note_plan(cur, wps, plan_tgt)
                             if self.phase != 'detour':
                                 self.phase = 'detour'
                                 if not self._detour_announced:
@@ -2357,8 +2511,27 @@ class Return(object):
                     step_target = (cur if (plan_stalled or not self._detour_wps)
                                    else self._detour_wps[0])
 
+                coasting = False
+                if self.phase == 'detour' or not direct_clear:
+                    waiting = float(np.linalg.norm(step_target - cur)) <= 0.05 and not direct_unk
+                    if not waiting:
+                        self._stall_t = None
+                    elif self._stall_t is None or t < self._stall_t:
+                        self._stall_t = t
+                    vn = float(np.linalg.norm(self._prev_vxy))
+                    if (waiting and cfg['fly_while_turning'] and self._dead_end_t is None and not pos_blind
+                            and t - self._stall_t <= cfg['plan_coast_s'] and vn > 0.10):
+                        # The planner needs 0.1-0.3 s: braking to zero each time made RTH jerk. Go on as long as the lidar sees
+                        # 0.6 m of clear way; the shield below still has the last word.
+                        s_c, unk_c = corridor_clearance(dirs, bins_arr, clear, self._prev_vxy / vn, eff_standoff)
+                        if not unk_c and s_c >= 0.60:
+                            coasting = True
+                else:
+                    self._stall_t = None
                 step_vec = step_target - cur
                 step_dist = float(np.linalg.norm(step_vec))
+                if coasting:
+                    v[:2] = limit(self._prev_vxy, cfg['plan_coast_ms'])
                 if (step_dist <= 0.05 and not pos_blind and self._dead_end_t is not None
                         and t - self._dead_end_t >= cfg['block_hold_s']):
                     # Look around: only the depth camera may clear marks of low things, and it sees 35 deg to each side.
@@ -2406,6 +2579,24 @@ class Return(object):
                     else:
                         travel_bearing = math.atan2(step_vec[1], step_vec[0])
                         wanted = travel_bearing
+                        if cfg['fly_while_turning']:
+                            # Slow down for the end of the way, not for every waypoint on it.
+                            way = [step_target]
+                            if self.phase == 'detour' and self._detour_wps:
+                                way = list(self._detour_wps)
+                            left = _way_m(cur, way)
+                            if crumb_wp is not None and self._crumb_idx > 0:
+                                left += float(self._crumb_way[self._crumb_idx])
+                            if left > step_dist > 0.05:
+                                step_vec = step_vec * (left / step_dist)
+                            la = point_along(cur, way, cfg['yaw_lookahead_m']) - cur
+                            if float(np.linalg.norm(la)) > 0.40:
+                                wanted = math.atan2(la[1], la[0])
+                            elif (len(way) == 1 and step_dist < 0.40
+                                    and abs(wrap(travel_bearing - yaw)) < cfg['face_yaw_tol_rad']):
+                                # A bearing to a point this close is noise. Only with the nose already on it: 19 deg off, RTH neither
+                                # turned nor flew (too much for the yaw gate, too little for on_seen) until the stagnation hold.
+                                wanted = yaw
                         # L3: bounded info-gain yaw bias (+-20 deg) clamped strictly within +-35 deg
                         # of travel_bearing so the D430 depth cone still covers the swept corridor.
                         if (self._last_ap.get('tex_fresh', False)
@@ -2481,12 +2672,20 @@ class Return(object):
                                 err, eff_yaw_max, target_mode='transit',
                                 yaw=yaw, ir_tex=ir_tex, now_t=t)
                             # Turn to face travel direction so forward D430 depth cone leads motion.
-                            if abs(err_travel) < yaw_gate and abs(v[2]) < 0.08 and not direct_unk:
+                            # Over ground the camera has seen this flight, fly now and turn on the way (SeenGround).
+                            on_seen = (cfg['fly_while_turning'] and not direct_unk and self._seen_pos is not None
+                                       and abs(err_travel) >= math.radians(20.0)
+                                       and self._seen.clear_ahead(
+                                           t, self._seen_pos, (math.cos(travel_bearing), math.sin(travel_bearing)),
+                                           min(cfg['seen_look_m'], step_dist), h))
+                            if (abs(err_travel) < yaw_gate or on_seen) and abs(v[2]) < 0.08 and not direct_unk:
                                 if self.phase == 'face':
                                     self.phase = ('retrace' if (crumb_wp is not None and self._crumb_idx > 0)
                                                   else 'return')
                                 # Gently taper speed during mild heading adjustments.
                                 spd = base_spd * max(0.35, math.cos(err_travel))
+                                if on_seen:
+                                    spd = max(spd, min(base_spd, cfg['fly_turn_speed_ms']))
                                 if self.phase == 'detour' and cfg['dwa_glide_enabled']:
                                     v[:2] = self._dwa_local_glide(
                                         step_vec, spd, dirs, bins_arr, clear, eff_standoff)
@@ -2867,6 +3066,9 @@ class Return(object):
             if np.isfinite([home_rec['n'], home_rec['e'], pos_ned[0], pos_ned[1]]).all():
                 home_vec = np.array([home_rec['n'] - pos_ned[0],
                                      home_rec['e'] - pos_ned[1]], dtype=np.float64)
+        if obs.get('seen_ground') is not None and home_vec is not None:
+            self._seen, self._seen_shared = obs['seen_ground'], True
+            self._seen_pos = np.array([float(pos_ned[0]), float(pos_ned[1])])
         self._update_home_shift(t, obs.get('home_shift'), obs.get('home_pending'))
         if home_vec is not None:
             # home_true - pos_true = (home - pos_ekf) + (pos_ekf - pos_true)

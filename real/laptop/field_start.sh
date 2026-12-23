@@ -85,7 +85,13 @@ fi
 # The laptop's RTL8812 can drop off USB by itself (17:26 on 2026-11-21, gone from lsusb): then the
 # radio wait below only times out, silently, for ~60 s. Say so first.
 if tail -n 1 /run/wfb-gs/supervisor.log 2>/dev/null | grep -q 'no RTL8812 card'; then
-  bad "laptop RTL8812 radio is not on USB (supervisor: 'no RTL8812 card'): replug it; the link comes back by itself"
+  # 0bda:a81a (RTL8812EU) on USB without a driver: it dropped off USB as the radio started and its chip no longer
+  # initialised, also after a driver reload (2026-12-23)
+  if grep -qix a81a /sys/bus/usb/devices/*/idProduct 2>/dev/null; then
+    bad "laptop RTL8812 radio is on USB but its driver could not start it: unplug it for 10 s, then use another USB port of the laptop (no hub)"
+  else
+    bad "laptop RTL8812 radio is not on USB (supervisor: 'no RTL8812 card'): replug it; the link comes back by itself"
+  fi
 fi
 
 # 2. the Jetson on the cable (ssh alias "jetson" = 192.168.55.1), over the radio or over Wi-Fi

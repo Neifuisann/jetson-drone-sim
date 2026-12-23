@@ -1222,6 +1222,21 @@ class TestVioAutostartAdversarial(unittest.TestCase):
 # ===========================================================================
 # 4. vio_view.py adversarial tests
 # ===========================================================================
+class _DirectSubs(object):
+    """px4_cdr.PolledSubs stand-in: subscriptions land in node.subs, drains are counted."""
+    made = []
+
+    def __init__(self, node, depth=10):
+        self.node, self.drains = node, 0
+        _DirectSubs.made.append(self)
+
+    def subscribe(self, msg_type, topic, cb, qos, raw=False, keep_all=True):
+        return self.node.create_subscription(msg_type, topic, cb, qos, raw=raw)
+
+    def drain(self):
+        self.drains += 1
+
+
 class TestVioViewAdversarial(unittest.TestCase):
     def _pose_msg(self, t, pos, q_xyzw=(0.0, 0.0, 0.0, 1.0)):
         Pose = sys.modules["geometry_msgs.msg"].PoseWithCovarianceStamped
@@ -1232,9 +1247,37 @@ class TestVioViewAdversarial(unittest.TestCase):
         m.pose.pose.orientation.x, m.pose.pose.orientation.y, m.pose.pose.orientation.z, m.pose.pose.orientation.w = q_xyzw
         return m
 
+    def test_images_are_fetched_once_a_second_unless_somebody_watches(self):
+        """In flight nobody watches: taking all 15 images/s cost most of this node's 14.8 % of a core (2026-12-23)."""
+        with _FakeRosEnv() as ros:
+            import vio_view as vv
+            vv.PolledSubs = _DirectSubs
+            _DirectSubs.made = []
+            st, mono = vv.State(), [100.0]
+            with mock.patch.object(vv.time, "monotonic", side_effect=lambda: mono[0]):
+                node = vv.make_node(st, fps=5.0, reset_speed=2.5, reset_dist=0.0)
+                small, images = _DirectSubs.made
+                poll = [cb for cb in [t[1] if isinstance(t, tuple) else getattr(t, "cb", t) for t in node.timers] if cb.__name__ == "poll"][0]
+
+                def run(sec):
+                    small.drains = images.drains = 0
+                    for _ in range(int(sec * 10)):
+                        mono[0] += 0.1
+                        poll()
+                    return small.drains, images.drains
+                n_small, n_img = run(10.0)
+                self.assertEqual(n_small, 100)
+                self.assertLessEqual(n_img, 11)
+                st.viewers = 1
+                self.assertGreaterEqual(run(10.0)[1], 48)
+            exp = [s for s in node.subs if s.topic == "/camera/infra1/exposure"][0]
+            exp.cb(None)
+            self.assertEqual(st.counts["cam"], 1)
+
     def test_nan_pose_triggers_watchdog_and_never_poisons_state_json(self):
         with _FakeRosEnv() as ros:
             import vio_view as vv
+            vv.PolledSubs = _DirectSubs
             st = vv.State()
             node = vv.make_node(st, fps=7.0, reset_speed=2.5, reset_dist=0.0)
             pose_sub = [s for s in node.subs if s.topic == "/ov_msckf/poseimu"][0]
@@ -1258,6 +1301,7 @@ class TestVioViewAdversarial(unittest.TestCase):
     def test_backward_clock_jump_does_not_blind_watchdog(self):
         with _FakeRosEnv():
             import vio_view as vv
+            vv.PolledSubs = _DirectSubs
             wall = [1797334600.0]
             mono = [100.0]
             with mock.patch.object(vv.time, "time", side_effect=lambda: wall[0]), \
@@ -1287,6 +1331,7 @@ class TestVioViewAdversarial(unittest.TestCase):
     def test_reset_openvins_kills_only_original_pid_not_restarted_node(self):
         with _FakeRosEnv():
             import vio_view as vv
+            vv.PolledSubs = _DirectSubs
             st = vv.State()
             # Simulate pgrep returning original PID 1001, which exits immediately on SIGINT.
             # When the thread checks survivors, PID 1001 is dead -> MUST NOT call pkill -KILL (which would kill newly restarted PID 2002)!
@@ -1325,6 +1370,7 @@ class TestVioViewAdversarial(unittest.TestCase):
     def test_corrupt_camera_image_and_state_json_http(self):
         with _FakeRosEnv():
             import vio_view as vv
+            vv.PolledSubs = _DirectSubs
             st = vv.State()
             node = vv.make_node(st, fps=7.0, reset_speed=2.5, reset_dist=30.0)
             cam_sub = [s for s in node.subs if s.topic == "/camera/infra1/image_rect_raw"][0]

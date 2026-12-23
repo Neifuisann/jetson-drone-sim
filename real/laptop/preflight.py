@@ -204,6 +204,21 @@ def _laptop_rtl8812_present():
     return False
 
 
+def _rtl8812_on_usb(root="/sys/bus/usb/devices"):
+    """The dongle (0bda:a81a, RTL8812EU) is on USB, with or without a working driver."""
+    try:
+        for d in os.listdir(root):
+            try:
+                with open(os.path.join(root, d, "idVendor")) as f, open(os.path.join(root, d, "idProduct")) as g:
+                    if (f.read().strip().lower(), g.read().strip().lower()) == ("0bda", "a81a"):
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
 def _wifi_power_save(ifname="wlp1s0"):
     try:
         out = subprocess.run(["iw", "dev", ifname, "get", "power_save"], stdout=subprocess.PIPE,
@@ -304,7 +319,10 @@ def laptop_checks():
     except (OSError, IndexError):
         last = ""
     if "no RTL8812 card" in last:
-        out.append(check("link", "Laptop RTL8812 radio", FAIL, "not on USB: replug it or join the Jetson's 5 GHz AP DroneJetson5G", "wifi_ap"))
+        out.append(check("link", "Laptop RTL8812 radio", FAIL,
+                         ("on USB but its driver could not start it: unplug it for 10 s and use another USB port"
+                          if _rtl8812_on_usb() else "not on USB: replug it")
+                         + ", or join the Jetson's 5 GHz AP DroneJetson5G", "wifi_ap"))
     try:
         from bench_gui import wfb_local
         v = wfb_local("video_rx")

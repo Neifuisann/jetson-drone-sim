@@ -3922,6 +3922,18 @@ class TestFlight14Console(unittest.TestCase):
         self.assertEqual(said(_v_air(am=hall, armed=1, landed=True)), [])
         self.assertEqual(said(_v_air(am=hall)), ["Lidar map matched."])           # next flight
 
+    def test_silent_escs_are_called_out(self):
+        """2026-12-23 20:37: third arming refused, and nothing said that the ESCs waited in their bootloader."""
+        m = self.fc.RthVoiceMonitor()
+        v = _v_air(am={}, armed=1, landed=True)
+        v["fc"].update(failsafe={"set": ["fd_motor_failure"]}, battery={"voltage_v": 15.4, "connected": True})
+        self.assertEqual(m._esc_callout(v, 100.0), [])
+        self.assertIn("Unplug the battery", m._esc_callout(v, 104.5)[0][1])
+        v["fc"]["battery"]["voltage_v"] = 0.4                                     # USB only: no ESC power, nothing wrong
+        self.assertEqual(m._esc_callout(v, 110.0), [])
+        v["fc"].update(failsafe={"set": []}, battery={"voltage_v": 15.4})
+        self.assertEqual(m._esc_callout(v, 120.0) + m._esc_callout(v, 130.0), [])
+
     def test_lidar_odometry_is_a_position(self):
         # the console said "Position aid lost." and showed EV UNKNOWN on it
         import position_status as p

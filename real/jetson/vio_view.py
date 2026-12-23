@@ -31,10 +31,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import cv2
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, Vector3Stamped
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 
+from px4_cdr import PolledSubs
 from vio_watchdog import request_reset
 from depth_obstacle import parse_image  # CDR fast path: no Python Image object for 1.8 MB frames
 
@@ -304,9 +305,11 @@ def make_node(st, fps, reset_speed, reset_dist):
                 if not math.isfinite(dist_home) or dist_home > reset_dist:
                     reset_openvins(st, "%.0f m from start" % dist_home)
 
-    def on_cam(m):
+    def on_exposure(_m):
         with st.lock:
             st.counts["cam"] += 1
+
+    def on_cam(m):
         now = time.monotonic()
         if st.t_ir is None or now - st.t_ir >= 1.0:  # exposure check for bench_gui.py: one subsampled frame per second
             st.t_ir = now
@@ -342,8 +345,23 @@ def make_node(st, fps, reset_speed, reset_dist):
             sub_state["tracks"] = None
 
     node.create_timer(0.5, sync_track_sub)
-    node.create_subscription(Image, "/camera/infra1/image_rect_raw", on_cam, 2, raw=True)
-    node.create_subscription(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 2, raw=True)
+    # Polled, not delivered: rclpy costs ~1.8 ms per message, and every 300 kB image was taken only to count it and to look at
+    # one a second. This node used 14.8 % of a core in flight with nobody watching (2026-12-23). The camera rate now comes from
+    # the 40-byte exposure message (one per frame); images are taken once a second, or at the viewer's rate while somebody watches.
+    small, images = PolledSubs(node), PolledSubs(node, depth=1)
+    small.subscribe(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 10, raw=True)
+    small.subscribe(Vector3Stamped, "/camera/infra1/exposure", on_exposure, 10, raw=True)
+    images.subscribe(Image, "/camera/infra1/image_rect_raw", on_cam, 1, raw=True, keep_all=False)
+    img = {"t": -1e9}
+
+    def poll():
+        small.drain()
+        now = time.monotonic()
+        if now - img["t"] >= (1.0 / fps if viewer_active(now) else 1.0) - 0.01:
+            img["t"] = now
+            images.drain()
+
+    node.create_timer(0.1, poll)
     return node
 
 

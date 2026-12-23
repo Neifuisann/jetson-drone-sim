@@ -119,7 +119,12 @@ Checked on USB: `date` on the FC read 2026-12-09 12:14:49, the Jetson's (wrong) 
 Logs now go to `/fs/microsd/log/<date>/<time>.ulg` in local time. The first log after a boot still goes to `sessNNN`.
 `python3 real/laptop/fc_logs.py` (= the console's **Download FC log**) fetches every new log of both kinds and says which flight it is.
 
-## Receiver bytes lost (found 2026-12-23, fix built, not flashed)
+## Receiver bytes lost (found and fixed 2026-12-23, flown in flight #16)
+
+Now: the fix is on the FC and the Pocket sends at 250 Hz. In the four logs of flight #16 (5,236 logged `input_rc` samples) no sample has two or more
+channels jump away for one sample only; the logs of flight #14 had 3 in 759 (`sess265_log101`) and those of flight #15 had 1 in 573 (`16_48_33`). The 99th
+percentile of the time between samples (200 ms wanted) went from 304-310 ms (#14) to 205-208 ms (#15 and #16). Either change alone would do this; the logs do
+not tell them apart. `rc_input status` after the flash has not been read. The rest of this section is how it was found.
 
 `rc_input` reads the receiver once every 4 ms, 37 bytes at most, so 9,250 B/s. An ELRS link at 500 Hz sends about 13,000 B/s. The 600-byte UART queue
 then stays full, bytes are dropped, and the start of one channel frame gets joined to the next. The 8-bit CRC passes 1 in 256 of those, so wrong stick,
@@ -138,9 +143,9 @@ switch and kill values reach PX4.
 What it did: SC read "down" for 8 ms during the RTH landing of run 2 and cancelled it; the next RTH ended with "Pilot took over using sticks" with the
 sticks at rest. The kill channel read "on" in one frame. PX4 needs two equal readings in a row for the kill and mode switches, but not for sticks or AUX1.
 
-- **Without flashing:** set the ELRS packet rate on the Pocket to 250 Hz. The rate in use since 2026-12-16 is not in any log: 500 Hz is inferred from the bytes.
+- **Without flashing:** set the ELRS packet rate on the Pocket to 250 Hz (done 2026-12-23). The rate in use since 2026-12-16 is not in any log: 500 Hz is inferred from the bytes.
 - **Fix:** `real/firmware/px4_kakuteh7/crsf_rx_overrun_v1.18.0.patch`: reads up to 256 bytes each time, and rejects a frame that holds another frame's header.
-- **Images (built 2026-12-23, neither flashed):** use `px4_v1.18.0_kakuteh7_port12_crsf_rx_fix_only_gcc10_20261223.px4` (1,629,388 B, 88.79 % of the flash): the 10 Hz telemetry
+- **On the FC since 2026-12-23 17:55:** `px4_v1.18.0_kakuteh7_port12_crsf_rx_fix_only_gcc10_20261223.px4` (1,629,388 B, 88.79 % of the flash): the 10 Hz telemetry
   that is believed to be on the FC (commit `9a3473d`) plus only this fix. `..._crsf_rx_fix_gcc10_20261223.px4` also holds the 20 Hz telemetry scheduler, which was never flown.
 - **Jetson side:** SC needs 0.15 s in its new position. Replay of the last 18 flight logs: 2 false starts and 2 false cancels gone, every real one kept.
 - **Check:** `rc_input status` twice, 10 s apart, Pocket on. The accepted frames ("publish interval" events) should grow by about 250 per second (or the link rate if lower).

@@ -1,0 +1,151 @@
+diff --git a/boards/holybro/kakuteh7/firmware.prototype b/boards/holybro/kakuteh7/firmware.prototype
+index 8081ade..aee9c7c 100644
+--- a/boards/holybro/kakuteh7/firmware.prototype
++++ b/boards/holybro/kakuteh7/firmware.prototype
+@@ -7,7 +7,7 @@
+     "summary": "KAKUTEH7",
+     "version": "0.1",
+     "image_size": 0,
+-    "image_maxsize": 1835008,
++    "image_maxsize": 1703936,
+     "git_identity": "",
+     "board_revision": 0
+ }
+diff --git a/boards/holybro/kakuteh7/nuttx-config/scripts/script.ld b/boards/holybro/kakuteh7/nuttx-config/scripts/script.ld
+index 8218113..2460bbf 100644
+--- a/boards/holybro/kakuteh7/nuttx-config/scripts/script.ld
++++ b/boards/holybro/kakuteh7/nuttx-config/scripts/script.ld
+@@ -110,7 +110,7 @@
+ MEMORY
+ {
+ 	ITCM_RAM  (rwx) : ORIGIN = 0x00000000, LENGTH =   64K
+-	FLASH      (rx) : ORIGIN = 0x08020000, LENGTH = 1792K /* params in last sector */
++	FLASH      (rx) : ORIGIN = 0x08020000, LENGTH = 1664K /* params in the last two sectors */
+ 
+ 	DTCM1_RAM (rwx) : ORIGIN = 0x20000000, LENGTH =   64K
+ 	DTCM2_RAM (rwx) : ORIGIN = 0x20010000, LENGTH =   64K
+diff --git a/boards/holybro/kakuteh7/src/init.c b/boards/holybro/kakuteh7/src/init.c
+index a6901ec..a75f499 100644
+--- a/boards/holybro/kakuteh7/src/init.c
++++ b/boards/holybro/kakuteh7/src/init.c
+@@ -254,6 +254,7 @@ __EXPORT int board_app_initialize(uintptr_t arg)
+ #if defined(FLASH_BASED_PARAMS)
+ 	static sector_descriptor_t params_sector_map[] = {
+ 		{15, 128 * 1024, 0x081E0000},
++		{14, 128 * 1024, 0x081C0000}, // spare, kept blank: no erase (1 s CPU halt, ESCs drop out) after a landing
+ 		{0, 0, 0},
+ 	};
+ 
+diff --git a/src/lib/parameters/flashparams/flashfs32.c b/src/lib/parameters/flashparams/flashfs32.c
+index e613761..e7b74e4 100644
+--- a/src/lib/parameters/flashparams/flashfs32.c
++++ b/src/lib/parameters/flashparams/flashfs32.c
+@@ -919,6 +919,7 @@ parameter_flashfs_write(flash_file_token_t token, uint8_t *buffer, size_t buf_si
+ 		/* Is this and existing entry */
+ 
+ 		flash_entry_header_t *pf = find_entry(token);
++		flash_entry_header_t *old = NULL;
+ 
+ 		if (!pf) {
+ 
+@@ -977,10 +978,16 @@ parameter_flashfs_write(flash_file_token_t token, uint8_t *buffer, size_t buf_si
+ 				 * at start up
+ 				 */
+ 
+-				rv = erase_entry(pf);
++				if (current_sector != get_sector_info(pf)) {
++					// Another sector: the old entry stays valid until the new one is written, so a power cut loses nothing
++					old = pf;
+ 
+-				if (rv < 0) {
+-					return rv;
++				} else {
++					rv = erase_entry(pf);
++
++					if (rv < 0) {
++						return rv;
++					}
+ 				}
+ 
+ 				pf = (flash_entry_header_t *) current_sector->address;
+@@ -1006,6 +1013,15 @@ parameter_flashfs_write(flash_file_token_t token, uint8_t *buffer, size_t buf_si
+ 		rv = write_flash_entry((size_t)pf, pn);
+ 		int system_bytes = (sizeof(flash_entry_header_t) + size_adjust);
+ 
++		if (rv >= system_bytes && old != NULL) {
++			// The new entry is complete: retire the old one
++			int rv_old = erase_entry(old);
++
++			if (rv_old < 0) {
++				return rv_old;
++			}
++		}
++
+ 		if (rv >= system_bytes) {
+ 			rv -= system_bytes;
+ 		}
+@@ -1184,6 +1200,49 @@ int parameter_flashfs_compact_if_full(void)
+ 	return rv >= 0 ? 1 : rv;
+ }
+ 
++/****************************************************************************
++ * Name: erase_unused_sectors
++ *
++ * Description:
++ *   Erase every sector that is not blank and does not hold the current
++ *   parameters. Does nothing with a single sector. The stored parameters are
++ *   not touched, so losing power here loses nothing.
++ *
++ * Returned value:
++ *   Number of sectors erased or a negative errno.
++ *
++ ****************************************************************************/
++
++static int erase_unused_sectors(void)
++{
++	flash_entry_header_t *pf = find_entry(parameters_token);
++
++	if (pf == NULL) {
++		return 0;
++	}
++
++	sector_descriptor_t *used = get_sector_info(pf);
++	int count = 0;
++
++	for (int s = 0; sector_map[s].address; s++) {
++		flash_entry_header_t *first = (flash_entry_header_t *) sector_map[s].address;
++
++		if (&sector_map[s] == used || blank_check(first, sector_map[s].size)) {
++			continue;
++		}
++
++		int rv = erase_sector(&sector_map[s], first);
++
++		if (rv < 0) {
++			return rv;
++		}
++
++		count++;
++	}
++
++	return count;
++}
++
+ /****************************************************************************
+  * Name: parameter_flashfs_init
+  *
+@@ -1247,6 +1306,14 @@ int parameter_flashfs_init(sector_descriptor_t *fconfig, uint8_t *buffer, uint16
+ 		if (compacted < 0) {
+ 			rv = compacted;
+ 		}
++
++		// The guard above leaves room for one save only, and every landing saves. With a spare sector, keep it blank:
++		// a sector that fills up between two boots then continues there without an erase.
++		int erased = erase_unused_sectors();
++
++		if (erased < 0) {
++			rv = erased;
++		}
+ 	}
+ 
+ 	return rv;

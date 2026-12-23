@@ -49,7 +49,11 @@ Defaults are anchored to the Dec 14-15 Kakute H7 PX4 v1.18 flight logs (`fc_2026
 
 Missions are JSON (or YAML when `PyYAML` is installed) validated by `validate_mission()`:
 
-- `frame`: `"home_ned"` (relative to arming `HomeRecord`, default) or `"local_ned"`.
+- `frame`: `"home_heading"` (`n` = forward, `e` = right of the nose at arming; `yaw_deg` and `dwell_at_deg` count from that nose), `"home_ned"` (arming `HomeRecord` as origin, EKF axes, default) or `"local_ned"`. Use `home_heading` in the hall: EKF north is the nose at boot, and 4 of 14 armings on 2026-12-20..23 had the nose 150-180 deg away from it.
+- A `goto` point less than 0.95 m from a wall (0.70 m in narrow passages) cannot be reached: the drone goes to the nearest free spot in sight, at most
+  0.60 m away (`wp_near_wall_m`, since 2026-12-23), and reports "waypoint N is in or too near a wall, moved X m". Before, it waited 30 s and flew home:
+  SITL `vio_px4_flythru4` gave up a waypoint 1.2 m from a wall; replaying its positions and obstacles with the new code finds a way 1.3 s after the
+  first "no clear A* path". Walls are marked up to 0.5 m too near, so keep delivery points 1.5 m or more from walls.
 - `defaults`: `speed_ms` (`0.60`), `accel_ms2` (`0.75`), `jerk_ms3` (`2.20`), `z_speed_ms` (`0.35`), `yaw_rate_deg_s` (`16.0`), `accept_radius_m` (`0.25`), `accept_alt_m` (`0.15`), `accept_yaw_deg` (`10.0`), `yaw_policy` (`"face_target" | "fixed" | "hold"`), `timeout_s` (`60.0`), `abort_policy` (`"rth" | "hold" | "land"`).
 - `geofence`: `radius_m`, `min_agl_m`, `max_agl_m`.
 - `tasks` (ordered list):

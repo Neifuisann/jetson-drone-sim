@@ -91,6 +91,10 @@ Grouped by where they bite. Each was hit at least once in this project.
   under `--baro real` SITL (`+74.6 m` drift), `HGT_REF=0` drifted `-23.0 m` and aborted, `HGT_REF=2 + RNG_CTRL=1`
   triggered `9` z/vz resets on horizontal moves, and `HGT_REF=2 + RNG_CTRL=2 + BARO_CTRL=1` held `-0.03 m` with
   `0/0` resets (`real/params/kakuteh7_px4_rng_hgt_ref.params`).
+- **No VIO while the drone has not moved since the VIO start is normal.** OpenVINS publishes no pose until its first full update
+  (`VioManager::initialized()` needs `timelastupdate`), and at rest every frame takes the zero-velocity shortcut. On 2026-12-23 it stayed silent for over
+  4 minutes on a still drone (3,979 zero-velocity frames, source `none`). A small movement, take-off included, starts it. Check `[ZUPT]: accepted` lines
+  in `data/vio_live.log` to see that it is alive.
 - **Replaying bags recorded by `bench_ctl.py` (`TOPICS` / `FLIGHT_TOPICS` include `/ov_msckf/poseimu`)**:
   always pass `--topics /fmu_imu /camera/infra1/image_rect_raw /camera/infra2/image_rect_raw` to
   `ros2 bag play` (`replay_laptop.sh` now does) so the recorded `/ov_msckf/poseimu` does not collide with
@@ -137,6 +141,14 @@ Grouped by where they bite. Each was hit at least once in this project.
 - Laptop replays: check that no old OpenVINS node is still running (`pgrep -af "[r]un_subscribe_msckf"`)
   before comparing configs. Until 2026-11-21 `replay_laptop.sh` left the node alive after every replay;
   dozens piled up, loaded the CPU and made results scatter and diverge at random.
+- **All four ESCs silent after a landing: unplug the battery, wait, plug it in again.** Arming is refused (`fd_motor_failure`, "ESC1 ESC2
+  ESC3 ESC4 offline") and no switch clears it. The Kakute keeps its parameters in one 128 KB flash sector. PX4 saves them 0.3 s after
+  disarm, and when the sector is full it erases it first. The FC then stands still for about 1 s (0.96 s without data and 0.85 s lost on the FC
+  clock, measured against the Jetson, 2026-12-23), because part of the firmware is in the same flash bank. AM32 resets after 0.5 s without a
+  signal, and by its source the bootloader stays when it finds the line high, as it is with BDShot. 4 of 26 landings from 2026-12-19 to
+  12-23. Not in the air: PX4 holds the save back while armed. The FC log hides it, its clock stops too. The console says it aloud
+  since 2026-12-23.
+  A firmware fix is built, not flashed: `param_two_sectors_v1.18.0.patch` (real/firmware/px4_kakuteh7/README.md).
 - **PX4 v1.18 on the Kakute's USB says nothing until it hears MAVLink** (2026-12-09): a listen-only pymavlink
   script gets no HEARTBEAT and no LOG_ENTRY. Send a HEARTBEAT first (`real/laptop/px4_params.py` and
   `preflight.py` do); then log download runs at ~240 KB/s.

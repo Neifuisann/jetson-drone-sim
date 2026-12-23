@@ -275,6 +275,7 @@ class RthVoiceMonitor(object):
         self._last_event_tail = None
         self._was_rth_context = False
         self._map_said = None
+        self._esc_since = None
         self._crit_bat_since = None
         self._crit_bat_last_spoken = -1e9
         self._crit_bat_active = False
@@ -336,6 +337,22 @@ class RthVoiceMonitor(object):
             self._map_said = key
             out.append(("map_lock", "Lidar map matched." if sure else "Small map only. Stay close.", True, 3.0))
         return out
+
+    def _esc_callout(self, v, t):
+        """On the ground with the battery on, but no ESC answers: PX4 refuses to arm and nothing says why. After a landing the FC stops
+        for about 1 s while it erases its parameter flash; the ESCs take that for a lost signal and wait in their bootloader until
+        the battery is unplugged (2026-12-23, flight #17; docs/gotchas.md)."""
+        fc = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
+        st, fs, bat = [fc.get(k) if isinstance(fc.get(k), dict) else {} for k in ("status", "failsafe", "battery")]
+        if not (isinstance(v, dict) and status_age(v) < 3.5 and st.get("arming_state") == 1 and (_num(bat.get("voltage_v")) or 0.0) > 10.0
+                and "fd_motor_failure" in (fs.get("set") or [])):
+            self._esc_since = None
+            return []
+        if self._esc_since is None or t < self._esc_since:
+            self._esc_since = t
+        if t - self._esc_since < 4.0:
+            return []
+        return [("esc_silent", "Motor controllers do not answer. Unplug the battery, wait, and plug it in again.", True, 30.0)]
 
     def update(self, ob, v_px4, now):
         """Process one /flight snapshot. Returns list of (key, spoken_text, priority, cooldown_s)."""
@@ -429,6 +446,7 @@ class RthVoiceMonitor(object):
 
         # 1b. Which lidar map is locked, in the air only (lost position: position_status.position_announcement)
         out += self._map_callout(v_px4)
+        out += self._esc_callout(v_px4, t)
 
         # 2. Critical low battery callout (debounced so 0.2 s sag spikes never false-alarm)
         v_cell = None

@@ -524,3 +524,170 @@ most about 0.2 m/s from the slope of the position sent to it. Fix (`rth_suspect_
 It is steady within every flight and changed between them, once in each direction. That fits an arm turned in its clamp or a motor mount turned on its arm; about 2-3 deg in total would do
 it (estimate, from an assumed propeller torque/thrust ratio of 0.018 m). Cause (user, 2026-12-23): the motors looked uneven and were twisted level by hand between flights; twisted again
 after #15, not flown since. Target: hover yaw torque within +-0.02, as on #11 to #13. The health report had already warned on flight #14 ("large yaw torque trim", physics FAIL) and nobody read it.
+
+## 14. Flight #16 (2026-12-23 18:49, session 20261223_184912): four RTH, and why they stop to turn
+
+All four landed less than 1 m from the start (user).
+
+| Run | RTH from | To home at the end, by the EKF | Standing still to turn | Same, flown poses replayed: old code | New code |
+|---|---|---|---|---|---|
+| 1, sess267/log100 | 4.4 m | 0.04 m | 10.7 s | 10.7-10.8 s | 0.2 s |
+| 2, log 18_51_19 | 8.4 m | 0.59 m | 7.2 s | 6.7-7.1 s | 0.2 s |
+| 3, log 18_53_02 | 6.8 m | 0.22 m | 20.1 s | 19.8 s | 0.9 s |
+| 4, log 18_54_50 | 5.9 m | 0.12 m | 14.1 s | 13.7-16.0 s | 0.5-1.0 s |
+
+Causes: RTH moved only within 8.6 deg (start) or 19.5 deg (later) of the way; yaw is capped at 14 deg/s; the nose chased waypoints 0.25-0.33 m away, whose
+bearing swings; it braked for every waypoint and while the planner worked. For 48.7 of the 52.1 s the depth camera had seen the next 1.2 m before.
+Change: [rth-precision-land.md](../rth-precision-land.md), "Flying while turning".
+
+The replay is open loop: flown poses, flown obstacle bins, 3 start offsets, height set to the flown cruise height. It says what the code would command, not
+where the drone would go. Closed loop, kinematic (0.35 s speed lag, 14 deg/s, 3 seeds each):
+
+| Scene | Standing still, old -> new | RTH time, old -> new | Centre to nearest thing, old -> new |
+|---|---|---|---|
+| straight 5 m | 12.7 -> 0.4 s | 24.5 -> 14.9 s | 5.80 -> 5.80 m |
+| corner 4 + 4 m | 10.8 -> 0.4 s | 23.8 -> 15.8 s | 1.81 -> 1.81 m |
+| nose turned away | 4.9 -> 0.4 s | 16.0 -> 12.2 s | 3.41 -> 3.41 m |
+| pillar on the straight way | 11.8-17.3 -> 3.1 s | 29-36 -> 20-21 s | 1.30 -> 1.26-1.29 m |
+| low table only the camera sees | 6.8-7.7 -> 0.4 s | 25-26 -> 18-19 s | 1.17-1.23 -> 1.24 m |
+
+The 3.1 s at the pillar are in front of ground nobody has looked at: wanted. On the Nano the new memory takes 1.1 ms (p99 2.0 ms), 7 times a second.
+
+**VIO** was healthy: 17-18 features (median), and the lidar gave the position for most of the time. Speed error against the EKF, median: 0.135, 0.126, 0.114, 0.090 m/s.
+Recording raw images in the bag went along with a slower VIO:
+
+| Run | Images in the bag | VIO rate | Gaps over 150 ms | Longest gap | Lag |
+|---|---|---|---|---|---|
+| 1 | no | 14.8 Hz | 1 | - | 109 ms |
+| 2 | yes | 13.6 Hz | 19 | 0.60 s | 148 ms |
+| 3 | yes | 13.3 Hz | 25 | 0.53 s | 160 ms |
+| 4 | yes | 12.4 Hz | 29 | 0.80 s | 170 ms |
+
+One flight without images is not proof. `ir_ram_rec.py` kept JPEGs of all four flights in RAM, run 1 included, so the bag does not need the images.
+
+**Yaw torque** 0.046-0.050 in all four (flight #15: 0.071-0.076; target within 0.02): better after the last levelling, still off. The physics check fails
+for the same likely reason (motors 1 and 2 at 0.49, 3 and 4 at 0.39).
+
+**VIO from the flight images.** Reference: `lidar_truth.py` in `hall_merged_20261220.npz` (75-92 % of keyframes good). Replays: `vio_offline.py`, flights 2-4 (images in the bag).
+
+| | Error over 1 s, median |
+|---|---|
+| Flights 1-4, live | 0.126, 0.085, 0.111, 0.110 m |
+| Carried by hand, `rec_20261202_111348`, offline | 0.054 m |
+
+- Heading is good (median error at most 0.3 deg over 2 s). The travelled length is not: p10-p90 of VIO length / true length is 0.77-1.42 over 2 s. The EKF scores 0.08-0.11 m
+  over 2 s against the same track, so part of the 0.14-0.29 m of VIO is the reference itself. Turning above 12 deg/s: 0.22-0.37 m live.
+- Images: no clipping, about 70 points tracked per camera. Live VIO missed 1 % of the bag's frames in flight 1 and 7, 9, 13 % in flights 2-4 (raw images in the bag).
+- The flat grey discs in the images are the lamp mask of `rs_ir_pub.py`. Off on two raw walks: 5 s error 0.185 against 0.172 m; fast walk start-to-end 8.9 against 7.1 m. Kept.
+- 25 OpenVINS settings (time offset 0-20 ms and estimated, extrinsics estimated, points, grid, clones, SLAM features, pixel noise, chi2, IMU noise, CLAHE, FAST threshold),
+  3 flights each: the default gives 0.165-0.180 m (2 s, median) from three start times, the others 0.165-0.224 m. **No clear gain, settings unchanged.** Accelerometer noise x 0.3 makes it diverge.
+
+**PX4 SITL** (v1.17, `indoor`, route out 25 m, RTH 9.8 m, `--exec`): run 1 landed 0.15 m from take-off (truth), 3.0 s standing still. Run 2 gave up 8.6 m from home, "home blocked:
+obstacle 0.72 m from home". Nothing was there: a return 7.8 m away, probably the floor seen by a tilted lidar (8 deg at 1.1 m), fell beside home. The old `rth.py` makes the same call at the same
+second when it replays the log. Fix: home is judged only from within 4 m (`home_blocked_judge_m`); test `test_floor_echo_beside_home_seen_from_far_does_not_block_home`.
+
+| Run, same route | Landed from take-off (truth) | RTH time | Standing still | Note |
+|---|---|---|---|---|
+| 1 | 0.15 m | 51 s | 3.0 s | |
+| 2 | gave up at 8.6 m | - | 1.5 s | false "home blocked", fixed after this run |
+| 3 | 0.16 m | 66 s | 15.6 s | |
+| 4 | 0.13 m | 17 s | 0.7 s | RTH from 6.4 m: `mission_nav.py` (with uncommitted changes) found no way to the waypoint for 30 s; counted as FAIL |
+| 5 | 0.11 m | 103 s | 18.4 s | back and forth for 60 s in front of a 2.24 m gap |
+| 6 | 0.17 m (EKF) | 25 s | 0.3 s | |
+
+Run 5: single noisy scans closed the gap for a moment, RTH took the long way round behind it, and 0.5 s later the gap was open again. Fix: a plan that turns back and is more than 1.5 times
+as long (+ 1 m) must stay the only one for 1.5 s (`turn_back_wait_s`). Replaying run 5's log: flying backwards 9-17 s -> 0.9-2.5 s, reversals 9-18 -> 2-6; the flown `rth.py` hovers there and gives up.
+Closed loop, kinematic, same room and route with the planner in its thread, 12 seeds at 0.02 / 0.05 m lidar noise, 130 s limit:
+
+| | Home in time | RTH time, median | Standing still, median | Centre to wall, smallest |
+|---|---|---|---|---|
+| `rth.py` as flown | 0 / 5 of 12 | 130 / 128 s | 101 / 91 s | 1.08 m |
+| new | 12 / 12 of 12 | 59 / 66 s | 13 / 21 s | 1.09 m |
+
+What is left of the standing still is the shield: the walls are 1.02-1.2 m away there and it wants 1.20 m. Kept.
+**SITL with the final code** (same command, tags `flythru7` to `9`):
+
+| Run | Landed from take-off (truth) | RTH from, time | Standing still | Smallest distance | Note |
+|---|---|---|---|---|---|
+| 7 | 0.09 m | 6.3 m, 30 s | 9.3 s | 1.20 m | counted FAIL: heading 10 deg off in the simulator put waypoint 3 into the wall, the mission waited 30 s and went home |
+| 8 | 0.09 m | 9.8 m, 49 s | 3.4 s | 1.12 m | PASS |
+| 9 | 0.08 m | 9.7 m, 51 s | 2.7 s | 1.00 m | PASS |
+
+Run 4's mission stop: the waypoint was too near a wall in the drone's map; `wp_near_wall_m` in [offboard-mission.md](../offboard-mission.md).
+Mission `hall_forward_6m` (PX4 v1.18 SITL, nose 178 deg from north): 2 of 2 passed, landed 0.32 and 0.22 m off.
+
+`rth.py`, `offboard_exec.py`, `mission_nav.py` are on the Jetson since 2026-12-23 20:25 (before: `~/drone_ws/backup_20261223_before_f17/`). **Not flown.**
+
+## 15. Flight #17 (2026-12-23 20:32, session 20261223_203152): two RTH, the third arming refused, faster RTH
+
+| Run | RTH from, time | Standing still | Speed, median / largest | Smallest distance | Home (EKF) at touchdown |
+|---|---|---|---|---|---|
+| 1 | 10.8 m, 36 s | 3.4 s | 0.54 / 0.55 m/s | 2.11 m | 0.42 m |
+| 2 | 14.6 m, 62 s | 4.5 s | 0.54 / 0.55 m/s | 1.54 m | 0.17 m |
+
+In flight #16 the four RTH stood still 7-20 s each. Now the speed cap (0.55 m/s) sets the time.
+
+**Third arming.** `fd_motor_failure` from 0.86 s after the disarm of run 2 until the end; kill was off in the log then, and switching it later does not matter. All four BDShot channels fail from
+0.32 s after disarm. The Jetson bag shows no FC data for 0.96 s there, and the FC clock 0.85 s behind afterwards (13 wraps of its 16-bit timer). Same in the 3 of 4 silent landings that have a bag;
+0 of 13 good landings. Cause: PX4 erases the full parameter sector (`flashfs.c`), and the 1.63 MB image reaches into the same flash bank. AM32 2.22 resets after 0.5 s without signal (`main.c`),
+its bootloader stays if the line never goes low (`checkForSignal`). The flash and AM32 part is read from the sources, not measured on the bench. Remedy for now: battery off and on.
+Console warning replayed over 14 sessions: speaks in the 3 that had it (14:41, 16:53, 20:37), silent in the other 11. Firmware not changed.
+
+**A stop that was in the flown code.** 5 of 720 simulated RTH hovered 36 s and gave up: next waypoint under 0.40 m away, nose about 19 deg beside it. RTH held the heading
+(a bearing that close is noise), the error was too large for the yaw gate and below the 20 deg where flying while turning starts. Now it holds the heading only when the nose is within 8.6 deg.
+Same 720 runs (room of the SITL world, 6 speed settings, 120 seeds; drone model with 0.25 s old lidar data and 0.9 m/s2 braking): 715 -> 720 landed, longest standstill 37.9 -> 2.6 s.
+
+**Speed.** EKF against VIO/lidar position in 26 logs: 95 % within 0.24 m at 0.4-0.6 m/s, 0.23 m at 0.6-0.8, 0.22 m at 0.8-1.0; fixes rejected 0.00 / 0.13 / 0.00 %. Same simulation, fixed code:
+
+| Way back / detour | RTH time, median | Centre to wall, smallest | Person appears 1.6 m ahead: passed at |
+|---|---|---|---|
+| 0.55 / 0.48 m/s | 45 s | 1.09 m | 1.20 m |
+| **0.85 / 0.70 m/s** | 37 s | 1.08 m | 1.11 m |
+| 1.00 / 0.70 m/s | 35 s | 1.08 m | 1.04 m |
+
+(The person column is from the code before the fix above.) PX4 SITL, same command as section 14, tags `fast1` to `3`: 3 of 3 passed, landed 0.11 / 0.15 / 0.12 m off.
+Away from the 2.1 m gap the way home took 18-22 s (25-30 s in runs 7-9). In front of the gap nothing changed (26-31 s in two runs, 23-25 s before): the 1.20 m shield sets the pace there.
+Run 2 came to 0.72 m from a wall in its first second: RTH was switched on at 0.6 m/s towards that wall. **Not on the Jetson, not flown.**
+
+## 16. VIO distance: two ideas that failed (2026-12-23)
+
+Reference: lidar track from `lidar_truth.py` in `hall_merged_20261220.npz`. Distance flown in 2 s (0.6-0.7 m and more).
+
+- **Plain stereo odometry on the saved IR pairs** (flight #16, 4 bags; KLT, depth from the pair, PnP, no IMU), windows of 2 s: half of the errors within 14.1 % (90 %: 45 %), 56 of 85 windows usable.
+  OpenVINS on the same flights: 10.9 % (31 %), 82 of 85. The EKF: 5.2 % (14.5 %). Stereo alone is no replacement and too weak as a scale check.
+- **Learn the scale of OpenVINS during the flight, use it when the lidar is lost.** The error is not constant: 18 flights, 552 windows, 11.9 % as it is, 12.6 % with the learned scale. First against second half of a
+  flight, for example: 1.21 / 1.03, 0.83 / 0.96, 1.11 / 0.88.
+
+Left for places without a map: lidar odometry (`--lidar-drift`) on real bags.
+
+## 17. FC firmware against the freeze after a landing (2026-12-23, built, not flashed)
+
+- PX4 v1.18 already erases the parameter sector at boot when the next save would not fit. That covers one save per boot; every landing saves, so the second or a later landing still hits the erase.
+- An entry with all 990 parameters is about 20.9 KB, so 6 fit in the 128 KB sector (30 if only the 200 changed ones were stored). 4 dead landings in 26 fits the 6; which set is stored was not read from the FC.
+- `param_two_sectors_v1.18.0.patch`: second sector, the unused one erased at boot, old copy retired after the new one is written. Laptop test and numbers: real/firmware/px4_kakuteh7/README.md.
+- Not measured: the erase time and the extra boot time (about 1 s when a boot erases) on the board.
+
+## 18. Lidar odometry on real flights without a saved map (2026-12-23): no clear gain
+
+`--lidar-drift` on against off, replays started with no saved map, 14 flights (2026-12-19 to 12-23), 2 runs each:
+
+| mean over 14 flights | off | on | difference | better / worse by over 0.05 m |
+|---|---|---|---|---|
+| position error, median | 0.50 m | 0.51 m | +0.02 +- 0.10 m | 8 / 6 |
+| position error, 95 % | 1.10 m | 0.95 m | -0.16 +- 0.11 m | 11 / 3 |
+| error at home | 0.75 m | 0.80 m | +0.06 +- 0.10 m | 7 / 5 |
+
+The first 4 flights alone looked good (95 %: 1.37 -> 0.90 m); the other 10 did not confirm it. Stays off. Eleven settings of the odometry alone (weights, speed noise, calibration)
+all end near 1 m at the 95th percentile over a flight; trusting the speed 4 times less makes it 1.5 m.
+
+## 19. Heading (2026-12-23)
+
+- **Bug, fixed, not on the Jetson, not flown:** a gap over 0.1 s in the FC data dropped the turn made during it from the gyro heading (`gyro_yaw_at`, which carries lidar and VIO fixes to now).
+  Gaps cut into 8 flights while turning, error at the median / 95 %: 0.3 s 4.4 / 12.4 deg, 0.6 s 8.2 / 21.4 deg. With the FC's own attitude before and after the gap: 0.0 / 0.2 and 0.1 / 0.3 deg.
+  Flown: flight #16 run 4 had gaps of 0.60 and 0.67 s with 8.0 and 9.3 deg of turn. Code `yaw_over_gap()`, test `test_gyro_gap.py`.
+  Replay of that run with the hall map, 6 times each, old -> new: position error 0.54 -> 0.36 m (median), 1.25 -> 0.90 m (95 %); 2 of the 6 old runs were 0.85-0.93 m off at home, no new one over 0.27 m.
+  Two other flights (2 runs each) show no clear change.
+- **The freezes come from raw images in the bag** (section "VIO rate" above): in the 3 runs with images, camera, lidar and FC data stopped together, up to 0.8 s, and the position to the FC paused up to 0.93 s.
+  In the other bags from 2026-12-09 on, camera and lidar never paused over 0.35 s. Flight #17, images kept in RAM, had none.
+- **The hall map is not bent.** In calm flight the gyro and the camera agree with each other and differ from the lidar heading by 1-3 deg. A heading error per place (cells of 1, 2, 3 m), learnt on the other flights,
+  explains nothing in a flight left out (-18, -10, -15 %). It is noise of the lidar heading.

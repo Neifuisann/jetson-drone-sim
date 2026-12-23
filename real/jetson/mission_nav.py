@@ -83,7 +83,9 @@ from offboard_exec import (
 VALID_TASK_TYPES = ("goto", "hover", "dwell", "yaw_scan", "inspect", "deliver_hover", "payload_hook", "rth", "land")
 VALID_YAW_POLICIES = ("face_target", "fixed", "hold")
 VALID_ABORT_POLICIES = ("rth", "hold", "land")
-VALID_FRAMES = ("home_ned", "local_ned")
+# home_heading: n = forward and e = right of the nose at arming, and yaw_deg / dwell_at_deg count from that nose. The EKF's north is
+# the nose when the Jetson and FC started, and 4 of 14 armings (2026-12-20..23) had the nose 150-180 deg away from it.
+VALID_FRAMES = ("home_ned", "local_ned", "home_heading")
 
 DEFAULT_MISSION_PARAMS = {
     "speed_ms": 0.65,
@@ -430,6 +432,9 @@ class PlannerConfig(object):
         "near_clear_frames": 12,        # consecutive clear depth frames required to carve < 1.65 m phantom cells
         # Long legs (2026-12-23): position drifts 1-3 % of the way, so a waypoint may lie inside a wall
         "wp_slack_pct": 0.03,           # a waypoint in a wall may move by this share of the way flown ...
+        "wp_near_wall_m": 0.60,         # at any distance it may move this far off a wall: the way keeps 0.95 m (0.70 m squeezed) and
+                                        # walls are marked up to 0.5 m too near, so a waypoint 1.2 m from a wall was "unreachable",
+                                        # and the mission was given up after 30 s (SITL 2026-12-23)
         "wp_slack_max_m": 1.5,          # ... but never further than this
         "roll_half_m": 12.0,            # half size of the grid that moves with the drone (missions over 20 m out)
         "async_plan": False,            # opt-in latest-request-wins background A* + EGO B-spline worker
@@ -1277,8 +1282,17 @@ class MissionNav(object):
                          "speed_scale": 1.0, "vio_marginal": False,
                          "tex_fresh": False, "yaw_bias_rad": 0.0, "ir_tex": None}
 
+    def _task_yaw(self, deg, home):
+        """Mission heading (deg) -> EKF heading (rad)."""
+        off = float(home["yaw"]) if self.mission["frame"] == "home_heading" else 0.0
+        return wrap_pi(math.radians(float(deg)) + off)
+
     def _task_goal_ned(self, task, home):
         """Resolve task (n, e) into local EKF NED metres."""
+        if self.mission["frame"] == "home_heading":
+            c, s = math.cos(float(home["yaw"])), math.sin(float(home["yaw"]))
+            f, r = float(task["n"]), float(task["e"])
+            return float(home["n"]) + c * f - s * r, float(home["e"]) + s * f + c * r
         if self.mission["frame"] == "home_ned":
             return float(home["n"]) + float(task["n"]), float(home["e"]) + float(task["e"])
         return float(task["n"]), float(task["e"])
@@ -1922,7 +1936,7 @@ class MissionNav(object):
             self.phase = "hover"
             hn, he, h_agl, hyaw = self._hold_target
             tgt_agl = float(task["agl"]) if task.get("agl") is not None else h_agl
-            tgt_yaw = math.radians(float(task["yaw_deg"])) if task.get("yaw_deg") is not None else hyaw
+            tgt_yaw = self._task_yaw(task["yaw_deg"], home) if task.get("yaw_deg") is not None else hyaw
             yr_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
             vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
             if ap["pos_blind"]:
@@ -1971,7 +1985,7 @@ class MissionNav(object):
                 dwell_list = task.get("dwell_at_deg")
                 if dwell_list:
                     if not self._scan_headings:
-                        self._scan_headings = [wrap_pi(math.radians(a)) for a in dwell_list]
+                        self._scan_headings = [self._task_yaw(a, home) for a in dwell_list]
                         self._scan_idx = 0
                     tgt_yaw = self._scan_headings[self._scan_idx]
                     yr_des, yerr = self._yaw_rate_cmd_hysteresis(
@@ -2109,18 +2123,23 @@ class MissionNav(object):
         if self._goal_shift is not None:
             if self._goal_shift[0] == self.task_idx:
                 p = self._goal_shift[1]
+                c = self.grid.world_to_cell(goal_ne[0], goal_ne[1])
+                if self.grid.in_bounds(*c) and not self.grid.blocked[c]:    # it was a false or moving obstacle
+                    self._goal_shift = None
+                    events.append("waypoint %d is free again" % (self.task_idx + 1))
+                    return goal_ne
                 c = self.grid.world_to_cell(p[0], p[1])
                 if not self.grid.in_bounds(*c) or not self.grid.blocked[c]:
                     return p.copy()
             self._goal_shift = None
-        slack = min(float(self.cfg.wp_slack_max_m), float(self.cfg.wp_slack_pct) * self._flown_m)
+        slack = min(float(self.cfg.wp_slack_max_m), max(float(self.cfg.wp_near_wall_m), float(self.cfg.wp_slack_pct) * self._flown_m))
         if slack < 2.0 * self.grid.res or float(np.linalg.norm(goal_ne - pos_ne)) > float(self.cfg.max_grid_hit_m) + 1.5:
             return goal_ne
         q = self.grid.free_near(goal_ne, pos_ne, slack)
         if q is None or float(np.linalg.norm(q - goal_ne)) < 1e-6:
             return goal_ne
         self._goal_shift = (self.task_idx, q)
-        events.append("waypoint %d is in a wall, moved %.2f m (%.0f m flown)" % (
+        events.append("waypoint %d is in or too near a wall, moved %.2f m (%.0f m flown)" % (
             self.task_idx + 1, float(np.linalg.norm(q - goal_ne)), self._flown_m))
         return q.copy()
 
@@ -2142,7 +2161,7 @@ class MissionNav(object):
         # Check arrival
         yaw_ok = True
         if task["yaw_policy"] == "fixed":
-            tgt_yaw_final = wrap_pi(math.radians(float(task["yaw_deg"])))
+            tgt_yaw_final = self._task_yaw(task["yaw_deg"], home)
             yaw_ok = abs(wrap_pi(tgt_yaw_final - yaw)) <= math.radians(float(task["accept_yaw_deg"]))
         if dist_goal <= float(task["accept_radius_m"]) and alt_err <= float(task["accept_alt_m"]) and yaw_ok:
             prev_v_xy = self._vel_filt.v[:2].copy()
@@ -2443,7 +2462,7 @@ class MissionNav(object):
             else:
                 tgt_yaw = yaw
         elif task["yaw_policy"] == "fixed":
-            tgt_yaw = wrap_pi(math.radians(float(task["yaw_deg"])))
+            tgt_yaw = self._task_yaw(task["yaw_deg"], home)
         else:  # "hold"
             tgt_yaw = self._hold_target[3]
 

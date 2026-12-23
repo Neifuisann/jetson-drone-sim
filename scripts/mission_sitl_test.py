@@ -61,7 +61,9 @@ SITL_CASES = [
     "sitl_inspect_deliver",
     "sitl_pilot_override",
     "sitl_low_bat_rth",
+    "sitl_hall_forward",        # sim/missions/hall_forward_6m.json, armed with the nose at 175 deg (START_YAW_DEG)
 ]
+START_YAW_DEG = {"sitl_hall_forward": 175.0}    # nose at take-off, deg from north; other cases 0
 
 # Active Kakute H7 PX4 v1.18 parameters from Dec 15 log13 (#12)
 PX4_SITL_PARAMS = {
@@ -120,6 +122,9 @@ def sitl_boxes(case):
         [2.75, -5.5, 5.8, 0.05, 3.0],
         [2.75, 5.5, 5.8, 0.05, 3.0],
     ]
+    if case == "sitl_hall_forward":     # the long way of the room lies in front of the nose
+        for w in room:
+            w[0] = -w[0]
     extra = {
         "sitl_obstacle_detour": [
             [2.6, 0.15, 0.25, 0.85, 2.2],
@@ -129,6 +134,8 @@ def sitl_boxes(case):
 
 
 def sitl_mission(case):
+    if case == "sitl_hall_forward":
+        return mn.load_mission(str(ROOT / "sim/missions/hall_forward_6m.json"))
     if case == "sitl_patrol_rth":
         return {
             "id": "sitl_patrol_rth",
@@ -214,7 +221,7 @@ def write_sitl_world(world_dir, case):
         w.remove(inc)
     room = ET.SubElement(w, "model", name="room")
     ET.SubElement(room, "static").text = "true"
-    room.append(ET.fromstring(box_link("floor", 0.0, 2.75, -0.05, 11.5, 12.0, 0.1, floor_tex)))
+    room.append(ET.fromstring(box_link("floor", 0.0, -2.75 if case == "sitl_hall_forward" else 2.75, -0.05, 11.5, 12.0, 0.1, floor_tex)))
     for i, (n, e, a, b, h) in enumerate(sitl_boxes(case)):
         room.append(ET.fromstring(box_link("obs%d" % i, e, n, h / 2.0, b * 2.0, a * 2.0, h, wall_tex)))
     room.append(ET.fromstring(box_link(
@@ -488,7 +495,8 @@ def write_nogst_server_config(gz_env_path, dst_path):
 class SitlSession(object):
     """Launches and cleanly tears down one isolated PX4 v1.18 + Gazebo Harmonic instance."""
 
-    def __init__(self, px4_build, instance, world_dir, wname, log_path, extra_params=None, ros_domain=None):
+    def __init__(self, px4_build, instance, world_dir, wname, log_path, extra_params=None, ros_domain=None, yaw_deg=0.0):
+        self.yaw_deg = float(yaw_deg)
         self.px4_build = Path(px4_build)
         self.instance = int(instance)
         self.world_dir = Path(world_dir)
@@ -509,6 +517,8 @@ class SitlSession(object):
         shutil.copytree(self.px4_build / "bin", self.work / "bin", symlinks=True)
         shutil.copytree(self.px4_build / "etc", self.work / "etc", symlinks=True)
         airframe_dst = self.work / "etc/init.d-posix/airframes/4050_gz_x500_full"
+        if airframe_dst.is_symlink():       # the v1.17 build links it to the repo file
+            airframe_dst.unlink()
         shutil.copy2(ROOT / "sim/airframes/4050_gz_x500_full", airframe_dst)
         shutil.copy2(self.px4_build / "rootfs/gz_env.sh", rootfs / "gz_env.sh")
         nogst_cfg = write_nogst_server_config(rootfs / "gz_env.sh", rootfs / "server_nogst.config")
@@ -520,7 +530,7 @@ class SitlSession(object):
                 ROOT / "sim/models", self.world_dir))
             f.write("export PX4_GZ_SERVER_CONFIG=\"%s\"\n" % nogst_cfg)
             f.write("export GZ_SIM_SERVER_CONFIG_PATH=\"%s\"\n" % nogst_cfg)
-            f.write("export PX4_GZ_MODEL_POSE=\"0,0,0.28,0,0,1.570796327\"\n")
+            f.write("export PX4_GZ_MODEL_POSE=\"0,0,0.28,0,0,%.9f\"\n" % math.radians(90.0 - self.yaw_deg))   # Gazebo ENU
             f.write("export PX4_PARAM_EKF2_OF_CTRL=1\n")
             f.write("export PX4_PARAM_COM_RC_IN_MODE=1\n")
             for ek, ev in self.extra_params.items():
@@ -621,7 +631,8 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
     cv2.setNumThreads(1)
     wdir = Path(tempfile.mkdtemp(prefix="mission_world_", dir="/tmp"))
     wname, _ = write_sitl_world(wdir, case)
-    sess = SitlSession(px4_build, instance, wdir, wname, out_dir / ("%s_%d.px4.log" % (case, rep)))
+    sess = SitlSession(px4_build, instance, wdir, wname, out_dir / ("%s_%d.px4.log" % (case, rep)),
+                       yaw_deg=START_YAW_DEG.get(case, 0.0))
     try:
         sess.start()
         os.environ["GZ_PARTITION"] = sess.gz_part
@@ -742,6 +753,7 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
         next_img = -1.0
         started = False
         mission_active_t = None
+        fwd_m = 0.0
         rth_active_t = None
         entry_t0 = None
         entry_s = None
@@ -824,6 +836,8 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
                 started = True
                 entry_t0 = t
 
+            hy = ex.home["yaw"]
+            fwd_m = max(fwd_m, (lp.x - ex.home["n"]) * math.cos(hy) + (lp.y - ex.home["e"]) * math.sin(hy))
             tic = time.perf_counter()
             ex.step(t)
             cpu_ms.append((time.perf_counter() - tic) * 1000.0)
@@ -872,6 +886,12 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
                       and sensors.contacts == 0 and sensors.nearest >= 0.45
                       and (land_err is not None and land_err <= 0.35))
             note = "auto_rth_t=%.1f s land_err=%.3f m" % (rth_active_t or -1.0, land_err or -1.0)
+        elif case == "sitl_hall_forward":
+            yaw0 = math.degrees(ex.home["yaw"])
+            passed = (landed and ex.state == oe.STATE_IDLE and sensors.contacts == 0 and sensors.nearest >= 0.45
+                      and abs(oe.wrap_pi(math.radians(yaw0 - START_YAW_DEG[case]))) < math.radians(15.0)
+                      and 5.5 <= fwd_m <= 6.6 and land_err is not None and land_err <= 0.35)
+            note = "nose=%.0f deg forward=%.2f m land_err=%.3f m entry=%.2f s" % (yaw0, fwd_m, land_err or -1.0, entry_s or -1.0)
         elif case == "sitl_inspect_deliver":
             passed = (landed and ex.state == oe.STATE_IDLE and len(hook_calls) == 1
                       and sensors.contacts == 0 and sensors.nearest >= 0.45

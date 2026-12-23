@@ -103,6 +103,7 @@ SCRIPT_FILES=(
 	real/jetson/belly_cam.sh
 	real/jetson/bench_ctl.py
 	real/jetson/ir_tap.py
+	real/jetson/ir_ram_rec.py
 	real/jetson/install_wfb.sh
 	real/jetson/drone_set_clock.sh
 	real/jetson/install_clock.sh

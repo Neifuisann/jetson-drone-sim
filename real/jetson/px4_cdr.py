@@ -214,6 +214,7 @@ class OdometryParser(object):
         self._o_tss = _find_bytes(raw, struct.pack("<Q", m.timestamp_sample), "VODOM.timestamp_sample")
         self._o_q = _find_bytes(raw, struct.pack("<4f", 1.0, 0.25, -0.5, 0.75), "VODOM.q")
         self._o_av = _find_bytes(raw, struct.pack("<3f", 0.125, -0.25, 0.5), "VODOM.angular_velocity")
+        self._o_rst = _find_u8(msg_cls, "reset_counter")
         self.min_len = len(raw)
         self._ts_contig = (self._o_tss == self._o_ts + 8)
         self._st_ts = struct.Struct("<QQ")
@@ -234,6 +235,10 @@ class OdometryParser(object):
         qw, qx, qy, qz = self._st_4f.unpack_from(raw, self._o_q)
         gx, gy, gz = self._st_3f.unpack_from(raw, self._o_av)
         return (ts, tss, qw, qx, qy, qz, gx, gy, gz)
+
+    def reset_counter(self, raw):
+        """EKF resets so far (0-255, any kind). Call after unpack(), which checks the message."""
+        return raw[self._o_rst]
 
 
 class LocalPositionParser(object):
