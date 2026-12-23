@@ -579,7 +579,7 @@ and 47 Hz local position decoding (throttle on the FC side, uXRCE-DDS topic rate
 All four ESC channels read `J-H-30`, BLHeli_S 16.7, demag compensation **Low**, timing Medium: the
 weakest desync protection BLHeli_S has, on 10" props. Flashed Bluejay 0.21.0 at 24 kHz through
 ArduCopter 4.7.3's passthrough (temporarily on the Kakute, PX4 reflashed after) with demag High and
-timing 22.5 deg; full table and the procedure in docs/kakute-h7.md "ESCs: Bluejay". Times: ArduCopter
+timing 22.5 deg; full table and the procedure in docs/journal/2026-11_kakute-h7-bring-up.md "ESCs: Bluejay". Times: ArduCopter
 flash 17:14, Bluejay flash 17:25 (10.9 s per ESC), PX4 back 17:36, params 931/931 unchanged.
 RPM telemetry stays off: PX4's bidirectional DShot uses one timer, the motors are on two.
 Not done yet: props-off motor test (spin up, direction) and a hover log; then compare motor-command

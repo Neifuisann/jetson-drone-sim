@@ -10,7 +10,8 @@
 #      still be booting. Cable first, then radio, then Wi-Fi.
 #   3. Jetson clock: the Nano has no working RTC or internet and boots up to a day behind
 #      (19 h on 2026-11-21, 16.6 h on 2026-12-03); recording and log names use it. If it is > 2 s off,
-#      sets it from the laptop (Jetson sudo password). A clock jump resets OpenVINS, so while VIO runs (it starts
+#      sets it from the laptop: without a password once real/jetson/install_clock.sh has run there (2026-12-23), else it asks
+#      for the Jetson sudo password. A clock jump resets OpenVINS, so while VIO runs (it starts
 #      at boot, vio-autostart.service) it is stopped and started again with the same settings around the
 #      clock change, only when the FC reports disarmed (both vio_px4.age < 3 s and fc.status.age < 3 s);
 #      otherwise the clock is left alone with a warning.
@@ -22,17 +23,21 @@
 #   --flight   open real/laptop/flight_console.py (pre-flight checks, VIO in flight mode, logging; desktop
 #              icon "Drone Flight Console") instead of bench_gui.py
 #   --no-gui   steps 1-4 only (the console's "Jetson clock" fix uses this)
+#   --clock    steps 2-3 only and never asks for anything: the console runs it by itself when it sees the Jetson's clock off.
+#              Exit 0 = clock right, 3 = install_clock.sh has not run on the Jetson, 1 = not set (armed, recording, no link)
 APP=bench_gui.py
 if [ $# -gt 1 ]; then
-  echo "usage: $0 [--flight|--no-gui]" >&2
+  echo "usage: $0 [--flight|--no-gui|--clock]" >&2
   exit 1
 fi
+CLOCK=0
 case "${1:-}" in
   "") ;;
   --flight) APP=flight_console.py ;;
   --no-gui) APP= ;;
-  -h|--help) echo "usage: $0 [--flight|--no-gui]"; exit 0 ;;
-  *) echo "usage: $0 [--flight|--no-gui] (unknown option: $1)" >&2; exit 1 ;;
+  --clock) APP=; CLOCK=1 ;;
+  -h|--help) echo "usage: $0 [--flight|--no-gui|--clock]"; exit 0 ;;
+  *) echo "usage: $0 [--flight|--no-gui|--clock] (unknown option: $1)" >&2; exit 1 ;;
 esac
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -40,15 +45,17 @@ LOG=~/.cache/bench-field; mkdir -p "$LOG"
 AP_IF=${AP_IF:-wlp1s0}
 ok() { printf '  \e[32mOK\e[0m  %s\n' "$*"; }
 bad() { printf '  \e[31m!!\e[0m  %s\n' "$*"; }
-fail() { bad "$*"; echo; if [ -t 0 ]; then read -r -p "Press Enter to close" _ || true; fi; exit 1; }
+fail() { bad "$*"; echo; if [ "$CLOCK" = 0 ] && [ -t 0 ]; then read -r -p "Press Enter to close" _ || true; fi; exit 1; }
 stty sane icrnl 2>/dev/null || true   # Enter must end the password prompts (docs/gotchas.md)
 cd "$REPO" || exit 1
 echo "== Bench field test: getting ready"
 
 # 1. laptop end of the link: its supervisor restarts the radio side by itself (USB radio replugged...).
 # Not "is wfb_tun running": after a replug wfb_tun survived while wfb_rx/tx were dead (2026-11-21).
+if [ "$CLOCK" = 0 ]; then
 SUP=$(cat /run/wfb-gs/supervisor.pid 2>/dev/null || true)
 case "$SUP" in ''|*[!0-9]*) SUP="" ;; esac
+fi
 RADIO_CARD=$(
   for i in /sys/class/net/*; do
     [ -e "$i/device/driver" ] || continue
@@ -57,7 +64,9 @@ RADIO_CARD=$(
     esac
   done
 )
-if [ -n "$SUP" ] && ps -p "$SUP" >/dev/null 2>&1; then
+if [ "$CLOCK" = 1 ]; then
+  :
+elif [ -n "$SUP" ] && ps -p "$SUP" >/dev/null 2>&1; then
   ok "laptop wfb link supervisor running (pid $SUP)"
 elif [ -z "$RADIO_CARD" ]; then
   # Join the Jetson's own 5 GHz AP DroneJetson5G only (never auto-start legacy laptop hotspot DroneLink5G)
@@ -112,6 +121,11 @@ OFF=$(awk -v a="$t0" -v b="$t1" -v j="$jt" 'BEGIN { printf "%.3f", (a + b) / 2 -
 VIO=$("${SSH[@]}" 'docker inspect -f "{{.State.Running}}" drone-ros-vio 2>/dev/null' || true)
 DOWN=$("${SSH[@]}" "for u in $UNITS; do systemctl is-active -q \$u || printf '%s ' \$u; done") || fail "lost SSH to Jetson while checking services ($JA)"
 DOWN=$(printf '%s' "$DOWN" | xargs)
+[ "$CLOCK" = 1 ] && DOWN=
+# the program install_clock.sh put on the Jetson, allowed without a password
+HELPER=/usr/local/sbin/drone-set-clock
+NOPW=0
+"${SSH[@]}" "sudo -n -l $HELPER" >/dev/null 2>&1 && NOPW=1
 FIXCLOCK=0
 REVIO=0
 if awk -v o="$OFF" 'BEGIN { exit !(o > 2 || o < -2) }'; then
@@ -134,6 +148,16 @@ except Exception: print('unknown')\"" 2>/dev/null)
     if [ "$ARM" = 1 ]; then FIXCLOCK=1; REVIO=1
     else bad "Jetson clock is ${OFF} s off, not set: VIO is running and the FC is not reported disarmed (arming_state ${ARM:-?}). Power the FC and run this again, or Stop VIO first"; fi
   else FIXCLOCK=1; fi
+  # stopping VIO ends a recording; the console waits for its end, this is the second check
+  if [ "$FIXCLOCK" = 1 ] && "${SSH[@]}" "python3 -c \"import json,sys,urllib.request as u
+with u.urlopen('http://127.0.0.1:8093/status',timeout=5) as r: d=json.loads(r.read().decode())
+sys.exit(0 if (d.get('rec') or {}).get('active') else 1)\"" >/dev/null 2>&1; then
+    bad "a recording is running on the Jetson: clock (${OFF} s off) left alone"; FIXCLOCK=0; REVIO=0
+  fi
+  if [ "$CLOCK" = 1 ] && [ "$NOPW" = 0 ]; then
+    bad "Jetson clock is ${OFF} s off. One time only: ssh -t $JA 'sudo bash ~/drone_ws/scripts/install_clock.sh'"; exit 3
+  fi
+  [ "$CLOCK" = 1 ] && [ "$FIXCLOCK" = 0 ] && exit 1
 else
   ok "Jetson clock within ${OFF} s of the laptop"
 fi
@@ -151,6 +175,11 @@ with u.urlopen(u.Request('http://127.0.0.1:8093/vio_stop', b'{}'), timeout=40) a
     fi
   fi
   if [ "$FIXCLOCK" = 1 ] || [ -n "$DOWN" ]; then
+    if [ "$FIXCLOCK" = 1 ] && [ "$NOPW" = 1 ]; then
+      if "${SSH[@]}" "sudo -n $HELPER $OFF"; then FIXCLOCK=0; else bad "drone-set-clock failed on the Jetson"; fi
+    fi
+  fi
+  if [ "$CLOCK" = 0 ] && { [ "$FIXCLOCK" = 1 ] || [ -n "$DOWN" ]; }; then
     echo "  ..  Jetson sudo password:"
     # the offset is applied to the Jetson's own clock after the password, so typing time does not count
     ssh -t "${JARGS[@]}" "set -e; sudo -v
@@ -176,6 +205,7 @@ if not json.loads(body).get('ok'):
   DOWN=$("${SSH[@]}" "for u in $UNITS; do systemctl is-active -q \$u || printf '%s ' \$u; done") || fail "lost SSH to Jetson after sudo step ($JA)"
   DOWN=$(printf '%s' "$DOWN" | xargs)
 fi
+[ "$CLOCK" = 1 ] && exit "$FIXCLOCK"
 if [ -z "$DOWN" ]; then
   ok "Jetson: $UNITS running"
 else

@@ -56,6 +56,7 @@ ROOT_FILES=(
 SCRIPT_FILES=(
 	scripts/px4_imu_to_ros.py
 	real/loopclose/scan_loc.py
+	real/loopclose/gauss_odom.py
 	real/jetson/ydlidar_s2.py
 	real/jetson/scan_view.py
 	real/jetson/fc_mavlink_imu.py
@@ -103,6 +104,8 @@ SCRIPT_FILES=(
 	real/jetson/bench_ctl.py
 	real/jetson/ir_tap.py
 	real/jetson/install_wfb.sh
+	real/jetson/drone_set_clock.sh
+	real/jetson/install_clock.sh
 	real/jetson/vio_autostart.py
 	real/jetson/vio_start_timing.py
 	real/jetson/vio_cpu.py

@@ -26,8 +26,9 @@ Grouped by where they bite. Each was hit at least once in this project.
 - Files the containers write in `~/drone_ws/data` are root-owned: the user deletes them (sudo).
 - Recording folder names (`rec_YYYYMMDD_HHMMSS`) are UTC (container clock); the Jetson's `date`
   prints local time (UTC+7).
-- **The Jetson's clock restarts at 2026-12-09 17:36 on every boot**, so files from different boots get the same names and
-  times. Match a file to a flight by its contents, and the lidar map by the `auto-map matched` line in `vio_live.log`.
+- **The Jetson has no clock battery: it boots with an old date** (2026-12-09 17:36 until `install_clock.sh` has run, then the last set
+  time). The console sets it on every connect since 2026-12-23. Files of older boots share names and
+  times: match a file to a flight by its contents, and the lidar map by the `auto-map matched` line in `vio_live.log`.
 
 ## Jetson / ROS 2 / camera
 
@@ -50,7 +51,7 @@ Grouped by where they bite. Each was hit at least once in this project.
   Use decimal, and give `wfb_rx` the same `-i` as `wfb_tx` or its capture filter drops every frame
   (both cost the first wfb test, 2026-11-21).
 - **Setting the Jetson's clock while VIO runs resets OpenVINS** (stamps jump; "VIO RESET: speed 69586
-  m/s", D430 "split"/"stalls" counts): set it before Apply.
+  m/s", D430 "split"/"stalls" counts): use `real/laptop/field_start.sh --clock`, which restarts VIO, and keep the drone still.
 - **A GUI started from a desktop-icon terminal dies when that terminal closes**: GNOME kills everything
   left in the terminal's systemd scope, `setsid` or not. Start it with `systemd-run --user --scope`
   (`field_start.sh` does).

@@ -20,7 +20,11 @@ Why each default is what it is:
   swept_radius_m=0.40 m    Conservative T810 swept radius (rth_test.py).
   clearance_margin_m=0.55  Plans >= 0.95 m center-to-obstacle (>= 0.55 m wall clearance, above the
                            0.45 m safety target); soft halo to 1.45 m biases A* through door centers.
-  grid_res_m=0.15 m        20 m x 20 m rolling grid = 135 x 135 cells -> < 0.6 ms total step on x86_64
+  roll_half_m=12.0 m       Missions more than 20 m out: the grid moves with the drone (it stood still at take-off until
+                           2026-12-23, so nothing was remembered beyond 20 m)
+  wp_slack_pct=0.03        A waypoint inside a wall moves to the nearest free spot in sight, at most 3 % of the way flown
+  wp_slack_max_m=1.5       and never more than this: position drift, not the wall, is wrong (docs/journal/2026-12-22_*.md, 6)
+  grid_res_m=0.15 m        20 m x 20 m grid = 135 x 135 cells -> < 0.6 ms total step on x86_64
                            (< 9% of 1 Jetson Nano A57 core @ 20 Hz).
   use_ego_bspline=True     ESDF-free {p, v} cubic B-spline + curvature profiler (a_lat_max=0.95 m/s^2)
                            removes the 0.55 m/s flat detour cap and sharp corner stop-go.
@@ -176,8 +180,8 @@ def validate_mission(data):
                 gf[gk] = gval
         except (TypeError, ValueError):
             errors.append("geofence.%s must be numeric" % gk)
-    if not (1.0 <= gf["radius_m"] <= 50.0):
-        errors.append("geofence.radius_m=%.2f out of [1.0, 50.0]" % gf["radius_m"])
+    if not (1.0 <= gf["radius_m"] <= 200.0):
+        errors.append("geofence.radius_m=%.2f out of [1.0, 200.0]" % gf["radius_m"])
     if not (0.20 <= gf["min_agl_m"] < gf["max_agl_m"] <= 8.0):
         errors.append("geofence AGL bounds [%.2f, %.2f] invalid" % (gf["min_agl_m"], gf["max_agl_m"]))
 
@@ -375,6 +379,11 @@ class PlannerConfig(object):
         "grid_half_m": 10.0,
         "swept_radius_m": 0.40,
         "clearance_margin_m": 0.55,     # hard inflation = 0.95 m center-to-obstacle (>= 0.45 m under drift+lag)
+        # No way with that margin: plan again with these, for squeeze_m of flight. A wall seen at a shallow angle 3-5 m ahead is
+        # marked up to 0.5 m inside a 3 m corridor (5 deg bins + depth) and "sealed" it (SITL 2026-12-23). The live guard
+        # (reactive_hard_m) is not relaxed.
+        "squeeze_margins_m": (0.40, 0.30),
+        "squeeze_m": 2.0,
         "soft_halo_m": 1.45,            # soft clearance preference halo in A*
         "soft_cost_weight": 3.5,        # extra cost near obstacles so paths favor corridor centers
         "unknown_cell_cost": 1.35,      # mild penalty for traversing unseen cells
@@ -396,7 +405,9 @@ class PlannerConfig(object):
         "unknown_inspect_s": 3.0,
         "deadlock_window_s": 10.0,
         "deadlock_min_progress_m": 0.25,
-        "blocked_timeout_s": 3.5,
+        "blocked_timeout_s": 3.5,       # obstacle too close during hover, delivery or landing
+        "patience_s": 30.0,             # no way to the waypoint or no progress for this long: abort. 3.5 s until 2026-12-23,
+                                        # which flew the box home when somebody stood in the corridor
         "max_carrot_lead_m": 0.60,
         "setpoint_mode": "vel_ned",     # "vel_ned" or "pos_vel_ned"
         "alt_kp": 0.9,
@@ -417,6 +428,10 @@ class PlannerConfig(object):
         "orca_wall_yield_m": 0.72,      # temporary static wall standoff when passing human in narrow hall
         "tracker_min_speed_ms": 0.45,   # minimum tracked cluster speed to classify as moving bystander
         "near_clear_frames": 12,        # consecutive clear depth frames required to carve < 1.65 m phantom cells
+        # Long legs (2026-12-23): position drifts 1-3 % of the way, so a waypoint may lie inside a wall
+        "wp_slack_pct": 0.03,           # a waypoint in a wall may move by this share of the way flown ...
+        "wp_slack_max_m": 1.5,          # ... but never further than this
+        "roll_half_m": 12.0,            # half size of the grid that moves with the drone (missions over 20 m out)
         "async_plan": False,            # opt-in latest-request-wins background A* + EGO B-spline worker
         "plan_accept_m": 0.80,          # max drone drift from async plan start to accept worker result
         "info_bias_enabled": True,      # L3 bounded Fisher-info yaw bias inside D430 +-35 deg safe cone
@@ -467,19 +482,8 @@ class LocalOccupancyGrid(object):
         self._inflated_once = False
         self._pending_hits = []
 
-        # Precompute disk offsets and EDT parameters for hard inflation and soft clearance halo
-        self._hard_r_m = float(cfg.swept_radius_m + cfg.clearance_margin_m)
-        self._soft_r_m = float(cfg.soft_halo_m)
-        self._soft_span = max(0.05, self._soft_r_m - self._hard_r_m)
-        self._hard_r_cells = int(math.ceil(self._hard_r_m / self.res))
-        self._soft_r_cells = int(math.ceil(self._soft_r_m / self.res))
-        self._hard_disk = self._make_disk(self._hard_r_cells, self._hard_r_m)
-        self._soft_disk = self._make_soft_disk(self._soft_r_cells, self._hard_r_m, self._soft_r_m)
-        self._hd_di = np.array([d[0] for d in self._hard_disk], dtype=np.int32)
-        self._hd_dj = np.array([d[1] for d in self._hard_disk], dtype=np.int32)
-        self._sd_di = np.array([d[0] for d in self._soft_disk], dtype=np.int32)
-        self._sd_dj = np.array([d[1] for d in self._soft_disk], dtype=np.int32)
-        self._sd_w = np.array([d[2] for d in self._soft_disk], dtype=np.float32)
+        self._margins = {}
+        self.set_margin(cfg.clearance_margin_m)
         self._bin_angles = np.arange(OBS_NB, dtype=np.float64) * math.radians(OBS_INC_DEG)
         self._bin_angles_f32 = self._bin_angles.astype(np.float32)
         self._in_depth_cone = (np.arange(OBS_NB) <= 7) | (np.arange(OBS_NB) >= (OBS_NB - 7))
@@ -487,6 +491,72 @@ class LocalOccupancyGrid(object):
         # leapfrog over an occupied grid cell while carving transient far-range phantom hits.
         self._ray_step = self.res * 0.85
         self._ray_dists = np.arange(self._ray_step, 6.0 + 1e-6, self._ray_step, dtype=np.float32)
+
+    def set_margin(self, margin_m):
+        """Distance kept from marked cells beyond the swept radius: disk offsets and EDT parameters for the hard inflation and
+        the soft clearance halo."""
+        if margin_m not in self._margins:
+            hard = float(self.cfg.swept_radius_m + margin_m)
+            soft = float(self.cfg.soft_halo_m)
+            hc, sc = int(math.ceil(hard / self.res)), int(math.ceil(soft / self.res))
+            hd, sd = self._make_disk(hc, hard), self._make_soft_disk(sc, hard, soft)
+            self._margins[margin_m] = {
+                "_hard_r_m": hard, "_soft_r_m": soft, "_soft_span": max(0.05, soft - hard),
+                "_hard_r_cells": hc, "_soft_r_cells": sc, "_hard_disk": hd, "_soft_disk": sd,
+                "_hd_di": np.array([d[0] for d in hd], dtype=np.int32), "_hd_dj": np.array([d[1] for d in hd], dtype=np.int32),
+                "_sd_di": np.array([d[0] for d in sd], dtype=np.int32), "_sd_dj": np.array([d[1] for d in sd], dtype=np.int32),
+                "_sd_w": np.array([d[2] for d in sd], dtype=np.float32)}
+        self.__dict__.update(self._margins[margin_m])
+        self.margin_m = margin_m
+        self._pending_hits = []
+        self._dirty = self._dirty_carve = True
+
+    def recenter(self, pos_ne, extra=None):
+        """Move the grid by whole cells once the drone comes within 6 m of its edge; cells far behind are forgotten.
+        Until 2026-12-23 the grid stood still at home: more than 20 m out nothing was remembered and every segment looked
+        clear. extra: another array of the grid's shape to move along. Returns it (moved), or None when nothing moved."""
+        d = np.asarray(pos_ne, dtype=np.float64) - self.origin
+        if max(abs(float(d[0])), abs(float(d[1]))) < self.half - 6.0:
+            return None
+        n = self.n_cells
+        a = [int(max(-n, min(n, round(float(v) / self.res)))) for v in d]
+        src = tuple(slice(max(0, k), n + min(0, k)) for k in a)
+        dst = tuple(slice(max(0, -k), n + min(0, -k)) for k in a)
+
+        def moved(m):
+            out = np.zeros_like(m)
+            out[dst] = m[src]
+            return out
+        self.rebuild_inflation()   # uses up _pending_hits, which are cell numbers of the old place
+        self.occ[:] = moved(self.occ)      # in place: _occ_flat and _seen_flat are views
+        self.seen[:] = moved(self.seen)
+        self._near_clear_hits = moved(self._near_clear_hits.reshape(n, n)).ravel()
+        self.origin = self.origin + np.array(a, dtype=np.float64) * self.res
+        self._pending_hits = []
+        self._dirty = self._dirty_carve = True
+        self._inflated_once = False
+        return moved(extra) if extra is not None and extra.shape == (n, n) else self.occ
+
+    def free_near(self, goal_ne, from_ne, slack_m):
+        """goal_ne itself when it is free (or off the grid); else the nearest free point within slack_m that can be seen
+        from from_ne; else None."""
+        self.rebuild_inflation()
+        gi, gj = self.world_to_cell(goal_ne[0], goal_ne[1])
+        if not self.in_bounds(gi, gj) or not self.blocked[gi, gj]:
+            return np.array(goal_ne, dtype=np.float64)
+        k = int(slack_m / self.res)
+        i0, i1, j0, j1 = max(0, gi - k), min(self.n_cells, gi + k + 1), max(0, gj - k), min(self.n_cells, gj + k + 1)
+        ii, jj = np.nonzero(~self.blocked[i0:i1, j0:j1])
+        if not len(ii):
+            return None
+        w = np.column_stack(self.cell_to_world(ii + i0, jj + j0))
+        d = np.hypot(w[:, 0] - goal_ne[0], w[:, 1] - goal_ne[1])
+        for q in np.argsort(d)[:200]:
+            if d[q] > slack_m:
+                break
+            if self.segment_clear(from_ne, w[q]):
+                return w[q]
+        return None
 
     def _make_disk(self, r_cells, r_m):
         offs = []
@@ -788,6 +858,7 @@ class LocalOccupancyGrid(object):
         si, sj = self.world_to_cell(start_ne[0], start_ne[1])
         gi, gj = self.world_to_cell(goal_ne[0], goal_ne[1])
         n = self.n_cells
+        off_grid = not self.in_bounds(gi, gj)   # goal beyond the grid: go as near to it as can be reached
         si = max(0, min(n - 1, si))
         sj = max(0, min(n - 1, sj))
         gi = max(0, min(n - 1, gi))
@@ -795,7 +866,9 @@ class LocalOccupancyGrid(object):
         bf = self._blocked_flat
 
         goal_out = (float(goal_ne[0]), float(goal_ne[1]))
-        if bf[gi * n + gj]:
+        if off_grid:
+            goal_out = self.cell_to_world(gi, gj)
+        elif bf[gi * n + gj]:
             # If the nominal goal cell sits slightly inside the inflated margin (e.g. EKF drift),
             # snap to the nearest unblocked cell within the task's acceptance radius so we still
             # arrive safely with full clearance.
@@ -936,6 +1009,16 @@ class LocalOccupancyGrid(object):
                     hv = (ddi + ddj) + _diag_k * (ddi if ddi < ddj else ddj)
                     _heappush(heap, (ng + hv, ng, nxt))
 
+        if not found and off_grid:
+            # nearest cell to the goal that was reached, if that is a step forward
+            best, best_h = None, math.hypot(si - gi, sj - gj) - 1.0 / self.res
+            for cur in np.flatnonzero(np.frombuffer(closed, dtype=np.uint8)).tolist():
+                hv = math.hypot(cur // n - gi, cur % n - gj)
+                if hv < best_h:
+                    best, best_h = cur, hv
+            if best is not None:
+                goal_idx, found = best, True
+                goal_out = self.cell_to_world(best // n, best % n)
         if not found:
             return None
 
@@ -997,6 +1080,7 @@ def _snapshot_grid(grid):
     g._dirty_carve = bool(grid._dirty_carve)
     g._inflated_once = bool(grid._inflated_once)
     g._pending_hits = list(grid._pending_hits)
+    g._margins, g.margin_m = grid._margins, grid.margin_m
     g._hard_r_m = grid._hard_r_m
     g._soft_r_m = grid._soft_r_m
     g._soft_span = grid._soft_span
@@ -1165,6 +1249,12 @@ class MissionNav(object):
         self._byst_tracker = LidarBystanderTracker(
             min_speed_ms=float(self.cfg.tracker_min_speed_ms),
         ) if self.cfg.use_dynamic_orca else None
+        self._grid_rolls = False
+        self._flown_m = 0.0          # since the mission started; how far the position may have drifted
+        self._last_pos_ne = None
+        self._goal_shift = None      # (task number, moved waypoint)
+        self._stuck = None           # [since, position, last seen] of a deadlock
+        self._squeeze_end_m = None   # _flown_m at which the full planning margin comes back
         self._depth_seen = None
         self._depth_cone_idx = np.arange(-7, 8, dtype=np.int32) % OBS_NB  # +-35 deg D430 FOV
         self._depth_cone_ang = np.radians(np.arange(-7, 8, dtype=np.float64) * float(OBS_INC_DEG))
@@ -1298,6 +1388,7 @@ class MissionNav(object):
         self._unknown_since = None
         self._intrusion_since = None
         self._progress_hist = []
+        self._stuck = None
         self._yaw_align_t0 = None
         self._yaw_align_tgt = None
         self._yaw_align_best_err = None
@@ -1497,6 +1588,10 @@ class MissionNav(object):
             self._orca_pause_s = 0.0
             if self._byst_tracker is not None:
                 self._byst_tracker.reset()
+        if self._prev_t is not None and t - self._prev_t > 1.0:
+            # not called for a while (mission held or paused): waiting starts anew
+            self._blocked_since = self._unknown_since = self._intrusion_since = self._stuck = None
+            self._progress_hist = []
         for attr in ("_task_start_t", "_blocked_since", "_unknown_since", "_intrusion_since",
                      "_scan_dwell_since", "_deliver_settle_since", "_deliver_hold_since",
                      "_yaw_align_t0", "_yaw_align_prog_t"):
@@ -1637,10 +1732,18 @@ class MissionNav(object):
                     gn, ge = self._task_goal_ned(tk, home)
                     max_ext = max(max_ext, abs(gn - home["n"]) + 3.0, abs(ge - home["e"]) + 3.0)
             grid_cfg = PlannerConfig.from_dict(self.cfg.to_dict())
-            grid_cfg.grid_half_m = min(20.0, max_ext)
+            self._grid_rolls = max_ext > 20.0
+            grid_cfg.grid_half_m = float(self.cfg.roll_half_m) if self._grid_rolls else max_ext
             self.grid = LocalOccupancyGrid(grid_cfg, origin_ne=(home["n"], home["e"]))
             self._vel_filt.reset(vel)
             self._carrot_ne = pos_ne.copy()
+        if self._last_pos_ne is not None:
+            self._flown_m += min(0.5, float(np.linalg.norm(pos_ne - self._last_pos_ne)))
+        self._last_pos_ne = pos_ne.copy()
+        if self._grid_rolls:
+            ds = self.grid.recenter(pos_ne, self._depth_seen)
+            if ds is not None and self._depth_seen is not None:
+                self._depth_seen = ds
         # Run 10 Hz lidar moving-bystander tracker BEFORE static occupancy grid update so confirmed
         # moving humans are avoided via ORCA and never leave permanent ghost walls in self.grid!
         self._dyn_obs_now = []
@@ -1981,13 +2084,56 @@ class MissionNav(object):
 
         return self._abort_action(task, "unhandled task type %s" % ttype, events, obs)
 
+    def _look_around(self, t):
+        """Yaw offset from the goal while blocked. Only the depth camera's +-35 deg may erase marked cells, so somebody who
+        stood beside the way and left stays in the grid until the camera looks there: 3 s ahead, then 6 s each to 50 deg
+        right and left at 20 deg/s."""
+        dt = t - (self._blocked_since if self._blocked_since is not None else t) - 3.0
+        return 0.0 if dt < 0.0 else math.radians(50.0) * (1.0 if int(dt / 6.0) % 2 == 0 else -1.0)
+
+    def _squeeze(self, events):
+        """No way found: go on to the next smaller margin. False when there is none left."""
+        left = [m for m in self.cfg.squeeze_margins_m if m < self.grid.margin_m - 1e-6]
+        if not left:
+            return False
+        self.grid.set_margin(left[0])
+        self._squeeze_end_m = self._flown_m + float(self.cfg.squeeze_m)
+        self._last_replan_t = -1e9
+        events.append("no way with %.2f m to the walls, trying %.2f m" % (
+            self.cfg.swept_radius_m + self.cfg.clearance_margin_m, self.cfg.swept_radius_m + left[0]))
+        return True
+
+    def _waypoint_out_of_wall(self, goal_ne, pos_ne, events):
+        """Drift puts a waypoint up to 1-3 % of the way off, so in a corridor it can land in a wall. Then the walls are
+        right and the number is wrong: aim for the nearest free spot in sight, within what the drift can explain."""
+        if self._goal_shift is not None:
+            if self._goal_shift[0] == self.task_idx:
+                p = self._goal_shift[1]
+                c = self.grid.world_to_cell(p[0], p[1])
+                if not self.grid.in_bounds(*c) or not self.grid.blocked[c]:
+                    return p.copy()
+            self._goal_shift = None
+        slack = min(float(self.cfg.wp_slack_max_m), float(self.cfg.wp_slack_pct) * self._flown_m)
+        if slack < 2.0 * self.grid.res or float(np.linalg.norm(goal_ne - pos_ne)) > float(self.cfg.max_grid_hit_m) + 1.5:
+            return goal_ne
+        q = self.grid.free_near(goal_ne, pos_ne, slack)
+        if q is None or float(np.linalg.norm(q - goal_ne)) < 1e-6:
+            return goal_ne
+        self._goal_shift = (self.task_idx, q)
+        events.append("waypoint %d is in a wall, moved %.2f m (%.0f m flown)" % (
+            self.task_idx + 1, float(np.linalg.norm(q - goal_ne)), self._flown_m))
+        return q.copy()
+
     def _step_goto(self, t, dt, task, pos_ne, pos_d, yaw, h, home, bins, events, obs, bins_static=None):
         if bins_static is None:
             bins_static = bins
         if self.cfg.use_fast_yaw and obs.get("bins_fresh", True):
             self._update_depth_seen(t, pos_ne, yaw, bins)
 
-        goal_ne = np.array(self._task_goal_ned(task, home), dtype=np.float64)
+        if self._squeeze_end_m is not None and self._flown_m >= self._squeeze_end_m:
+            self._squeeze_end_m = None
+            self.grid.set_margin(self.cfg.clearance_margin_m)
+        goal_ne = self._waypoint_out_of_wall(np.array(self._task_goal_ned(task, home), dtype=np.float64), pos_ne, events)
         tgt_agl = float(task["agl"])
         delta_goal = goal_ne - pos_ne
         dist_goal = float(np.linalg.norm(delta_goal))
@@ -2104,7 +2250,9 @@ class MissionNav(object):
                         else:
                             self._detour_path = []
                             self._spline_cache = None
-                            if self._blocked_since is None:
+                            if self._squeeze(events):
+                                need_replan = True
+                            elif self._blocked_since is None:
                                 self._blocked_since = t
                                 events.append("no clear A* path to waypoint -> checking deadlock")
                 if need_replan and not worker.busy(self._plan_owner):
@@ -2142,7 +2290,11 @@ class MissionNav(object):
                         obs=obs, wp_dist_m=dist_goal)
             elif need_replan:
                 self._last_replan_t = t
-                plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=float(task["accept_radius_m"]) * 0.90)
+                tol = float(task["accept_radius_m"]) * 0.90
+                plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=tol)
+                while not plan and self._squeeze(events):
+                    self._last_replan_t = t
+                    plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=tol)
                 if plan:
                     if not self._detour_active:
                         events.append("obstacle blocking leg -> A* detour (%d nodes)" % len(plan))
@@ -2160,9 +2312,9 @@ class MissionNav(object):
                         events.append("no clear A* path to waypoint -> checking deadlock")
 
             if not self._detour_path:
-                if self._blocked_since is not None and (t - self._blocked_since) >= float(self.cfg.blocked_timeout_s):
+                if self._blocked_since is not None and (t - self._blocked_since) >= float(self.cfg.patience_s):
                     return self._abort_action(
-                        task, "waypoint unreachable (blocked > %.1f s)" % self.cfg.blocked_timeout_s,
+                        task, "waypoint unreachable (blocked > %.1f s)" % self.cfg.patience_s,
                         events, obs)
                 # Hold XY while actively yawing the forward D430 depth cone toward the blocked goal
                 # (with +-180 deg branch-cut hysteresis & L1 richness turn direction); freeze if blind!
@@ -2172,10 +2324,14 @@ class MissionNav(object):
                     self._vel_filt.yaw_rate = 0.0
                 else:
                     yr_blk_max = math.radians(float(task["yaw_rate_deg_s"])) * float(ap["yaw_scale"])
-                    yr_blk_des, _ = self._yaw_rate_cmd_hysteresis(
-                        yaw, math.atan2(float(goal_dir[1]), float(goal_dir[0])), yr_blk_max,
-                        ir_tex=ir_tex, now_t=t,
-                    )
+                    yaw_goal = math.atan2(float(goal_dir[1]), float(goal_dir[0]))
+                    look = self._look_around(t)
+                    if look and abs(wrap_pi(yaw_goal - yaw)) < math.radians(75.0):
+                        yr_blk_des, _ = self._yaw_rate_cmd(yaw, wrap_pi(yaw_goal + look), min(yr_blk_max, math.radians(20.0)))
+                    else:
+                        yr_blk_des, _ = self._yaw_rate_cmd_hysteresis(
+                            yaw, yaw_goal, yr_blk_max, ir_tex=ir_tex, now_t=t,
+                        )
                 v_cmd, yr = self._vel_filt.step([0.0, 0.0, vd_des], yr_blk_des, dt,
                                                 task["accel_ms2"], task["jerk_ms3"],
                                                 emergency_brake=True, brake_accel=self.cfg.brake_accel_ms2)
@@ -2438,10 +2594,16 @@ class MissionNav(object):
                     self._detour_active or emerg_brake or self.phase == "orca_avoid"
                     or float(np.linalg.norm(vxy_safe)) < 0.08
                 ):
-                    return self._abort_action(
-                        task, "navigation deadlock (progress %.2f m in %.1f s)" % (
-                            euc_prog, t - h0[0]),
-                        events, obs)
+                    if (self._stuck is None or np.linalg.norm(pos_ne - self._stuck[1]) > 1.5
+                            or not 0.0 <= t - self._stuck[2] < 3.0):
+                        self._stuck = [h0[0], pos_ne.copy(), t]
+                        events.append("no progress for %.0f s, waiting" % (t - h0[0]))
+                    self._stuck[2] = t
+                    if t - self._stuck[0] >= float(self.cfg.patience_s):
+                        return self._abort_action(
+                            task, "navigation deadlock (progress %.2f m in %.1f s)" % (
+                                euc_prog, t - h0[0]),
+                            events, obs)
 
         vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
         eff_accel = max(float(task["accel_ms2"]), 1.45) if self.phase == "orca_avoid" else float(task["accel_ms2"])

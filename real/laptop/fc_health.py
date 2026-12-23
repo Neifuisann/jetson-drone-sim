@@ -9,7 +9,7 @@
 - --stress asks for 12 extra messages at 200 Hz each (~2000 msgs/s on USB) to load the CPU.
   Kakute H7 on 4.7.3 at SCHED_LOOP_RATE 400 (2026-11-23): 16 % idle, 20 % stressed.
 - Vcc/Vservo read 0 on boards without a 5 V sense pin (Kakute H7). Then the BEC cannot be checked
-  from the FC; see docs/kakute-h7.md.
+  from the FC; see docs/journal/2026-11_kakute-h7-bring-up.md.
 - --threads fetches @SYS/threads.txt and @SYS/uarts.txt over MAVFTP (stack use, UART errors).
 - Refuses if another process holds the port (Mission Planner on the same port drops both links).
 """

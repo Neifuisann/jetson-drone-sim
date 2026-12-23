@@ -619,6 +619,64 @@ class TestPosSupervisorMultimodalIntegration:
         assert sup.on_lidar_odom(50.0, 2.0, 0.0, 0.0, 0.90, 0.80, 32, 3, 46.0, 2.0, now=50.0) == "bounds"
         assert sup.step(50.0, vel_aiding_ok=True) is None
 
+    @staticmethod
+    def _odom_through_reset(jump_y):
+        """Lidar odometry comes back after an outage and PX4 resets its position by jump_y m. Returns the sources of the next 3 s."""
+        sup, src = ps.PositionSupervisor(rate_hz=10.0), []
+        for k in range(175):
+            t = 2.0 + 0.1 * k
+            x, y = 0.05 * k, 0.0
+            reset = t >= 14.95                        # EKF 0.3 m off until PX4 takes the first position after the outage
+            ekf_y = jump_y if reset else 0.3
+            sup.on_ekf_lpos(t, x, ekf_y, -1.2, 0.5, 0.0, 0.0, hagl=1.2, hagl_valid=True, xy_rst=int(reset))
+            sup.on_ekf_att(t, (1.0, 0.0, 0.0, 0.0))
+            sup.filter_belly_vel(t, ([0.5, 0.0, 0.0], [0.0225, 0.0225, 100.0]))
+            if t < 5.0:
+                sup.on_features("msckf", 14, t)
+                sup.on_vio_pose(t, (x, y, -1.2), (0.0, 0.0, 0.0, 1.0), [0.01] * 36, t)
+            elif t > 5.45 and k % 2:                 # the reset comes between two scans, and more than
+                # holdover_vel_s after the last VIO
+                sup.on_lidar_odom(t, x, ekf_y if reset else y, 0.0, 0.45, 0.8, 40, 3, t - 5.0, x, now=t)
+            out = sup.step(t, vel_aiding_ok=True)
+            if t > 15.0:
+                src.append(out["source"] if out is not None else "none")
+        return src
+
+    def test_belly_height_when_the_rangefinder_sees_nothing(self):
+        fh = ps.FloorHold()
+        for k in range(100):
+            assert fh(0.02 * k, -1.5, 0.0, 1.45, True) == (1.45, True) and not fh.held
+        h, ok = fh(2.0, -1.5, 0.0, ps.NAN, False)
+        assert ok and fh.held and abs(h - 1.45) < 1e-6
+        for k in range(1, 26):                                  # climbs 0.5 m, still without a range
+            h, ok = fh(2.0 + 0.02 * k, -1.5 - 0.02 * k, -1.0, ps.NAN, False)
+        assert ok and abs(h - 1.95) < 0.01
+        h, ok = fh(2.52, -2.4, 0.0, ps.NAN, False)              # PX4 resets its height by 0.4 m: the drone did not move
+        assert ok and abs(h - 1.95) < 0.01
+        for k in range(1, 40):                                  # too long ago
+            h, ok = fh(2.52 + 0.9 * k, -2.4, 0.0, ps.NAN, False)
+        assert not ok
+        fh = ps.FloorHold()                                     # on the ground, or never seen a floor: nothing to hold
+        assert not fh(0.0, -1.5, 0.0, ps.NAN, False)[1]
+        for k in range(50):
+            fh(0.02 * k, -0.1, 0.0, 0.1, True)
+        assert not fh(1.0, -0.1, 0.0, ps.NAN, False)[1]
+
+    def test_long_blind_stretch_on_the_new_lidar_odometry(self):
+        # SITL 2026-12-23: 45 s without VIO on a slow way back, 0.7 m off, then cut off for good by a limit meant for LocalSubmapOdom
+        for kw, want in (({}, "bounds"), ({"max_s": 600.0, "max_dist": 300.0}, "ok")):
+            sup = ps.PositionSupervisor(rate_hz=10.0)
+            _feed_ekf(sup, 100.0, x=20.0)
+            assert sup.on_lidar_odom(100.0, 20.0, 0.0, 0.0, 0.9, 0.8, 40, 3, 60.0, 20.0, now=100.0, **kw) == want
+            _feed_ekf(sup, 100.2, x=60.0)
+        assert sup.on_lidar_odom(100.2, 60.0, 0.0, 0.0, 1.05, 0.8, 40, 3, 90.0, 301.0, now=100.2, **kw) == "bounds"
+
+    def test_position_reset_that_we_caused_keeps_the_lidar_odometry(self):
+        # SITL 2026-12-23: VIO blind, the odometry came back after 9 s, PX4 reset onto it, and it was never used again (57 s of "none")
+        assert self._odom_through_reset(0.0)[-20:] == ["lidar_odom"] * 20
+        # PX4 went somewhere else: not ours, everything starts over as before
+        assert "lidar_odom" not in self._odom_through_reset(+3.0)[-20:]
+
     def test_on_visual_reloc_and_opt_in_fusion_ekf_safety_invariants(self):
         # 1. Default use_fusion_ekf=False: on_visual_reloc updates diagnostics without altering step()
         sup_off = ps.PositionSupervisor(rate_hz=10.0, use_fusion_ekf=False)

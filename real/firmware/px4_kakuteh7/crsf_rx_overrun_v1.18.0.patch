@@ -1,0 +1,68 @@
+--- a/src/drivers/rc_input/RCInput.hpp
++++ b/src/drivers/rc_input/RCInput.hpp
+@@ -154,7 +154,9 @@
+ 	int		_rcs_fd{-1};
+ 	char		_device[20] {};					///< device / serial port path
+ 
+-	static constexpr size_t RC_MAX_BUFFER_SIZE{SBUS_BUFFER_SIZE};
++	// One read per 4 ms cycle. SBUS_BUFFER_SIZE (37 B) caps that at 9250 B/s: a 500 Hz ELRS link sends 13000 B/s, so the
++	// UART queue stayed full and dropped bytes, and joined frames reached the controls (2026-12-16 to 2026-12-23).
++	static constexpr size_t RC_MAX_BUFFER_SIZE{256};
+ 	uint8_t _rcs_buf[RC_MAX_BUFFER_SIZE] {};
+ 
+ 	uint16_t _raw_rc_values[input_rc_s::RC_INPUT_MAX_CHANNELS] {};
+--- a/src/lib/rc/crsf.cpp
++++ b/src/lib/rc/crsf.cpp
+@@ -227,6 +227,25 @@
+ 	return (scale * chan_value) + offset;
+ }
+ 
++/**
++ * True when the payload holds the header of another RC frame: bytes were lost on the UART and the start of one frame
++ * was joined to the start of the next. The 8 bit CRC lets 1 of 256 of these through, and with sticks and switches at
++ * rest the frames repeat, so a join that passes once passes every time (flight 2026-12-23: SC, sticks, kill channel).
++ */
++static bool crsf_frame_is_joined(const crsf_frame_t &frame)
++{
++	const uint8_t header[3] = {CRSF_SYNC_BYTE, (uint8_t)crsf_payload_size_t::rc_channels + 2, (uint8_t)crsf_frame_type_t::rc_channels_packed};
++
++	// up to and including the CRC byte
++	for (unsigned i = 0; i + sizeof(header) <= (unsigned)crsf_payload_size_t::rc_channels + 1; ++i) {
++		if (memcmp(&frame.payload[i], header, sizeof(header)) == 0) {
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static bool crsf_parse_buffer(uint16_t *values, uint16_t *num_values, uint16_t max_channels)
+ {
+ 	uint8_t *crsf_frame_ptr = (uint8_t *)&crsf_frame;
+@@ -298,7 +317,26 @@
+ 	    crsf_frame.header.length == (uint8_t)crsf_payload_size_t::rc_channels + 2) {
+ 		const uint8_t crc = crsf_frame.payload[crsf_frame.header.length - 2];
+ 
++		// A real frame can hold the header bytes by chance (1e-6), and would then be sent over and over with the sticks
++		// at rest. So the same frame twice in a row counts as real: a join is always followed by a good frame.
++		static uint8_t last_joined[(uint8_t)crsf_payload_size_t::rc_channels] {};
++		static bool last_was_joined = false;
++		bool reject = false;
++
+ 		if (crc == crsf_frame_CRC(crsf_frame)) {
++			const bool joined = crsf_frame_is_joined(crsf_frame);
++			reject = joined && !(last_was_joined && memcmp(last_joined, crsf_frame.payload, sizeof(last_joined)) == 0);
++			last_was_joined = joined;
++
++			if (joined) {
++				memcpy(last_joined, crsf_frame.payload, sizeof(last_joined));
++			}
++		}
++
++		if (reject) {
++			CRSF_DEBUG("joined frame rejected");
++
++		} else if (crc == crsf_frame_CRC(crsf_frame)) {
+ 			const crsf_payload_RC_channels_packed_t *const rc_channels =
+ 				(crsf_payload_RC_channels_packed_t *)&crsf_frame.payload;
+ 			*num_values = MIN(max_channels, 16);

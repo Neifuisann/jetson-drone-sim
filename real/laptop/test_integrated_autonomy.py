@@ -661,7 +661,7 @@ class TestIntegratedSeamRegressions(unittest.TestCase):
 
         # (c) Genuine oscillation / zero net displacement (A* path exists, drone wiggles +-0.10 m in place)
         # MUST still trigger navigation deadlock within deadlock_window_s!
-        nav_d = mn.MissionNav(norm_u, planner_cfg=mn.PlannerConfig(deadlock_window_s=4.0))
+        nav_d = mn.MissionNav(norm_u, planner_cfg=mn.PlannerConfig(deadlock_window_s=4.0, patience_s=8.0))
         deadlocked = False
         for k in range(240):  # 12 s = 3x deadlock_window_s
             t = round(k * dt, 4)
@@ -1638,7 +1638,7 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
             {"id": "dl_orca", "name": "dl_orca", "tasks": [
                 {"type": "goto", "n": 5.0, "e": 0.0, "agl": 1.05, "abort_policy": "hold", "timeout_s": 60.0}
             ]},
-            planner_cfg=mn.PlannerConfig(deadlock_window_s=3.0),
+            planner_cfg=mn.PlannerConfig(deadlock_window_s=3.0, patience_s=4.0),
         )
         home = oe.make_home_record(valid=True)
         # Close obstacle blocking forward motion + continuous phantom dynamic_obs at (1.3, 0)
@@ -1853,7 +1853,8 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
         }
         home = {"n": 0.0, "e": 0.0, "d": 0.0, "h_ground": 0.196, "valid": True}
         clear_bins = np.full(oe.OBS_NB, 600, dtype=np.uint16)
-        nav = mn.MissionNav(spec)
+        # without the smaller margins (2026-12-23), which would pass the phantom before it blocks anything
+        nav = mn.MissionNav(spec, planner_cfg={"squeeze_margins_m": ()})
         # Initialize grid at live-SITL failure pose (5.34, -3.04), yaw=+25 deg (goal at +68 deg!)
         pos = np.array([5.34, -3.04], dtype=np.float64)
         yaw = math.radians(25.0)
@@ -1894,8 +1895,8 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
         self.assertTrue(saw_blocked_yaw, "Blocked state did not actively yaw D430 toward blocked goal!")
         self.assertTrue(recovered and nav.done, "Failed to carve phantom goal hit and reach (7.0, 0.0)!")
 
-        # 2b. Verify a REAL persistent obstacle covering the goal STILL cleanly aborts after blocked_timeout_s
-        nav_real = mn.MissionNav(spec, planner_cfg={"blocked_timeout_s": 2.0})
+        # 2b. Verify a REAL persistent obstacle covering the goal STILL cleanly aborts after patience_s
+        nav_real = mn.MissionNav(spec, planner_cfg={"patience_s": 2.0})
         pos_r = np.array([5.34, -3.04], dtype=np.float64)
         yaw_r = math.radians(25.0)
         nav_real.step_exec({
@@ -1919,7 +1920,7 @@ class TestWave4SotaPlanningCbfOrca(unittest.TestCase):
                 aborted_real = True
                 break
             yaw_r = oe.wrap_pi(yaw_r + float(act_r["yaw_rate"]) * 0.05)
-        self.assertTrue(aborted_real, "Real persistent blocked goal failed to trigger blocked_timeout_s abort!")
+        self.assertTrue(aborted_real, "Real persistent blocked goal failed to trigger the patience_s abort!")
 
         # 3. LidarBystanderTracker: 87-deg D430 edge bins (63-65 / 7-9) and slow static-pillar creep -> 0 FPs
         bt = mn.LidarBystanderTracker()

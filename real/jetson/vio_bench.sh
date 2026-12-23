@@ -434,6 +434,9 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 			SUP_TECH=(--online-cal --fusion-ekf)
 			case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) SUP_TECH+=(--depth-vlidar) ;; esac
 		fi
+		# Lidar odometry that takes the slow drift out of VIO (gauss_odom.py). Off until flown: no real flight has used it
+		# yet. Switch: touch / rm ~/drone_ws/data/.lidar_drift, then restart VIO.
+		if [ -f /data/.lidar_drift ]; then SUP_TECH+=(--lidar-drift); fi
 		python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} ${SUP_TECH[@]+"${SUP_TECH[@]}"} ${SHADOW:+"$SHADOW"} ${WARM_MAP:+"$WARM_MAP"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
 	else
 		POSE_TOPIC=/ov_msckf/poseimu

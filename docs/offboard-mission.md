@@ -62,6 +62,24 @@ Missions are JSON (or YAML when `PyYAML` is installed) validated by `validate_mi
 
 Local obstacle avoidance uses a vectorized `0.15 m` `LocalOccupancyGrid` (`±9.0 m`, inflated to `0.85 m` clearance). All 72 fused bins mark hits (`< 2.5 m` latch immediately), while free-space carving is restricted to the forward `±35 deg` 3D depth cone so 2D lidar rays passing over a low table (`0.65 m` high) never erase it from memory. Before advancing along a new path direction, `MissionNav` yaws to within `12 deg` (`yaw_before_move_deg`) with zero horizontal velocity so the forward D430 always inspects the corridor ahead.
 
+Missions with a point more than 20 m from home (2026-12-23): the grid is 24 x 24 m and moves with the drone, and a waypoint that
+position drift has put inside a wall moves to the nearest free spot in sight (at most 3 % of the way flown, 1.5 m at most;
+event "waypoint N is in a wall, moved ..."). In 90 simulated 110 m flights through 3-5 m corridors with drift, 88 arrive instead of 31
+([journal](journal/2026-12-22_map-lock-and-vio.md), section 6). `offboard_node.py` still limits every mission to `--geofence-r`, 15 m by
+default, so a longer delivery needs `--geofence-r` raised (the mission format allows 200 m, 50 m until 2026-12-23). RTH follows the
+breadcrumbs back round corners (same section).
+Not flown on the drone.
+
+Blocked way and people (2026-12-23, journal `2026-12-22_map-lock-and-vio.md` section 8): with no way at 0.95 m from the marks the planner tries 0.80 and
+0.70 m for 2 m of flight (the live guard stays at 0.95 m). Then it waits up to 30 s (`patience_s`), looks 50 deg to both sides, and only then follows
+`abort_policy`. Giving way to a moving person never brings the centre nearer than 0.62 m to a wall. After a position drop-out of more than 5 s a held mission
+goes on by itself after 3 s on a healthy source (`mission_resume_ok_s`), so **a holding drone may start moving again**; taking over with the sticks or the mode
+switch still ends the mission.
+If PX4 itself leaves Offboard (VIO, lidar and belly velocity all gone for about 7 s) the mission is cancelled and stays so. `--vel-aid-mission` (off) lets a
+mission creep on for up to 30 s on belly velocity instead of holding.
+
+Test it all together: `scripts/vio_px4_test.sh --exec --people "..." --route ...` flies the real `offboard_node.py`; 6 of 6 round trips of 220 m.
+
 ## How to Run
 
 ### 1. Offline Unit + Kinematic Suite (`~5 s`, 2 repeats)
@@ -104,7 +122,7 @@ RTH from the transmitter (2026-12-19): switch `SC` (ch7 -> `RC_MAP_AUX1 7` -> `m
 starts a live RTH while flying, out of up cancels it to Position (`rc_rth_*` in `ExecConfig`, details in
 [rth-precision-land.md](rth-precision-land.md)).
 
-Live for one flight (2026-12-19): the console's "RTH mode" button posts `/live/set {"live": true}` through
+Live for one flight (2026-12-19): the console's "RTH button: DRY-RUN / LIVE" button (SC up is live without it) posts `/live/set {"live": true}` through
 `bench_ctl.py`. The node accepts it only disarmed with no task running (`409` otherwise, `400` for a value that
 is not `true`/`false`) and goes back to dry-run at the next disarm. `.offboard.json` shows `dry_run` and
 `live_one_flight`. In dry-run a task that reaches the landing ends IDLE ("dry-run: would command Auto.Land

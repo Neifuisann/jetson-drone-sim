@@ -470,11 +470,14 @@ class CbfQpSafetyFilter(object):
       - Dynamic collision-cone / time-varying CBF (C3BF) half-planes using tracked obstacle
         velocity v_obs so closing humans trigger immediate retreat/lateral yield before overlap.
       - Full NaN/Inf fail-safe handling.
+      - wall_floor_m: giving way to a moving person never costs more wall distance than this. Until 2026-12-23 walls and
+        person were relaxed alike, and a person crossing a 3 m corridor pushed the drone into the wall (3 of 6 simulated).
     """
 
     def __init__(self, hard_standoff=0.95, gamma=1.15, brake_accel=1.25, obs_delay_s=0.25,
                  gamma_rec=0.85, wall_yield_m=0.72, active_margin_m=0.85, sector_reduce_deg=10.0,
-                 drone_radius_m=0.40, dyn_margin_m=0.50):
+                 drone_radius_m=0.40, dyn_margin_m=0.50, wall_floor_m=0.62):
+        self.wall_floor_m = float(wall_floor_m)
         self.hard_standoff = float(hard_standoff)
         self.gamma = float(gamma)
         self.brake_accel = max(0.2, float(brake_accel))
@@ -687,13 +690,17 @@ class CbfQpSafetyFilter(object):
                 if ln_u is not None:
                     static_lines.append(ln_u)
 
-        all_lines = list(static_lines)
+        fixed = []
+        if has_dyn and self.wall_floor_m > 0.0:
+            r_wall = r_m if mask_bins is None else np.where(np.asarray(mask_bins, dtype=np.bool_), np.inf, r_m)
+            fixed = self._build_lines_from_rays(ux, uy, r_wall, vmax_f, standoff=min(eff_rs, self.wall_floor_m))
+        all_lines = fixed + static_lines
         if extra_lines:
             all_lines.extend(extra_lines)
         if dyn_lines:
             all_lines.extend(dyn_lines)
 
-        n_fix = 0 if has_dyn else len(static_lines)
+        n_fix = len(fixed) if has_dyn else len(static_lines)
         vn, ve, feasible = solve_2d_halfplane_qp(
             vn_nom, ve_nom, all_lines, vmax_f, num_fixed_lines=n_fix
         )

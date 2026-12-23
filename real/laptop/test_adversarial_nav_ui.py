@@ -688,7 +688,7 @@ class TestRthAndClosedLoopAdversarial(unittest.TestCase):
         # Long wall spanning E in [-12, +12] at N in [1.5, 2.0]
         walls = [(1.5, 2.0, -12.0, 12.0)]
         ctrl, _pos, _h, _yaw, _t, min_clr, _phases = self._sim_rth(
-            start_ne=(4.0, 0.0), start_yaw=math.pi, start_h=1.05, walls=walls, overhead=False, max_s=45.0)
+            start_ne=(4.0, 0.0), start_yaw=math.pi, start_h=1.05, walls=walls, overhead=False, max_s=90.0)  # looks for 34 s before it holds (2026-12-23)
         self.assertEqual(ctrl.phase, "hold", "Expected safe hold on dead end, got %s" % ctrl.phase)
         self.assertGreaterEqual(min_clr, 0.70, "Collided with dead-end wall: min_clr=%.3f m" % min_clr)
 
@@ -980,7 +980,7 @@ class TestMissionNavAdversarial(unittest.TestCase):
     def test_bug12d_yaw_align_flicker_defeats_deadlock_detector(self):
         """BUG-12d (mission_nav.py:1303-1304): Brief yaw_align ticks wipe _progress_hist, preventing
         the 10 s deadlock detector from ever firing when A* flips across yaw_before_move_deg."""
-        cfg = mission_nav.PlannerConfig(deadlock_window_s=4.0, yaw_before_move_deg=12.0)
+        cfg = mission_nav.PlannerConfig(deadlock_window_s=4.0, yaw_before_move_deg=12.0, patience_s=8.0)
         nav = mission_nav.MissionNav({
             "id": "dl", "name": "deadlock",
             "tasks": [{"type": "goto", "n": 4.0, "e": 0.0, "agl": 1.0, "abort_policy": "hold", "timeout_s": 60.0}],

@@ -1593,7 +1593,7 @@ the 3 Flight #7 issues above; charger refill mAh check on `BAT1_A_PER_V 84`.
 
 ## 2026-12-19 16:21: Flight #8 (`sess257/log100`, 7.2 min), depth phantoms facing the sunlit doorway, ESC heat
 
-Data: `data_bench/flight_20261219_1621/` (`sess257_log100.ulg`, `console.jsonl`, Jetson bag `rec_20261209_103701`
+Data: `data_bench/flight_sessions/20261219_162122/` (FC log `data_bench/fclog/fc_20261219/log34_20000101_070818.ulg` = sess257/log100, `console.jsonl`, Jetson bag `rec_20261209_103701`
 — the Jetson clock restarts at 2026-12-09 17:36 every boot — and `jetson/` supervisor CSVs). Params: `brake_yaw45` set.
 The pilot reports no wobble on stick release and good yaw. `flight_report.py`: airborne 429.3 s, 0 EKF resets,
 EV 10 Hz (7 gaps > 200 ms, max 328 ms), obstacles 9.3 Hz, BDShot 0 slip / desync / link loss, max tilt 12.6 deg,
@@ -1641,7 +1641,7 @@ or a thermal pad + small heatsink.
 
 ## 2026-12-21 19:28: Flight #13 (`sess262/log100-101`), two of three RTHs landed, stops from a too-small lidar map
 
-Bags `rec_20261221_122849`, `rec_20261221_123258`, session `20261221_192500`. Full write-up: [handoff-2026-12-22.md](../handoff-2026-12-22.md).
+Bags `rec_20261221_122849`, `rec_20261221_123258`, session `20261221_192500`. Full write-up: [2026-12-22_handoff.md](2026-12-22_handoff.md).
 
 - RTH 1 from 12.0 m and RTH 2b from 10.5 m landed 0.12 and 0.09 m from the corrected home. RTH 2a from 10.9 m was cancelled.
 - Auto-Map matched `auto_map_20261219_124037.npz` (581 cells). Scans matched: 95 % at 0-2 m, 67 % at 2-4 m, 10 % at 4-6 m,

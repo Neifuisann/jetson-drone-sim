@@ -48,6 +48,22 @@ wall hug at `building_3` in `c4_px4_map`, `1.240 m` landing error in `c4_px4_v2_
 by HTTP `503` on `/tun/m/assign` across all polls (`2500.00` compute units untouched). Not timed live on the Jetson
 Nano after merge; nothing has been sent to a real FC.
 
+**v7 (2026-12-23), candidate, shadow only.** v6 trained on from 245M to 573M steps, 2.0 h on a Colab T4 (2.85 compute units, A100 not
+available): `rl/runs/2026-12-22_colab_v7`. Same test layouts for all, success / contact:
+
+| Case | v5 | v6 | v7 |
+|---|---|---|---|
+| Overall score | 0.686 | 0.699 | 0.719 |
+| Lidar, 1 m/s | 0.96 / 0.02 | 0.94 / 0.025 | 0.955 / 0.01 |
+| Lidar almost empty + battery sag (flight #11) | 0.47 / 0.53 | 0.555 / 0.445 | 0.725 / 0.27 |
+| Same, with shield | 0.685 / 0.29 | 0.735 / 0.22 | 0.785 / 0.145 |
+| Moving bystanders, with shield | 0.695 / 0.15 | 0.66 / 0.115 | 0.70 / 0.08 |
+| Narrow passages, with shield | 0.79 / 0 | 0.655 / 0 | 0.65 / 0 |
+| Depth camera only | 0.52 / 0.19 | 0.45 / 0.135 | 0.475 / 0.175 |
+
+Better with little lidar and around people, not in narrow passages. The success rate in training hardly moved after 350M steps
+(0.58-0.65), so more hours of the same will not help much.
+
 ## Rules for this work
 
 - Nothing from `rl/` or `real/jetson/rl_shadow.py` sends anything to a real FC. `rl_shadow.py`

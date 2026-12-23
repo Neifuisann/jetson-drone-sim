@@ -2567,7 +2567,7 @@ class TestReplayAndLog27Regressions(unittest.TestCase):
             self.assertTrue(res_t2["matched"],
                             "Dual-Tier gate failed to lock valid Tier-2 cross-flight probe (mt0=%s)" % mt0)
             p0_hit = res_t2["pose0"]
-            self.assertLess(math.hypot(p0_hit[0] - part_poses[0][0], p0_hit[1] - part_poses[0][1]), 0.10)
+            self.assertLess(math.hypot(p0_hit[0] - part_poses[0][0], p0_hit[1] - part_poses[0][1]), 0.15)  # start pose for ICP, half of the scan is off the map
             self.assertLess(abs(ps.wrap_pi(p0_hit[2] - part_poses[0][2])), math.radians(2.5))
 
             # (c) Explicit strict caller (min_inl=0.68) disables Tier 2 cleanly

@@ -64,6 +64,11 @@ SYNCED = [("real/jetson/%s" % f, "scripts/%s" % f) for f in (
     "belly_cam.sh", "wfb_drone.sh", "wifi_mode.sh", "wifi_cap.sh", "wifi_watchdog.sh")] + [
     ("scripts/px4_imu_to_ros.py", "scripts/px4_imu_to_ros.py"), ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
     ("real/jetson/vio_bench.sh", "vio_bench.sh"),
+    ("real/loopclose/scan_loc.py", "scripts/scan_loc.py"),
+    ("real/loopclose/gauss_odom.py", "scripts/gauss_odom.py"),
+    ("real/jetson/nav_primitives.py", "scripts/nav_primitives.py"),
+    ("real/jetson/home_anchor.py", "scripts/home_anchor.py"),
+    ("real/jetson/vio_bench.sh", "vio_bench.sh"),
     ("real/openvins_bench/estimator_config.yaml", "openvins_bench/estimator_config.yaml"),
     ("real/openvins_bench/imu_kakute_20261204.yaml", "openvins_bench/imu_kakute_20261204.yaml"),
     ("real/openvins_bench/imucam_kalibr_drone_20261202.yaml", "openvins_bench/imucam_kalibr_drone_20261202.yaml")]
@@ -361,6 +366,7 @@ def jetson_checks():
         out.append(check("jetson", "Jetson scripts = this repo", OK if not stale else FAIL,
                          "in sync (%d files)" % len(SYNCED) if not stale else "differ: %s" % ", ".join(stale),
                          None if not stale else "sync"))
+    out.append(hall_map_check())
     chk, _ = http_get("/checks", timeout=12)
     if isinstance(chk, list):
         for c in chk:
@@ -368,6 +374,32 @@ def jetson_checks():
     else:
         out.append(check("jetson", "Jetson /checks", WARN, "bench_ctl.py too old (no /checks): sync + restart", "sync"))
     return out
+
+
+# The hall map Auto-Map must take. On 2026-12-23 hall_merged_20261220.npz replaced hall_ba_20261222.npz again: at the take-off spot in
+# use it locks more of the time (runs of flight #14: 453/864/432 steps against 422/805/389) and never in a wrong place (0 against 23).
+# Its 178 deg wrong locks of 2026-12-22 are gone with the check against the earlier scans (pos_supervisor._best_place).
+HALL_MAP, OLD_HALL_MAP = "hall_merged_20261220.npz", "hall_ba_20261222.npz"
+
+
+def hall_map_verdict(names):
+    """names: the .npz files in the Jetson's map folder, newest first. Auto-Map tries the newest 5."""
+    if HALL_MAP not in names:
+        return FAIL, "%s is not on the Jetson: only small maps, no lidar position beyond ~4 m" % HALL_MAP
+    if OLD_HALL_MAP in names:
+        return FAIL, "%s is still in the map folder: move it to data/old_maps, it locks worse at the take-off spot" % OLD_HALL_MAP
+    k = names.index(HALL_MAP) + 1
+    if k > 5:
+        return FAIL, "%s is only the %dth newest map, Auto-Map tries 5: touch it" % (HALL_MAP, k)
+    return OK, "%s (of %d maps)" % (HALL_MAP, len(names))
+
+
+def hall_map_check():
+    rc, txt = ssh("cd ~/drone_ws/data && ls -t *.npz")
+    if rc != 0:
+        return check("jetson", "Hall map", WARN, "could not list the maps over ssh")
+    lv, detail = hall_map_verdict(txt.split())
+    return check("jetson", "Hall map", lv, detail)
 
 
 def md5(path):
@@ -1234,11 +1266,9 @@ def motor_test(fc, log_dir, say=print, value=0.15, secs=2.0):
 
 
 # ---------------------------------------------------------------- FC log download
-def fc_log_download(fc, log_id=None, out_dir=None, progress=print):
-    """LOG_REQUEST_LIST / LOG_REQUEST_DATA over the FC's USB (~120 KB/s: 28 MB in ~4 min)."""
+def fc_log_entries(fc):
+    """{id: LOG_ENTRY} of the logs on the FC. The highest id is not the newest log: fc_logs.py finds them by path."""
     m = fc.m
-    out_dir = out_dir or os.path.join(REPO, "data_bench", "fclog")
-    os.makedirs(out_dir, exist_ok=True)
     m.mav.log_request_list_send(m.target_system, 1, 0, 0xFFFF)
     entries = {}
     t_end = time.time() + 5
@@ -1250,6 +1280,15 @@ def fc_log_download(fc, log_id=None, out_dir=None, progress=print):
         t_end = time.time() + 1.0
         if e.num_logs and len(entries) >= e.num_logs:
             break
+    return entries
+
+
+def fc_log_download(fc, log_id=None, out_dir=None, progress=print, name=None):
+    """LOG_REQUEST_LIST / LOG_REQUEST_DATA over the FC's USB (~250 KB/s). name: file name to save as."""
+    m = fc.m
+    out_dir = out_dir or os.path.join(REPO, "data_bench", "fclog")
+    os.makedirs(out_dir, exist_ok=True)
+    entries = fc_log_entries(fc)
     if not entries:
         return None, "no logs on the FC"
     lid = log_id if log_id is not None else max(entries)
@@ -1259,7 +1298,7 @@ def fc_log_download(fc, log_id=None, out_dir=None, progress=print):
     buf = bytearray(size)
     have = bytearray(size)  # 1 per byte received (simple; logs are < 200 MB)
     got = 0
-    path = os.path.join(out_dir, "log%d_%s.ulg" % (lid, time.strftime("%Y%m%d_%H%M%S",
+    path = os.path.join(out_dir, name or "log%d_%s.ulg" % (lid, time.strftime("%Y%m%d_%H%M%S",
                                                                         time.localtime(entries[lid].time_utc or time.time()))))
     ofs = 0
     t0 = time.time()

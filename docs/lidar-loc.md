@@ -1,10 +1,33 @@
 # Lidar as a loop closer, and lidar + depth as one obstacle map
 
-The 5-scan lidar window is the supervisor default. The 6-bag hall map is on the Jetson, and since 2026-12-22 Auto-Map prefers it over smaller maps ([vio-px4.md](vio-px4.md), Auto-Map step 6). Its coverage in flight is unverified. See the [2026-12-20 bench results](journal/2026-12-20_long-horizon-rd.md).
-
 The YDLIDAR S2 Pro ([lidar.md](lidar.md)) used for two things beyond the viewer. State: built and tested
 in PX4 SITL, offline on sim recordings (2026-12-02), and on real airborne Kakute H7 scans from
 `rec_20261204_131232` / `log85_20000101_070920.ulg` (2026-12-04, [journal](journal/2026-12_sensor-fusion.md)).
+
+## Hall map and lock rule (2026-12-23, on the Jetson, not flown)
+
+**Map in use: `hall_merged_20261220.npz`** (4,892 wall cells). It went back in on 2026-12-23 after flight #14, in place of `hall_ba_20261222.npz` (3,366 cells):
+with maps built without the flight tested it locks longer on all 3 runs of flight #14 (453 / 864 / 432 right half-second steps against 422 / 805 / 389).
+Pre-flight fails if it is missing or if `hall_ba_20261222.npz` lies beside it. A new hall map: `real/laptop/hall_map_build.py`.
+
+**How `AutoMap` picks a place** (`_best_place` and `AutoMap` in `real/jetson/pos_supervisor.py`):
+
+1. After take-off it joins the probe scans into two windows and searches each map (the 5 newest, the largest always among them) over all headings.
+2. A place counts if its fit is >= 0.35, it leads every other place (> 1 m or > 20 deg away) by >= 0.09, 60 % of the points lie on walls (40 % if at most 15 % of
+   the directions disagree) and at most 50 % of the directions disagree with the map.
+3. **Earlier scans must fit too.** The hall repeats itself: beyond the mapped part, scan after scan fits a look-alike 5-14 m along the hall, and two that agree
+   prove nothing. So the supervisor keeps up to 6 joined scans from spots at least 1.5 m apart in the same flight, always the one from take-off. The winner must also
+   be the best over all of them, and both their mean fit and the take-off scan's fit must be >= 0.10. The place held now is scored in the same way. These scans are dropped when
+   the EKF frame changes (landing, position or heading reset).
+4. Both windows must give the same place within 0.8 m and 0.15 rad.
+5. The lock is checked again every 5 s until one check agrees at least 1.5 m from where it locked. Until then nothing is written into the saved map. Every second check
+   searches a much fuller map than the one in use, if there is one, and a match there replaces it.
+
+15 flights, `hall_merged_20261220.npz`, two start times, steps of 0.5 s: right place 4,088 -> 4,524, wrong place 490 -> 66, wrong locks 3 of 36 -> 0 of 29. Still weak: a first
+lock with a wrong heading. **Hover still for 15 s after take-off, without yawing.** The far end of flight #14, about 14 m out, is outside every map: there VIO and belly
+velocity carry the position (lidar odometry is off by default, below). Evidence: [journal, sections 2 and 12](journal/2026-12-22_map-lock-and-vio.md).
+
+Try another map or rule offline: `scripts/ros.sh python3 real/laptop/analysis/maplock_sim.py --help` (about 10 s for 2 flights).
 
 ## 1. Map-relative position fixes (`real/loopclose/scan_loc.py`, live: `real/jetson/lidar_loc.py`)
 
@@ -108,6 +131,20 @@ scripts/vio_px4_test.sh --ev vio --route room --mag-type 6 --ev-ctrl 13 --drift 
 `20 s` of steady hover and grows it from confident fixes. On `log140` it gave `0.05 m` median fixes through a
 360 deg yaw turn. Details: `docs/vio-px4.md` "In-flight lidar map". `GridMap.build` falls back to OpenCV, then numpy,
 when `scipy` is missing (Jetson: OpenCV, `0.7-1.4 s` per build on the Nano, 2026-12-12).
+
+### Lidar odometry for long legs without a map (2026-12-23, off by default)
+
+`real/loopclose/gauss_odom.py` measures the way against walls seen earlier in the same flight, and takes the slow drift out of VIO.
+In `pos_supervisor.py` it is `--lidar-drift`, **off by default because it has not flown**. Evidence and limits:
+[journal section 5](journal/2026-12-22_map-lock-and-vio.md). It needs a speed from the belly camera or VIO.
+
+```bash
+ssh jetson 'touch ~/drone_ws/data/.lidar_drift'    # on (rm = off), then restart VIO
+python3 real/laptop/lidar_odom_eval.py <truth.npz>... --prior ekf --max-kf 50   # drift per distance on flown bags
+```
+
+The 5 s line in `vio_live.log` then has `drift ok:30 err=0.09 moved=0.52`: scans used, metres between lidar and VIO, metres taken
+out so far. `nospeed` = no speed source, `nomatch` = too few wall points, `far` = more than 3 m apart, `idle` = VIO not in use.
 
 ## 2. Lidar + depth -> PX4 collision prevention (`real/jetson/obstacle_px4.py`)
 

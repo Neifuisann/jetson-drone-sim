@@ -34,7 +34,7 @@ The `PX4-Autopilot/` tree is git-ignored, so this folder is the only copy of our
   Board config trimmed to fit the ArduPilot bootloader's 1,703,936 B cap, external BMI088 on I2C1
   (`-R 2` since the 2026-11-28 remount; was `-R 6`), BMI088 I2C driver fixed to 400 Hz ODR, rangefinder ceiling `GF_MAX_VER_DIST`
   (1.50 m soft / 1.75 m hard) in ALTCTL/POSCTL, SmoothVel keeps the `MPC_ALT_MODE 1` ground lock,
-  filtered IMU topics over uXRCE-DDS. Why each change: `docs/kakute-h7.md`, `docs/kakute-h7-handoff.md`.
+  filtered IMU topics over uXRCE-DDS. Why each change: `docs/kakute-h7.md`, `docs/journal/2026-11-25_kakute-h7-handoff.md`.
 - `px4_v1.17.0_d6f12ad_kakuteh7_20261125_2025.px4`: the build flashed after Flight 5
   (`.bin` 1,597,020 B, 87 % of flash). Flown 2026-11-25 as sess113 and sess114.
 - `ekf2_of_terr.patch` (2026-11-26, on top of the patch above; **built, not flashed**): new
@@ -137,6 +137,9 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
   60-90 deg/s: wander during the turn `0.23-0.26 -> 0.12-0.13 m`. Use 1 indoors, 0 in wind. Image
   `px4_v1.18.0_kakuteh7_port12_local_tko_3motfix_bdshotfd_ihdg_gcc10_20261211.px4` (1,627,268 B, 88.68 %).
   Journal 2026-12-11 "why the drone wanders when it yaws in place".
+- `crsf_rx_overrun_v1.18.0.patch` (2026-12-23, on top of `crsf_telem_tof_v1.18.0.patch`; **built, not flashed**): `rc_input` reads up to 256 bytes
+  per 4 ms cycle instead of 37, and the CRSF parser rejects a frame that holds another frame's header. Without it a 500 Hz ELRS link loses 30 % of
+  the bytes and wrong channel values reach PX4 (docs/kakute-h7.md "Receiver bytes lost").
 - `tko_xy_lock_v1.18.0.patch` (2026-12-14, on top of `mpc_xy_i_hdg_v1.18.0.patch`, i.e. the flashed `ihdg` tree;
   **built, not flashed**): new param `MPC_TKO_XY_LOCK` (bool, default 0 = stock). In the take-off climb below 1 m
   the horizontal trajectory stays at the lift-off point (zero velocity and acceleration) instead of re-seeding from

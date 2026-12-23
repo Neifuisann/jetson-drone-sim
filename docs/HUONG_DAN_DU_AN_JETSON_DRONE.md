@@ -516,7 +516,7 @@ python3 scripts/supervisor_plot.py --ulog <log.ulg> --out-dir diag_plots/
 
 **Cấu hình cốt lõi (`real/openvins_bench/estimator_config.yaml`):**
 - `track_frequency: 16.0` (bắt buộc cao hơn tần số camera `15 Hz`; đặt `15.0` bị rớt nửa khung hình còn `7,5 Hz` do chu kỳ D430 là `66,59 ms < 1/15 s`).
-- `num_pts: 200` điểm/camera (theo dõi ở độ phân giải nửa `320×240`, `max_clones: 8`, `max_slam_in_update: 15`, `max_msckf_in_update: 30`, `fi_max_baseline: 200`, `fi_max_cond_number: 20000`, `up_msckf_sigma_px: 1.5`, `OMP_NUM_THREADS=2`, `OPENBLAS_NUM_THREADS=1` cho Python).
+- `num_pts: 200` điểm/camera (theo dõi ở độ phân giải nửa `320×240`, `max_clones: 8`, `max_slam_in_update: 15`, `max_msckf_in_update: 30`, `fi_max_baseline: 1000`, `fi_max_cond_number: 1000000`, `up_msckf_sigma_px: 1.5`, `OMP_NUM_THREADS=2`, `OPENBLAS_NUM_THREADS=1` cho Python).
 - `zupt_only_at_beginning`: `false` trên bench (giữ yên sau khi đi không bị trôi), `true` khi chạy `--px4` / `--to-fc` trên drone.
 - `histogram_method: "NONE"` (khi dùng `--tone-map`).
 - **Quy tắc YAML OpenCV:** Tuyệt đối **không viết dấu hai chấm `:` bên trong chú thích trên dòng giá trị** (`key: false # note: x`), nếu không bộ đọc OpenCV sẽ biến khóa thành map làm OpenVINS segfault ngay khi khởi động. Kiểm tra nhanh:

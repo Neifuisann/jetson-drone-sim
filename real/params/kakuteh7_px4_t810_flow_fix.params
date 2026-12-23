@@ -22,7 +22,7 @@
 #   The 09:51 backup had them props-out. Check PWM_MAIN_FUNC1-4 104/102/103/101 and the spin
 #   directions in the QGC Actuators motor test, props off.
 # - CAL_ACC0_PRIO 75 / CAL_ACC1_PRIO 50. Today's QGC accel calibration again gave the external
-#   BMI088 75 and the onboard ICM42688P 50 (known trap, docs/kakute-h7-handoff.md); the gyro
+#   BMI088 75 and the onboard ICM42688P 50 (known trap, docs/journal/2026-11-25_kakute-h7-handoff.md); the gyro
 #   priorities were still right (75 / 50).
 #
 # Vehicle-Id Component-Id Name Value Type

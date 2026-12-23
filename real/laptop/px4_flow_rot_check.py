@@ -14,7 +14,7 @@ undoes the current rotation, tries every yaw rotation with and without a roll fl
 them by rms error. If the module's own gyro arrives as 0.0 (PB04, 2026-12-01), PX4 passes those
 zeros on as delta_angle, so the script then averages the FC's ATTITUDE body rates over each flow
 window instead (matched on FC boot time). Why a test and not the board arrow: on 2026-11-23 the arrow pointed to the
-tail yet 0 was right (docs/kakute-h7.md).
+tail yet 0 was right (docs/journal/2026-11_kakute-h7-bring-up.md).
 
 QGC must be closed (it holds the USB port). Read-only: sets no params.
 """

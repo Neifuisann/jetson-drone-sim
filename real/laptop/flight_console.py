@@ -48,6 +48,7 @@ import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fc_logs  # noqa: E402
 import preflight as pf  # noqa: E402
 from position_status import position_announcement, position_status, status_age, waiting_on_ground  # noqa: E402
 # RTH cruise height: RTH climbs to this (or keeps a higher current height, capped at 2.5 m in rth.py) before flying
@@ -93,6 +94,34 @@ def say(text, which_fn=None, popen_fn=None):
         return False
 
 
+def map_note(am):
+    """(text, trusted) for a matched lidar map, from auto_map in .vio_px4.json; ("", False) while none is matched.
+    auto_map_*.npz are the small maps the drone builds in one flight: flight #13 locked one and had no lidar position beyond
+    ~4 m from home. `lock` is "checking" until a second look has confirmed the first match, which can be ~1 m off."""
+    if not isinstance(am, dict) or am.get("status") not in ("matched", "updating"):
+        return "", False
+    if am.get("lock") == "checking":
+        return "checking the match, wait", False
+    if str(am.get("active_map") or "").startswith("auto_map_"):
+        return "SMALL MAP: stay within 4 m", False
+    return "", True
+
+
+def rth_note(rth_d):
+    """Where RTH is heading, from rth.py status_dict: next breadcrumb, detour points, how long it has found no way."""
+    bits = []
+    cr = rth_d.get("crumb")
+    if isinstance(cr, (list, tuple)) and cr:
+        bits.append("crumb %d" % int(_num(cr[0], 0)))
+    dt = rth_d.get("detour")
+    if isinstance(dt, (list, tuple)) and dt:
+        bits.append("detour %d pt" % len(dt))
+    nw = _num(rth_d.get("no_way_s"))
+    if nw is not None and nw >= 1.0:
+        bits.append("NO WAY %.0f s" % nw)
+    return "".join(", " + b for b in bits)
+
+
 def concise_rth_reason(raw_reason):
     """Translate internal executive/RTH reason strings into short pilot-clear spoken phrases."""
     raw = str(raw_reason or "").strip()
@@ -103,7 +132,9 @@ def concise_rth_reason(raw_reason):
     for p in parts:
         pl = p.lower()
         msg = None
-        if "vio_ok" in pl or "vio/supervisor" in pl:
+        if "lidar odometry alone" in pl:
+            msg = "V I O not ready"
+        elif "vio_ok" in pl or "vio/supervisor" in pl:
             if "holdover" in pl:
                 msg = "no position, holdover"
             elif "src=none" in pl or "lost" in pl:
@@ -243,6 +274,7 @@ class RthVoiceMonitor(object):
         self._last_cmd_seq = 0
         self._last_event_tail = None
         self._was_rth_context = False
+        self._map_said = None
         self._crit_bat_since = None
         self._crit_bat_last_spoken = -1e9
         self._crit_bat_active = False
@@ -287,6 +319,23 @@ class RthVoiceMonitor(object):
             if "entering offboard (mission)" in el:
                 return False
         return False
+
+    def _map_callout(self, v):
+        out = []
+        fc = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
+        land = fc.get("land") if isinstance(fc.get("land"), dict) else {}
+        st = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+        if not (isinstance(v, dict) and status_age(v) < 3.5 and st.get("arming_state") == 2 and land.get("landed") is False):
+            if st.get("arming_state") == 1:
+                self._map_said = None
+            return out
+        am = v.get("auto_map") if isinstance(v.get("auto_map"), dict) else {}
+        note, sure = map_note(am)
+        key = (am.get("active_map"), sure)
+        if am.get("status") in ("matched", "updating") and am.get("lock") != "checking" and key != self._map_said:
+            self._map_said = key
+            out.append(("map_lock", "Lidar map matched." if sure else "Small map only. Stay close.", True, 3.0))
+        return out
 
     def update(self, ob, v_px4, now):
         """Process one /flight snapshot. Returns list of (key, spoken_text, priority, cooldown_s)."""
@@ -377,6 +426,9 @@ class RthVoiceMonitor(object):
             self._last_target_mode = tm
             self._last_cmd_seq = cseq
             self._last_event_tail = ev_tail
+
+        # 1b. Which lidar map is locked, in the air only (lost position: position_status.position_announcement)
+        out += self._map_callout(v_px4)
 
         # 2. Critical low battery callout (debounced so 0.2 s sag spikes never false-alarm)
         v_cell = None
@@ -984,6 +1036,7 @@ class Stage(QtWidgets.QWidget):
 class Main(QtWidgets.QWidget):
     done_sig = QtCore.pyqtSignal(object)
     say_sig = QtCore.pyqtSignal(str)
+    exit_on_close = False
 
     def __init__(self):
         super().__init__()
@@ -991,6 +1044,7 @@ class Main(QtWidgets.QWidget):
         self.done_sig.connect(self._done)
         self.say_sig.connect(self.msg)
         self.slog = pf.SessionLog()
+        self._clock_off_t, self._clock_next_t, self._clock_busy = None, 0.0, False  # _auto_clock
         self.link = Link()
         self.st = None
         self.fl = None
@@ -1194,8 +1248,9 @@ class Main(QtWidgets.QWidget):
                          "Hold current position (POST /mission/pause)"), 2, 1)
         g5.addWidget(btn("mis_resume", "Resume", self.do_mission_resume,
                          "Resume paused mission (POST /mission/resume)"), 2, 2)
-        g5.addWidget(btn("rth_live", "RTH mode: DRY-RUN", self.do_live_toggle,
-                         "Dry-run: RTH / mission only log what they would command. LIVE: commands go to the FC. "
+        g5.addWidget(btn("rth_live", "RTH button: DRY-RUN", self.do_live_toggle,
+                         "Only for the Start RTH and mission buttons here: dry-run logs what they would command, LIVE sends "
+                         "it to the FC. SC up on the transmitter flies RTH live in either setting. "
                          "LIVE can be set only on the ground, disarmed, and lasts one flight (dry-run again at disarm)."),
                      3, 0, 1, 2)
         g5.addWidget(btn("pad_toggle", "Pad guide: OFF", self.do_pad_toggle,
@@ -1314,6 +1369,42 @@ class Main(QtWidgets.QWidget):
             self.lidar_map.setCurrentIndex(items.index(pick))
             self.lidar_map.blockSignals(False)
 
+    def _auto_clock(self, fl, now_m):
+        """Set the Jetson's clock from the laptop whenever it is off, without a click (field_start.sh --clock). It has no RTC
+        battery: on 2026-12-23 it was 14 days behind and flights had to be matched to their logs by hand. Only disarmed, not
+        recording, seen off for 3 s; one try a minute. Needs real/jetson/install_clock.sh run once on the Jetson."""
+        jclk = _num(fl.get("jetson_clock_s"))
+        fc = (fl.get("vio_px4") or {}).get("fc") if isinstance(fl.get("vio_px4"), dict) else None
+        st_fc = fc.get("status") if isinstance(fc, dict) else None
+        armed = st_fc.get("arming_state") if isinstance(st_fc, dict) and _age(st_fc) < 5.0 else None
+        if jclk is None or abs(time.time() - jclk) <= 2.0 or self.rec().get("active") or armed == 2 \
+                or (self.st and self.st.get("vio_running") and armed != 1):
+            self._clock_off_t = None
+            return False
+        if self._clock_off_t is None:
+            self._clock_off_t = now_m
+        if self.busy or self._clock_busy or now_m - self._clock_off_t < 3.0 or now_m < self._clock_next_t:
+            return False
+        self._clock_busy, self._clock_next_t = True, now_m + 60.0
+        off = time.time() - jclk
+        self.msg("Jetson clock is %.0f s off: setting it (VIO restarts, keep the drone still)" % off)
+
+        def run():
+            try:
+                p = subprocess.run([os.path.join(REPO, "real", "laptop", "field_start.sh"), "--clock"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=180)
+                rc, out = p.returncode, p.stdout or ""
+            except Exception as e:  # noqa: BLE001
+                rc, out = -1, str(e)
+            last = ([re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in out.splitlines() if ln.strip()] or ["no output"])[-1]
+            self.slog.write("auto_clock", {"off_s": round(off, 2), "rc": rc, "msg": last})
+            if rc == 3:  # not installed yet: say it once, not every minute
+                self._clock_next_t = float("inf")
+            self.say_sig.emit("Jetson clock set" if rc == 0 else "Jetson clock not set: %s" % last)
+            self._clock_busy = False
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
     def msg(self, text):
         self.log.appendPlainText(time.strftime("%H:%M:%S ") + text)
 
@@ -1375,8 +1466,8 @@ class Main(QtWidgets.QWidget):
         self.b["mis_pause"].setEnabled(ob_up and ob_state == "ACTIVE_MISSION")
         self.b["mis_resume"].setEnabled(ob_up and ob_state == "HOLDING")
         live = bool(ob_up and not (ob or {}).get("dry_run", True))
-        self.b["rth_live"].setText("RTH mode: LIVE (this flight) - commands go to the FC" if live
-                                   else "RTH mode: DRY-RUN (click to make the next flight LIVE)")
+        self.b["rth_live"].setText("RTH button: LIVE (this flight) - commands go to the FC" if live
+                                   else "RTH button: DRY-RUN (SC switch up is always LIVE)")
         self.b["rth_live"].setStyleSheet("color:#ff453a;font-weight:bold" if live else "")
         self.b["rth_live"].setEnabled(ob_up and not ob_active)
 
@@ -1484,10 +1575,10 @@ class Main(QtWidgets.QWidget):
         def fn():
             fc = pf.Fc()
             try:
-                path, m = pf.fc_log_download(fc, progress=lambda s: self.say_sig.emit(s))
+                ok, m, _paths = fc_logs.fetch_new(fc, say=lambda s: self.say_sig.emit(s))
             finally:
                 fc.close()
-            return path is not None, (m + " -> " + os.path.relpath(path, REPO)) if path else m
+            return ok, m
         self.run_bg("FC log download", fn)
 
     # ---------- Jetson actions
@@ -1867,9 +1958,9 @@ class Main(QtWidgets.QWidget):
             if ost == "ACTIVE_RTH":
                 ym = rth_d.get("yaw_mode")
                 ym_s = (", yaw:%s" % ym) if (ym and ym != "normal") else ""
-                detail = " | RTH %s (%.1f m%s%s)" % (
+                detail = " | RTH %s (%.1f m%s%s%s)" % (
                     rth_d.get("phase") or "?", _num(rth_d.get("home_dist_m"), 0.0),
-                    ", pad" if rth_d.get("pad_locked") else "", ym_s)
+                    ", pad" if rth_d.get("pad_locked") else "", ym_s, rth_note(rth_d))
             elif ost == "ACTIVE_MISSION":
                 tc = int(_num(mis.get("task_count"), 0))
                 ti = int(_num(mis.get("task_idx"), 0))
@@ -1988,9 +2079,12 @@ class Main(QtWidgets.QWidget):
                     bits.append("+%d upd" % upd)
                 elif am_st == "searching" and chk > 0:
                     bits.append("checked %d" % chk)
+                note, _sure = map_note(am)
+                if note:
+                    bits.append(note)
                 L["auto_map"].setText(" | ".join(bits))
                 L["auto_map"].setStyleSheet(
-                    "color:#43a047" if am_st in ("matched", "ready") else (
+                    "color:#fb8c00" if note else "color:#43a047" if am_st in ("matched", "ready") else (
                         "color:#0a84ff" if am_st == "updating" else (
                             "color:#fb8c00" if am_st in ("searching", "building") else "")))
             elif v_fresh and isinstance(v.get("self_map"), dict):
@@ -2442,6 +2536,7 @@ class Main(QtWidgets.QWidget):
             self._t_table = now_m
             self._refresh_live_table(fl)
 
+        self._auto_clock(fl, now_m)
         now = time.time()
         if now - self.last_log_t >= 1.0:
             self.last_log_t = now
@@ -2729,6 +2824,8 @@ class Main(QtWidgets.QWidget):
                         short = short[:15] + ".."
                     mt = "MAP %s%s" % (short, (" +%d" % upd) if upd else "")
                     mc = "#1f7a3a"
+                    if map_note(am)[0]:
+                        mt, mc = mt + (" ?" if am.get("lock") == "checking" else " SMALL"), "#b35c00"
                 elif am_st == "updating":
                     mt, mc = "MAP UPDATING", C_BLUE
                 else:
@@ -2941,7 +3038,8 @@ class Main(QtWidgets.QWidget):
             return
         self.slog.write("close", {})
         e.accept()
-        os._exit(0)
+        if self.exit_on_close:  # only main() sets it: from a test this ended pytest with exit code 0 mid-run
+            os._exit(0)
 
 
 def dark_theme(app):
@@ -2965,6 +3063,7 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     dark_theme(app)
     w = Main()
+    w.exit_on_close = True
     w.resize(1900, 1120)
     w.showMaximized()
     os._exit(app.exec_())

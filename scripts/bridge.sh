@@ -53,5 +53,7 @@ else
 fi
 sed -e "s/@WORLD@/$WORLD/g" -e "s/@MODEL@/$MODEL/g" -e "s/@INSTANCE@/$PX4_INSTANCE/g" \
 	"$ROOT/sim/ros_gz_bridge.yaml.in" > "$CONFIG"
+# SCAN_TOPIC_RAW=1: the scan goes out as /scan_raw and scripts/sim_people.py publishes /scan from it
+if [[ "${SCAN_TOPIC_RAW:-0}" == 1 ]]; then sed -i 's#^- ros_topic_name: /scan$#- ros_topic_name: /scan_raw#' "$CONFIG"; fi
 echo "[bridge] world '$WORLD', model '${MODEL}_${PX4_INSTANCE}' -> ROS 2"
 exec ros2 run ros_gz_bridge parameter_bridge --ros-args -p config_file:="$CONFIG"

@@ -1,0 +1,340 @@
+{
+ "sess266/log100": {
+  "what": "Armed 8 s on the ground, no take-off"
+ },
+ "2026-12-23_16_46_28": {
+  "flight": "#15.1",
+  "what": "Run 1, RTH from 4.2 m: landed under 0.4 m from the start (user); VIO rejected 9 times by the heading check",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_16_48_33": {
+  "flight": "#15.2",
+  "what": "Run 2, RTH from 18 m, outside the fence: started at once, stopped for the user standing in front, landed under 0.4 m (user)",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_16_51_08": {
+  "flight": "#15.3",
+  "what": "Run 3, RTH from 16 m: 4 s hold on a false velocity warning, landed under 0.4 m (user)",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-23_16_53_23": {
+  "what": "Armed 11 s on the ground after run 3"
+ },
+ "sess265/log100": {
+  "flight": "#14.1",
+  "what": "Run 1, near: RTH and landing fine, 0.15 m from the start",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "sess265/log101": {
+  "flight": "#14.2",
+  "what": "Run 2, about 14 m out: RTH refused at the far end (outside the fence), worked nearer; a bad RC frame cancelled the landing, pilot landed",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "sess265/log103": {
+  "flight": "#14.3",
+  "what": "Run 3: RTH and landing fine",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "sess262/log100": {
+  "flight": "#13.1",
+  "what": "RTH 1 from 12.0 m landed 0.12 m from the corrected home; stood still 38 s without position (581-cell map)",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess262/log101": {
+  "flight": "#13.2",
+  "what": "RTH 2a from 10.9 m cancelled, RTH 2b from 10.5 m landed 0.09 m from the corrected home",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess261/log100": {
+  "flight": "#12.1",
+  "what": "RTH 1 from 4.2 m landed, real error about 0.1-0.4 m",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess261/log101": {
+  "flight": "#12.2",
+  "what": "RTH 2 from 7.0 m landed, real error about 0.35 m",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess261/log102": {
+  "flight": "#12.3",
+  "what": "RTH 3 from 9.9 m landed 1.1 m off (0.19-0.28 m by the EKF's own estimate)",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess260/log100": {
+  "flight": "#11.1",
+  "what": "RTH from the SC switch: started 4.7 m out, landed",
+  "doc": "journal/2026-12-19_flight-11-report.md"
+ },
+ "sess260/log101": {
+  "flight": "#11.2",
+  "what": "RTH 9.4 m out held in place without a position, pilot cancelled",
+  "doc": "journal/2026-12-19_flight-11-report.md"
+ },
+ "sess260/log102": {
+  "flight": "#11.3",
+  "what": "RTH from 8.3 m landed",
+  "doc": "journal/2026-12-19_flight-11-report.md"
+ },
+ "sess259/log100": {
+  "flight": "#10.1",
+  "what": "First live RTH, from 6.4 m, landed (EKF error 0.13 m)",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess259/log101": {
+  "flight": "#10.2",
+  "what": "RTH from 12.4 m: about 200 deg spin near home, held without position, pilot landed",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess259/log102": {
+  "flight": "#10.3",
+  "what": "RTH from 6.6 m landed (EKF error 0.22 m), 19 s hold over home",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess258/log100": {
+  "flight": "#9",
+  "what": "Shadow (dry-run) RTH flight, flown by hand",
+  "doc": "journal/2026-12_rth.md"
+ },
+ "sess257/log100": {
+  "flight": "#8",
+  "what": "7.2 min by hand, no wobble; stopped by false depth obstacles at the sunlit doorway",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess256/log100": {
+  "flight": "Dec 18-19 no. 4",
+  "what": "motor_cool_dz params flown: 40.6 Hz chatter down 89 %",
+  "doc": "vio-px4.md"
+ },
+ "sess255/log100": {
+  "flight": "Dec 18-19 no. 3",
+  "what": "5.6 min; lidar saw the drone's own rear at 47 cm as an obstacle (fixed after)",
+  "doc": "vio-px4.md"
+ },
+ "sess254/log100": {
+  "flight": "Dec 18-19 no. 2",
+  "what": "Dim room: VIO, belly velocity and AutoMap with sparse lidar",
+  "doc": "vio-px4.md"
+ },
+ "sess253/log100": {
+  "flight": "Dec 18-19 no. 1",
+  "what": "First flight on 2026-12-18, 3.7 min in the air",
+  "doc": "vio-px4.md"
+ },
+ "log27": {
+  "flight": "#7",
+  "what": "3.9 min; AutoMap matched in 1.9 s and grew 8 times, to -5.6 m",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log26": {
+  "flight": "#6",
+  "what": "3.5 min; fixes after log25 worked, white floor crossed without trouble",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log25": {
+  "flight": "#5",
+  "what": "White floor: wrong flow velocity moved the EKF 7.9 m, drone touched the wall, kill",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log20": {
+  "flight": "#3",
+  "what": "2.8 min; --lidar-rmin 0.32 m: no more lidar hits on the drone itself",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log19": {
+  "flight": "#2",
+  "what": "2.9 min; new Jetson stack, landed about 0.15 m from the start",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log17": {
+  "flight": "#1",
+  "what": "4.4 min baseline on the patched AM32 ESC firmware, automatic landing",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess236/log100": {
+  "what": "First flight on the new MicoAir AM32 ESC, 5.4 min, automatic landing",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess229/log100": {
+  "what": "First flight after the ESC flip, 5 min, no motor stop, touchdown 0.30 m from home",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "sess223/log100": {
+  "what": "CRASH: motor 2 stopped 248 s after take-off, at 1.12 m",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log148": {
+  "what": "Take-off mode climb test 3 of 3; EKF 0.21 m off the setpoint at the start of the hold",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log147": {
+  "what": "Take-off mode climb test 2 of 3",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log146": {
+  "what": "Take-off mode climb test 1 of 3; source flipped lidar/VIO 235 times in 150 s",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log145": {
+  "what": "First flight with belly velocity: two trips to about 17 m; EKF slid 1.4 m after touchdown",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log142": {
+  "what": "9.2 min; first with MPC_XY_I_HDG 1 and the lidar map built in flight",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log140": {
+  "what": "8.3 min hover on one-way DShot300, no motor stop",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "2026-12-11 19:13": {
+  "what": "65 s hover on one-way DShot300, ended by the kill switch (log139)",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log134": {
+  "what": "CRASH: motor 2 fault 95 s after take-off, 3-motor landing rolled over",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log131": {
+  "what": "CRASH: motor 2 fault 20 s after take-off at 1.13 m, pilot kill, fell from 1.7 m",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log128": {
+  "what": "CRASH: dark flight without Jetson, motor 2 lost at 1.21 m, 3-motor landing fell at 3.0 m/s",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log127": {
+  "what": "4.8 min; VIO gaps of 14.9 and 7.3 s in full-stick yaw, no lidar map",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log95": {
+  "what": "6.5 min moving with full 360 deg turns, automatic landing 0.6 deg tilt",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log94": {
+  "what": "7.3 min clean, first on the 3-motor firmware",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log86": {
+  "what": "CRASH: motor 1 stopped after 211 s in the air",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log85": {
+  "what": "7.1 min hover at 0.92 m, clean landing",
+  "doc": "journal/2026-12_sensor-fusion.md"
+ },
+ "log83": {
+  "what": "On the ground after the log82 crash, motors never ran",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log82": {
+  "what": "CRASH: motor 1 stopped after 4.4 min hover at about 1.1 m",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log80": {
+  "what": "18 s hop, EKF switch moved the position, kill switch",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log79": {
+  "what": "18 s hop, EKF switch, kill switch",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log77": {
+  "what": "First flight after Bluejay, 3 min in Position mode, kill switch at the end",
+  "doc": "journal/2026-12_kakute-h7-px4.md"
+ },
+ "log67": {
+  "what": "CRASH: first flight with VIO fused, motor 1 lost thrust after 3 min",
+  "doc": "journal/2026-12_sensor-fusion.md"
+ },
+ "sess144/log100": {
+  "what": "First flight fully loaded (about 3 kg), no flow, Altitude mode, dropped by the kill switch",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess142/log101": {
+  "what": "Normal flying with one hand push",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess142/log100": {
+  "what": "Hover, then a weight put on the drone: sank 0.31 m, back after 5.2 s",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess140/log102": {
+  "what": "Flies well; ended when the battery slipped out of its mount, kill switch",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess140/log101": {
+  "what": "Full set of IMU split, alignment and centred throttle; flies well",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess140/log100": {
+  "what": "First on the full set of IMU split, alignment and centred throttle; flies well",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess139/log101": {
+  "what": "IMU split: struggled to hold height at first, moving OK",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess139/log100": {
+  "what": "First flight on the IMU split, OK",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess138/log101": {
+  "what": "Same boot as log100 but flown on the BMI088",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess138/log100": {
+  "what": "Flown on the ICM-42688P; height drifted, ended by the kill switch",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess137/log100": {
+  "what": "Height OK, drifts: level trim leaned the drone back-left",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess136/log100": {
+  "what": "Unstable: the FC's baro read board temperature",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess136/log101": {
+  "what": "Unstable: the FC's baro read board temperature",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess136/log102": {
+  "what": "Unstable: the FC's baro read board temperature",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess119/log100": {
+  "what": "T810 frame; flight during the \"so unstable\" analysis",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess118/log100": {
+  "what": "T810 frame; flight during the \"so unstable\" analysis",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess134/log100": {
+  "what": "Props-off run (2.1 A)",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess134/log101": {
+  "what": "Props-off boot",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess117/log100": {
+  "what": "Flight 8 of November: position hold OK, height drifts while moving",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess117/log101": {
+  "what": "Flight 8 of November, second log",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess113/log100": {
+  "what": "Flight 6 of November: 80 s, height lock pushed the drone down twice",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "sess114/log100": {
+  "what": "Flight 6 of November: 54 s, reached 1.61 m",
+  "doc": "journal/2026-11_kakute-h7-px4.md"
+ },
+ "2026-12-12 18:31:13": {
+  "what": "Armed 10 s on the ground, just before log145"
+ }
+}

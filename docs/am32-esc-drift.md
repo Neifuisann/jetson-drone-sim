@@ -1,7 +1,7 @@
 # AM32 v2.22 ESC Telemetry Drift on MicoAir 70A 4-in-1 (`F4A_4IN1_F421`)
 
 **Date:** 2026-12-16
-**Status:** Root cause proven from `fc_20261215/log13_20000101_070700.ulg` + AM32/PX4 source audit; patch built and compile-verified (`22,796 B / 27 KB` flash, `0` warnings). **Not yet flashed or bench-tested on physical ESC hardware.**
+**Status:** Root cause proven from `fc_20261215/log13_20000101_070700.ulg` + AM32/PX4 source audit; patch built and compile-verified (`22,796 B / 27 KB` flash, `0` warnings). **Flashed on all 4 ESCs on 2026-12-16 (`fbc961d`) and flown since log17: [kakute-h7.md](kakute-h7.md) "ESCs".**
 **Recommendation:** Flash the patched `AM32_F4A_4IN1_F421_2.22.hex` built by [real/firmware/am32_micoair_f421/build.sh](../real/firmware/am32_micoair_f421/build.sh) (props OFF bench check first), and always use the FC analog battery monitor (`battery_status.voltage_v`), never ESC EDT voltage/current, on this 4-in-1 board.
 
 ## 1. Observed symptom (`fc_20261215/log13_20000101_070700.ulg`)

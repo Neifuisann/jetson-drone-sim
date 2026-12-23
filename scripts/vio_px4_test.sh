@@ -39,6 +39,10 @@
 #     --evp-noise F         EKF2_EVP_NOISE (default 0.10; supervisor uses 0.15)
 #     --eva-noise F         EKF2_EVA_NOISE (default 0.10; supervisor uses 0.05)
 #     --px4-params "K V;.." extra PX4 params applied before ekf2 restart
+#     --people "args"       /scan goes through scripts/sim_people.py (false beams repaired); args add walking people, e.g.
+#                           "--person '50,0.8;5,0.8|1.0|0'" ("" = repair only)
+#     --exec                the flight is flown by real/jetson/offboard_node.py (mission over HTTP, obstacle_px4.py bins),
+#                           needs --route; offboard_pattern_test.py --exec only plays the pilot. --exec-args "..." for the node
 #     --obstacles           also run real/jetson/obstacle_px4.py --sim (verifies /fmu/in/obstacle_distance)
 #     --route name|"x,y;.." offboard_pattern_test.py --route (room = 68 m loop around the indoor room)
 #     --side m --alt m --speed m/s   square pattern (defaults 3.0, 1.5, 0.7) when no --route
@@ -105,6 +109,7 @@ WORLD=indoor MODEL=x500_full VIO_CFG="$ROOT/sim/openvins_fc" MAP_DIR=""
 BELLY_SIM=0 BELLY_PORT="${BELLY_PORT:-14670}" BELLY_ARGS=""
 FLIGHT_ARGS="" SCORE_ARGS="" PLOT_DIR="${PLOT_DIR:-$ROOT/diag_plots/cycle_${DIAG_CYCLE:-latest}}" NO_PLOT=0 SUITE=0 PX4_EXTRA_PARAMS=""
 REALISM_SUITE=0 REALISM_MODE="" DRY_RUN=0 RTH_CASES="blank" RTH_REPS=1 RTH_OUT=""
+EXEC=0 EXEC_ARGS="" PEOPLE_ARGS=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--ev) EV="$2"; shift 2 ;;
@@ -133,6 +138,9 @@ while [[ $# -gt 0 ]]; do
 		--eva-noise) EVA_NOISE="$2"; shift 2 ;;
 		--px4-params) PX4_EXTRA_PARAMS="$2"; shift 2 ;;
 		--obstacles) OBSTACLES=1; shift ;;
+		--people) PEOPLE_ARGS="$2"; export SCAN_TOPIC_RAW=1; shift 2 ;;
+		--exec) EXEC=1; OBSTACLES=1; shift ;;
+		--exec-args) EXEC_ARGS="$2"; shift 2 ;;
 		--route) ROUTE="$2"; shift 2 ;;
 		--side) SIDE="$2"; shift 2 ;;
 		--alt) ALT="$2"; shift 2 ;;
@@ -639,6 +647,10 @@ echo "[vio_px4_test] EV $EV, EKF2_EV_CTRL $CTRL, GATE $EVP_GATE, NOISE $EVP_NOIS
 
 setsid "$ROOT/scripts/bridge.sh" "$WORLD" --model "$MODEL" > "${P}_bridge.log" 2>&1 &
 PIDS+=($!)
+if [[ "${SCAN_TOPIC_RAW:-0}" == 1 ]]; then
+	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/scripts/sim_people.py' --log '${P}_people.csv' $PEOPLE_ARGS" > "${P}_people.log" 2>&1 &
+	PIDS+=($!)
+fi
 sleep 4
 setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 '$ROOT/scripts/px4_imu_to_ros.py' --source filtered --offset-from-clock --ros-args -p use_sim_time:=true" > "${P}_imu.log" 2>&1 &
 PIDS+=($!)
@@ -712,7 +724,7 @@ else
 fi
 if [[ -n "$REC" ]]; then
 	rm -rf "$REC"
-	setsid bash -c "source '$ROOT/scripts/env.sh' && exec ros2 bag record -o '$REC' --use-sim-time /scan /sim/ground_truth/odom /ov_msckf/poseimu /fmu/out/vehicle_local_position /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_attitude /fmu_imu /clock" > "${P}_rec.log" 2>&1 &
+	setsid bash -c "source '$ROOT/scripts/env.sh' && exec ros2 bag record -o '$REC' --use-sim-time /scan /fmu/in/obstacle_distance /sim/ground_truth/odom /ov_msckf/poseimu /fmu/out/vehicle_local_position /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_attitude /fmu_imu /clock" > "${P}_rec.log" 2>&1 &
 	PIDS+=($!)
 fi
 sleep 3
@@ -738,6 +750,13 @@ if [[ -n "$VRESTART" ]]; then
 	PIDS+=($!)
 fi
 FLIGHT=0
+if [[ "$EXEC" == 1 ]]; then
+	EXEC_PORT=$((14690 + PX4_INSTANCE))
+	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/offboard_node.py' --sim --enable-live --obs-topic --no-bat-req --geofence-r 100 --http-port $EXEC_PORT --state-file '${P}_exec.json' --vio-state '${P}_sup/.vio_px4.json' --pad-state '' --ir-tex-state '' --log '${P}_exec' $EXEC_ARGS" > "${P}_exec.log" 2>&1 &
+	PIDS+=($!)
+	FLIGHT_ARGS="$FLIGHT_ARGS --exec http://127.0.0.1:$EXEC_PORT"
+	sleep 3
+fi
 if [[ -n "$PROFILE" && "$PROFILE" != square ]]; then
 	echo "[vio_px4_test${TAG:+ $TAG}] flying profile $PROFILE (model=$MODEL, world=$WORLD) at ${ALT} m..."
 	FLIGHT_ARR=()
@@ -747,6 +766,7 @@ else
 	echo "[vio_px4_test${TAG:+ $TAG}] flying ($([[ -n "$ROUTE" ]] && echo "route $ROUTE" || echo "${SIDE} m square") at ${ALT} m, ${SPEED} m/s)..."
 	PAT=(--alt "$ALT" --speed "$SPEED" --sim-time --timeout "$TIMEOUT")
 	if [[ -n "$ROUTE" ]]; then PAT+=(--route "$ROUTE"); else PAT+=(--side "$SIDE"); fi
+	if [[ -n "$FLIGHT_ARGS" ]]; then eval "PAT+=($FLIGHT_ARGS)"; fi   # e.g. --flight-args "--nav"
 	python3 "$ROOT/scripts/offboard_pattern_test.py" "${PAT[@]}" > "${P}_flight.log" 2>&1 || FLIGHT=$?
 fi
 kill -INT "$EKF" "$VEV"; wait "$EKF" || true; wait "$VEV" || true

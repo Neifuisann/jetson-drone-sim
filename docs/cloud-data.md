@@ -3,10 +3,10 @@
 The data is git-ignored and too big for git: about 20 GB on 2026-12-13, mostly bags and video (`data_bench/` 15 GB,
 `logs/` sim ulogs 2.1 GB, real flight logs `~/Documents/log_bay` 2.6 GB). GitHub rejects files
 over 100 MB and pushes over 2 GB, so it lives as assets of the release `data-bench` on
-`origin` (private). Each entry is one `.tar.zst`, split into `.partNN` pieces of 1900 MB when
+`origin` (public). Each entry is one `.tar.zst`, split into `.partNN` pieces of 1900 MB when
 larger; `SHA256SUMS` lists every asset.
 
-**The repo is public since 2026-12-13**, so the release is too: anyone can download it.
+**The repo is public since 2026-12-13**, so the release is too: anyone can download it. Which flight a log or bag belongs to: [flights.md](flights.md).
 
 What is up (2026-12-13): 25 assets, 785 MB compressed. Videos (mkv, mp4, webm) are always left out.
 
@@ -23,7 +23,7 @@ What is up (2026-12-13): 25 assets, 785 MB compressed. Videos (mkv, mp4, webm) a
 | `flight_map_20261211_log140.npz`, `hall_flight_map_2026120{4,5}*.npz` | lidar maps |
 
 Left on the laptop: the 2026-12-02 and 2026-12-04 bench bags (122 MB to 5 GB), `opt_*` and
-`runs_drone_*` tuning output, `replay_*.log`, `cfg_A`-`cfg_F`, `logs/` (sim, regenerable) and
+`runs_drone_*` tuning output, `bench_2026-11/` (old `replay_*.log`, `cfg_A`-`cfg_F`, `opt_*`), `logs/` (sim, regenerable) and
 `jetson_backup` (it holds `wifi.env`: never upload it). Upload one with
 `scripts/data_upload.sh <entry>` when a cloud task needs it.
 

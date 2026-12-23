@@ -6,7 +6,7 @@
 #   - real/params/kakuteh7_flow_flight.param
 #   - real/params/kakuteh7_safety_indoor.param
 #   - real/params/kakuteh7_log_tune1.param
-#   - docs/kakute-h7.md (rewired 2026-11-23 evening: ELRS on UART4, MTF-01P on USART6, QMC5883P on I2C1)
+#   - docs/journal/2026-11_kakute-h7-bring-up.md (rewired 2026-11-23 evening: ELRS on UART4, MTF-01P on USART6, QMC5883P on I2C1)
 #
 # BEFORE LOADING:
 #   1. Flash PX4 target: holybro_kakuteh7_default
@@ -73,7 +73,7 @@
 1	1	EKF2_RNG_POS_X	-0.12	9
 1	1	EKF2_RNG_POS_Y	0	9
 1	1	EKF2_RNG_POS_Z	0.04	9
-# Measured on-ground reading from docs/kakute-h7.md (0.22-0.25 m; adjust to exact floor reading)
+# Measured on-ground reading from docs/journal/2026-11_kakute-h7-bring-up.md (0.22-0.25 m; adjust to exact floor reading)
 1	1	EKF2_MIN_RNG	0.22	9
 # External compass (QMC5883P on I2C1)
 1	1	EKF2_MAG_TYPE	0	6

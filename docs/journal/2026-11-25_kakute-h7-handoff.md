@@ -1,7 +1,7 @@
 # Kakute H7 v1.5 — PX4 Flight Log & Session Handoff (2026-11-26)
 
 Handoff summary of the 2026-11-25 Kakute H7 working session (ArduPilot -> PX4 v1.17.0 migration, external BMI088 bring-up, 5 test flights, and firmware/param fixes) so work can continue cleanly in Claude Code.
-Full board history is in [kakute-h7.md](kakute-h7.md).
+Full board history is in [kakute-h7.md](../kakute-h7.md).
 
 ---
 
@@ -20,7 +20,7 @@ Full board history is in [kakute-h7.md](kakute-h7.md).
 | ESCs | BLHeli_S DShot300 (`PWM_MAIN_FUNC1-4 = 102, 104, 101, 103`) |
 | SD Logging | Non-DMA SPI1 card (`101.2 KB/s` avg). Custom 56-topic `real/params/kakuteh7_logger_topics.txt` installed at `/fs/microsd/etc/logging/logger_topics.txt`: **69.3 KiB/s**, **0 armed dropouts**, **~60% med CPU** |
 | Last backup | `real/params/fc_backup/kakuteh7_px4_1170_20261125_2025.params` (taken right before Flight 5 firmware + param updates) |
-| Flight status | Flight 5 fixes flown 2026-11-25 as sess113 + sess114 (found 2026-11-26); results in [kakute-h7-improvements.md](kakute-h7-improvements.md) |
+| Flight status | Flight 5 fixes flown 2026-11-25 as sess113 + sess114 (found 2026-11-26); results in [kakute-h7-improvements.md](../kakute-h7-improvements.md) |
 
 ---
 

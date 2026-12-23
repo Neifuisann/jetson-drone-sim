@@ -634,6 +634,9 @@ def main():
     ap.add_argument("--no-rc-req", action="store_true", help="Allow running without RC manual_control (SITL)")
     ap.add_argument("--mission", default="", help="Optional mission JSON/YAML to pre-stage (does NOT auto-start)")
     ap.add_argument("--geofence-r", type=float, default=15.0, help="Geofence cylinder radius from home, m")
+    ap.add_argument("--vel-aid-mission", action="store_true",
+                    help="a mission also goes on (0.35 m/s, up to 30 s) on belly velocity when the position is lost, as RTH does; "
+                         "default: it holds after 5 s and goes on when the position is back")
     ap.add_argument("--max-agl", type=float, default=3.0, help="Maximum AGL ceiling, m")
     ap.add_argument("--shadow-follow", action="store_true",
                     help="dry-run only: sticks do not cancel the shadow RTH/mission, so a hand-flown return can be "
@@ -694,6 +697,7 @@ def main():
         require_battery=(not args.no_bat_req),
         require_rc=(not args.no_rc_req),
         geofence_radius_m=args.geofence_r,
+        vel_aid_mission=args.vel_aid_mission,
         max_agl_m=args.max_agl,
         dry_run_shadow_follow=bool(args.shadow_follow),
         pad_guidance_enabled=bool(args.enable_pad_guidance),
@@ -907,6 +911,7 @@ def main():
                "yaw_mode": rm.get("yaw_mode"), "yaw_scale": rm.get("yaw_scale"),
                "pad_gate": executive._pad_gate_reason,
                "home_shift": rm.get("home_shift"), "home_pending": rm.get("home_pending"),
+               "crumb": rm.get("crumb"), "detour": rm.get("detour"), "no_way_s": rm.get("no_way_s"),
                "tick_ms": round(tick_ms, 1), "plan_ms": rth_mod._WORKER.last_ms if rth_mod._WORKER else None,
                "dry_run": bool(cfg.dry_run)}
         try:

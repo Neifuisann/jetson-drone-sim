@@ -7,7 +7,7 @@ Where the steps of section 5 ended up:
 - 5.3 / 5.5: the first v1.18 flights ran BDShot300 + EDT with `FT_3MOT_EN 1`; motor 2 stopped 3 times in ~7.3 min
   airborne (log128, log131, log134), and the FTC landed none of them. Since 2026-12-09 20:49 one-way DShot300
   (`PWM_MAIN_TIM0/1 -4`), 0 stops in log139/log140; `FT_3MOT_EN 0` since 2026-12-11 (docs/3motor-emergency-landing.md).
-- 5.4 (BDShot + RPM notch) is on hold until BDShot runs clean on the bench (docs/kakute-h7.md "ESCs").
+- 5.4 (BDShot + RPM notch): done. BDShot300 + EDT and `IMU_GYRO_DNF_EN 3` since 2026-12-15 with the new AM32 ESCs (docs/kakute-h7.md "ESCs").
 - 4.4: the Jetson's px4_msgs now come from the flashed tree (`real/jetson/px4_msgs_update.sh`, docs/jetson.md).
 - 5.1 (unit tests, SITL on v1.18) is still open: the SITL tree is v1.17.0.
 

@@ -13,7 +13,7 @@ D430 IR pair+depth 640x480 @ 30 fps alt, USB 3 ---------rs_ir_pub.py-------> /ca
                                                          vio_view.py -> http://localhost:8091 on the Jetson (tunnel it)
 ```
 
-- Config: `real/openvins_bench/estimator_config.yaml` (15 Hz: `track_frequency: 16.0`, because 15.0 dropped every second frame and ran at 7.5 Hz until 2026-11-21; `num_pts: 200` points/camera since 2026-12-05, half-res tracking, `max_clones: 8`, `max_slam_in_update: 15`, `max_msckf_in_update: 30`, `fi_max_cond_number: 20000`, `up_msckf_sigma_px: 1.5`,
+- Config: `real/openvins_bench/estimator_config.yaml` (15 Hz: `track_frequency: 16.0`, because 15.0 dropped every second frame and ran at 7.5 Hz until 2026-11-21; `num_pts: 200` points/camera since 2026-12-05, half-res tracking, `max_clones: 8`, `max_slam_in_update: 15`, `max_msckf_in_update: 30`, `fi_max_baseline: 1000`, `fi_max_cond_number: 1000000` (2026-12-22, was 200 / 20000: far points in a hover were all thrown away; not timed on the Nano yet, see [journal](journal/2026-12-22_map-lock-and-vio.md)), `up_msckf_sigma_px: 1.5`,
   online calibration OFF, IMU noise in `kalibr_imu_chain.yaml` tripled on the previous FC to stop divergence, or `imu_kakute_20261204.yaml` with `--px4`).
 - Camera-IMU file: `real/openvins_bench/imucam_kalibr_20261120.yaml` (Kalibr; default `--calib kalibr`)
   or the factory one written by `rs_ir_pub.py --write-calib` (`--calib factory`). 640x480 only.
@@ -152,7 +152,7 @@ Tuning knobs tried on that loop (IMU noise x0.5/x2, gravity 9.78, more features,
 features, time shift 8.8-13.8 ms) all tie within run-to-run spread; `up_*_sigma_px 1.0` is worse.
 Light and calibration mattered, estimator knobs did not - until the triangulation limits (2026-11-21):
 with OpenVINS's defaults (`fi_max_baseline` 40) only ~1 MSCKF feature per update survived in the hall,
-Raised to 200 / 20000 (default since 2026-11-21): in clean replays a little better in xy and clearly in
+Raised to 200 / 20000 (default 2026-11-21 to 2026-12-22, now 1000 / 1000000): in clean replays a little better in xy and clearly in
 heading (102 m loop: yaw -2.5..-4.3 deg vs -14..-20). Jetson 33 ms per moving frame (27 before).
 
 **Laptop replays before 2026-11-21 ~20:15 ran beside leftover OpenVINS nodes** (replay_laptop.sh killed

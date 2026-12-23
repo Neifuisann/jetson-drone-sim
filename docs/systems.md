@@ -62,9 +62,19 @@ recordings `data/rec_<UTC time>/`, root-owned because the container writes them)
 
 ## Logs and data
 
-- `data_bench/` (laptop, git-ignored): bench recordings copied from the Jetson (`rec_<time>/`, ROS 2
-  bags with `/fmu_imu` + the IR pair, 9 MB/s) and replay output. Recording names are in UTC.
-- `~/Documents/log_bay`: PX4 drone flight logs. `3/log/` = SD card, board V3DUAL (Nov 12-15 2026);
+**Every flight and its files: [flights.md](flights.md)** (`python3 real/laptop/flight_catalog.py --show <flight>` for full paths). In `data_bench/` (laptop, git-ignored):
+
+| Folder | What |
+|---|---|
+| `flight_sessions/<laptop time>/` | one console session: `console.jsonl`, in `jetson/` the bags and logs copied from the Jetson, `report_<log>.txt`. `_empty/` = sessions with nothing in them |
+| `fclog/fc_<date>/` | FC logs `<folder>_<file>.ulg`; `fclog/index.json` = what `fc_logs.py` has fetched |
+| `map_ba_<date>/` | hall maps solved from many flights: `truth/` reference tracks, `loo*/` maps without one flight |
+| `rec_<Jetson time>/` | bench recordings (ROS 2 bags, `/fmu_imu` + IR pair, 9 MB/s). Tests read several of them: `grep -rn rec_ real/laptop/test_*.py` before moving one |
+| `bench_2026-11/` | old tuning output (`opt_*`, `cfg_A`-`F`, `replay_*.log`) |
+| `jetson_backup/` | holds `wifi.env`: never upload |
+
+- The Jetson names bags by its own clock (UTC). Until 2026-12-23 that clock restarted at 2026-12-09 17:36 on most boots, so `rec_20261209_*` can be any later day.
+- `~/Documents/log_bay`: PX4 drone flight logs, and `kakute_<date>/` = copies of Kakute logs, most also in `data_bench/fclog`. `3/log/` = SD card, board V3DUAL (Nov 12-15 2026);
   `3/LOG V3A/log/` = older board (Nov 3-6); `2/log100.ulg` = high-rate raw-gyro log (Nov 16);
   `3/log/sess014/` = Nov 15 flight (raw 8.4 kHz gyro). Summarise any log with `python3 scripts/flight_summary.py <ulg>`.
 - `logs/` (laptop, git-ignored): sim build/run logs and sensor snapshots.

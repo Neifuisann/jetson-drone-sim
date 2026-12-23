@@ -64,6 +64,11 @@ RTH_DEFAULTS = {
     'plan_margin_m': 0.16,
     'soft_standoff_m': 1.85,
     'min_standoff_m': 1.04,
+    # Way back along the breadcrumbs: a wall seen at a shallow angle is marked up to 0.5 m inside a 3 m corridor. When no plan
+    # keeps min_standoff_m, or only one that is a long way round, try these margins too. The first squeeze_near_m must still keep
+    # 0.92 m, and the 20 Hz shield does not change: it is the far marks that may be wrong (2026-12-23, as in mission_nav.py).
+    'squeeze_margins_m': (0.80, 0.70),
+    'squeeze_near_m': 2.0,
     'cruise_speed_ms': 0.55,
     'detour_speed_ms': 0.48,
     'retrace_speed_ms': 0.55,
@@ -98,6 +103,10 @@ RTH_DEFAULTS = {
     'grid_ttl_s': 30.0,
     'replan_period_s': 0.45,
     'block_hold_s': 2.0,
+    # No detour found: hover, look 50 deg to both sides and plan again this long before holding for good. It was
+    # block_hold_s until 2026-12-23: in SITL RTH then hovered for ever 57 m from home at a bend that was open a few seconds
+    # later. Longer than grid_ttl_s, so marks of somebody who has left run out first. Climbing over still starts after 2 s.
+    'dead_end_patience_s': 34.0,
     'stagnation_timeout_s': 36.0,
     # Home blocked: an obstacle closer to home than min_standoff_m (the planner's smallest radius) makes home
     # unreachable. Fly to the nearest point within home_blocked_r_max_m of home that is >= standoff_m + 0.05 m
@@ -182,6 +191,16 @@ RTH_DEFAULTS = {
     'max_climb_over_h_m': 2.20,
     'climb_over_step_m': 0.80,
     'breadcrumb_reach_m': 0.35,
+    # The position drifts 1-3 % of the way, so after a long flight the breadcrumb line lies beside the drone, maybe in a
+    # wall. Then it aims this share of the way flown since the crumb was laid (at most ahead_max) further along the line
+    # than the crumb it is level with. On ways shorter than 9 m nothing changes (2026-12-23).
+    'breadcrumb_reach_pct': 0.02,
+    'breadcrumb_ahead_max_m': 1.6,
+    # Further from the line than this: not drift, go to the crumb itself. Grows with the way flown since the crumb was laid
+    # (SITL 2026-12-23: 2.8 m beside it after 190 m, RTH turned round for a crumb behind it and held 28 m from home).
+    'breadcrumb_drift_max_m': 2.5,
+    'breadcrumb_drift_max_pct': 0.03,
+    'breadcrumb_drift_cap_m': 5.0,
     'detour_reach_m': 0.28,
     'home_reach_m': 0.12,
     'height_reach_m': 0.12,
@@ -1100,7 +1119,101 @@ def _effective_corridor_standoff(dirs, bins, clear, standoff, min_standoff):
     return best_mid, narrow
 
 
+def _way_m(cur, wps):
+    p = np.vstack([np.asarray(cur, dtype=np.float64)[None, :2]] + [np.asarray(w, dtype=np.float64)[None, :2] for w in wps])
+    return float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
+
+
+def _near_part_clear(omap, cur, wps, near_m, need):
+    """True if the first near_m metres of the way keep `need` metres to what was really seen."""
+    pts = omap._hit_centres(real_only=True)
+    if pts is None:
+        return True
+    a, left = np.asarray(cur, dtype=np.float64)[:2], float(near_m)
+    # where the drone already is may be closer than that: then the way must not get any closer
+    need = min(float(need), omap.clearance_at(a, pts) - 0.02)
+    for w in wps:
+        w = np.asarray(w, dtype=np.float64)[:2]
+        d = float(np.hypot(*(w - a)))
+        for s in np.arange(0.1, min(d, left) + 1e-6, 0.1):
+            if omap.clearance_at(a + (w - a) * (s / d), pts) < need:
+                return False
+        left -= d
+        if left <= 0.0:
+            break
+        a = w
+    return True
+
+
+def _in_sight_beside(omap, cur, tgt, need, near_m, r_max, near_need=0.92):
+    """The point in direct view from cur that is nearest to tgt (at most r_max from it), or None. The straight way there keeps
+    `need` metres to what was really seen, near_need on its first near_m metres.
+
+    A heading error of 5 deg turns the breadcrumb line across the corridor and into its wall; A* then looks for a way round
+    to the wrong side of that wall, through places never seen. The corridor in view is the better guide."""
+    pts = omap._hit_centres(real_only=True)
+    cur, tgt = np.asarray(cur, dtype=np.float64)[:2], np.asarray(tgt, dtype=np.float64)[:2]
+    v = tgt - cur
+    d = float(np.hypot(*v))
+    if pts is None or len(pts) == 0 or d < 1.0:
+        return None
+    ang = math.atan2(v[1], v[0]) + np.radians(np.arange(-30.0, 30.1, 3.0))
+    s = np.arange(0.2, d + 0.3, 0.2)
+    ray = cur + s[None, :, None] * np.stack([np.cos(ang), np.sin(ang)], axis=1)[:, None, :]
+    q = pts[np.hypot(pts[:, 0] - cur[0], pts[:, 1] - cur[1]) < d + 2.0]
+    if len(q) == 0:
+        return None
+    clr = np.sqrt(((ray[:, :, None, :] - q[None, None]) ** 2).sum(-1).min(-1))
+    lim = np.where(s <= near_m, min(near_need, omap.clearance_at(cur, pts) - 0.02), need)
+    free = np.cumprod(clr >= lim, axis=1).astype(bool) & (s >= 1.0)
+    off = np.where(free, np.hypot(ray[:, :, 0] - tgt[0], ray[:, :, 1] - tgt[1]), np.inf)
+    i = np.unravel_index(int(np.argmin(off)), off.shape)
+    return ray[i].copy() if off[i] <= r_max else None
+
+
+def _swap_plan(cur, old, new, tgt):
+    """Take the new plan while the leg of the old one is still clear? Yes when it starts the same way, or is a third shorter
+    to the target. Not otherwise, so that the drone does not swing between the two sides of a box.
+
+    Without the second case one bad plan stuck: RTH turned its back on the way home for 25 s while every new plan was right
+    (SITL 2026-12-23)."""
+    a, b = np.asarray(old[0], dtype=np.float64)[:2] - cur, np.asarray(new[0], dtype=np.float64)[:2] - cur
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na < 0.10 or nb < 0.10 or float(np.dot(a, b)) / (na * nb) > 0.5:
+        return True
+    lo, ln = [_way_m(cur, w) + float(np.linalg.norm(np.asarray(w[-1], dtype=np.float64)[:2] - tgt)) for w in (old, new)]
+    return ln < 0.67 * lo
+
+
 def plan_with_fallbacks(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
+    """_plan_ladder(), and along the breadcrumbs also the squeeze margins when that finds nothing or a long way round."""
+    wps, status = _plan_ladder(omap, cur, plan_tgt, goal_pos, has_crumb, cfg)
+    if not has_crumb or not cfg.get('squeeze_margins_m'):
+        return wps, status
+    way = _way_m(cur, wps) if status == 'ok' and wps else float('inf')
+    straight = float(np.hypot(*(np.asarray(plan_tgt, dtype=np.float64)[:2] - np.asarray(cur, dtype=np.float64)[:2])))
+    if way <= 1.5 * straight + 1.5:
+        return wps, status
+    side = max(1.2, float(cfg.get('crumb_side_m', 0.0)) + 0.5, 0.4 * straight)
+    for m in (0.92,) + tuple(cfg['squeeze_margins_m']):
+        q = _in_sight_beside(omap, cur, plan_tgt, m, cfg['squeeze_near_m'], side)
+        if q is not None:
+            return [q], 'ok'
+        if m == 0.92:
+            continue                                      # A* tried that
+        kw = dict(soft_weight=cfg['soft_weight'] * 2.5, max_expansions=cfg['max_expansions'], horizon_m=cfg['plan_horizon_m'])
+        w2, s2 = omap.plan(cur, plan_tgt, m, cfg['soft_standoff_m'], **kw)
+        if s2 != 'ok':     # the breadcrumb itself is too close to a mark: beside it
+            q = omap.nearest_reachable_free_point(plan_tgt, cur, m, m, max(1.2, float(cfg.get('crumb_side_m', 0.0)) + 0.5))
+            if q is not None and float(np.hypot(*(q - np.asarray(cur, dtype=np.float64)[:2]))) > 0.25:
+                w2, s2 = omap.plan(cur, q, m, cfg['soft_standoff_m'], **kw)
+        if (s2 == 'ok' and w2 and _way_m(cur, w2) < min(0.7 * way, 1.5 * straight + 1.5)
+                and _near_part_clear(omap, cur, w2, cfg['squeeze_near_m'], 0.92)):
+            return w2, s2
+    return wps, status
+
+
+def _plan_ladder(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
     """The A* attempt ladder (planning margin -> standoff -> min standoff -> narrow corridor -> straight home)."""
     standoff = cfg['standoff_m']
     plan_r = standoff + cfg['plan_margin_m']
@@ -1120,6 +1233,13 @@ def plan_with_fallbacks(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
         if real_clr >= cfg['min_standoff_m'] - 0.06:
             wps, status = omap.plan(cur, plan_tgt, max(0.92, cfg['min_standoff_m'] - 0.08),
                                     cfg['soft_standoff_m'], soft_weight=cfg['soft_weight'] * 2.5, **kw)
+    if status != 'ok' and has_crumb:
+        # Drift moved the breadcrumb line sideways, so this crumb is too close to a wall: aim beside it (2026-12-23).
+        q = omap.nearest_reachable_free_point(plan_tgt, cur, cfg['min_standoff_m'], cfg['min_standoff_m'],
+                                              max(1.2, float(cfg.get('crumb_side_m', 0.0)) + 0.5))
+        if q is not None and float(np.linalg.norm(q - cur)) > 0.25:
+            wps, status = omap.plan(cur, q, max(0.92, cfg['min_standoff_m'] - 0.08), cfg['soft_standoff_m'],
+                                    soft_weight=cfg['soft_weight'] * 2.5, **kw)
     if status != 'ok' and has_crumb:
         # If breadcrumb target itself is blocked, try planning directly to home.
         wps, status = omap.plan(cur, goal_pos, plan_r, cfg['soft_standoff_m'], soft_weight=cfg['soft_weight'], **kw)
@@ -1291,6 +1411,8 @@ class Return(object):
         # with index 0 = home (0, 0) and index -1 = outbound start.
         self._rel_crumbs = []
         self._crumb_idx = -1
+        self._crumb_side = 0.0          # metres the drone is beside the breadcrumb line (drift)
+        self._crumb_way = np.zeros(1)   # metres from home along the breadcrumbs, per breadcrumb
         if breadcrumbs:
             self.set_breadcrumbs(breadcrumbs)
 
@@ -1499,6 +1621,16 @@ class Return(object):
                 pts.insert(0, np.zeros(2, dtype=np.float64))
             self._rel_crumbs = pts
             self._crumb_idx = len(pts) - 1
+            self._crumb_way = np.concatenate([[0.0], np.cumsum([float(np.linalg.norm(b - a)) for a, b in zip(pts, pts[1:])])])
+
+    def _way_left(self, cur, distance):
+        """Metres still to fly home along the breadcrumbs (straight line without them). Progress is measured on this: a
+        route round a corner first leads away from home, and by straight line that looked like a dead end after 36 s
+        (110 m building, 2026-12-23)."""
+        k = self._crumb_idx
+        if not self._rel_crumbs or k <= 0:
+            return distance
+        return float(np.linalg.norm(self._rel_crumbs[k] - cur)) + float(self._crumb_way[k])
 
     def _emit(self, msg):
         if not self.events or self.events[-1] != msg:
@@ -1531,6 +1663,10 @@ class Return(object):
             'corridor_mode': str(self.last_corridor_mode),
             'home_shift': [round(float(self._home_shift[0]), 3), round(float(self._home_shift[1]), 3)],
             'home_pending': bool(self._home_pending),
+            'crumb': ([int(self._crumb_idx)] + [round(float(x), 2) for x in self._rel_crumbs[self._crumb_idx]]
+                      if self._rel_crumbs and self._crumb_idx >= 0 else None),
+            'detour': [[round(float(w[0]), 1), round(float(w[1]), 1)] for w in self._detour_wps[:4]],
+            'no_way_s': None if self._dead_end_t is None or self._prev_t is None else round(self._prev_t - self._dead_end_t, 1),
             'events': list(self.events),
         }
 
@@ -1539,8 +1675,22 @@ class Return(object):
         if not self._rel_crumbs or self._crumb_idx < 0:
             return None
         # Advance past already-reached breadcrumbs.
-        reach = self.cfg['breadcrumb_reach_m']
-        while self._crumb_idx > 0 and float(np.linalg.norm(self._rel_crumbs[self._crumb_idx] - cur)) < reach:
+        k = self._crumb_idx
+        self._crumb_side = 0.0
+        since = 2.0 * float(self._crumb_way[-1] - self._crumb_way[k])   # flown since this crumb was laid
+        ahead = min(self.cfg['breadcrumb_ahead_max_m'], self.cfg['breadcrumb_reach_pct'] * since)
+        if k > 0 and ahead > self.cfg['breadcrumb_reach_m']:
+            # Which crumb is the drone level with? Aim at the one `ahead` metres further along.
+            lo = max(0, k - 10)
+            d = [float(np.linalg.norm(c - cur)) for c in self._rel_crumbs[lo:k + 1]]
+            n = lo + int(np.argmin(d))
+            if d[n - lo] <= max(self.cfg['breadcrumb_drift_max_m'],
+                                min(self.cfg['breadcrumb_drift_cap_m'], self.cfg['breadcrumb_drift_max_pct'] * since)):
+                self._crumb_side = d[n - lo]
+                while k > 0 and self._crumb_way[n] - self._crumb_way[k] < ahead:
+                    k -= 1
+                self._crumb_idx = min(k, self._crumb_idx)
+        while self._crumb_idx > 0 and float(np.linalg.norm(self._rel_crumbs[self._crumb_idx] - cur)) < self.cfg['breadcrumb_reach_m']:
             self._crumb_idx -= 1
         # Try shortcutting to an earlier breadcrumb (closer to home) if directly clear
         # (lowest index = closest to home wins; all candidates checked in one vectorised pass).
@@ -2065,9 +2215,10 @@ class Return(object):
                     return np.zeros(4, dtype=np.float64)
             else:
                 # Track progress for stagnation / dead-end detection (ignore initial in-place face turn).
-                if self.phase == 'face' or self._best_goal_dist is None or distance < self._best_goal_dist - 0.15:
-                    if self._best_goal_dist is None or distance < self._best_goal_dist:
-                        self._best_goal_dist = distance
+                left = self._way_left(cur, distance)
+                if self.phase == 'face' or self._best_goal_dist is None or left < self._best_goal_dist - 0.15:
+                    if self._best_goal_dist is None or left < self._best_goal_dist:
+                        self._best_goal_dist = left
                     self._last_progress_t = t
                 elif t - self._last_progress_t > cfg['stagnation_timeout_s']:
                     return self._handle_dead_end(
@@ -2167,14 +2318,14 @@ class Return(object):
                             self._last_plan_t = t
                             self._plan_seq += 1
                             worker.submit(self._plan_owner, self._plan_seq, self._map, cur, plan_tgt, goal_pos,
-                                          crumb_wp is not None, cfg)
+                                          crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side))
                         if result is None and leg_blocked:
                             # Waiting for the background planner: hover (never fly a blocked leg).
                             self._detour_wps = []
                             plan_stalled = True
                     elif leg_blocked or periodic:
                         self._last_plan_t = t
-                        result = plan_with_fallbacks(self._map, cur, plan_tgt, goal_pos, crumb_wp is not None, cfg)
+                        result = plan_with_fallbacks(self._map, cur, plan_tgt, goal_pos, crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side))
                     if result is not None:
                         wps, status = result
                         if status != 'ok' or not wps:
@@ -2182,7 +2333,10 @@ class Return(object):
                             # block_hold_s (2.0 s) before declaring a true dead end.
                             if self._dead_end_t is None:
                                 self._dead_end_t = t
-                            if (t - self._dead_end_t) >= cfg['block_hold_s']:
+                            waited = t - self._dead_end_t
+                            if waited >= cfg['block_hold_s'] and (
+                                    waited >= cfg['dead_end_patience_s']
+                                    or (overhead and h + 0.15 < cfg['max_climb_over_h_m'])):
                                 return self._handle_dead_end(
                                     t, h, overhead, 'route blocked (no clear detour)')
                             if leg_blocked:
@@ -2192,14 +2346,7 @@ class Return(object):
                             self._dead_end_t = None
                             # Hysteresis: on a periodic refresh while current leg is still clear,
                             # do not flip to the opposite side of a symmetric obstacle.
-                            accept = leg_blocked or not self._detour_wps
-                            if not accept:
-                                old_v = self._detour_wps[0] - cur
-                                new_v = wps[0] - cur
-                                on, nn = float(np.linalg.norm(old_v)), float(np.linalg.norm(new_v))
-                                if on < 0.10 or nn < 0.10 or float(np.dot(old_v, new_v)) / (on * nn) > 0.5:
-                                    accept = True
-                            if accept:
+                            if leg_blocked or not self._detour_wps or _swap_plan(cur, self._detour_wps, wps, plan_tgt):
                                 self._detour_wps = wps
                             if self.phase != 'detour':
                                 self.phase = 'detour'
@@ -2212,6 +2359,14 @@ class Return(object):
 
                 step_vec = step_target - cur
                 step_dist = float(np.linalg.norm(step_vec))
+                if (step_dist <= 0.05 and not pos_blind and self._dead_end_t is not None
+                        and t - self._dead_end_t >= cfg['block_hold_s']):
+                    # Look around: only the depth camera may clear marks of low things, and it sees 35 deg to each side.
+                    side = 1.0 if int((t - self._dead_end_t - cfg['block_hold_s']) / 6.0) % 2 == 0 else -1.0
+                    to_tgt = nav_target - cur
+                    err = wrap(math.atan2(to_tgt[1], to_tgt[0]) + side * math.radians(50.0) - yaw)
+                    lim = min(math.radians(20.0), float(eff_yaw_max))
+                    v[3] = max(-lim, min(lim, 1.6 * err))
                 if step_dist > 0.05:
                     # Near verified-clear home: with a locked pad (<= 0.75 m), creep gently onto
                     # home while pre-aligning to landing heading; without a locked pad

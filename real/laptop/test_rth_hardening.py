@@ -414,6 +414,25 @@ class TestPerceptionAwareYawAndLidarOdom(unittest.TestCase):
         ex, _ = _seed_flying_exec(vio_q=60, vio_src="lidar_odom")
         self.assertTrue(ex._supervisor_ok(10.0))
 
+    def test_mission_does_not_start_on_lidar_odometry_alone(self):
+        # SITL 2026-12-23: VIO lost on the ground, mission started all the same, stopped 58 m from home
+        class Stay(object):
+            def step(self, *a, **k):
+                return (0.0, 0.0, 0.0, 0.0)
+        ex, _ = _seed_flying_exec(vio_q=60, vio_src="lidar_odom")
+        ok, msg = ex.start_mission(10.0, Stay())
+        self.assertFalse(ok)
+        self.assertIn("lidar odometry alone", msg)
+        self.assertNotEqual(ex.state, oe.STATE_ENTERING)
+        for src in ("vio", "lidar", "lidar_r2"):
+            ex, _ = _seed_flying_exec(vio_src=src)
+            ok, msg = ex.start_mission(10.0, Stay())
+            self.assertTrue(ok, "%s: %s" % (src, msg))
+        # going home on it stays allowed
+        ex, _ = _seed_flying_exec(vio_q=60, vio_src="lidar_odom")
+        ok, msg = ex.start_rth(10.0, height_m=1.5, use_breadcrumbs=False, reason="test")
+        self.assertTrue(ok, msg)
+
 
 # ===========================================================================
 # 4. Handover #8: Box-Near-Home Escape, Reachable BFS, EGO Nudge & DWA Glide
@@ -953,6 +972,8 @@ class TestHandover3PilotAudioCallouts(unittest.TestCase):
                     d = rec.get("data") or {}
                     for k, _txt, _pr, _cd in mon11.update(d.get("offboard"), d.get("vio_px4"), now=rec["t"]):
                         keys.append(k)
+            self.assertEqual(keys.count("map_lock"), 3)   # once per flight in this session (2026-12-23)
+            keys = [k for k in keys if k != "map_lock"]
             self.assertEqual(keys, [
                 "rth_started", "rth_landing",
                 "rth_refused", "rth_refused", "rth_started", "rth_holding", "rth_cancelled", "rth_refused",

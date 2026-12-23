@@ -1,0 +1,13 @@
+# Date and time on the FC's flight logs (2026-12-23, asked for after flight #14). PX4 has no clock of its own and no GPS indoors:
+# every log was dated 2000-01-01 and the three runs of flight #14 (sess265 log100, 101, 103) had to be matched to the console and
+# to the Jetson bags by hand.
+# UXRCE_DDS_SYNCC 1: PX4 takes its date from the Jetson over uXRCE-DDS, checked once a second and set only when > 5 s off
+#   (uxrce_dds_client.cpp syncSystemClock). It does not touch the timestamps of the messages (UXRCE_DDS_SYNCT, already 1).
+#   The Jetson's own clock is set by the dashboard on every connect (real/laptop/field_start.sh --clock).
+# SDLOG_UTC_OFFSET 420: log names in local time (UTC+7), minutes.
+# Logs then go to /fs/microsd/log/<date>/<time>.ulg; the first one after a boot still goes to sessNNN, it opens before the Jetson
+# is connected. real/laptop/fc_logs.py fetches both kinds. Reboot needed.
+# Backup before: real/params/fc_backup/kakuteh7_px4_1180_20261223_before_clock.params
+# Vehicle-Id Component-Id Name Value Type
+1	1	UXRCE_DDS_SYNCC	1	6
+1	1	SDLOG_UTC_OFFSET	420	6

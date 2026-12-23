@@ -2,6 +2,9 @@
 
 Pick by task. Topic docs describe how things are now; `journal/` keeps the dated evidence.
 
+**Next flight:** [handoff-2026-12-23.md](handoff-2026-12-23.md) (flight #15 checklist). **Every flight so far, with its logs:** [flights.md](flights.md).
+**Every command:** [commands.md](commands.md).
+
 | Task | Read |
 |---|---|
 | Which machine/FC is which, addresses, sudo, networks, where data lives | [systems.md](systems.md) |
@@ -19,6 +22,9 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | ArduPilot drone + MTF-01P flow | [ardupilot-drone.md](ardupilot-drone.md) |
 | Kakute H7 FC: firmware, flashing, param backup, load / BEC check (skill `ap-fc-flash`) | [kakute-h7.md](kakute-h7.md) |
 | PX4 v1.18.0 on the Kakute (flashed 2026-12-08): port notes, flash budget, param changes, test steps | [px4-v1.18-migration.md](px4-v1.18-migration.md) |
+| ESCs (AM32): why their voltage and current readings are not to be trusted | [am32-esc-drift.md](am32-esc-drift.md) |
+| Telemetry on the RadioMaster Pocket (CRSF) | [crsf-telemetry.md](crsf-telemetry.md) |
+| Two IMUs: health watchdog, vibration, impacts | [dual-imu-health.md](dual-imu-health.md) |
 | Battery: endurance, low-battery thresholds, current sensor | [battery-endurance.md](battery-endurance.md) |
 | Kakute H7 on PX4: where it is limited (height hold, vibration, SD CPU), what to change, sim results | [kakute-h7-improvements.md](kakute-h7-improvements.md) |
 | 3-motor emergency spinning landing (sensorless fault detector, low-spin FTC, proactive ground cut; **off since 2026-12-11**) | [3motor-emergency-landing.md](3motor-emergency-landing.md) |
@@ -37,7 +43,11 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | Hand reading/drafting to Gemini (`scripts/gemini.sh`), GPU jobs on Colab | [gemini-colab.md](gemini-colab.md) |
 | Known pitfalls | [gotchas.md](gotchas.md) |
 | Whole project in Vietnamese (snapshot of 2026-12-07, FC lines updated 2026-12-13) | [HUONG_DAN_DU_AN_JETSON_DRONE.md](HUONG_DAN_DU_AN_JETSON_DRONE.md) |
-| Dated handoffs to other agents (state on that day) | [kakute-h7-handoff.md](kakute-h7-handoff.md) (2026-11-25), [handoff-2026-12-04.md](handoff-2026-12-04.md), [handoff-2026-12-19.md](handoff-2026-12-19.md), [R&D handoff](handoff-2026-12-20.md), [flight #13 check and goal map](handoff-2026-12-22.md) (**newest**) |
+
+## Journal (evidence, by date)
+
+| What | File |
+|---|---|
 | Why a setting is what it is (Nov 16-20 bench notes) | [journal/2026-11_jetson-bench-vio.md](journal/2026-11_jetson-bench-vio.md) |
 | VIO + flow fusion SITL runs (Nov 20) | [journal/2026-11_vio-flow-fusion.md](journal/2026-11_vio-flow-fusion.md) |
 | ArduPilot + Gazebo scenario runs, sim bugs found (Nov 20-21) | [journal/2026-11_ap-scenarios.md](journal/2026-11_ap-scenarios.md) |
@@ -48,13 +58,22 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | VIO -> PX4, D430 ToneMapper, Kakute IMU, real airborne lidar ICP & supervisor (Dec 2-5) | [journal/2026-12_sensor-fusion.md](journal/2026-12_sensor-fusion.md) |
 | Return home + precision landing: belly take-off vs landing, nested pad, offline RTH regression (Dec 13) | [journal/2026-12_rth.md](journal/2026-12_rth.md) |
 | Flight #11: RTH from the SC switch, 2 of 3 landed; lidar map only covers the take-off area (Dec 19) | [journal/2026-12-19_flight-11-report.md](journal/2026-12-19_flight-11-report.md) |
-| Flight #12: 3 of 3 RTH landed (0.02-0.29 m), CUDA IR 15 Hz (1 overrun), AutoMap +630 cells; fixed 1,059.8 ms BnB EV stall (Dec 20) | [journal/2026-12-20_flight-12-report.md](journal/2026-12-20_flight-12-report.md) |
+| Flight #12: 3 of 3 RTH landed (0.02-0.29 m by the EKF itself, about 0.1-1.1 m by scan matching), CUDA IR 15 Hz (1 overrun), AutoMap +630 cells; fixed 1,059.8 ms BnB EV stall (Dec 20) | [journal/2026-12-20_flight-12-report.md](journal/2026-12-20_flight-12-report.md) |
+| Map lock rule, 12-flight hall map, VIO feature limits, belly-velocity RTH in SITL, lidar odometry for 100 m legs (Dec 22-23) | [journal/2026-12-22_map-lock-and-vio.md](journal/2026-12-22_map-lock-and-vio.md) |
 | Jetson as Wi-Fi AP (DroneJetson5G), laptop dual Wi-Fi, latency causes (Dec 9) | [journal/2026-12_wifi-link.md](journal/2026-12_wifi-link.md) |
 | T810 plate measurement from photos, placement sweep, FEA, generated clamp on Kaggle, payload layout (Nov 26-27) | [journal/2026-11_t810-quad-frame.md](journal/2026-11_t810-quad-frame.md) |
-
-## Flight preparation on 2026-12-20
-
-See the [Jetson ground logs and flight blockers](journal/2026-12-20_long-horizon-rd.md) and the [previous offline report](journal/2026-12-19_rd-optimization-swarm.md).
+| Jetson ground logs, flight blockers before flight #12 (Dec 20) | [journal/2026-12-20_long-horizon-rd.md](journal/2026-12-20_long-horizon-rd.md) |
+| Offline R&D over all modules (Dec 19) | [journal/2026-12-19_rd-optimization-swarm.md](journal/2026-12-19_rd-optimization-swarm.md) |
+| Kakute H7 bring-up, all older params, ArduPilot flights, Bluejay ESC (Nov 23-Dec 15) | [journal/2026-11_kakute-h7-bring-up.md](journal/2026-11_kakute-h7-bring-up.md) |
+| VIO into PX4: first runs, SITL suites, why each supervisor default changed (Dec 2-19) | [journal/2026-12_vio-px4-early.md](journal/2026-12_vio-px4-early.md) |
+| VIO and clearance handoff (Dec 13) | [journal/2026-12-13_vio-handoff.md](journal/2026-12-13_vio-handoff.md) |
+| Two-IMU watchdog tests (Dec) | [journal/2026-12_dual-imu-health.md](journal/2026-12_dual-imu-health.md) |
+| Offboard executive and missions: SITL runs (Dec) | [journal/2026-12_offboard-mission.md](journal/2026-12_offboard-mission.md) |
+| GPU stack and Colab runs (Dec) | [journal/2026-12_colab-gpu-opt.md](journal/2026-12_colab-gpu-opt.md) |
+| Review of the flight logs up to Dec 13 | [journal/2026-12-13_flight-log-review.md](journal/2026-12-13_flight-log-review.md) |
+| Map and heartbeat tests (Dec 13) | [journal/2026-12-13_map-heartbeat.md](journal/2026-12-13_map-heartbeat.md) |
+| Old handoffs, state on that day | [2026-11-25](journal/2026-11-25_kakute-h7-handoff.md), [12-04](journal/2026-12-04_handoff.md), [12-19](journal/2026-12-19_handoff.md), [12-20](journal/2026-12-20_handoff.md), [12-22](journal/2026-12-22_handoff.md) (flight #13 check and goal map) |
+| What was moved, renamed or deleted on 2026-12-23 | [journal/2026-12-23_cleanup.md](journal/2026-12-23_cleanup.md) |
 
 ## Writing docs here
 
@@ -63,3 +82,5 @@ See the [Jetson ground logs and flight blockers](journal/2026-12-20_long-horizon
 - New experiments: add a dated section to a journal file (`journal/YYYY-MM_<topic>.md`) with the
   recording names, commands and numbers, then update the topic doc's summary line and table.
 - Plain language, units on every number, recording names so results can be reproduced.
+- After moving or renaming a file: `python3 scripts/check_docs.py`. A new flight: one line in `flights_notes.json`, then `real/laptop/flight_catalog.py`.
+- A handoff is for one flight or one agent. When the next one exists, move the old one to `journal/YYYY-MM-DD_handoff.md`.

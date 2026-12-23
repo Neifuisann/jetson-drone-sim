@@ -284,8 +284,8 @@ class TestSyncCompletenessAndSafety(unittest.TestCase):
                 if fn == "__pycache__":
                     continue
                 os.symlink(os.path.join(gpu_src, fn), os.path.join(gpu_dst, fn))
-            os.symlink(os.path.join(REPO, "real", "loopclose", "scan_loc.py"),
-                       os.path.join(tmp, "real", "loopclose", "scan_loc.py"))
+            for fn in ("scan_loc.py", "gauss_odom.py"):
+                os.symlink(os.path.join(REPO, "real", "loopclose", fn), os.path.join(tmp, "real", "loopclose", fn))
             os.symlink(os.path.join(REPO, "scripts", "px4_imu_to_ros.py"),
                        os.path.join(tmp, "scripts", "px4_imu_to_ros.py"))
             for fn in os.listdir(os.path.join(REPO, "real", "openvins_bench")):

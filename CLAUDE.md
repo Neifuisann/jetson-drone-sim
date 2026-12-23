@@ -17,9 +17,8 @@ sudo, flying.
 2. Find the topic doc for the task in [docs/README.md](docs/README.md). Read
    [docs/gotchas.md](docs/gotchas.md) before running anything on the Jetson.
 3. Topic docs describe the current state. `docs/journal/` keeps the evidence; don't read it unless you need why.
-   The newest flight results and Jetson-stack fixes are at the end of [docs/vio-px4.md](docs/vio-px4.md) and in
-   `docs/journal/2026-12_kakute-h7-px4.md`; FC params on the board are in the newest
-   `real/params/fc_backup/kakuteh7_px4_1180_*.params` plus the `real/params/*.params` files applied after it.
+   All flights with their logs, bags and one-line results: [docs/flights.md](docs/flights.md). What to do for the next flight: the
+   newest `docs/handoff-*.md`. FC params on the board: [docs/kakute-h7.md](docs/kakute-h7.md) "On the FC now".
 
 ## Where things run
 
@@ -27,43 +26,32 @@ sudo, flying.
 |---|---|---|
 | `scripts/`, `sim/` | laptop (Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic, PX4 v1.17.0 SITL) | `source scripts/env.sh` for ROS; never build PX4 in a ROS-sourced shell |
 | `sim/ap/` | laptop: ArduCopter SITL + Gazebo + OpenVINS | needs `~/src/ardupilot_gazebo`, `~/src/gust_build`, `~/src/ap_bins` (docs/sim-ap.md) |
-| `real/laptop/` | laptop, talking to the bench / drone / FC | flight console, pre-flight, FC params + logs, record/replay/score VIO, `test_*.py` regression suites |
+| `real/laptop/` | laptop, talking to the bench / drone / FC | flight console, pre-flight, FC params + logs, record/replay/score VIO, `test_*.py` regression suites; `analysis/` = replays and studies over all flights |
 | `real/firmware/` | laptop builds, flashed to the FC / ESCs | the only copy of our PX4 v1.18 (`~/src/px4_v118_test`) and AM32 patches; upstream trees are git-ignored |
 | `rl/` | laptop, Kaggle / Colab GPU | RL nav policy training; Jetson runs it in shadow mode only (docs/rl-policy.md) |
 | `real/kalibr/` | laptop, Docker image `kalibr` | `real/kalibr/kalibr.sh rosrun kalibr <tool>` |
 | `real/jetson/`, `real/openvins_bench/` | Jetson (L4T 18.04, Python 3.6), ROS 2 Humble **only in Docker** | edit here, then `real/jetson/sync.sh` copies them to `~/drone_ws` |
 
-## Common commands
+## Everyday commands
+
+`scripts/ros.sh <command>` runs anything that needs ROS, px4_msgs, OpenVINS or pyulog (no `source` lines). Everything else is in [docs/commands.md](docs/commands.md).
 
 ```bash
+scripts/test.sh                              # all regression tests, 5-6 min; "scripts/test.sh quick" about 1 min; any pytest arguments work (-k map_lock)
+real/jetson/sync.sh --check                  # local only: Python 3.6 AST, bash -n, JSON/YAML of the Jetson files; before every sync
+real/jetson/sync.sh                          # push the Jetson-side files (--build / --vio rebuild images)
 ssh jetson                                   # Jetson over the USB cable (192.168.55.1)
-real/jetson/sync.sh                          # push Jetson-side files (add --build / --vio to rebuild images)
-real/jetson/sync.sh --check                  # local only: Python 3.6 AST, bash -n, JSON/YAML of the Jetson files; run before every sync
-python3 -m pytest -q real/laptop/test_*.py rl/tests/         # regression suites (per-fix tests go in test_flight_stack_opt.py)
-ssh jetson 'cd ~/drone_ws && ./vio_bench.sh'                 # live VIO (detach it: docs/bench-vio.md)
-ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --record 90'     # record IMU + IR pair, fixed length
-real/laptop/record_loop.sh                   # closed-loop recording with spoken cues -> data_bench/
-real/laptop/replay_laptop.sh data_bench/rec_<t> <cfg dir> <out dir> <domain>
-python3 real/laptop/ov_loop_score.py <out dir>               # drift of a closed loop
-scripts/sim.sh x500_full --world indoor --no-gcs             # simulator; scripts/vio_test.sh for VIO tests
-ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'          # on the drone: VIO + depth into the FC (docs/vio-flow-fusion.md)
-python3 real/laptop/sitl_vio_test.py                         # ArduCopter SITL test of the VIO + flow hold
-scripts/vio_px4_test.sh --ev vio --mag-type 6 --ev-ctrl 13 --route room   # PX4 SITL: VIO into EKF2 (docs/vio-px4.md)
-python3 real/loopclose/scan_loc.py loc run2.npz map1.npz      # lidar map localisation (docs/lidar-loc.md)
-python3 sim/ap/run_test.py --scenario shiny                  # ArduPilot + Gazebo + real OpenVINS, one floor (docs/sim-ap.md)
-python3 sim/ap/batch.py sim/ap/cases_sweep.txt --parallel 3  # many scenarios; --table re-prints results
-real/laptop/field_start.sh                                   # field walk, all in one (desktop icon "Bench Field Test"): clock, link both ends, window
-sudo real/laptop/wfb_gs.sh start                             # laptop end of the wfb-ng link (docs/wfb-field.md); auto on plug-in after sudo real/laptop/install_wfb_gs_autostart.sh
-python3 real/laptop/preflight.py                             # pre-flight checks (desktop icon "Drone Flight Console" = field_start.sh --flight, docs/flight-console.md)
-python3 real/laptop/bench_gui.py                             # field walk: belly video, VIO, start/stop recording over wfb
-python3 real/laptop/jetson_link.py                           # which link reaches the Jetson: cable / wfb radio / Wi-Fi fallback (docs/wfb-field.md)
-python3 real/laptop/px4_params.py dump real/params/fc_backup/<name>.params   # back up Kakute params (USB-C, QGC closed) before any apply
-python3 real/laptop/px4_params.py apply real/params/<file>.params             # set + read back; refuses while armed
-python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>       # post-flight health report (skill px4-fc-log pulls the log)
-scripts/gemini.sh "question with file paths"               # hand bulk reading to Gemini (Google quota); skill gemini-delegate, docs/gemini-colab.md
+real/laptop/field_start.sh --flight          # flight day: clock, link, pre-flight, console (desktop icon "Drone Flight Console")
+scripts/ros.sh python3 real/laptop/after_flight.py                  # after a flight: FC logs, Jetson bags and logs, flight list, health reports (--dry-run)
+python3 real/laptop/flight_catalog.py --show 14                     # every file of a flight, by number, log, bag, session or date; list: docs/flights.md
+scripts/ros.sh python3 real/laptop/analysis/replay_batch.py run ... # flown bags through several versions of pos_supervisor.py, scored
+scripts/ros.sh python3 real/laptop/analysis/maplock_sim.py ...      # which map or lock rule finds the right place, all flights in about 1 min
+scripts/ros.sh python3 real/laptop/analysis/rth_replay.py <log.ulg> # when would RTH start, why is it refused (sc_replay.py: the SC switch alone)
+python3 real/laptop/px4_params.py dump real/params/fc_backup/<name>.params   # back up the FC params (USB-C, QGC closed) before any apply
+scripts/vio_px4_test.sh ...                  # PX4 SITL with VIO / supervisor / missions (docs/vio-px4.md)
+python3 scripts/check_docs.py                # broken links, after moving or renaming a file
+scripts/gemini.sh "question with file paths" # hand bulk reading to Gemini (skill gemini-delegate)
 ```
-
-Python tools that read bags need `source /opt/ros/jazzy/setup.bash` first.
 
 ## Rules
 

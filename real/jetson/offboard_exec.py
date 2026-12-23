@@ -242,6 +242,10 @@ class ExecConfig(object):
         "require_battery": True,
         "require_rc": True,
         "min_vio_quality": 50,
+        # Lidar odometry alone is a spare, not something to leave home on: it only adds up error, and it runs out (18 m by
+        # default, 300 m with --lidar-drift). In SITL (2026-12-23) VIO was already lost on the ground, the mission started
+        # all the same and stopped 58 m from home. A mission in the air, and RTH, do go on with it.
+        "mission_start_on_odom": False,
         "max_vio_lag_ms": 200.0,
         # Pilot sticks / SB mode switch (matched to Kakute H7 log13: MAN_DEADZONE=0.14, MAN_OVERRIDE_SPD=1.0)
         "stick_center_dz": 0.14,
@@ -280,13 +284,17 @@ class ExecConfig(object):
         "esc_debounce_s": 3.0,
         # VIO / EKF / FC health (log13/sess229: brief vio_q<50 dips ok while EKF+flow+lidar hold)
         "vio_drop_timeout_s": 5.0,
+        "mission_resume_ok_s": 3.0,     # a mission held by a position drop-out goes on after this long on a healthy source
         "vio_loss_action": "hold",  # "hold" or "rth"
         # RTH on belly velocity (2026-12-22): with no position source, PX4 still gets the belly camera's velocity and its
         # EKF keeps dead-reckoning. RTH may go on slowly (rth.py vel_aided_*) for this many seconds of outage before it
         # holds as before. Flight #13: belly velocity against hall-map lidar was off by p90 0.6-0.8 m after 20 s,
         # 0.8-0.9 m after 40 s, worst 1.4 m, while RTH stood still 38 s (RTH 1) and 16.5 s (RTH 2) in such outages.
-        # Healthy time gives the allowance back at 3 x. 0 = off. Missions never use it.
+        # Healthy time gives the allowance back at 3 x. 0 = off. Missions use it only with vel_aid_mission.
         "vel_aid_max_s": 30.0,
+        # A delivery may do the same, at vio_degraded_speed_ms. Off until RTH has flown it (2026-12-23, SITL only): without
+        # it the mission holds after vio_drop_timeout_s, and in a stretch with nothing to see it holds there for good.
+        "vel_aid_mission": False,
         "vel_aid_gap_s": 1.0,  # longest gap in the belly velocity that still counts as fed
         # Position lost > vio_drop_timeout_s while RTH is already over home on a spot it checked clear: land
         # instead of HOLDING (flight #10, 2026-12-19: 19 s hover over home). Elsewhere it still holds.
@@ -299,6 +307,10 @@ class ExecConfig(object):
         "rc_rth_aux_index": 1,
         "rc_rth_up_min": 0.5,
         "rc_rth_live": True,
+        # A new SC position counts once a second RC sample this much later still shows it. Flight #14 run 2 (2026-12-23):
+        # one bad CRSF frame on the FC showed SC down for 8 ms during the RTH landing, which cancelled it at 0.75 m, and
+        # the drone hovered until the pilot landed it. Sticks and SB still take over at once.
+        "rc_rth_debounce_s": 0.15,
         "rc_rth_height_m": 1.5,
         "land_on_pos_loss_over_home": True,
         "land_on_pos_loss_home_m": 0.30,
@@ -311,6 +323,7 @@ class ExecConfig(object):
         "geofence_radius_m": 15.0,
         "geofence_soft_margin_m": 0.50,
         "geofence_hard_margin_m": 0.60,
+        "geofence_rth_margin_m": 1.50,  # RTH started outside the fence: room beyond the farthest point flown
         "min_agl_m": 0.25,
         "max_agl_m": 3.0,
         "geofence_action": "rth",  # "rth" or "hold"
@@ -703,7 +716,9 @@ class OffboardExecutive(object):
 
         # Latest telemetry snapshots
         self._armed_prev = False
+        self._rth_fence_r = 0.0  # fence of the running RTH (_way_home_radius at its start)
         self._live_one_flight = False  # set_live(): LIVE for one flight, dry-run again at disarm
+        self._sc_cand = None           # (up, t) of an SC change waiting for rc_rth_debounce_s
         self._sc_up_prev = None        # SC switch state last tick (None = unknown / RC invalid): edge detection
         self._sc_rth_active = False    # the running RTH was started by SC (SC leaving up cancels it)
         self._sc_aux = None
@@ -763,6 +778,7 @@ class OffboardExecutive(object):
         self._vio_bad_since = None
         self._vio_ok_since = None
         self._rth_paused_by_vio = False
+        self._mission_paused_by_vio = False
         self._mission_start_t = None
         self._hold_pose = None
         self._mission_paused = False
@@ -1640,6 +1656,11 @@ class OffboardExecutive(object):
             self.last_reason = "; ".join(ready["failures"])
             self._log_event(t, "mission entry rejected: %s" % self.last_reason)
             return False, self.last_reason
+        if (self.cfg.require_vio and not self.cfg.mission_start_on_odom
+                and str(self._vio.get("source") or "none").lower() == "lidar_odom"):
+            self.last_reason = "position comes from lidar odometry alone (no VIO, no map fix): wait for VIO or restart it"
+            self._log_event(t, "mission entry rejected: %s" % self.last_reason)
+            return False, self.last_reason
 
         self.mission_ctrl = adapt_controller(controller)
         self.rth_ctrl = None
@@ -1671,6 +1692,7 @@ class OffboardExecutive(object):
                 h_req, self.cfg.min_agl_m, self.cfg.max_agl_m)
         self._last_rth_height = h_req
         self._last_rth_use_bc = bool(use_breadcrumbs)
+        self._rth_fence_r = self._way_home_radius()
         expected_active_nav = NAV_POSCTL if self.cfg.dry_run else NAV_OFFBOARD
         in_active_mission = (self.state in (STATE_ACTIVE_MISSION, STATE_HOLDING)
                              and self._status["nav_state"] == expected_active_nav)
@@ -1697,15 +1719,20 @@ class OffboardExecutive(object):
             self._vio_bad_since = None
             self._vio_ok_since = None
             self._rth_paused_by_vio = False
+            self._mission_paused_by_vio = False
             self._log_event(t, "seamless handoff -> ACTIVE_RTH (%s, %d breadcrumbs)" % (
                 reason, len(bc) if bc else 0))
             return True, "switched directly to RTH (%s)" % reason
 
         ready = self.check_entry_ready(t, allow_active_offboard_handoff=False)
         # Allow operator RTH even when battery is below mission reserve or ESCs are hot (RTH is the safe escape!)
+        # Being outside the fence sideways is no reason either: the pilot flies there by hand and RTH is the way back
+        # (flight #14 run 2, 2026-12-23: refused twice at 15.30 and 15.35 m from home). The height limits still count.
         if not ready["ok"]:
+            only_radius = self._agl_in_fence() and self.home_dist_m() is not None
             blocking = [f for f in ready["failures"]
-                        if not f.startswith(("battery_ok:", "esc_temp_ok:"))]
+                        if not f.startswith(("battery_ok:", "esc_temp_ok:"))
+                        and not (only_radius and f.startswith("geofence_ok:"))]
             vc, v_loaded, _ = self._battery_gate_voltages()
             bat_usable = (not self.cfg.require_battery or (
                 self._bat["connected"] and vc is not None
@@ -1739,6 +1766,7 @@ class OffboardExecutive(object):
         self._vio_bad_since = None
         self._vio_ok_since = None
         self._rth_paused_by_vio = False
+        self._mission_paused_by_vio = False
         self._begin_entering(t, target_mode="rth")
         self.last_reason = str(reason)
         return True, "entering Offboard for RTH (%.1f s pre-stream, %d breadcrumbs%s)" % (
@@ -1777,6 +1805,7 @@ class OffboardExecutive(object):
     def _clear_active_timers(self):
         self._mission_paused = False
         self._rth_paused_by_vio = False
+        self._mission_paused_by_vio = False
         self._vio_ok_since = None
         self._t_enter = None
         self._mode_cmd_sent_t = None
@@ -1892,7 +1921,8 @@ class OffboardExecutive(object):
         elif self.state in (STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING):
             expected_nav = NAV_POSCTL if self.cfg.dry_run else NAV_OFFBOARD
             if nav != expected_nav:
-                return "pilot_override: mode changed %s -> %s" % (
+                return "%s: mode changed %s -> %s" % (
+                    "FC failsafe" if st["failsafe"] else "pilot_override",
                     NAV_NAMES.get(expected_nav, str(expected_nav)), NAV_NAMES.get(nav, str(nav)))
         return None
 
@@ -1954,7 +1984,7 @@ class OffboardExecutive(object):
             rn = self._lpos["x"] - self.home["n"]
             re = self._lpos["y"] - self.home["e"]
             r_dist = math.hypot(rn, re)
-            soft_r = max(0.5, self.cfg.geofence_radius_m - self.cfg.geofence_soft_margin_m)
+            soft_r = max(0.5, self._fence_radius() - self.cfg.geofence_soft_margin_m)
             if r_dist >= soft_r and r_dist > 1e-4:
                 out_u = np.array([rn / r_dist, re / r_dist], dtype=np.float64)
                 v_out = float(v_xy.dot(out_u))
@@ -2440,19 +2470,28 @@ class OffboardExecutive(object):
         rc = self._rc
         if not (0 <= idx < 6) or not rc["valid"] or not _age_ok(t, rc["t"], self.cfg.max_rc_age_s):
             self._sc_up_prev = None  # unknown: no edge across an RC gap (PX4 handles RC loss)
+            self._sc_cand = None
             self._sc_aux = None
             return
         a = rc["aux"][idx]
         if not _finite(a):
             self._sc_up_prev = None
+            self._sc_cand = None
             self._sc_aux = None
             return
         self._sc_aux = float(a)
         up = a >= self.cfg.rc_rth_up_min
         prev = self._sc_up_prev
-        self._sc_up_prev = up
         if prev is None or up == prev:
+            self._sc_up_prev = up
+            self._sc_cand = None
             return
+        if self._sc_cand is None or self._sc_cand[0] != up:
+            self._sc_cand = (up, rc["t"])
+        if rc["t"] - self._sc_cand[1] < self.cfg.rc_rth_debounce_s - 1e-6:
+            return
+        self._sc_cand = None
+        self._sc_up_prev = up
         if up:
             if self.state in (STATE_ACTIVE_RTH, STATE_LANDING) or (
                     self.state == STATE_ENTERING and self.target_mode == "rth"):
@@ -2518,8 +2557,9 @@ class OffboardExecutive(object):
                 self._log_event(t, "VIO/supervisor degraded (q=%d, src=%s, lag=%.0f ms, ekf_pois=%s): capping speed to %.2f m/s" % (
                     vo["quality"], vo["source"], vo["lag_ms"], bool(vo.get("ekf_vel_suspect")),
                     self.cfg.vio_degraded_speed_ms))
-            elif self.state == STATE_ACTIVE_RTH and 0.0 <= (t - self._vel_aid_last) < self.cfg.vio_drop_timeout_s:
-                pass  # RTH goes on slowly on belly velocity; the drop timeout runs from the end of the aiding
+            elif ((self.state == STATE_ACTIVE_RTH or (self.cfg.vel_aid_mission and self.state == STATE_ACTIVE_MISSION))
+                    and 0.0 <= (t - self._vel_aid_last) < self.cfg.vio_drop_timeout_s):
+                pass  # RTH (and a mission with vel_aid_mission) goes on slowly on belly velocity; the drop timeout runs from the end of the aiding
             elif (t - self._vio_bad_since) >= self.cfg.vio_drop_timeout_s:
                 if self.state == STATE_ACTIVE_MISSION:
                     reason = "VIO/supervisor degraded > %.1f s (q=%d, src=%s, ekf_pois=%s)" % (
@@ -2529,6 +2569,7 @@ class OffboardExecutive(object):
                         self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=True, reason="vio_loss_rth")
                     else:
                         self._enter_hold(t, reason)
+                        self._mission_paused_by_vio = True
                 elif self.state == STATE_ACTIVE_RTH:
                     # Total supervisor loss (none/stale) or EKF velocity poisoning during RTH must hold
                     # rather than flying/landing blindly on dead-reckoned or poisoned EKF; mark paused
@@ -2548,6 +2589,21 @@ class OffboardExecutive(object):
                         self._rth_paused_by_vio = True
         else:
             self._vio_bad_since = None
+        if self.state == STATE_HOLDING and self._mission_paused_by_vio:
+            # As RTH below, but only on a source that is healthy by itself. Until 2026-12-23 the drone hovered here until
+            # the pilot or the battery ended it: one drop-out ended the delivery.
+            if bad or self._pilot_override_flag or self._ekf_reset_detected or self.mission_ctrl is None:
+                self._vio_ok_since = None
+            elif self._vio_ok_since is None or t < self._vio_ok_since:
+                self._vio_ok_since = t
+            elif (t - self._vio_ok_since) >= self.cfg.mission_resume_ok_s:
+                self._mission_paused_by_vio = False
+                self._vio_ok_since = None
+                self.state = STATE_ACTIVE_MISSION
+                self.active_mode = "mission"
+                self.last_reason = "vio_recovered_resume_mission"
+                self._log_event(t, "VIO/supervisor recovered -> resuming ACTIVE_MISSION")
+            return
         if not bad or (aided and self.cfg.vel_aid_max_s - self._vel_aid_used >= 5.0):
             if (self.state == STATE_HOLDING and self._rth_paused_by_vio
                     and not self._pilot_override_flag and not self._ekf_reset_detected):
@@ -2565,6 +2621,29 @@ class OffboardExecutive(object):
                     else:
                         self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=self._last_rth_use_bc,
                                        reason="vio_recovered_rth")
+
+    def _agl_in_fence(self):
+        h = self.current_agl()
+        return bool(_finite(h) and self.cfg.min_agl_m <= h <= self.cfg.max_agl_m)
+
+    def _way_home_radius(self):
+        """Fence for one RTH: the normal one, or wide enough for where the drone is and the way it came."""
+        if not self.home["valid"]:
+            return self.cfg.geofence_radius_m
+        far = [math.hypot(p[0] - self.home["n"], p[1] - self.home["e"]) for p in self.breadcrumbs.as_list()]
+        hd = self.home_dist_m()
+        if hd is not None:
+            far.append(hd)
+        if not far:
+            return self.cfg.geofence_radius_m
+        return max(self.cfg.geofence_radius_m, max(far) + self.cfg.geofence_rth_margin_m)
+
+    def _fence_radius(self):
+        """Horizontal limit for commanded motion now. Only an RTH may go past the normal fence (the way back can lead
+        outwards first, round a corner); missions never do."""
+        if self.state == STATE_ACTIVE_RTH:
+            return max(self.cfg.geofence_radius_m, self._rth_fence_r)
+        return self.cfg.geofence_radius_m
 
     def _check_geofence_hard(self, t):
         if self.state != STATE_ACTIVE_MISSION:
@@ -2609,7 +2688,7 @@ class OffboardExecutive(object):
         if not _finite(pn, pe, pd):
             return False
         if self.home["valid"]:
-            if math.hypot(pn - self.home["n"], pe - self.home["e"]) > self.cfg.geofence_radius_m:
+            if math.hypot(pn - self.home["n"], pe - self.home["e"]) > self._fence_radius():
                 return False
             agl_sp = -(pd - self.home["d"]) + self.home["h_ground"]
             if agl_sp > self.cfg.max_agl_m + 0.05:

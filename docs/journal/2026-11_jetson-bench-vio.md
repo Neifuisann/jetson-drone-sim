@@ -517,7 +517,7 @@ camera-IMU shift +11.3 ms (10.8 used), camera = 0.98 x gyro, correlation 0.98-0.
 
 Live VIO failed: it was already drifting at the bag start (still bench, -13 m), reset 4 times ("speed 5-6 m/s"),
 no pose from 21 s to 164 s. Not CPU: OpenVINS update latency median 6 ms, p99 22 ms. Laptop replays
-(`real/laptop/replay_laptop.sh`, configs `data_bench/opt_092048/cfg/`, 4 in parallel), end-to-start:
+(`real/laptop/replay_laptop.sh`, configs `data_bench/bench_2026-11/opt_092048/cfg/`, 4 in parallel), end-to-start:
 
 | Config | Runs | Drift | xy / z | Yaw |
 |---|---|---|---|---|
@@ -637,7 +637,7 @@ IR views show the same shop front; something near the lens covers the top-left o
 `cam_imu_check.py`: KLT median 391 corners, camera-IMU shift +14.7 ms (14.8 in use), correlation 0.91-0.99.
 
 **Replays** (laptop, the recording's own config = track_frequency 16, ZUPT throughout, Kalibr,
-14.8 ms; configs in `data_bench/opt_112027/cfg/`), end-to-start:
+14.8 ms; configs in `data_bench/bench_2026-11/opt_112027/cfg/`), end-to-start:
 
 | config | runs | drift | xy / z | yaw | accel bias at the end (x / y) |
 |---|---|---|---|---|---|

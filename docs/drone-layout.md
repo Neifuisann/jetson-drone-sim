@@ -630,7 +630,7 @@ setting once the drone is built (FC parameters: only when you choose to change t
 |---|---|---|
 | OpenVINS config | camera-IMU extrinsic | D430 centre 109 mm forward, 40 mm below the arm plane, pitched 12 deg down, relative to the plate centre. Re-run Kalibr on the drone (`real/kalibr`): the bench calibration does not apply |
 | `real/jetson/ydlidar_s2.py` | `mount_y`, `mount_z`, `mount_yaw` | axis 10 mm behind the plate centre, scan plane 74.5 mm above the arm axis (add the FC IMU's own height if base_link is the IMU); yaw from where the S2 Pro's 0 deg points with the motor tab forward |
-| PX4 | `EKF2_OF_POS_X/Y/Z`, `EKF2_RNG_POS_X/Y/Z` | the built drone has the pod 12 cm in front of the FC, 4 cm below: x +0.12, z +0.04 m, `SENS_FLOW_ROT 4` (set 2026-11-28, docs/kakute-h7.md). Under the tray (this layout) it becomes about x +0.105, z +0.10 m: re-set when the pod moves there |
+| PX4 | `EKF2_OF_POS_X/Y/Z`, `EKF2_RNG_POS_X/Y/Z` | on the FC on 2026-12-23: x -0.20 m (20 cm behind the FC), `SENS_FLOW_ROT 0` ([kakute-h7.md](kakute-h7.md)). Under the tray (this layout) it becomes about x +0.105, z +0.10 m: re-set when the pod moves there |
 | PX4 | `EKF2_GPS_POS_X/Z` | x -0.096 m, z -0.064 m (above) |
 | Sim models | mass, inertia, max thrust | 3.14 kg, Ixx 0.0374, Iyy 0.0328, Izz 0.0555 kg m2, ~15.3 N per motor (the contest sim uses 16 N) |
 

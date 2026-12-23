@@ -1,0 +1,253 @@
+--- a/ov_core/src/track/TrackKLT.cpp	2026-12-04 02:44:20.034427810 +0700
++++ b/ov_core/src/track/TrackKLT.cpp	2026-12-22 22:11:31.207774887 +0700
+@@ -29,6 +29,8 @@
+ #include "utils/opencv_lambda_body.h"
+ #include "utils/print.h"
+ 
++#include "utils/vio_cnt.h"
++extern "C" long *vio_cnt() { static long c[C_N] = {0}; return c; }
+ using namespace ov_core;
+ 
+ void TrackKLT::feed_new_camera(const CameraData &message) {
+@@ -874,6 +876,9 @@
+   for (size_t i = 0; i < mask_klt.size(); i++) {
+     auto mask = (uchar)((i < mask_klt.size() && mask_klt[i] && i < mask_rsc.size() && mask_rsc[i]) ? 1 : 0);
+     mask_out.push_back(mask);
++    __sync_fetch_and_add(&vio_cnt()[C_KLT_IN], 1);
++    if (!mask_klt[i]) __sync_fetch_and_add(&vio_cnt()[C_KLT_LOST], 1);
++    else if (!mask) __sync_fetch_and_add(&vio_cnt()[C_RSC_LOST], 1);
+   }
+ 
+   // Copy back the updated positions
+--- a/ov_core/src/utils/vio_cnt.h	1970-01-01 08:00:00.000000000 +0800
++++ b/ov_core/src/utils/vio_cnt.h	2026-12-22 22:11:31.207545779 +0700
+@@ -0,0 +1,6 @@
++#ifndef VIO_CNT_H
++#define VIO_CNT_H
++// per-frame counters read by vio_offline (reset by it after each frame)
++enum { C_KLT_IN, C_KLT_LOST, C_RSC_LOST, C_MS_IN, C_MS_SHORT, C_MS_TRI, C_MS_CHI, C_MS_OK, C_SD_IN, C_SD_TRI, C_SD_CHI, C_SU_IN, C_SU_CHI, C_MAXTRK, C_N };
++extern "C" long *vio_cnt();
++#endif
+--- a/ov_msckf/cmake/ROS2.cmake	2026-11-15 23:07:31.089497903 +0700
++++ b/ov_msckf/cmake/ROS2.cmake	2026-12-22 22:11:31.208406716 +0700
+@@ -93,6 +93,11 @@
+ target_link_libraries(run_subscribe_msckf ov_msckf_lib ${thirdparty_libraries})
+ install(TARGETS run_subscribe_msckf DESTINATION lib/${PROJECT_NAME})
+ 
++add_executable(vio_offline src/vio_offline.cpp)
++ament_target_dependencies(vio_offline ${ament_libraries})
++target_link_libraries(vio_offline ov_msckf_lib ${thirdparty_libraries})
++install(TARGETS vio_offline DESTINATION lib/${PROJECT_NAME})
++
+ add_executable(run_simulation src/run_simulation.cpp)
+ ament_target_dependencies(run_simulation ${ament_libraries})
+ target_link_libraries(run_simulation ov_msckf_lib ${thirdparty_libraries})
+--- a/ov_msckf/src/core/VioManager.cpp	2026-12-04 02:44:19.065373222 +0700
++++ b/ov_msckf/src/core/VioManager.cpp	2026-12-22 22:11:31.208298093 +0700
+@@ -45,6 +45,7 @@
+ 
+ using namespace ov_core;
+ using namespace ov_type;
++#include "utils/vio_cnt.h"
+ using namespace ov_msckf;
+ 
+ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false), thread_init_success(false) {
+@@ -433,6 +434,7 @@
+     }
+   }
+ 
++  vio_cnt()[C_MAXTRK] += feats_maxtracks.size();
+   // Count how many aruco tags we have in our state
+   int curr_aruco_tags = 0;
+   auto it0 = state->_features_SLAM.begin();
+--- a/ov_msckf/src/update/UpdaterMSCKF.cpp	2026-11-21 19:36:25.988879246 +0700
++++ b/ov_msckf/src/update/UpdaterMSCKF.cpp	2026-12-22 22:11:31.207979118 +0700
+@@ -37,6 +37,7 @@
+ 
+ using namespace ov_core;
+ using namespace ov_type;
++#include "utils/vio_cnt.h"
+ using namespace ov_msckf;
+ 
+ UpdaterMSCKF::UpdaterMSCKF(UpdaterOptions &options, ov_core::FeatureInitializerOptions &feat_init_options) : _options(options) {
+@@ -61,6 +62,7 @@
+   if (feature_vec.empty())
+     return;
+ 
++  vio_cnt()[C_MS_IN] += feature_vec.size();
+   // Start timing
+   boost::posix_time::ptime rT0, rT1, rT2, rT3, rT4, rT5;
+   rT0 = boost::posix_time::microsec_clock::local_time();
+@@ -86,6 +88,7 @@
+ 
+     // Remove if we don't have enough
+     if (ct_meas < 2) {
++      vio_cnt()[C_MS_SHORT]++;
+       (*it0)->to_delete = true;
+       it0 = feature_vec.erase(it0);
+     } else {
+@@ -134,6 +137,7 @@
+ 
+     // Remove the feature if not a success
+     if (!success_tri || !success_refine) {
++      vio_cnt()[C_MS_TRI]++;
+       (*it1)->to_delete = true;
+       it1 = feature_vec.erase(it1);
+       continue;
+@@ -223,6 +227,7 @@
+ 
+     // Check if we should delete or not
+     if (chi2 > _options.chi2_multipler * chi2_check) {
++      vio_cnt()[C_MS_CHI]++;
+       (*it2)->to_delete = true;
+       it2 = feature_vec.erase(it2);
+       // PRINT_DEBUG("featid = %d\n", feat.featid);
+@@ -262,6 +267,7 @@
+     feature_vec[f]->to_delete = true;
+   }
+ 
++  vio_cnt()[C_MS_OK] += feature_vec.size();
+   // Return if we don't have anything and resize our matrices
+   if (ct_meas < 1) {
+     return;
+--- a/ov_msckf/src/update/UpdaterSLAM.cpp	2026-11-15 23:07:31.092437046 +0700
++++ b/ov_msckf/src/update/UpdaterSLAM.cpp	2026-12-22 22:11:31.208127525 +0700
+@@ -38,6 +38,7 @@
+ 
+ using namespace ov_core;
+ using namespace ov_type;
++#include "utils/vio_cnt.h"
+ using namespace ov_msckf;
+ 
+ UpdaterSLAM::UpdaterSLAM(UpdaterOptions &options_slam, UpdaterOptions &options_aruco, ov_core::FeatureInitializerOptions &feat_init_options)
+@@ -64,6 +65,7 @@
+   if (feature_vec.empty())
+     return;
+ 
++  vio_cnt()[C_SD_IN] += feature_vec.size();
+   // Start timing
+   boost::posix_time::ptime rT0, rT1, rT2, rT3;
+   rT0 = boost::posix_time::microsec_clock::local_time();
+@@ -137,6 +139,7 @@
+ 
+     // Remove the feature if not a success
+     if (!success_tri || !success_refine) {
++      vio_cnt()[C_SD_TRI]++;
+       (*it1)->to_delete = true;
+       it1 = feature_vec.erase(it1);
+       continue;
+@@ -235,6 +238,7 @@
+       (*it2)->to_delete = true;
+       it2++;
+     } else {
++      vio_cnt()[C_SD_CHI]++;
+       (*it2)->to_delete = true;
+       it2 = feature_vec.erase(it2);
+     }
+@@ -256,6 +260,7 @@
+   if (feature_vec.empty())
+     return;
+ 
++  vio_cnt()[C_SU_IN] += feature_vec.size();
+   // Start timing
+   boost::posix_time::ptime rT0, rT1, rT2, rT3;
+   rT0 = boost::posix_time::microsec_clock::local_time();
+@@ -408,6 +413,7 @@
+     double chi2_multipler =
+         ((int)feat.featid < state->_options.max_aruco_features) ? _options_aruco.chi2_multipler : _options_slam.chi2_multipler;
+     if (chi2 > chi2_multipler * chi2_check) {
++      vio_cnt()[C_SU_CHI]++;
+       if ((int)feat.featid < state->_options.max_aruco_features) {
+         PRINT_WARNING(YELLOW "[SLAM-UP]: rejecting aruco tag %d for chi2 thresh (%.3f > %.3f)\n" RESET, (int)feat.featid, chi2,
+                       chi2_multipler * chi2_check);
+--- a/ov_msckf/src/vio_offline.cpp	1970-01-01 08:00:00.000000000 +0800
++++ b/ov_msckf/src/vio_offline.cpp	2026-12-22 22:11:31.212289580 +0700
+@@ -0,0 +1,88 @@
++// Offline OpenVINS: reads IMU + stereo frames from stdin (written by real/laptop/vio_offline.py) in the order the live
++// node would see them, one frame at a time, so a run gives the same answer every time and does not wait for a clock.
++//   vio_offline <config.yaml> <out.csv>     stdin records: 'I' t wx wy wz ax ay az (7 doubles)
++//                                           'C' t (double) w h (int32) then w*h bytes left, w*h bytes right
++#include "core/VioManager.h"
++#include "core/VioManagerOptions.h"
++#include "state/State.h"
++#include "state/StateHelper.h"
++#include "track/TrackBase.h"
++#include "utils/print.h"
++#include "utils/vio_cnt.h"
++#include <chrono>
++#include <cstdio>
++#include <deque>
++using namespace ov_msckf;
++int main(int argc, char **argv) {
++  if (argc < 3)
++    return 1;
++  auto parser = std::make_shared<ov_core::YamlParser>(argv[1]);
++  ov_core::Printer::setPrintLevel("WARNING");
++  VioManagerOptions params;
++  params.print_and_load(parser);
++  params.num_opencv_threads = 1; // same result every run
++  params.use_multi_threading_subs = false;
++  auto sys = std::make_shared<VioManager>(params);
++  if (!parser->successful())
++    return 2;
++  FILE *out = fopen(argv[2], "w");
++  fprintf(out, "t,x,y,z,qx,qy,qz,qw,vx,vy,vz,slam,ms,klt_l,klt_in,klt_lost,rsc_lost,ms_in,ms_short,ms_tri,ms_chi,ms_ok,sd_in,sd_tri,"
++               "sd_chi,su_in,su_chi,maxtrk,ms_time,sx,sy\n");
++  std::deque<ov_core::CameraData> q;
++  double t_imu = -1, t_last = -1;
++  char type;
++  while (fread(&type, 1, 1, stdin) == 1) {
++    if (type == 'I') {
++      double v[7];
++      if (fread(v, 8, 7, stdin) != 7)
++        break;
++      ov_core::ImuData m;
++      m.timestamp = t_imu = v[0];
++      m.wm << v[1], v[2], v[3];
++      m.am << v[4], v[5], v[6];
++      sys->feed_measurement_imu(m);
++    } else if (type == 'C') {
++      double t;
++      int wh[2];
++      if (fread(&t, 8, 1, stdin) != 1 || fread(wh, 4, 2, stdin) != 2)
++        break;
++      ov_core::CameraData m;
++      m.timestamp = t;
++      for (int c = 0; c < 2; c++) {
++        cv::Mat im(wh[1], wh[0], CV_8UC1);
++        if (fread(im.data, 1, (size_t)wh[0] * wh[1], stdin) != (size_t)wh[0] * wh[1])
++          return 3;
++        m.sensor_ids.push_back(c);
++        m.images.push_back(im);
++        m.masks.push_back(cv::Mat::zeros(wh[1], wh[0], CV_8UC1));
++      }
++      if (t_last > 0 && t < t_last + 1.0 / params.track_frequency)
++        continue;
++      t_last = t;
++      q.push_back(m);
++    }
++    while (!q.empty() && q.front().timestamp < t_imu - sys->get_state()->_calib_dt_CAMtoIMU->value()(0)) {
++      for (int i = 0; i < C_N; i++)
++        vio_cnt()[i] = 0;
++      auto a = std::chrono::steady_clock::now();
++      sys->feed_measurement_camera(q.front());
++      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
++      double t = q.front().timestamp;
++      q.pop_front();
++      if (!sys->initialized())
++        continue;
++      auto st = sys->get_state();
++      auto p = st->_imu->pos();
++      auto qq = st->_imu->quat();
++      auto v = st->_imu->vel();
++      Eigen::MatrixXd P = StateHelper::get_marginal_covariance(st, {st->_imu->pose()->p()});
++      fprintf(out, "%.6f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%zu,%zu,%zu", t + st->_calib_dt_CAMtoIMU->value()(0), p(0), p(1), p(2),
++              qq(0), qq(1), qq(2), qq(3), v(0), v(1), v(2), st->_features_SLAM.size(), sys->get_good_features_MSCKF().size(), (size_t)0);
++      for (int i = 0; i < C_N; i++)
++        fprintf(out, ",%ld", vio_cnt()[i]);
++      fprintf(out, ",%.2f,%.4f,%.4f\n", ms, std::sqrt(P(0, 0)), std::sqrt(P(1, 1)));
++    }
++  }
++  fclose(out);
++  return 0;
++}

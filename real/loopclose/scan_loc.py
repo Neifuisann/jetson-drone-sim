@@ -3488,6 +3488,7 @@ class LocalSubmapOdom(object):
         self._n_new_kf = 0
         self._last_t = None
         self._epoch = None
+        self._frame = None
 
     @property
     def last_pose(self):
@@ -3602,7 +3603,7 @@ class LocalSubmapOdom(object):
         self.grid = GridMap.build(pts64, res=self.res, min_hits=1)
         self._n_new_kf = 0
 
-    def anchor(self, t, pose_world, odom_pose, L_body=None, epoch=0):
+    def anchor(self, t, pose_world, odom_pose, L_body=None, epoch=0, frame=None):
         """Anchor local submap silently to a trusted global lidar/VIO pose (0 ms ICP while locked)."""
         try:
             t_f = float(t)
@@ -3617,7 +3618,7 @@ class LocalSubmapOdom(object):
         elif self.cur_pose is not None and math.hypot(pw[0] - self.cur_pose[0], pw[1] - self.cur_pose[1]) > 1.5:
             self.reset()
         self._last_t = t_f
-        self._epoch = epoch
+        self._epoch, self._frame = epoch, frame
         self.cur_pose = pw.copy()
         self.last_odom = od.copy()
         self.anchor_t = t_f
@@ -3628,7 +3629,7 @@ class LocalSubmapOdom(object):
         self.gate.reset()
         if L_body is not None:
             L_cur = _clean_scan_2d(L_body, dtype=np.float64)
-            self.window.push_and_build(t_f, L_cur, od, epoch=epoch)
+            self.window.push_and_build(t_f, L_cur, od, epoch=(epoch, frame))
             if len(L_cur) > 0:
                 n_pin = sum(1 for kf in self.kfs if kf[3])
                 pin_cap = min(6, max(1, self.max_kf - 2))
@@ -3637,8 +3638,11 @@ class LocalSubmapOdom(object):
                 # Mark grid dirty so it rebuilds lazily on the first actual bridging step()
                 self.grid = None
 
-    def step(self, t, L_body, odom_pose, epoch=0):
-        """Advance local-submap odometry by one scan. Returns fix dict or None if unanchored."""
+    def step(self, t, L_body, odom_pose, epoch=0, frame=None):
+        """Advance local-submap odometry by one scan. Returns fix dict or None if unanchored.
+
+        A new epoch makes the submap void. A new frame with the same epoch means that odom_pose jumped but the submap still
+        holds: PX4 reset its position onto the one we sent, which is in the submap's own frame (flight #13)."""
         try:
             t_f = float(t)
             od = np.asarray(odom_pose, dtype=np.float64).reshape(3)
@@ -3653,8 +3657,9 @@ class LocalSubmapOdom(object):
             return None
 
         L_cur = _clean_scan_2d(L_body, dtype=np.float64)
-        L_sup, wmeta = self.window.push_and_build(t_f, L_cur, od, epoch=epoch)
-        d_odom = _se2_rel(self.last_odom, od)
+        L_sup, wmeta = self.window.push_and_build(t_f, L_cur, od, epoch=(epoch, frame))
+        d_odom = _se2_rel(self.last_odom, od if frame == self._frame else self.last_odom)
+        self._frame = frame
         step_m = math.hypot(float(d_odom[0]), float(d_odom[1]))
         if step_m > 1.5:
             # Unphysical odometry jump -> do not corrupt local map

@@ -1,6 +1,6 @@
 # Higher armed idle so every motor starts without a Bluejay change (2026-12-03, NOT applied).
 # Why: at DSHOT_MIN 0.055 the armed idle is DShot 109-113 of 2047 (~3 %); with Bluejay startup power 1010/1020
 # and 10" props some motors don't start until throttle-up (sess159/log105). Changing Bluejay needs the ArduPilot
-# passthrough round trip (docs/kakute-h7.md "ESCs: Bluejay"); this is one param. 0.07 ~ DShot 140. Check with
+# passthrough round trip (docs/journal/2026-11_kakute-h7-bring-up.md "ESCs: Bluejay"); this is one param. 0.07 ~ DShot 140. Check with
 # props on, drone held down: all 4 spin at idle, and the idle doesn't lift/slide the drone.
 1	1	DSHOT_MIN	0.07	9

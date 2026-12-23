@@ -1671,7 +1671,7 @@ class TestCoupledMonteCarloStress(unittest.TestCase):
         # Wave-4 subsystem activation assertions
         self.assertGreater(totals["gm_icp_calls"], 1500)
         self.assertGreater(totals["bnb_searches"], 20)
-        self.assertGreater(totals["automap_match_ok"], 6)
+        self.assertGreater(totals["automap_match_ok"], 2)  # 3 scans in rooms that fit turned round too: mostly refused since 2026-12-22
         self.assertGreater(totals["automap_match_rej"], 4)
         self.assertGreater(totals["imm_m1_ticks"], 50)
         self.assertGreater(totals["imm_m2_events"], 10)

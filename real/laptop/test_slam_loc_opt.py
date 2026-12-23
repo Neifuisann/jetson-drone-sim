@@ -300,6 +300,29 @@ class TestLocalSubmapOdom:
         assert n_r3 >= 140, "expected >= 78%% rank-3 matches on sparse hover, got %d/180" % n_r3
         assert final_err < 0.35, "expected < 0.35 m drift vs %.2f m EKF drift, got %.3f m" % (raw_drift, final_err)
 
+    def test_reset_of_the_ekf_onto_our_own_position_keeps_the_submap(self):
+        # Flight #13: PX4 reset onto the lidar odometry, the submap was thrown away and "none" lasted 21 s
+        walls, rng = _make_rect_walls(-2.0, 12.0, -3.5, 3.5, step=0.05), np.random.default_rng(3)
+        true_pose = np.array([8.0, 0.5, 0.1])
+
+        def fly(epoch_after):
+            lo = sl.LocalSubmapOdom(win_scans=5)
+            scan = lambda: _raycast_room(walls, true_pose, n_rays=72, rng=rng, drop_prob=0.7, noise=0.01)  # noqa: E731
+            for k in range(10):
+                lo.anchor(k * 0.16, true_pose, true_pose, L_body=scan(), epoch=0, frame=0)
+            res = None
+            for k in range(60):
+                off = np.array([0.9, -0.4, 0.0]) if k < 30 else np.zeros(3)   # EKF 1 m off, then reset onto our position
+                res = lo.step(1.6 + 0.16 * k, scan(), true_pose + off, epoch=0 if k < 30 else epoch_after, frame=int(k >= 30))
+                if k == 0:
+                    lo.cur_pose = true_pose.copy()                             # the 1 m came slowly, before this
+            return res, lo
+
+        res, lo = fly(0)
+        assert res is not None and res["rank"] >= 2
+        assert math.hypot(*(lo.cur_pose[:2] - true_pose[:2])) < 0.15
+        assert fly(1)[0] is None                                               # any other reset still voids it
+
     def test_moving_frontier_and_adversarial_resets(self):
         walls = _make_rect_walls(-2.0, 14.0, -3.0, 3.0, step=0.05)
         # Add interior pillar so corridor stays rank-3 during travel

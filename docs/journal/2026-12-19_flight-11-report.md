@@ -1,7 +1,7 @@
 # Flight #11 report: RTH from the SC switch (2026-12-19, 20:29-20:35)
 
 Three short flights (`sess260/log100-102`) to try return-to-home (RTH) from the transmitter, with the fixes made after
-flight #10. What to do next is in the [handover](../handoff-2026-12-19.md).
+flight #10. What to do next is in the [handover](2026-12-19_handoff.md).
 
 ## Result
 

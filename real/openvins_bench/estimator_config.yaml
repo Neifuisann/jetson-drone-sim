@@ -41,8 +41,14 @@ max_msckf_in_update: 30 # how many MSCKF features to use in the update
 # three hall recordings. Those divergences turned out to be caused by leftover replay nodes loading the
 # laptop (docs/bench-vio.md); in clean replays both settings hold and 200 / 20000 is a little better in
 # xy and clearly in heading (102 m loop: yaw -3 deg vs -17 deg). Comment lines only here: OpenCV's YAML reader breaks on "key: value # a: b".
-fi_max_baseline: 200
-fi_max_cond_number: 20000
+# 1000 / 1000000 since 2026-12-22. A drone hovering in front of the open hall holds ~65 good tracks per camera, but at
+# 20000 nearly all of them failed this check (far away, no parallax yet), so 3-6 features were left and pos_supervisor.py
+# marked VIO unusable, although it was as accurate as ever (flight 13, lidar as reference, 2 s windows,
+# quality < 30 0.065 m median, quality >= 90 0.112 m). Offline replays (real/laptop/vio_offline.py), 20000 -> 1000000,
+# 10th percentile of the feature count 5 -> 17 (loop walk) and 9 -> 18 (131 m fast walk), error over 1-10 s the same,
+# end of the fast walk 5.6-16.8 m -> 3.7-8.4 m (4 of 4 noise seeds better), 6-8 % more time per frame on the laptop.
+fi_max_baseline: 1000
+fi_max_cond_number: 1000000
 dt_slam_delay: 1 # delay before initializing (helps with stability from bad initialization...)
 
 gravity_mag: 9.80 # magnitude of gravity in this location

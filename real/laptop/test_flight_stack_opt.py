@@ -824,6 +824,8 @@ try:
 
     # (c) Online map extension: preserve Room A cells + add East wing atomically; reject bad poses & huge outliers
     orig_occ = int(g_matched.occ.sum())
+    assert am.lock_pending and not am.frozen  # nothing is written before the lock is confirmed (2026-12-22)
+    am.lock_pending = False
     am.extend_period_s = 1.0
     am.extend_min_scans = 10
     am.extend_min_novel_pts = 50
@@ -1101,7 +1103,6 @@ try:
     app.processEvents()
     pix2 = win.grab()
     assert pix2.width() > 0 and pix2.height() > 0
-    # Note: do not call win.close() since Main.closeEvent calls os._exit(0)
     print("QT_HEADLESS_OK", flush=True)
 finally:
     try: win.slog.f.close()
@@ -1555,6 +1556,7 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
                 np.column_stack([xs, np.full_like(xs,  2.5)]),
                 np.column_stack([np.full_like(xs, -2.5), np.linspace(-2.0, 2.5, 101)]),
                 np.column_stack([np.full_like(xs,  2.5), np.linspace(-2.0, 2.5, 101)]),
+                np.column_stack([np.full(80, 1.0), np.linspace(-1.2, 2.5, 80)]),  # a bare rectangle fits turned by 180 deg
             ])
             w2 = np.vstack([
                 np.column_stack([xs, np.full_like(xs, -4.0)]),
@@ -1585,18 +1587,18 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
             wrong_scan = (w1[::4] * 0.45 + np.array([0.8, -0.6])).astype(np.float32)
             for i in range(4):
                 self.assertTrue(am.add_probe(20.0 + i * 0.5, wrong_scan, ek_ok))
-            matched1, _, _ = am.run_match(worker=None)
-            self.assertFalse(matched1)
+            matched1, _, _r1 = am.run_match(worker=None)
+            self.assertFalse(matched1, am.info + str({k: v for k, v in _r1.items() if k in ("path", "sota_score", "margin", "pose0", "n_pts", "mean_polar_conflict")}))
             self.assertEqual(len(am._probes), 0)
 
-            # Now feed 4 fresh steady hover scans from room 1 -> early-exits after checking ONLY 1/2 maps!
+            # 4 fresh steady hover scans from room 1. Both maps are searched: they are equally full, so either could win
             for i in range(4):
                 self.assertTrue(am.add_probe(35.0 + i * 0.5, w1[::4].astype(np.float32), ek_ok))
             self.assertTrue(am.probe_ready(37.0))
             matched2, g_hit, res2 = am.run_match(worker=None)
             self.assertTrue(matched2 and g_hit is not None, f"expected match on attempt #2: {res2}")
             self.assertEqual(am.active_map, "newest_room.npz")
-            self.assertEqual(res2.get("candidates_checked"), 1)
+            self.assertEqual(res2.get("candidates_checked"), 2)
 
     def test_vio_velocity_fallback_frame_and_lead_clamp(self):
         """Fix 1 (log25): OpenVINS velocity fallback rotates NED->FRD, checks features, and clamps lead."""
@@ -2456,7 +2458,7 @@ class TestDriftAndSelfHitFixes(unittest.TestCase):
 
 
 class TestBrightDoorwayDepth(unittest.TestCase):
-    """2026-12-19 sess257 (data_bench/flight_20261219_1621): facing a sunlit doorway at x = -5.8 m, depth-only
+    """2026-12-19 sess257 (data_bench/flight_sessions/20261219_162122): facing a sunlit doorway at x = -5.8 m, depth-only
     front bins jumped 83 / 105 / 152 / 283 cm between frames while the lidar saw 10.2-10.7 m, and PX4
     (CP_DIST 1.2) held the drone on full forward stick. Desk capture depth_cap_desk.npz: the IR glare fill
     greyed a ~13 % region identically in both cameras."""
@@ -3220,6 +3222,37 @@ class TestScSwitchRth(unittest.TestCase):
     def _modes(self, ex, since=0):
         return [tuple(c["params"][:3]) for c in ex.transport.commands[since:] if c["command"] == self.oe.CMD_DO_SET_MODE]
 
+    def test_sc_rth_starts_outside_the_fence_and_moves_home(self):
+        """Flight #14 run 2 (2026-12-23): SC refused twice at 15.30 and 15.35 m from home, fence 15.0 m."""
+        oe = self.oe
+        ex = self._exec(dry_run=True, pos=(15.35, 0.0, -1.4))
+        ex.home.update(n=0.0, e=0.0)
+        t = self._fly_sc(ex, 10.0, [(0.0, 5), (1.0, 60)])
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH, ex.last_reason)
+        self.assertGreater(ex._fence_radius(), 15.35)
+        # the way back may lead outwards first (round a corner): not clamped, but still limited
+        v = ex._apply_safety_shield(t, 0.3, 0.0, 0.0, 0.0)
+        self.assertNotIn("geofence_xy_clamp", v[4])
+        ex._lpos["x"] = 15.35 + ex.cfg.geofence_rth_margin_m
+        self.assertIn("geofence_xy_clamp", ex._apply_safety_shield(t, 0.3, 0.0, 0.0, 0.0)[4])
+        ex._lpos["x"] = 15.35
+        # a mission or idle state keeps the normal fence
+        ex.state = oe.STATE_ACTIVE_MISSION
+        self.assertEqual(ex._fence_radius(), 15.0)
+        self.assertIn("geofence_xy_clamp", ex._apply_safety_shield(t, 0.3, 0.0, 0.0, 0.0)[4])
+
+    def test_rth_outside_the_fence_still_needs_height_limits_and_missions_the_radius(self):
+        oe = self.oe
+        ex = self._exec(dry_run=True, pos=(15.35, 0.0, -3.6))  # too high
+        ex.home.update(n=0.0, e=0.0)
+        ex._lpos["dist_bottom"] = 3.6
+        ok, msg = ex.start_rth(10.0)
+        self.assertFalse(ok)
+        self.assertIn("geofence_ok", msg)
+        ex = self._exec(dry_run=True, pos=(15.35, 0.0, -1.4))
+        ex.home.update(n=0.0, e=0.0)
+        self.assertTrue(any(f.startswith("geofence_ok") for f in ex.check_entry_ready(10.0)["failures"]))
+
     def test_sc_up_starts_live_rth_and_middle_cancels(self):
         oe = self.oe
         ex = self._exec(dry_run=True)
@@ -3229,7 +3262,7 @@ class TestScSwitchRth(unittest.TestCase):
         self.assertTrue(ex.status(t)["rc_rth"]["active"])
         self.assertGreater(len(ex.transport.setpoints), 0, "setpoints really sent")
         n = len(ex.transport.commands)
-        t = self._fly_sc(ex, t, [(0.0, 1)])
+        t = self._fly_sc(ex, t, [(0.0, 4)])
         self.assertEqual(ex.state, oe.STATE_CANCELLED)
         self.assertIn("SC switch left up", ex.last_reason)
         self.assertEqual(self._modes(ex, n), [oe.PX4_MODE_POSCTL])
@@ -3241,7 +3274,7 @@ class TestScSwitchRth(unittest.TestCase):
         ex = self._exec()
         t = self._fly_sc(ex, 10.0, [(1.0, 40)])
         self.assertEqual(ex.state, oe.STATE_IDLE)
-        t = self._fly_sc(ex, t, [(0.0, 3), (1.0, 3)])
+        t = self._fly_sc(ex, t, [(0.0, 5), (1.0, 5)])
         self.assertIn(ex.state, (oe.STATE_ENTERING, oe.STATE_ACTIVE_RTH))
 
     def test_stick_cancel_then_sc_needs_cycle(self):
@@ -3254,7 +3287,7 @@ class TestScSwitchRth(unittest.TestCase):
         self.assertEqual(ex.state, oe.STATE_CANCELLED)
         t = self._fly_sc(ex, t, [(1.0, 20)])
         self.assertEqual(ex.state, oe.STATE_CANCELLED, "SC still up: no restart")
-        t = self._fly_sc(ex, t, [(0.0, 2), (1.0, 2)])
+        t = self._fly_sc(ex, t, [(0.0, 5), (1.0, 5)])
         self.assertIn(ex.state, (oe.STATE_ENTERING, oe.STATE_ACTIVE_RTH))
 
     def test_sc_up_refused_on_ground_stays_dry_run(self):
@@ -3263,7 +3296,7 @@ class TestScSwitchRth(unittest.TestCase):
         self.adv._seed_ready_exec(ex, t=10.0)
         ex.update_land_detected(10.0, landed=True, ground_contact=True)
         t = 10.0
-        for sc in (0.0, 0.0, 1.0, 1.0):
+        for sc in (0.0, 0.0, 1.0, 1.0, 1.0, 1.0):
             t += 0.05
             self.adv._refresh_telem(ex, t, nav=oe.NAV_POSCTL, landed=True)
             ex.update_rc(t, 0.0, 0.0, 0.0, 0.0, valid=True, aux=(sc, 0, 0, 0, 0, 0))
@@ -3279,8 +3312,9 @@ class TestScSwitchRth(unittest.TestCase):
         ex._initiate_landing(t, "rth_land")
         ex._land_accepted = True
         n = len(ex.transport.commands)
-        t += 0.05
-        self._tick(ex, t, 0.0, nav=oe.NAV_AUTO_LAND)
+        for _ in range(4):
+            t += 0.05
+            self._tick(ex, t, 0.0, nav=oe.NAV_AUTO_LAND)
         self.assertEqual(ex.state, oe.STATE_CANCELLED)
         self.assertEqual(self._modes(ex, n), [oe.PX4_MODE_POSCTL])
         # critical-battery landing: SC to middle does not abort it
@@ -3289,10 +3323,33 @@ class TestScSwitchRth(unittest.TestCase):
         ex2._initiate_landing(t, "critical_battery_land")
         ex2._land_accepted = True
         n = len(ex2.transport.commands)
-        t += 0.05
-        self._tick(ex2, t, 0.0, nav=oe.NAV_AUTO_LAND)
+        for _ in range(4):
+            t += 0.05
+            self._tick(ex2, t, 0.0, nav=oe.NAV_AUTO_LAND)
         self.assertEqual(ex2.state, oe.STATE_LANDING)
         self.assertEqual(self._modes(ex2, n), [])
+
+    def test_one_bad_rc_frame_does_not_cancel_the_landing(self):
+        """Flight #14 run 2 (2026-12-23), sess265_log101: aux1 1.0 -> -1.0 -> 1.0 within 8 ms while RTH was landing."""
+        oe = self.oe
+        ex = self._exec(dry_run=False)
+        t = self._fly_sc(ex, 10.0, [(0.0, 3), (1.0, 60)])
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        t = self._fly_sc(ex, t, [(-1.0, 1), (1.0, 6), (0.53, 1), (1.0, 6), (-1.0, 2), (1.0, 2)])
+        self.assertEqual(ex.state, oe.STATE_ACTIVE_RTH)
+        ex._initiate_landing(t, "rth_land")
+        ex._land_accepted = True
+        n = len(ex.transport.commands)
+        for sc in (1.0, -1.0, 1.0, 1.0, 1.0, 1.0):
+            t += 0.05
+            self._tick(ex, t, sc, nav=oe.NAV_AUTO_LAND)
+        self.assertEqual(ex.state, oe.STATE_LANDING)
+        self.assertEqual(self._modes(ex, n), [])
+
+    def test_bad_rc_frame_does_not_start_rth(self):
+        ex = self._exec(dry_run=True)
+        self._fly_sc(ex, 10.0, [(0.0, 5), (1.0, 1), (0.0, 10)])
+        self.assertEqual(ex.state, self.oe.STATE_IDLE)
 
     def test_switch_off_when_unmapped_index(self):
         oe = self.oe
@@ -3572,6 +3629,7 @@ class TestFlight13Fixes(unittest.TestCase):
             yield float(r[0]), (mm[i[j]:i[j + 1]] * 1e-3).astype(np.float32), ek
 
     def _auto(self, k, t_from, **kw):
+        kw.setdefault("probe_scans", 8)  # the fixture is 9 s long, the default 12 scans need 5 s
         am = self.ps.AutoMap(mode="auto", map_dir=self.tmp, **kw)
         for t, L, ek in self._scans(k):
             if t < t_from:
@@ -3622,9 +3680,9 @@ class TestFlight13Fixes(unittest.TestCase):
                     am.run_match()
                 self.assertTrue(am.status != "searching" or am.hold_self_map(t))
         self.assertEqual((am.status, am.active_map), ("matched", "small.npz"))
-        self.assertLess(t, 16.0)
+        self.assertLess(t, 18.0)  # first search after 12 scans (4.8 s) + fuller_wait_s 12 s
         self.assertEqual(asked[0], [small, hall])
-        self.assertTrue(len(asked) > 2 and all(a == [hall] for a in asked[1:]), asked)
+        self.assertTrue(len(asked) >= 2 and all(a == [hall] for a in asked[1:]), asked)
 
     def test_new_small_map_waits_for_the_saved_ones_but_not_forever(self):
         am = self.ps.AutoMap(mode="auto", map_dir=self.tmp)
@@ -3715,6 +3773,25 @@ class TestFlight13Fixes(unittest.TestCase):
             ex._check_vio_health(t)
         self.assertEqual(ex.state, self.oe.STATE_HOLDING)
 
+    def test_mission_goes_on_with_belly_velocity_only_when_asked(self):
+        ex, t0 = self._rth()
+        ex.state, ex.cfg.vel_aid_mission, t = self.oe.STATE_ACTIVE_MISSION, True, t0
+        while ex.state == self.oe.STATE_ACTIVE_MISSION and t < t0 + 60.0:
+            t += 0.05
+            ex.update_vio(t, quality=0, source="none", vel_src="belly")
+            ex._check_vio_health(t)
+        self.assertEqual(ex.state, self.oe.STATE_HOLDING)
+        self.assertAlmostEqual(t - t0, 35.0, delta=1.0)   # the same allowance as RTH
+
+    def test_fc_failsafe_is_not_reported_as_the_pilot(self):
+        for failsafe, word in ((True, "FC failsafe"), (False, "pilot_override")):
+            ex, t = self._rth()
+            self._move(ex, t + 0.05)
+            ex.update_status(t + 0.05, self.oe.ARMING_STATE_ARMED, 1, failsafe=failsafe)  # Altitude
+            ex.step(t + 0.05)
+            self.assertEqual(ex.state, self.oe.STATE_CANCELLED)
+            self.assertTrue(ex.last_reason.startswith(word), ex.last_reason)
+
     def test_flickering_position_does_not_renew_the_allowance(self):
         ex, t = self._rth()
         for _ in range(6):
@@ -3796,3 +3873,118 @@ class TestFlight13Fixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _v_air(source="vio", am=None, armed=2, landed=False):
+    return {"t": 0.0, "age": 0.1, "source": source, "auto_map": am or {},
+            "fc": {"land": {"landed": landed}, "status": {"arming_state": armed, "age": 0.1}}}
+
+
+class TestFlight14Console(unittest.TestCase):
+    """What the pilot must see and hear on flight #14 (2026-12-23): map lock, lost position, why RTH waits."""
+
+    def setUp(self):
+        import flight_console as fc
+        self.fc = fc
+
+    def test_map_note(self):
+        mn = self.fc.map_note
+        full = {"status": "matched", "active_map": "hall_ba_20261222.npz", "lock": "sure"}
+        self.assertEqual(mn(full), ("", True))
+        self.assertFalse(mn(dict(full, lock="checking"))[1])
+        self.assertIn("SMALL", mn(dict(full, active_map="auto_map_20261219_124037.npz"))[0])
+        self.assertEqual(mn({"status": "searching"}), ("", False))
+
+    def test_map_callout_once_and_only_in_the_air(self):
+        m = self.fc.RthVoiceMonitor()
+        said = lambda v: [x for _k, x, _p, _c in m._map_callout(v)]  # noqa: E731
+        hall = {"status": "matched", "active_map": "hall_ba_20261222.npz", "lock": "checking"}
+        self.assertEqual(said(_v_air(am=hall)), [])
+        hall = dict(hall, lock="sure")
+        self.assertEqual(said(_v_air(am=hall, landed=True)), [])
+        self.assertEqual(said(_v_air(am=hall)), ["Lidar map matched."])
+        self.assertEqual(said(_v_air(am=hall)), [])
+        self.assertEqual(said(_v_air(am=dict(hall, active_map="auto_map_1.npz"))), ["Small map only. Stay close."])
+        self.assertEqual(said(_v_air(am=hall, armed=1, landed=True)), [])
+        self.assertEqual(said(_v_air(am=hall)), ["Lidar map matched."])           # next flight
+
+    def test_lidar_odometry_is_a_position(self):
+        # the console said "Position aid lost." and showed EV UNKNOWN on it
+        import position_status as p
+        st = p.position_status({"age": 0.1, "source": "lidar_odom", "q": 60, "rate_hz": 10.0})
+        self.assertEqual((st.state, st.label), ("tracking", "LIDAR ODOM"))
+        self.assertIsNone(p.position_announcement("tracking", st.state))
+
+    def test_rth_note_and_refusal(self):
+        self.assertEqual(self.fc.rth_note({}), "")
+        t = self.fc.rth_note({"crumb": [12, 1.0, 2.0], "detour": [[1, 2], [3, 4]], "no_way_s": 4.2})
+        self.assertEqual(t, ", crumb 12, detour 2 pt, NO WAY 4 s")
+        self.assertEqual(self.fc.concise_rth_reason("position comes from lidar odometry alone (no VIO, no map fix): wait"),
+                         "V I O not ready")
+
+    def test_jetson_clock_is_set_by_itself(self):
+        """14 days behind on 2026-12-23. Never armed, recording, or with VIO running and the FC state unknown."""
+        fc, calls = self.fc, []
+
+        class Win(object):
+            _auto_clock = fc.Main._auto_clock
+            busy, _clock_busy, _clock_off_t, _clock_next_t = False, False, None, 0.0
+            st, _rec = {"vio_running": True}, {}
+            slog = types.SimpleNamespace(write=lambda *a: None)
+            say_sig = types.SimpleNamespace(emit=lambda s: calls.append(s))
+
+            def rec(self):
+                return self._rec
+
+            def msg(self, s):
+                pass
+
+        def fl(off, arming=1):
+            return {"jetson_clock_s": time.time() - off,
+                    "vio_px4": {"fc": {"status": {"arming_state": arming, "age": 0.1}}} if arming else None}
+        w = Win()
+        with mock.patch.object(fc.threading, "Thread") as th:
+            for bad in (fl(1.0), fl(1e6, 2), fl(1e6, None), {}):
+                w._auto_clock(bad, 100.0)
+                self.assertFalse(w._auto_clock(bad, 110.0))
+            w._rec = {"active": True}
+            w._auto_clock(fl(1e6), 100.0)
+            self.assertFalse(w._auto_clock(fl(1e6), 110.0))
+            w._rec = {}
+            self.assertFalse(w._auto_clock(fl(1e6), 120.0), "seen off for 3 s first")
+            self.assertTrue(w._auto_clock(fl(1e6), 124.0))
+            self.assertFalse(w._auto_clock(fl(1e6), 130.0), "one at a time")
+            run = th.call_args[1]["target"]
+        with mock.patch.object(fc.subprocess, "run", return_value=types.SimpleNamespace(returncode=3, stdout="x\n!! One time only: ssh")) as sp:
+            run()
+        self.assertEqual(sp.call_args[0][0][-1], "--clock")
+        self.assertIn("One time only", calls[-1])
+        with mock.patch.object(fc.threading, "Thread"):
+            self.assertFalse(w._auto_clock(fl(1e6), 1e6), "not installed on the Jetson: said once")
+
+    def test_fc_logs_are_found_by_path_and_size(self):
+        import fc_logs as fl
+        card = {"ls -l /fs/microsd/log": "/fs/microsd/log:\n drw-rw-rw-       0 sess9/\n drw-rw-rw-       0 sess265/\n"
+                                         " drw-rw-rw-       0 2026-12-24/\n -rw-rw-rw-      12 x.txt\nnsh> ",
+                # a size of 8 digits touches the mode bits: the first version lost every log over 10 MB
+                "ls -l /fs/microsd/log/sess265": " -rw-rw-rw-15252835 log100.ulg\n -rw-rw-rw-  404251 log102.ulg\nnsh> ",
+                "ls -l /fs/microsd/log/2026-12-24": " -rw-rw-rw- 8104118 09_10_11.ulg\r\nnsh> ", "ls -l /fs/microsd/log/sess9": ""}
+        logs = fl.card_logs(card.__getitem__)
+        self.assertEqual(logs, {"sess265/log100.ulg": 15252835, "sess265/log102.ulg": 404251, "2026-12-24/09_10_11.ulg": 8104118})
+        self.assertEqual(fl.match_ids({"a": 5, "b": 7, "c": 9}, {0: 7, 1: 5, 2: 9, 3: 9}), {"a": 1, "b": 0})
+
+    def test_fc_logs_of_one_boot_are_matched_together(self):
+        import fc_logs as fl
+        seen = [dict(wall=1000.0 + t, len=n, jetson=None, session="s") for t, n in ((0, 59.4), (122, 110.1), (291, 110.4), (900, 30.0))]
+        arms = [(40.0, 59.0), (162.3, 109.2), (331.2, 111.3), (939.5, 80.0)]  # the console lost the end of the last flight
+        self.assertEqual({i: c["wall"] for i, c in fl.match_boot(arms, seen).items()}, {0: 1000.0, 1: 1122.0, 2: 1291.0, 3: 1900.0})
+        self.assertEqual(fl.match_boot([(5.0, 77.0)], seen), {})
+
+    def test_hall_map_verdict(self):
+        import preflight as pf
+        h, o = pf.HALL_MAP, pf.OLD_HALL_MAP
+        self.assertEqual(pf.hall_map_verdict([h, "auto_map_1.npz"])[0], pf.OK)
+        self.assertEqual(pf.hall_map_verdict(["auto_map_1.npz"])[0], pf.FAIL)
+        self.assertEqual(pf.hall_map_verdict([h, o])[0], pf.FAIL)
+        self.assertEqual(pf.hall_map_verdict(["a%d.npz" % i for i in range(5)] + [h])[0], pf.FAIL)
+

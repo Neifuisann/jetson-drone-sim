@@ -5,7 +5,7 @@
 # velocity during 30-45 deg tilts, the EKF jumped 1.8 m while VIO was out. Rotated 180 deg: 0.17 m/s.
 # The driver passes the PB04's axes through unchanged. SENS_FLOW_ROT 4 was right for the PB04 in its
 # MAVLink mode (rock test 2026-12-01, kakuteh7_px4_pb04_gps.params); its BAMU frames report flow with the
-# heading 180 deg apart, as the module's spec draws it (docs/kakute-h7.md, the open rock-test item).
+# heading 180 deg apart, as the module's spec draws it (docs/journal/2026-11_kakute-h7-bring-up.md, the open rock-test item).
 # Back to 4 (MAVLink mode only): real/params/fc_backup/kakuteh7_px4_1170_20261202_1956.params.
 # Vehicle-Id Component-Id Name Value Type
 1	1	SENS_FLOW_ROT	0	6

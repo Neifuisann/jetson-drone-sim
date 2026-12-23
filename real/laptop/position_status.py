@@ -55,7 +55,7 @@ def position_status(v, cam=None):
         if waiting_on_ground(v, cam) and not v.get("session") and v.get("why") == "no vio":
             return PositionStatus("standby", "EV STANDBY", "still on ground; waiting for motion")
         return PositionStatus("lost", "NO POSITION AID", "no active position source")
-    if not legacy and src not in ("vio", "lidar", "lidar_r2"):
+    if not legacy and src not in ("vio", "lidar", "lidar_r2", "lidar_odom"):
         return PositionStatus("unknown", "EV UNKNOWN", "unrecognized position source")
     if not _nonnegative(v.get("q")) or v["q"] < 50:
         return PositionStatus("lost", "NO POSITION AID", "quality low or unavailable")
@@ -68,7 +68,10 @@ def position_status(v, cam=None):
     detail = "fix age unknown"
     if src in ("vio", "lidar_r2") and _nonnegative(age):
         detail = "VIO input age %.0f ms at update" % age
-    label = "VIO" if legacy else {"vio": "VIO", "lidar": "LIDAR", "lidar_r2": "LIDAR R2"}[src]
+    label = "VIO" if legacy else {"vio": "VIO", "lidar": "LIDAR", "lidar_r2": "LIDAR R2",
+                                       "lidar_odom": "LIDAR ODOM"}[src]
+    if src == "lidar_odom":  # a real position measured from scan to scan, but its error only grows (2026-12-23)
+        detail = "scan to scan only, no VIO or map: error grows"
     return PositionStatus("tracking", label, detail)
 
 

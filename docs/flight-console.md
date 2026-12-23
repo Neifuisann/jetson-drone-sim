@@ -13,7 +13,9 @@ obstacles + depth, and logging. Built 2026-12-03 after the log67 crash (journal
 | Checks in a terminal (exit 1 on any FAIL) | `python3 real/laptop/preflight.py` (FC over USB if plugged, else over DDS while VIO runs; `--no-fc` skips it) |
 | One fix | `python3 real/laptop/preflight.py --fix sync` (names: `wfb_gs`, `wifi_ap`, `jetson_services`, `jetson_clock`, `sync`, `start_vio`, `apply_profile`) |
 | Motor test, props OFF | console button, or `python3 real/laptop/preflight.py motortest` |
-| Newest FC log over USB | console button, or `python3 real/laptop/preflight.py fclog [--id N]` -> `data_bench/fclog/` |
+| All new FC logs over USB | console button, or `python3 real/laptop/fc_logs.py [--list]` -> `data_bench/fclog/fc_<date>/`, each matched to its flight |
+| Everything after a flight | `scripts/ros.sh python3 real/laptop/after_flight.py`: FC logs, the Jetson's bags and logs into the session folder, flight list, health reports (`--dry-run` looks only) |
+| Jetson clock | set by itself on every connect (see "Clock and logs" below); one-time setup `ssh -t jetson 'sudo bash ~/drone_ws/scripts/install_clock.sh'` |
 
 ## Screen (DJI-style, 2026-12-12)
 
@@ -142,7 +144,7 @@ and 15 Hz active dotted depth). Untick it (`--no-alternate`) for a passive-depth
   to the FC (`/fmu/in/vehicle_visual_odometry`, `/fmu/in/obstacle_distance`) and `/scan`. Raw stereo IR images
   (9.2 MB/s) are OFF by default (tick **+IR** to include them): recording raw IR next to live VIO + obstacles
   caused 37 s SD writeback stalls (`obstacle_distance` gaps 1-2 s, 11x CollisionPrevention Hold) in `log85`.
-- FC ULog on its SD card; **Download FC log** fetches the newest one.
+- FC ULog on its SD card; **Download FC log** fetches every log over 1 MB that is not on the laptop yet.
 
 ## Jetson side
 
@@ -183,3 +185,27 @@ live IR (`:5601`) video while an active console client is polling (`< 10 s` time
   recovers the stream immediately.
 - New screen not yet used on the real link: the bursty test was offline (`video_ab`), the render test used the
   live Jetson state with local test video.
+
+## Map lock, lidar odometry and RTH detail (2026-12-23)
+
+- "Lidar map" row and MAP chip: green only for a confirmed lock on a hall map. Orange with "checking the match, wait" or "SMALL MAP: stay within 4 m" otherwise.
+- Spoken in the air, once per flight and map: "Lidar map matched." or "Small map only. Stay close."
+- Position source `lidar_odom` shows as LIDAR ODOM. It is a real position, but its error grows with distance.
+- RTH line adds the next breadcrumb, detour points and "NO WAY n s". A mission refused because only lidar odometry is there is spoken as "V I O not ready".
+- Pre-flight "Hall map" (map swapped back 2026-12-23) fails if `hall_merged_20261220.npz` is missing, too old for Auto-Map's list of 5, or `hall_ba_20261222.npz` is still beside it. "Jetson scripts" now also compares
+  `scan_loc.py`, `gauss_odom.py`, `nav_primitives.py`, `home_anchor.py` and `vio_bench.sh`.
+
+## Clock and logs (2026-12-23)
+
+The Jetson has no clock battery: each boot started at 2026-12-09 17:36, so on flight #14 it was 14 days behind and its bags, the console and the FC logs
+had to be matched by hand. Now:
+
+- **Jetson:** the console compares the clocks on every connect. When they differ by more than 2 s for 3 s, it runs `real/laptop/field_start.sh --clock`,
+  which sets the clock and restarts VIO (keep the drone still). It never does this while the FC is armed, while a recording runs, or while VIO runs and
+  the FC's state is unknown. At most one try a minute. The next boot starts from the last set time.
+- **One time only:** `real/jetson/install_clock.sh` on the Jetson, with its password. It allows one root-owned program, `/usr/local/sbin/drone-set-clock`, which
+  can only set a date between 2026-12-01 and 2036. `--undo` removes it. Without it the console says so once and flying still works.
+- **FC:** takes its date from the Jetson (`UXRCE_DDS_SYNCC 1`, [kakute-h7.md](kakute-h7.md)).
+- **FC logs:** `real/laptop/fc_logs.py` looks at the 8 newest boots and 8 newest days on the card, finds the download id of each file by its size, and skips
+  what `data_bench/fclog/index.json` already has. It matches all logs of one boot to the armed times in `console.jsonl` with one clock offset. Checked on the
+  15 flight logs of 2026-12-19..23: all matched (length alone put 2 of them on the wrong flight).

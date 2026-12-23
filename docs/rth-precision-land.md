@@ -34,7 +34,7 @@ evening and not flown:
 | Problem found | Fix | Evidence |
 |---|---|---|
 | An obstacle less than `min_standoff_m` 1.04 m from home makes home unreachable for A*. RTH flew detours toward it until the 36 s stagnation hold (room replay, box 1.0 m from home: 77 s, 16 m) | Home blocked = a real return (not an occlusion shadow) `< 1.04 m` from home for 1.0 s (exit at 1.19 m). RTH then flies to the nearest free spot (clearance `standoff_m` + 0.05 m) within 2.6 m of home, faces home, waits 8 s (`home_blocked_wait_s`) and holds; if it clears (a person walks away) it resumes and lands. No 0.10 m progress toward that spot for 12 s = hold where it is. Occlusion-shadow cells within 1.56 m of home are dropped (a box 1.1-1.3 m from home hid home behind its shadow). Within 0.30 m of home with no progress for 3 s counts as arrived (an obstacle 1.05-1.15 m away kept the shield from the 0.12 m arrival) | `TestFlight9Fixes`: wall / 0.9 m box at 0.90-1.00 m hold 0.30-0.50 m from home in 14-31 s; 1.05-1.30 m all land 0.00-0.29 m from home (before: wall 1.05 m and every box `<= 1.3 m` held). Flight #9 room, box 1.0 m from home: holds 2.0 m out after 34 s, 5.3 m flown. Flight #8 room 7/7 and flight #9 room 7/7 starts still land, 4/4 boxes 1.8 m from home land with `>= 1.38 m` clearance |
-| Live meant restarting the stack with `--offboard-args "--enable-live"` | Console button "RTH mode: DRY-RUN / LIVE" -> `POST /live/set {"live": true}` (bench_ctl proxies it). LIVE only on the ground, disarmed, no task running; it lasts one flight: the next disarm puts the node back in dry-run. Going back to dry-run needs no confirm | `test_live_switch_*`, console `test_rth_live_switch_button_2026_12_19`; on the Jetson 2026-12-19 19:25: bad value 400, LIVE 200 (`dry_run` false in `.offboard.json`), dry-run 200 |
+| Live meant restarting the stack with `--offboard-args "--enable-live"` | Console button "RTH button: DRY-RUN / LIVE" (named "RTH mode" until 2026-12-23; it is only about the RTH button on the laptop, SC up is always live) -> `POST /live/set {"live": true}` (bench_ctl proxies it). LIVE only on the ground, disarmed, no task running; it lasts one flight: the next disarm puts the node back in dry-run. Going back to dry-run needs no confirm | `test_live_switch_*`, console `test_rth_live_switch_button_2026_12_19`; on the Jetson 2026-12-19 19:25: bad value 400, LIVE 200 (`dry_run` false in `.offboard.json`), dry-run 200 |
 | A dry-run RTH that reached the landing ended in FAULT (no Auto.Land to confirm), and the decision log kept writing 1,400 idle lines after a cancel | Dry-run landing ends IDLE with "dry-run: would command Auto.Land here"; the log stops 5 s after CANCELLED / FAULT / IDLE | `test_dry_run_landing_ends_idle_not_fault` |
 
 RTH is never battery-gated above critical: it ignores the 3.75 V/cell mission reserve and refuses only below
@@ -125,7 +125,12 @@ Still open:
   AGL `>= 0.5 m`, home error `<= 0.3 m`. The pilot stands `>= 2 m` from home. Landing accuracy is the EKF's: flight
   #10's ~1 m error was drift (lidar matched no saved map, 65 % of scans rejected).
 - `sb_aux_index` is `None`: the SB switch is seen only through the FC mode change.
-- Live: the SC switch (above), the console "RTH mode" button (one flight), or `--offboard-args "--enable-live"`.
+- Live: the SC switch (above) always is, whatever the console shows. The laptop's own RTH button needs "RTH button: LIVE" (one flight) or
+  `--offboard-args "--enable-live"`.
+- SC counts after 0.15 s in the new position (`rc_rth_debounce_s`, 2026-12-23): one bad radio frame cancelled the landing in flight #14 run 2
+  ([kakute-h7.md](kakute-h7.md), "Receiver bytes lost").
+- RTH may start outside the 15 m fence since 2026-12-23. The fence radius then grows to the farthest point flown + 1.50 m for that RTH only;
+  the height limits still apply. Flight #14 run 2 was refused twice, at 15.30 and 15.35 m.
 
 ## Print and orientation
 
@@ -177,6 +182,12 @@ randomized CUDA flights (`rl/mc_opt_rth_mission_20261216.json`):
 - **Outbound breadcrumbs (`BreadcrumbTrail`)**: records safe visited airborne
   NED poses (`h >= 0.45 m`, 360° clearance `>= 0.85 m`, `0.45 m` spacing,
   `0.40 m` loop pruning) with live line-of-sight shortcutting during RTH.
+  Since 2026-12-23 progress (the 36 s "dead end" timer) counts along the breadcrumbs, and on longer ways RTH aims up to 1.6 m further along
+  them than the crumb it is level with (`breadcrumb_ahead_max_m`), because drift moves the line sideways into walls. 110 m building:
+  [journal](journal/2026-12-22_map-lock-and-vio.md), section 6. 5 of 5 SITL round trips of 220 m; not flown on the drone.
+  When no detour is found RTH hovers, looks to both sides and plans again for 34 s before it holds (`dead_end_patience_s`, 2 s until 2026-12-23; section 8).
+  Beside the breadcrumbs by up to 3 % of the way flown (2.5-5 m) counts as drift, and when the line lies behind a wall RTH follows the corridor it sees
+  (`_in_sight_beside`, `squeeze_margins_m`; section 9).
 - **Cruise & reactive shield**: `cruise_speed_ms = 0.55`, `detour_speed_ms = 0.48`,
   `max_accel_xy_ms2 = 1.20`, `yaw_rate_max_rads = 0.244` (14 deg/s for OpenVINS
   tracking), gentle `0.24 m/s` omni final creep when `<= 0.75 m` from verified-

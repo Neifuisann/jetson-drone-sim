@@ -793,6 +793,32 @@ class TestRT5NoTagRthAndOffboardHandoff(unittest.TestCase):
             "healthy supervisor recovery + low battery!" % (ex.state, ex.active_mode),
         )
 
+    def _mission_with_dropout(self, nav=oe.NAV_OFFBOARD):
+        """Mission in flight, 2.5 s without a position source, then a healthy one again; returns the executive."""
+        ex = oe.OffboardExecutive(config=oe.ExecConfig(dry_run=False, require_rc=False, require_battery=True, require_obs=True,
+                                                       require_vio=True, vio_drop_timeout_s=2.0))
+        self._enter_active_rth(ex)
+        ex.state, ex.active_mode, ex.rth_ctrl = oe.STATE_ACTIVE_MISSION, "mission", None
+        ex.mission_ctrl = mnav.MissionNav({"name": "m", "frame": "home_ned", "tasks": [
+            {"type": "goto", "n": 8.0, "e": 0.0, "agl": 1.0}]})
+        for i in range(60):
+            t = 4.0 + i * 0.05
+            self._feed_exec(ex, t, nav=oe.NAV_OFFBOARD, src="none", q=0)
+            ex.step(t)
+        self.assertEqual(ex.state, oe.STATE_HOLDING)
+        for i in range(150):
+            t = 7.0 + i * 0.05
+            self._feed_exec(ex, t, nav=nav, src="lidar", q=100)
+            ex.step(t)
+        return ex
+
+    def test_mission_goes_on_after_a_position_dropout(self):
+        """2026-12-23: it hovered until the pilot or the battery ended the delivery; only RTH resumed."""
+        self.assertEqual(self._mission_with_dropout().state, oe.STATE_ACTIVE_MISSION)
+
+    def test_held_mission_does_not_resume_against_the_pilot(self):
+        self.assertNotEqual(self._mission_with_dropout(nav=oe.NAV_POSCTL).state, oe.STATE_ACTIVE_MISSION)
+
     def test_rt07b_vio_loss_rth_self_kills_into_holding_on_next_tick(self):
         """[P0 RT-07b] offboard_exec.py:1138-1157,1770-1785:
         When ACTIVE_MISSION triggers vio_loss_rth on ekf_vel_suspect/none, start_rth() does NOT
