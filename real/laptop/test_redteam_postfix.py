@@ -773,6 +773,7 @@ class TestRT5NoTagRthAndOffboardHandoff(unittest.TestCase):
         cfg = oe.ExecConfig(
             dry_run=False, require_rc=False, require_battery=True, require_obs=True,
             require_vio=True, vio_drop_timeout_s=2.0,
+            rth_suspect_lidar_s=2.0,  # default 9 s: a lidar position rides out a short one; here it must hold first
         )
         ex = oe.OffboardExecutive(config=cfg)
         self._enter_active_rth(ex)

@@ -284,6 +284,7 @@ class ExecConfig(object):
         "esc_debounce_s": 3.0,
         # VIO / EKF / FC health (log13/sess229: brief vio_q<50 dips ok while EKF+flow+lidar hold)
         "vio_drop_timeout_s": 5.0,
+        "rth_suspect_lidar_s": 9.0,  # RTH with a lidar position but a suspect EKF velocity: hold only after this long
         "mission_resume_ok_s": 3.0,     # a mission held by a position drop-out goes on after this long on a healthy source
         "vio_loss_action": "hold",  # "hold" or "rth"
         # RTH on belly velocity (2026-12-22): with no position source, PX4 still gets the belly camera's velocity and its
@@ -2574,7 +2575,15 @@ class OffboardExecutive(object):
                     # Total supervisor loss (none/stale) or EKF velocity poisoning during RTH must hold
                     # rather than flying/landing blindly on dead-reckoned or poisoned EKF; mark paused
                     # so healthy recovery resumes RTH automatically instead of deadlocking forever.
-                    if (src in ("none", "holdover", "land")
+                    # One bad velocity reading keeps ekf_vel_suspect on for 6 s (pos_supervisor ekf_suspect_hold_s), longer than
+                    # vio_drop_timeout_s, so every single one stopped RTH. On a map-locked lidar position go on at the capped
+                    # speed until rth_suspect_lidar_s (flight #15 run 3: 4 s hold, lidar 96 % matched, velocity 0.2 m/s off).
+                    lidar_ok = (src == "lidar" and _age_ok(t, vo["t"], self.cfg.max_vio_age_s)
+                                and vo["lag_ms"] <= self.cfg.max_vio_lag_ms)
+                    if (lidar_ok and vo.get("ekf_vel_suspect")
+                            and (t - self._vio_bad_since) < self.cfg.rth_suspect_lidar_s):
+                        pass
+                    elif (src in ("none", "holdover", "land")
                             or not _age_ok(t, vo["t"], self.cfg.max_vio_age_s)
                             or vo.get("ekf_vel_suspect")):
                         reason = "VIO/supervisor lost during RTH > %.1f s (src=%s, ekf_pois=%s)" % (

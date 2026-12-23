@@ -505,10 +505,12 @@ So starting RTH outside the fence and the new map rule have now flown. SC did no
 **VIO rejected by its own takeover.** 9 heading rejections ("ydrift", 16-17 deg) in run 1, 3 in run 2, 1 in run 3, with 15-26 features. At takeover `step()` aligned VIO to
 the EKF heading, while the check in `on_vio_pose()` compares it with the last lidar heading carried by the gyro. With the two 6-17 deg apart VIO was thrown out about 0.4 s later and
 tried again after 2.6 s. The same loop is in flights #11 and #12 after landing. Fix: take the lidar heading at takeover and slew the difference out. Test
-`test_vio_takeover_keeps_lidar_heading`: 16 deg apart, 3 rejections before, 0 after. **Not on the Jetson yet**: full tests and replays are running.
+`test_vio_takeover_keeps_lidar_heading`: 16 deg apart, 3 rejections before, 0 after. Replays, 8 flights, 3 runs each of old and new
+code (48): 25 heading rejections with the old code, 0 with the new. Position error p95 against the truth is the same within the run-to-run spread on 7 flights, and 1.20 m (0.85-3.02) against
+2.84 m (2.14-3.09) on #12.2. Source changes 1,088 -> 1,025: most of the switching has other causes. **In the repo, not on the Jetson yet, not flown.**
 
 **The 4 s hold.** One suspicious velocity reading keeps `ekf_vel_suspect` on for 6 s, but RTH gives up after 5 s. The lidar matched 83-98 % of its points and the EKF velocity was at
-most about 0.2 m/s from the slope of the position sent to it. Fix (`rth_suspect_lidar_s` 9 s): on a map-locked lidar position RTH goes on at the capped speed for up to 9 s. **Not on the Jetson yet.**
+most about 0.2 m/s from the slope of the position sent to it. Fix (`rth_suspect_lidar_s` 9 s): on a map-locked lidar position RTH goes on at the capped speed for up to 9 s. Regression test only, no replay or SITL. **In the repo, not on the Jetson yet, not flown.**
 
 **Yaw trim: something on the frame turns between flights.** Hover medians from the FC logs:
 

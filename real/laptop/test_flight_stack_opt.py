@@ -3764,6 +3764,20 @@ class TestFlight13Fixes(unittest.TestCase):
             self.assertEqual(ex.state, self.oe.STATE_HOLDING, kw)
             self.assertLess(t - t0, 6.0, kw)
 
+    def test_one_bad_velocity_reading_does_not_stop_rth_on_a_lidar_position(self):
+        # Flight #15 run 3 (2026-12-23 16:51): the 6 s ekf_vel_suspect latch outlasted the 5 s drop timeout.
+        ex, t0 = self._rth()
+        t, cmds = self._outage(ex, t0, 6.5, source="lidar", suspect=True)
+        self.assertEqual(ex.state, self.oe.STATE_ACTIVE_RTH, ex.last_reason)
+        self.assertLessEqual(max(math.hypot(*c["vel_ned"][:2]) for c in cmds[20:]), ex.cfg.vio_degraded_speed_ms + 1e-6)
+        ex, t0 = self._rth()  # lasting: it still holds
+        t, _ = self._outage(ex, t0, 20.0, source="lidar", suspect=True)
+        self.assertEqual(ex.state, self.oe.STATE_HOLDING)
+        self.assertAlmostEqual(t - t0, 9.0, delta=1.0)
+        ex, t0 = self._rth()  # VIO or lidar odometry is no map position: as before
+        t, _ = self._outage(ex, t0, 20.0, source="lidar_odom", suspect=True)
+        self.assertLess(t - t0, 6.0)
+
     def test_mission_never_goes_on_with_belly_velocity(self):
         ex, t = self._rth()
         ex.state = self.oe.STATE_ACTIVE_MISSION

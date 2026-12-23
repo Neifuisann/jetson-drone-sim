@@ -61,6 +61,43 @@ class RecoveryTest(unittest.TestCase):
                 self.assertLessEqual(np.linalg.norm(innovation(follow) - innovation(after)),
                                      .1 * s.v_nudge_max + 1e-8)
 
+    def test_vio_takeover_keeps_lidar_heading(self):
+        # Flight #15 (sess 20261223_164353): after a lidar relock the EKF heading was still 16 deg off. VIO was aligned to the EKF
+        # heading at takeover, then judged against the lidar heading, rejected ("ydrift"), and taken again: a 2.6 s loop.
+        def run(off_deg, vio_turns=False):
+            s = PositionSupervisor()
+            sources, rejected, steps, prev = [], 0, [], None
+            for i in range(1200):
+                t = i * .02
+                s.on_ekf_att(t, (1., 0., 0., 0.))
+                s.on_ekf_gyro(t, 0., 0.)
+                s.on_ekf_lpos(t, 0., 0., -1.2, 0., 0., 0.)
+                if i % 5 == 0 and t < 6.:
+                    s.on_lidar_fix(t, (0., 0., -math.radians(off_deg) if t >= 3. else 0.), 3, .9, 40)
+                if i % 2 == 0:
+                    a = math.radians(20. * (t - 10.)) if vio_turns and t > 10. else 0.
+                    s.on_vio_pose(t, (0., 0., -1.2), (0., 0., math.sin(a / 2), math.cos(a / 2)), None, t,
+                                  prealigned_ned=True, ext_quality=100)
+                    rejected += s.vio_state["why"].startswith(("ydrift ", "yramp "))
+                if i % 5 == 0:
+                    out = s.step(t)
+                    if t > 6.:
+                        sources.append(out["source"])
+                        if prev is not None:
+                            steps.append(abs(math.remainder(out["pub_yaw"] - prev, 2 * math.pi)))
+                        prev = out["pub_yaw"]
+            return sources, rejected, max(steps)
+
+        for off in (-16., 0., 10., 16.):
+            with self.subTest(off=off):
+                sources, rejected, step = run(off)
+                self.assertEqual(rejected, 0)
+                self.assertNotIn("holdover", sources)
+                self.assertEqual(sources[-1], "vio")
+                self.assertLess(math.degrees(step), .5)  # the offset is slewed out, never stepped
+        # VIO that really turns away from the gyro must still be thrown out.
+        self.assertGreater(run(10., vio_turns=True)[1], 0)
+
     def test_relock_with_rejected_scans(self):
         # Flight 147 pos_lidar_20261212_125944.csv, t_scan 1797080660.535
         # through 1797080661.526. Map residuals = pose - prior_ekf in FLU.

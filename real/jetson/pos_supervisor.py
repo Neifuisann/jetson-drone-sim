@@ -5466,16 +5466,21 @@ class PositionSupervisor(object):
 
             if cand_source == "vio":
                 # Re-anchor VIO transform at vs["stamp"] so (vs + vio_prop) equals anchor_xy/anchor_yaw at now
+                # Heading: the last lidar heading carried by the gyro, like on_vio_pose and lidar_r2. With the EKF's heading
+                # here, an EKF still 6-17 deg off after a lidar relock got VIO rejected ("ydrift") 0.4 s after every takeover,
+                # in a 2.6 s loop with 25 good features (sess 20261223_164353, 20261220_161906, 20261219_202902).
                 vs = self.vio_state
                 if "p_L" in vs and "R_BL" in vs:
+                    pred_yaw_v = self._gyro_pred_yaw(vs["stamp"])
                     self._align_vio(
                         vs["p_L"], vs["R_BL"], vs["stamp"], now,
                         target_xy=[anchor_xy[0] - vio_prop[0], anchor_xy[1] - vio_prop[1]],
-                        target_yaw=wrap_pi(anchor_yaw - vio_prop[2]),
+                        target_yaw=pred_yaw_v if pred_yaw_v is not None else wrap_pi(anchor_yaw - vio_prop[2]),
                         clear_vel=False,
                     )
                     ref_xy = list(anchor_xy)
-                    ref_yaw = anchor_yaw
+                    # the difference to the EKF goes into corr_yaw and is slewed out, as for a lidar fix
+                    ref_yaw = wrap_pi(pred_yaw_v + vio_prop[2]) if pred_yaw_v is not None else anchor_yaw
                 self.corr_xy = [ref_xy[0] - anchor_xy[0], ref_xy[1] - anchor_xy[1]]
                 self.corr_yaw = wrap_pi(ref_yaw - anchor_yaw)
                 self._r2_using_vio = False
