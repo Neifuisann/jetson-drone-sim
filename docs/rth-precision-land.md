@@ -57,7 +57,23 @@ valid, home set). A refused start is logged ("SC up: RTH refused: ...") and stay
 shows `SC UP / middle / down (aux1 +1.00)`. Bench check 2026-12-19: SC up = `aux1 +1.00` (ch7 confirmed); if the
 transmitter layout changes, find SC's channel and change `RC_MAP_AUX1`. Turn it off with `rc_rth_aux_index None` in `offboard_exec.py`.
 
-## Flying while turning (2026-12-23, not flown)
+## In the repo, not on the Jetson (2026-12-24)
+
+- RTH waits up to 15 s over home while more than 0.30 m of map correction is still open (`map_owed_max_m`, `map_owed_wait_s`), because flight #17 run 2 landed 1.2-1.5 m off that way.
+  A map that falls silent does not end the wait: the descent needs 2 s of map samples with less owed (`owed_ok_s`), or the 15 s. Position lost altogether over a checked spot: it lands after about 5 s.
+- Narrow gaps: walls more than 45 deg off the way may come to 1.00 m, blocked breadcrumbs are skipped after 8 s of standing (journal 2026-12-22 section 21).
+- Our own printed sheet (IDs 45, 16, 23) seen in 8 frames in a row is believed up to 2.5 m from the believed home (`pad_home_id_max_disagreement_m`),
+  any other tag up to 1.25 m as before. RTH takes a tag up to the same 2.5 m (`pad_max_offset_m`, one number for both); a tag further away is ignored, it no longer stops RTH. Use each ID on one sheet only.
+  Sheet B (IDs 104, 4, 36) is for the delivery place: RTH ignores it, a delivery ignores sheet A ([offboard-mission.md](offboard-mission.md), `marker`). Tag guidance is still off by default.
+- **Never lay out two sheets with the same letter.** With both in view their markers can be mixed: 33 of 131 finds in made-up pictures (2026-12-24). One A at home, one B at the delivery place.
+- With it on, no sheet in view and home possibly more than 0.70 m off (`safety.pos_err_m`), RTH turns once on the spot (360 deg at 15 deg/s, 60 s at most, `pad_search_*`)
+  before it lands without the sheet. Without a sheet this costs 24 s.
+- D430 silent for 0.8 s: the drone moves only over ground it has seen or flown over in the last 180 s, at 0.30 m/s, else it stops
+  (`depth_blind_slow` / `depth_blind_stop`). A mission turns home after 3.3 s, and does not start without depth. Before, the lidar's "clear"
+  hid it. It stops again behind the RTH patience timers and then holds: take over by hand.
+- After the fence bends a command, the obstacle check runs again on the new direction.
+
+## Flying while turning (flown on flight #17, 2026-12-23)
 
 Until flight #16 RTH stood still until the nose pointed along the way, so that the depth camera leads: it is the only sensor that sees things below the
 lidar. In the four RTHs of flight #16 that cost 52 s, with yaw at 14 deg/s (the VIO limit, unchanged). For 49 of the 52 s the camera had already seen the
@@ -102,7 +118,7 @@ measures the EKF error over home directly:
 
 | Part | What it does | Default |
 |---|---|---|
-| `home_anchor.py` (`pos_supervisor` lidar thread) | Stores 12-30 levelled scans while hovering within 0.40 m of the lift-off point in the first 15 s after take-off, in the EKF frame of that moment. Within 1.5 m of it (EKF minus the current lock), matches 0.8 s of merged scans to them (ICP + ±1.5 m / ±12° search) at 4 Hz. Accepts a fix only if rank 3, ≥ 30 points within 0.10 m, ≥ 60 % of overlapping points within 0.10 m, median residual ≤ 0.075 m, and it fits the scan clearly better than "the EKF is right" (≥ 20 % and ≥ 10 more points), or both agree. Locks on 3 fixes within 3 s that agree within 0.25 m. Resets on leaving the 1.5 m circle and at disarm | on; `--no-home-anchor` turns it off |
+| `home_anchor.py` (`pos_supervisor` lidar thread) | Stores 12-30 levelled scans while hovering within 0.40 m of the lift-off point in the first 15 s after take-off, in the EKF frame of that moment. Within 1.5 m of it (EKF minus the current lock), matches 0.8 s of merged scans to them (ICP + ±2.5 m / ±12° search) at 4 Hz. Takes an error up to 2.6 m (1.6 m until 2026-12-24: flight #19.2 was 1.84 m off and got no correction, [journal 41](journal/2026-12-22_map-lock-and-vio.md)). Accepts a fix only if rank 3, ≥ 30 points within 0.10 m, ≥ 60 % of overlapping points within 0.10 m, median residual ≤ 0.075 m, and it fits the scan clearly better than "the EKF is right" (≥ 20 % and ≥ 10 more points), or both agree. Locks on 3 fixes within 3 s that agree within 0.25 m. Resets on leaving the 1.5 m circle and at disarm | on; `--no-home-anchor` turns it off |
 | `.vio_px4.json` `home_anchor` | `ok`, `err_n`, `err_e` (EKF minus true position, m), `lock_age_s`, `inside`, `ready`, last fix metrics | written at 5 Hz |
 | `offboard_exec` | passes a lock younger than 2 s as `home_shift`; "matching but not locked" as `home_pending` | `home_anchor_enabled` True |
 | `rth.py` | Aims at home plus the correction and freezes the correction once descent starts. In `acquire` with home > 0.25 m away and height ≥ 0.55 m, re-enters `return` at cruise speed. Waits up to 3 s over home while `home_pending` | `home_shift_max_m` 1.6, `home_reshift_m` 0.25, `home_anchor_wait_s` 3.0 |
@@ -165,7 +181,7 @@ marker towards the tail. Align the nose with the opposite short edge.
 | A3 | 297 × 420 | 252 | 48 | 48 | 168 |
 | A4 | 210 × 297 | 180 | 36 | 30 | 124 |
 
-All IDs use `DICT_4X4_50`. The inner code sits in the white middle of ID 45.
+All IDs of sheet A use `DICT_4X4_50`; on sheet B 104 (big) is our own code, 4 (middle) and 36 (aft) are from that list, sizes as on A. The inner code sits in the white middle of ID 45.
 The 0.22 m lever inferred from `log142` puts the origin outside the vertical
 field at 0.196 m range; ID 23 provides the same origin through its known
 168 mm aft offset and detected orientation.
@@ -206,6 +222,7 @@ randomized CUDA flights (`rl/mc_opt_rth_mission_20261216.json`):
   them than the crumb it is level with (`breadcrumb_ahead_max_m`), because drift moves the line sideways into walls. 110 m building:
   [journal](journal/2026-12-22_map-lock-and-vio.md), section 6. 5 of 5 SITL round trips of 220 m; not flown on the drone.
   When no detour is found RTH hovers, looks to both sides and plans again for 34 s before it holds (`dead_end_patience_s`, 2 s until 2026-12-23; section 8).
+  Since 2026-12-24 it then also looks 9 m instead of 4 m to each side (`wide_*`), so it gets round an 8 m wide wall; not flown.
   Beside the breadcrumbs by up to 3 % of the way flown (2.5-5 m) counts as drift, and when the line lies behind a wall RTH follows the corridor it sees
   (`_in_sight_beside`, `squeeze_margins_m`; section 9).
 - **Cruise & reactive shield**: `cruise_speed_ms = 0.85`, `detour_speed_ms = 0.70` (0.55 / 0.48 up to flight #17, 2026-12-23),
@@ -265,6 +282,9 @@ pointing away from ID 23, and hold 1.00, 0.60 and 0.30 m for ~12 s each:
 ```bash
 real/laptop/pad_check.sh A3
 ```
+
+For the lean of the camera use `real/laptop/pad_check.sh A3 --right 0` with the drone's middle over the sheet's middle (string and nut), at 1.0 and
+0.6 m: the last line says how many degrees it leans. Expected from the video of 2026-12-20: 4-6 deg backwards, 8 cm too far forward from 1 m.
 
 Logs go to `data_bench/pad_checks` on the laptop and `~/drone_ws/data/pad_*.jsonl`
 on the Jetson. At 5 Hz, 20 ms per update uses 10% of one core excluding

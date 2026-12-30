@@ -62,6 +62,9 @@ Grouped by where they bite. Each was hit at least once in this project.
   ~45 s after start on 2026-12-08 (v1.18 FC, release/1.17 image).
 - **PX4's uXRCE client sends nothing until timesync converges** (500 replies < 10 ms): at boot a normal-priority
   agent took 46 s. `vio_bench.sh` runs it with `chrt -f 50` (6 s).
+- **PX4 v1.18's clock sync falls 7-11 ms behind in the first 3-7 min** (one sample per second, filter gains 0.003). FC stamps then lie in the future on the
+  Jetson. `/fmu_imu` is corrected by `ClockTrim` (2026-12-30, not flown), other FC topics are not until the FC has
+  `timesync_gains_v1.18.0.patch` (built, not flashed; [journal](journal/2026-12-30_vio-first.md)).
 - `kill -0 <pid>` of a root process fails for a normal user (EPERM): check with `ps -p`.
 - OpenVINS publishes **no pose while the bench is still** (its zero-velocity update): "no poses" right
   after init is normal; they start when the bench moves.
@@ -130,6 +133,8 @@ Grouped by where they bite. Each was hit at least once in this project.
 - Keep NumPy < 2 in `~/.local` (pinned `pandas<2.3`); NumPy 2 breaks ROS's `cv_bridge`.
 - PX4 topics carry a version suffix (`/fmu/out/vehicle_status_v1`).
 - Without `--no-gcs` PX4 will not arm unless QGroundControl is connected.
+- **SITL (PX4 v1.17) never uses the belly velocity unless pos_supervisor gets `--sim-hagl-v118`** (`vio_px4_test.sh --belly-sim` passes it since 2026-12-30): v1.17 calls the height above
+  ground invalid with `EKF2_HGT_REF 2`, the drone's v1.18 does not. Check `vel=belly` in `logs/vio_px4_<tag>_ev.log`.
 - SITL needs `UXRCE_DDS_SYNCT 0` (set by the airframe) or FC-IMU stamps drift from the cameras'.
 
 ## Working with the user

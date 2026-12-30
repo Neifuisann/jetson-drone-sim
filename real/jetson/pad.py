@@ -18,6 +18,11 @@ import numpy as np
 SIZES = {'A3': (297, 420, 252, 48, 48, 168), 'A4': (210, 297, 180, 36, 30, 124)}
 # DICT_4X4_50 payloads, row major. Verified against course.aruco_img.
 BITS = {45: '0010111011101011', 16: '0100011001100101', 23: '1101110110000010'}
+# Sheet B, for the delivery place: other codes in the same three places (big, middle, aft). Every code of one sheet differs from every
+# code of the other by at least 5 of 16 bits in any rotation, as on sheet A itself, so with one bit corrected they cannot be mixed up.
+# 104 is our own code (it needs a white centre and only 45 has one in DICT_4X4_50); 4 and 36 are from DICT_4X4_50.
+BITS_B = {104: '0111111001111001', 4: '0101010010011110', 36: '0001100001110101'}
+SHEETS = {'A': (45, 16, 23), 'B': (104, 4, 36)}        # big, middle, aft
 # Optional 7-marker Fractal A3 corner satellites (Romero-Ramirez IEEE Access 2019, opt-in fractal=True).
 # Corner layout on A3 (297x420 mm): 44 mm satellites at (+-104, +-168) mm -> >= 14 mm quiet zone outside ID 45.
 FRACTAL_BITS = {
@@ -98,8 +103,8 @@ def _build_code_luts(bits_dict):
     return exact, hamming
 
 
-_CODE_LUT, _HAMMING_LUT = _build_code_luts(BITS)
-_ALL_BITS = dict(BITS)
+_CODE_LUT, _HAMMING_LUT = _build_code_luts({**BITS, **BITS_B})
+_ALL_BITS = {**BITS, **BITS_B}
 _ALL_BITS.update(FRACTAL_BITS)
 _CODE_LUT_FRACTAL, _HAMMING_LUT_FRACTAL = _build_code_luts(_ALL_BITS)
 
@@ -597,8 +602,11 @@ class Detector(object):
         self.cal = calib if calib is not None else C
         self.Q = np.array(self.cal['Q'], dtype=np.float64)
         self.lever = np.array([self.cal['lever_wz'][1], -self.cal['lever_wz'][0], 0.], dtype=np.float64)
-        self._side_m = {45: self.size[2] * 0.001, 16: self.size[3] * 0.001, 23: self.size[4] * 0.001}
-        self._offsets_m = {45: (0.0, 0.0), 16: (0.0, 0.0), 23: (0.0, self.size[5] * 0.001)}
+        self._side_m, self._offsets_m, self._sheet = {}, {}, {}
+        for sheet, (big, mid, aft) in SHEETS.items():
+            self._side_m.update({big: self.size[2] * 0.001, mid: self.size[3] * 0.001, aft: self.size[4] * 0.001})
+            self._offsets_m.update({big: (0.0, 0.0), mid: (0.0, 0.0), aft: (0.0, self.size[5] * 0.001)})
+            self._sheet.update({big: sheet, mid: sheet, aft: sheet})
         if self.fractal:
             f_scale = float(self.size[0]) / 297.0
             sat_side_m = 44.0 * f_scale * 0.001
@@ -617,6 +625,7 @@ class Detector(object):
         self.min_h = float(min_h)
         self.max_h = float(max_h)
         self.min_contrast = int(min_contrast)
+        self.want = None                    # 'A' or 'B': ignore the other sheet
         self.edge_tol = float(edge_tol)
         self.agree_m = float(agree_m)
         self.step_m = float(step_m)
@@ -649,6 +658,7 @@ class Detector(object):
 
     def reset(self):
         self.prev = None
+        self.sheet = None
         self.count = 0
 
     def _aruco_markers(self, g):
@@ -746,7 +756,7 @@ class Detector(object):
         fixes = []
         for mid, pts in mks:
             side = self._side_m.get(mid)
-            if side is None:
+            if side is None or (self.want is not None and self._sheet.get(mid, 'A') != self.want):
                 continue
             if do_refine:
                 if from_half:
@@ -823,17 +833,22 @@ class Detector(object):
         if not fixes:
             self.reset()
             return None
-        chosen, kept = self._select_consensus(fixes)
+        # Two sheets in one picture: only the one with the larger marker, never a mix
+        sheet = self._sheet.get(max(fixes, key=lambda f: f[0])[1], 'A')
+        chosen, kept = self._select_consensus([f for f in fixes if self._sheet.get(f[1], 'A') == sheet])
         if chosen is None:
             self.reset()
             return None
         _, mid, xy, pad_yaw = chosen
+        if sheet != self.sheet:
+            self.prev = None
+        self.sheet = sheet
         if (self.prev is None or not (0 < st_f - self.prev[0] < self.max_dt_s)
                 or math.hypot(float(xy[0] - self.prev[1][0]), float(xy[1] - self.prev[1][1])) > self.step_m):
             self.count = 0
         self.prev = st_f, xy
         self.count += 1
-        return dict(ids=sorted(set(f[1] for f in kept)), marker=mid,
+        return dict(ids=sorted(set(f[1] for f in kept)), marker=mid, sheet=sheet,
                     n=float(xy[0]), e=float(xy[1]), yaw=float(pad_yaw),
                     contrast=contrast, frames=self.count,
                     locked=self.count >= self.lock_frames)

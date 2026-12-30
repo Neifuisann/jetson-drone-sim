@@ -21,7 +21,7 @@ What is calibrated, the numbers in use, and how to redo it. Details and the runs
 | Intrinsics, cam0 / cam1 | fx/fy 372.9/372.9, 374.4/374.4 (factory 385: **-3.1 %**; the bench Kalibr gave 394), k1 -0.025/-0.028 | reprojection 0.57 / 0.58 px |
 | Stereo baseline | 48.8 mm (factory 49.9) | |
 | Camera-IMU | camera 8.6 deg down from the FC (design 12); left IR camera 71 mm forward, 15 mm left, 19 mm below the FC IMU | gyro-only solve (`cam_imu_check.py --solve-rotation`): 12.0 deg on the Kalibr recording, 7.2 deg on the loop: does not pin the pitch |
-| Time shift | **9.8 ms** | targetless 9.3 ms (Kalibr rec), 11.1 / 10.8 ms (loop) |
+| Time shift | **9.8 ms** | targetless 9.3 ms (Kalibr rec), 11.1 / 10.8 ms (loop). **In flight 19.5-23.7 ms**: PX4's clock sync falls behind; 12.0-13.3 ms with `ClockTrim` in `px4_imu_to_ros.cpp` (2026-12-30, not on the Jetson, [journal](journal/2026-12-30_vio-first.md)) |
 | IMU noise | `real/kalibr/imu_kakute.yaml` (from the loop's still start) | gyro residual 0.94 mrad/s, accel 0.05 m/s2 |
 
 Replays of the loop `rec_20261202_111348`, 4 runs each: Kalibr xy 0.18-0.46 m (median 0.44), z <0.1 m,

@@ -21,10 +21,20 @@ obstacles + depth, and logging. Built 2026-12-03 after the log67 crash (journal
 
 The left of the window is one painted stage, the right a side panel (checks, status details, buttons, log).
 
+- **Checks panel** (2026-12-24): FAIL first, then WARN, one card each: what is wrong (bold), `Do:` what to do, the
+  **Fix** button beside it, then the full text of the check (long ones behind "Show the full text"). The OK and INFO lines
+  are folded into one button below. **Copy all** puts the whole report on the clipboard, and every run saves it as
+  `checks_<HHMMSS>.txt` in the session folder (path under the list). **Full page** makes the panel 60 % wide and hides the
+  buttons until the FC arms; **A-** / **A+** change the text size. Live values change a card in its place: it does not
+  move, a selection stays, a problem that is gone says `NOW OK` until the next run. If the run itself or a Fix fails,
+  its full error is the first card. Before: a table whose text column was 33 px wide on a 1920 x 1165 screen (one line
+  up to 1293 px tall), and errors cut to 80-400 characters.
+- **Sizes**: drag the borders between the picture, the checks, the buttons and the messages. The window fits 1366 x 768
+  (it needed 1414 x 1131 px before); on a low screen the button groups scroll.
 - **Main view** (biggest area): belly camera by default. The other three views sit as tiles in the bottom
   dock: map, left IR, obstacles (polar bins + D430 depth). Click a tile, or press `1` belly, `2` map,
   `3` IR, `4` obstacles, to make it the main view. The main view's corner shows its fps and
-  "stalls / 10 s" (pauses > 0.3 s between frames).
+  "stalls / 10 s" (pauses > 0.15 s between frames; 0.3 s until 2026-12-24).
 - **Top bar**: `DISARMED` / `ARMED` / `IN FLIGHT`, flight mode, Autonomy chip (`RTH` / `MIS` / `AUTO RDY`),
   pre-flight verdict (click = checks tab), and on the right battery (`V` and `V/cell`), ESC temp chip (AM32 EDT
   drift-aware: shows `ESC 111C?` as `info` when `ESC_V` diverges from FC `bat_V`, red only on validated overheat),
@@ -37,7 +47,7 @@ The left of the window is one painted stage, the right a side panel (checks, sta
   `Start Mission`, `Pause`, and `Resume` (confirmation dialogs, disabled when `offboard_node` is offline, never arms the FC).
   `bench_ctl.py` exposes `"offboard"` (`.offboard.json`) and `"jetson_clock_s"` on `GET /flight` and proxies
   `POST /mission/{upload,start,pause,resume,cancel}`, `/rth/{start,cancel}`, and `/home/set` to local `offboard_node`
-  (`http://127.0.0.1:14680`, HTTP 503 if offline). `Set home here` also syncs `POST /home/set`. Active mission waypoints
+  (`http://127.0.0.1:14680`, HTTP 503 if offline). `Set home here` also syncs `POST /home/set`; while a mission or RTH runs the drone refuses and the `H` stays. Active mission waypoints
   render as a green dashed path with numbered circles on the map.
 - **Attitude ball** (bottom dock): heading-up, horizon from roll / pitch, compass ring, obstacles closer than
   4 m as arcs (red < CP_DIST + 0.2 m, orange < max(1.5 m, CP_DIST + 0.6 m); default CP_DIST 1.2 m, synced from
@@ -56,9 +66,12 @@ moves it to the drone's position now. The map draws the home `H`, the dashed ret
 it with its length, the EKF track (blue) and the VIO / lidar reference (grey). PX4 has no home of its own
 here (`home_position_invalid`: no GPS), so this is the console's, not the FC's: RTL does not use it.
 
-**Video path.** `FrameSource` decodes in its own thread, builds the image there and keeps only the newest
-frame; the stage repaints once per new frame (8 ms median, 11 ms p95 for the whole 1920 x 1150 window,
-offscreen test 2026-12-12). The old console queued every decoded frame to the GUI thread, which also
+**Video path.** `FrameSource` decodes in its own thread, scales the frame there to the size it is drawn at, and keeps
+only the newest one; a new frame repaints only its own view (since 2026-12-24). `/flight` and `/status` answers also reach the
+window newest-only (`Newest`). Replay of 30 s of flight `20261223_164353` offscreen at 1920 x 1165 with 30 fps belly (1280 x 720)
+and 15 fps IR: a belly frame costs the GUI thread 1.8 ms median (was 9.1-9.6), a status poll 0.9 ms (was 8.8), and the
+thread is busy 19-21 % of the time (was 63-65 %).
+The old console queued every decoded frame to the GUI thread, which also
 re-laid out the window at 10 Hz from the status labels and resized check-table rows: frames piled up and
 played in bursts. Status labels now update at 4 Hz, live check rows at 2 Hz.
 `bench_gui.video_pipe` dropped the RTP jitterbuffer (`JETSON_VIDEO_JITTER_MS=0`, set 60 for the old one):
@@ -138,7 +151,8 @@ and 15 Hz active dotted depth). Untick it (`--no-alternate`) for a passive-depth
   compact: VIO/supervisor quality, source, rate, lag, FC battery/ESC/mode/EKF/RC, EKF position/velocity,
   attitude, obstacle bins/rates/gaps, plus laptop-side `link` RTT, `video` fps/stalls, `jetson_clock_skew_s`,
   and active `warnings`). Lives on the laptop, so it survives a Jetson that dies in a crash.
-  `motor_test_<time>.json` next to it. Post-flight summary: `python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>`.
+  `motor_test_<time>.json`, `checks_<HHMMSS>.txt` (each check report) and `messages.log` (every line of the message
+  pane, which itself keeps 1000) next to it. Post-flight summary: `python3 real/laptop/flight_report.py <log.ulg> --console <console.jsonl>`.
 - Jetson bag `~/drone_ws/data/rec_<UTC>` in flight mode (`bench_ctl.py FLIGHT_TOPICS`, ~120 KB/s): FC IMU,
   `/camera/infra1/exposure`, `/ov_msckf/poseimu`, FC attitude / local position / odometry / status, what went
   to the FC (`/fmu/in/vehicle_visual_odometry`, `/fmu/in/obstacle_distance`) and `/scan`. Raw stereo IR images
@@ -192,7 +206,9 @@ live IR (`:5601`) video while an active console client is polling (`< 10 s` time
 - Spoken in the air, once per flight and map: "Lidar map matched." or "Small map only. Stay close."
 - Position source `lidar_odom` shows as LIDAR ODOM. It is a real position, but its error grows with distance.
 - RTH line adds the next breadcrumb, detour points and "NO WAY n s". A mission refused because only lidar odometry is there is spoken as "V I O not ready".
-- Pre-flight "Hall map" (map swapped back 2026-12-23) fails if `hall_merged_20261220.npz` is missing, too old for Auto-Map's list of 5, or `hall_ba_20261222.npz` is still beside it. "Jetson scripts" now also compares
+- Pre-flight, since 2026-12-24: battery, EKF, rangefinder or failsafe data that never came or stopped for 5 s is FAIL (it stayed green), no heartbeat is FAIL, and so is more than 4.3 V per cell, on the console too: that is an empty
+  4S pack read as 3S.
+- Pre-flight "Hall map" (map swapped back 2026-12-23) fails if `hall_merged_20261220.npz` is missing, too old for Auto-Map's list of 5, or `hall_ba_20261222.npz` is still beside it; it warns if the copy is not the one with the take-off spot (2026-12-25). "Jetson scripts" now also compares
   `scan_loc.py`, `gauss_odom.py`, `nav_primitives.py`, `home_anchor.py` and `vio_bench.sh`.
 
 ## Clock and logs (2026-12-23)

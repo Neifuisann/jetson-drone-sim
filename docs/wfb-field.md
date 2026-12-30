@@ -7,8 +7,8 @@ to drive VIO and the recording. Set up 2026-11-21.
 
 ```
 Jetson (drone side)                                         laptop (ground)
-belly cam -> belly_cam.sh (HW MJPEG dec + H.264 3 Mbit/s) -> wfb_tx port 0x00 ~~> wfb_rx -> UDP 5600 -> bench_gui.py video
-VIO container ir_tap.py (raw left IR) -> bench_ctl.py HW H.264 1 Mbit/s -> tunnel -> UDP 5601 -> bench_gui.py IR panel
+belly cam -> belly_cam.sh (HW MJPEG dec + H.264 2 Mbit/s) -> wfb_tx port 0x00 ~~> wfb_rx -> UDP 5600 -> bench_gui.py video
+VIO container ir_tap.py (raw left IR) -> bench_ctl.py HW H.264 0.6 Mbit/s -> tunnel -> UDP 5601 -> bench_gui.py IR panel
 bench_ctl.py :8093, ssh  <-> wfb_tun 10.5.0.2 <-> tx 0x20 / rx 0xa0 ~~> wfb_tun 10.5.0.1 <-> bench_gui.py control
 vio_bench.sh (OpenVINS, started by bench_ctl.py)
 ```
@@ -96,7 +96,7 @@ The same by hand, at the desk with the cable in:
    - **Unicast Belly + IR video & HTTP/1.1 Keep-Alive over Wi-Fi / cable** (2026-12-05): `bench_ctl.py` runs
      `HTTP/1.1` with `TCP_NODELAY` on `:8093` and tracks the active polling client (`age < 10.0 s` on `/flight`,
      `/status`, `/vio`, stopping within 10 s if the console closes). Whenever `/sys/class/net/wfb-tun` is absent,
-     `belly_cam.sh` defaults to `1200 kbit/s` (`3000 kbit/s` on wfb) and `bench_ctl.py`'s `belly_relay()` forwards
+     `belly_cam.sh` defaults to `1200 kbit/s` (`2000 kbit/s` on wfb) and `bench_ctl.py`'s `belly_relay()` forwards
      `127.0.0.1:5602` RTP H.264 unicast to `<client>:5600` (closing `:5602` immediately if `wfb-tun` appears), while
      `ir_encoder()` sends live IR H.264 (`600 kbit/s` on Wi-Fi, `1000 kbit/s` on cable/wfb) to `<client>:5601`.
      `jetson_link.py` discovers `10.42.0.x` automatically from NetworkManager's dnsmasq leases / ARP (priority:
@@ -125,14 +125,117 @@ catches up when the link returns. The recording stops on its own after "max s" (
 
 | Setting | Value | Why |
 |---|---|---|
-| Channel | 165 (5825 MHz), 20 MHz | non-DFS. At the lab on 2026-11-21, 149-161 and 36-48 each had 5-6 networks and 165 had none. Change both ends: `/etc/default/wfb-link` on the Jetson, `wfb_gs.sh start --channel N` |
-| MCS / STBC / LDPC | 1 / 1 / 1 | ~13 Mbit/s on air, long range; both cards have 2 antennas |
-| Video FEC | 8/12 | wfb-ng default for video |
-| Tunnel FEC | 1/2 | every packet twice: small and adds no latency |
-| IR preview | left IR 640x480 grey @ 15 -> H.264 1 Mbit/s through the tunnel (UDP 5601) | 2 Mbit/s on air with the tunnel's FEC 1/2; since 2026-12-04 `rs_ir_pub.py` publishes log tone-mapped IR directly so `vio_bench.sh` passes `--raw` to `ir_tap.py` (skipping CLAHE, saving ~8 % of a Nano core; CLAHE stays active only with `--no-tone-map`). ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
-| Belly camera | 1280x720 MJPEG @ 30 -> H.264 3 Mbit/s, I-frame every 0.5 s | 4.5 Mbit/s on air with FEC, ~35 % of the channel, room for the tunnel |
+| Channel | 165 (5825 MHz), 20 MHz | non-DFS. At the lab on 2026-11-21, 149-161 and 36-48 each had 5-6 networks and 165 had none. Change both ends: `/etc/default/wfb-link` on the Jetson, `/etc/default/wfb-gs` on the laptop (`WFB_CHANNEL=N`) |
+| MCS / GI / STBC / LDPC | 3 / short / 1 / 1 | 28.9 Mbit/s raw. Video + tunnel fill ~41 % of the channel (computed); at MCS 1 it is ~70 % |
+| Video FEC | 8/12 with `wfb_tx -T 1` (since 2026-12-24; before: 4/6 without `-T`) | see "FEC and MCS" below |
+| Tunnel FEC | 1/2 | every packet twice, adds no wait. The tunnel carried 1.5 Mbit/s on 2026-12-23, so ~3 Mbit/s before headers on air |
+| TX power | 10 dBm per path, down to 5 dBm when the card reads 85 C or more | heat guard in `wfb_drone.sh`, log `/run/wfb/radio.log` |
+| IR preview | left IR 640x480 grey @ 15 -> H.264 0.6 Mbit/s through the tunnel (UDP 5601), 1 slice, I-frame every 0.5 s | 1.2 Mbit/s on air with the tunnel's FEC 1/2 (1 Mbit/s until 2026-12-24); since 2026-12-04 `rs_ir_pub.py` publishes log tone-mapped IR directly so `vio_bench.sh` passes `--raw` to `ir_tap.py` (skipping CLAHE, saving ~8 % of a Nano core; CLAHE stays active only with `--no-tone-map`). ir_tap.py slices the pixels out of the serialized message (no deserialize), and nvvidconv takes no GRAY8, so videoconvert -> I420 first: ~6 % of a core |
+| Belly camera | 1280x720 MJPEG @ 30 -> H.264 2 Mbit/s, 1 slice, I-frame every 0.27 s | 3 Mbit/s on air with FEC (3 Mbit/s and 0.5 s until 2026-12-24: 4.5 on air, ~23 % of the channel at MCS 3, computed). See "Video settings" |
 | Link id | 7669 | the same on both ends |
 | Keys | laptop `~/.config/wfb/{gs,drone}.key`, Jetson `~/wfb/drone.key` | made 2026-11-21 by `wfb_keygen`; not in git |
+
+**What must be the same on both ends:** channel, 20 MHz, link id, keys. The receiver learns the FEC from the session
+packet (sent every second) and the MCS from each packet, so those may differ. `wfb_gs.sh status` says when nothing
+arrives, when packets cannot be decrypted, and when the Jetson sends another MCS or FEC than `wfb_drone.sh` in this
+repo says. `test_wfb_link.py` checks that the defaults of the two scripts agree.
+
+### Video settings
+
+Since 2026-12-24, laptop bench `real/laptop/video_bench.py`: 14.5 s of flown belly video, x264 in place of the Nano's encoder, the real receiver.
+Belly: 2000 kbit/s on wfb (was 3000), 1200 on Wi-Fi, I-frame every 8 frames (was 15), one slice per picture.
+
+**No slices on the Nano.** 8 slices per picture spoil only a strip when a packet is lost, and gave most of the gain in the table below, but NVIDIA's encoder loses memory with them (encoder -> fakesink alone does it):
+
+| Belly encoder on the Jetson, 30 s each, 2026-12-24 | Memory growth |
+|---|---|
+| 1 slice, I-frame every 15 or every 8 | 0.06-0.07 MB/s |
+| 4 slices (12 rows each) | 0.87 MB/s |
+| 8 slices (6 rows each) | 1.3 MB/s |
+| IR encoder, 4 slices | 0.26 MB/s |
+
+After 26 min the belly encoder held 1.9 GB, the Nano swapped, load 13-15, the D430 dropped off USB once and VIO restarted several times. Without slices: 2800 MB free and flat. The pre-flight now has a "Jetson memory" line.
+
+Table: old settings -> 8 slices, I-frame every 8, 2000 kbit/s. With one slice the freezes are longer than its right-hand numbers.
+
+| Packets lost, bursts of 4 | Pictures/s | Longest freeze | Delay, 95 % value (link included, camera and screen not) |
+|---|---|---|---|
+| 0 % | 30 -> 30 | 62 -> 58 ms | 43 -> 35 ms |
+| 1 % | 26.8 -> 29.7 | 505 -> 214 ms | 45 -> 36 ms |
+| 3 % | 21.8 -> 29.3 | 554 -> 214 ms | 98 -> 41 ms |
+| 5 % | 17.8 -> 28.6 | 554 -> 212 ms | 198 -> 45 ms |
+
+- Tested and rejected: intra refresh (needs 2.4 s to heal), a jitterbuffer (no use when packets keep their order), 4 decoder threads (+98 ms).
+- `BELLY_SLICE_ROWS=6` turns the slices back on, for tests only. `belly_cam.sh` then tries them on 10 test pictures first and goes back to one slice when the encoder refuses them or the pipeline keeps ending: the same pipeline feeds the floor tracker used in flight.
+- Old settings: `BELLY_GOP=15`, `BELLY_KBPS=3000` in `/etc/default/wfb-link`. **Old lines there win over the new defaults.**
+- On Wi-Fi and cable the packets go through a process of their own (`bench_ctl.py --relay-child`); inside `bench_ctl.py` a 70 % Python load delayed a frame by up to 35 ms, now 1 ms (laptop).
+
+### FEC and MCS
+
+**Measured** from the laptop's receiver log of 2026-12-23 (47.6 min with packets, MCS 3, FEC 4/6): median signal
+-53 dBm, SNR 33 dB, 1.1 % of the video packets lost on air, 19 packets/min still lost after FEC, in 10 % of the
+seconds. The loss was not a weak signal: above -45 dBm it was 45 packets/min, between -65 and -55 dBm 12 packets/min.
+It comes in bursts, which 4/6 (2 repairable packets) cannot cover. Every lost packet can freeze the picture until the
+next I-frame (up to 0.5 s). Loss was also higher while the laptop sent more (0.34 % at 5 packets/s up, 1.8 % above
+70 packets/s); that is a correlation, probably both ends sending at once.
+
+**Simulated** (`real/laptop/wfb_fec_sim.py`, 15 min x 2 seeds, loss fitted to that log; not measured on the radio):
+
+| Video FEC, `-T`, MCS | airtime with tunnel | freezes/min, calm / bad part | frame delay p50 / p95 / p99, calm |
+|---|---|---|---|
+| 4/6, off, 3 (old) | 38 % | 1.8 / 14.2 | 6.2 / 30 / 36 ms |
+| 4/6, 1 ms, 3 | 40 % | 1.9 / 15.0 | 5.2 / 28 / 35 ms |
+| 8/12, off, 3 | 38 % | 1.1 / 8.5 | 6.3 / 33 / 37 ms |
+| **8/12, 1 ms, 3 (default)** | 41 % | 1.2 / 9.7 | 4.1 / 28 / 35 ms |
+| 8/16, 1 ms, 3 | 50 % | 0.8 / 5.7 | p95 38 ms |
+| 8/12, 1 ms, 1 | 69 % | 2.3 / 12.8 | p95 58, p99 77 ms |
+| 8/12, 1 ms, 4 | 31 % | 1.2 / 9.4 | 3.1 / 20 / 26 ms |
+
+- The gain depends on how long the bursts are, which a log with one line per second does not show: 16 % fewer freezes
+  with 8 ms bursts, about 50 % fewer with 1.5 ms bursts.
+- The same loss played through the real `wfb_tx` and `wfb_rx` (`--real 150 --channel bad`, video only, no radio,
+  2.5 min each): 4/6 had 14.8 freezes/min without `-T` and 16.4 with it, 8/12 had 7.2 and 8.4. Frame delay p50 went from
+  7.6 to 5.1 ms (old against new default). 2.5 min is short: 7.2 and 8.4 are not a real difference.
+- `wfb_tx -T 1` closes a FEC block 1 ms after the last packet of a frame. Without it a packet lost at the end of a
+  frame waits for the next frame, 33 ms. Checked with the real `wfb_tx`/`wfb_rx` in `test_wfb_link.py`.
+- p95 is the airtime of the I-frame. Smaller I-frames shorten it, FEC does not.
+- Back to the old FEC, in `/etc/default/wfb-link` on the Jetson: `WFB_VIDEO_K=4`, `WFB_VIDEO_N=6`, `WFB_VIDEO_T=0`,
+  then `sudo systemctl restart wfb-link`.
+
+**Outside, 100 m and more (simulated and estimated, not flown):** start with the defaults. Below about -72 dBm (`status`
+says "weak") use `WFB_MCS=1`, `WFB_GI=long` and `BELLY_KBPS=1500` (59 % airtime, p95 32 ms, simulated). Do not keep
+3000 kbit/s at MCS 1 with a long GI: 75 % airtime, the driver queue overflows and the picture freezes 29 times/min.
+Each MCS step is worth about 3 dB. Raise `WFB_TXPOWER` only with air over the card's heatsink.
+
+### Link check
+
+`python3 real/laptop/wfb_stats.py` prints good / weak / bad / off with the reason and what to do (`--watch`: every
+second). In Python: `from wfb_stats import link_quality`. The dBm and dB limits are estimates for MCS 3.
+
+**5-minute measurement**, when the radio is up (Jetson in wfb mode, belly video running):
+
+1. `python3 real/laptop/wfb_stats.py --watch` in one terminal; it must show the MCS and FEC you expect (no "not synced").
+2. `ping -i 0.2 -c 300 10.5.0.2` (60 s): note loss, avg, max.
+3. Jetson: `cat /run/wfb/radio.log | tail -n 3` (temperature, power, `driver_drops`). Note `driver_drops`.
+4. 2 min with the bench still, then `python3 real/laptop/wfb_stats.py --report --last 120`: note "lost on air" and
+   "lost after FEC".
+5. The same 2 min with the old FEC (the three lines above). Same place, same minute if possible; do both twice, because
+   on 2026-12-23 the loss after FEC changed 7-fold between sessions.
+6. `driver_drops` again. If it grew, the driver threw packets away because its 64-packet queue was full: lower
+   `BELLY_KBPS`.
+
+### When the link dies
+
+Both ends look at the card every 2 s. On 2026-12-23 the laptop's card was dead for 140 s (18:43:49-18:46:09) in monitor
+mode on the right channel while it refused every packet, and only a replug helped. Now three stats lines in a row with
+nothing sent count as dead. The laptop sets the card up again, and the next time switches its USB port off and on. The
+Jetson restarts `wfb-link`, from the third start in a row with a driver reload. One dead process is started again
+alone. Tested with a fake card only (`test_wfb_link.py`), not yet on a real one.
+
+Sources: [wfb-ng wiki](https://github.com/svpcom/wfb-ng/wiki), [wfb-ng releases](https://github.com/svpcom/wfb-ng/releases),
+[troubleshooting](https://github.com/svpcom/wfb-ng/wiki/Troubleshooting) (the card needs its own 5 V supply and a short
+shielded cable), [OpenIPC adaptive-link](https://github.com/OpenIPC/adaptive-link) (8/12 in all its profiles),
+[rtl8812eu driver](https://github.com/svpcom/rtl8812eu).
 
 **Bandwidth, measured 2026-11-21.** All four USB-A ports share one 480 Mbit hub, and the D430 is the device that
 starves when the bus fills (~37 MB/s, [jetson.md](jetson.md)):
@@ -174,9 +277,9 @@ unpacked by hand, no sudo).
 
 - `real/jetson/wfb_drone.sh` (root, `wfb-link.service`): puts the card in monitor mode with
   wfb-ng's power options (reloads the driver if needed), then runs the video tx, the tunnel tx/rx and
-  `wfb_tun`. Logs go to `/run/wfb/*.log`. Back to Wi-Fi: `sudo bash wifi_mode.sh wifi` (until the next boot), or
+  `wfb_tun`, watches the card and its temperature. Logs go to `/run/wfb/*.log`. Back to Wi-Fi: `sudo bash wifi_mode.sh wifi` (until the next boot), or
   `sudo systemctl disable wfb-link`.
-- `real/jetson/belly_cam.sh` (`belly-cam.service`): camera -> RTP H.264 on UDP `127.0.0.1:5602` (`3000 kbit/s`
+- `real/jetson/belly_cam.sh` (`belly-cam.service`): camera -> RTP H.264 on UDP `127.0.0.1:5602` (`2000 kbit/s`
   when `wfb-tun` exists, `1200 kbit/s` on Wi-Fi / cable where `bench_ctl.py` `belly_relay()` forwards it to
   `<client>:5600`). Since 2026-12-12 it also records the camera's own MJPEG frames to
   `~/drone_ws/data/belly/belly_<stamp>_<n>.mkv`, 60 s per file, newest 30 files kept (`1.5 MB/s` measured at the
@@ -190,7 +293,8 @@ unpacked by hand, no sudo).
   (`age < 10.0 s`), and answers `10.5.0.x`, `192.168.55.x`, `10.42.0.x`, `127.x` and `wlan0`'s `/24`.
 - `real/laptop/wifi_ap.sh`: 1-hop 5 GHz NetworkManager AP (`DroneLink5G`, ch 165, `10.42.0.1/24`, `power_save off`)
   on `wlp1s0`, plus `jetson-join` to provision `wlan0`.
-- `real/laptop/wfb_gs.sh`: the laptop end. `real/laptop/wfb_build_jetson.sh` builds wfb-ng on the Jetson
+- `real/laptop/wfb_gs.sh`: the laptop end; own settings in `/etc/default/wfb-gs`. `real/laptop/wfb_stats.py`: link verdict and
+  report. `real/laptop/wfb_fec_sim.py`: FEC/MCS comparison. `real/laptop/wfb_build_jetson.sh` builds wfb-ng on the Jetson
   without internet (fetches the three -dev .debs from ports.ubuntu.com, checks them against the
   Jetson's apt index, applies `real/jetson/wfb_gcc7.patch`, copies the key).
 - `real/laptop/bench_gui.py`: the window.

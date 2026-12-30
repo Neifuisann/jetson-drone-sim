@@ -24,6 +24,12 @@ Why each default is what it is:
                            2026-12-23, so nothing was remembered beyond 20 m)
   wp_slack_pct=0.03        A waypoint inside a wall moves to the nearest free spot in sight, at most 3 % of the way flown
   wp_slack_max_m=1.5       and never more than this: position drift, not the wall, is wrong (docs/journal/2026-12-22_*.md, 6)
+  astar_weight=1.35        A* looks towards the goal first, so a way may be up to 35 % longer than the shortest. With 1.0 and 2500
+                           cells a goal behind a 1 m crate was "unreachable" in 33 of 44 made-up scenes (2026-12-24)
+  plan_cells_per_tick=1500 The search goes on in the next tick, about 0.09 s of the Nano per tick, with no cap on the whole. "No way" is
+                           said only when the free cells round the drone and round the goal are not connected
+  squeeze_saves_m=3.0      A way round more than 3 m longer than straight: also look for one with 0.80 / 0.70 m to the walls
+  detour_max_extra_m=15.0  Longer ways round are not taken: wait patience_s, then abort
   grid_res_m=0.15 m        20 m x 20 m grid = 135 x 135 cells -> < 0.6 ms total step on x86_64
                            (< 9% of 1 Jetson Nano A57 core @ 20 Hz).
   use_ego_bspline=True     ESDF-free {p, v} cubic B-spline + curvature profiler (a_lat_max=0.95 m/s^2)
@@ -80,12 +86,28 @@ from offboard_exec import (
     wrap_pi,
 )
 
+# deliver_hover "marker": "B" (sheet sim/rth/pad_A3_B.pdf): steer to the sheet and deliver only over it. The belly picture is wide to
+# the sides (1.48 m per metre of height) and short ahead and behind (0.61 m), so one turn on the spot looks at a whole disc of about
+# 1.3 m around the waypoint without flying anywhere the drone has not been. Not seen after the turn: nothing is delivered.
+MARKERS = ("B",)
+MARKER_LOOK_S = 1.0            # look before turning
+MARKER_TURN_RADS = math.radians(15.0)   # slow: VIO loses its features above 15-30 deg/s
+MARKER_TURN_RAD = math.radians(200.0)
+MARKER_LOST_S = 3.0            # not seen for this long: look again from where it was
+MARKER_FRAMES = 8              # fixes in a row (5 Hz) before it counts as delivered over it
+MARKER_FRESH_S = 0.6
+MARKER_TOL_M = 0.12
+MARKER_MAX_OFF_M = 2.5         # further from the waypoint than this is not our sheet
+
 VALID_TASK_TYPES = ("goto", "hover", "dwell", "yaw_scan", "inspect", "deliver_hover", "payload_hook", "rth", "land")
 VALID_YAW_POLICIES = ("face_target", "fixed", "hold")
 VALID_ABORT_POLICIES = ("rth", "hold", "land")
 # home_heading: n = forward and e = right of the nose at arming, and yaw_deg / dwell_at_deg count from that nose. The EKF's north is
 # the nose when the Jetson and FC started, and 4 of 14 armings (2026-12-20..23) had the nose 150-180 deg away from it.
-VALID_FRAMES = ("home_ned", "local_ned", "home_heading")
+# map: x and y are metres in the saved lidar map named by "map", so a point is the same place in the hall on every flight. The EKF's heading
+# is off by -8 to +8 deg from flight to flight (13 flights since 2026-12-21): 4 m beside a point 30 m out in the other frames.
+VALID_FRAMES = ("home_ned", "local_ned", "home_heading", "map")
+MAP_STEP_MAX_M = 3.0        # the map may move the waypoint by this much in flight; more means one of the two places was wrong
 
 DEFAULT_MISSION_PARAMS = {
     "speed_ms": 0.65,
@@ -129,6 +151,9 @@ def validate_mission(data):
     frame = str(data.get("frame", "home_ned")).strip().lower()
     if frame not in VALID_FRAMES:
         errors.append("invalid frame '%s' (expected %s)" % (frame, "/".join(VALID_FRAMES)))
+
+    if frame == "map" and not str(data.get("map") or "").strip():
+        errors.append("frame 'map' needs \"map\": the name of the lidar map the points are in")
 
     raw_def = data.get("defaults") or {}
     if not isinstance(raw_def, dict):
@@ -234,6 +259,14 @@ def validate_mission(data):
             errors.append("task[%d] invalid abort_policy '%s'" % (idx, nt["abort_policy"]))
 
         if ttype == "goto":
+            if frame == "map" and "x" in nt and "y" in nt and "n" not in nt and "e" not in nt:
+                try:
+                    nt["n"], nt["e"] = float(nt["x"]), -float(nt["y"])      # map x forward, y left -> x forward, right
+                except (TypeError, ValueError):
+                    nt["n"] = nt["e"] = None
+            elif frame == "map" and not (raw_t.get("_map_ne") is True and "n" in nt and "e" in nt):
+                errors.append("task[%d] goto in the map frame takes 'x' and 'y' (map metres), not 'n' and 'e'" % idx)
+            nt["_map_ne"] = frame == "map"
             if "n" not in nt or "e" not in nt:
                 errors.append("task[%d] goto requires 'n' and 'e' coordinates" % idx)
             else:
@@ -309,6 +342,8 @@ def validate_mission(data):
             except (TypeError, ValueError):
                 errors.append("task[%d] deliver_hover duration_s/settle_s must be numeric" % idx)
             nt["action_name"] = str(nt.get("action_name", "deliver_hook"))
+            if nt.get("marker") is not None and nt["marker"] not in MARKERS:
+                errors.append("task[%d] marker must be one of %s" % (idx, "/".join(MARKERS)))
             hp = nt.get("hook_params")
             if hp is not None and not isinstance(hp, dict):
                 errors.append("task[%d] hook_params must be a dict" % idx)
@@ -344,6 +379,7 @@ def validate_mission(data):
         "id": str(data.get("id", "mission_0")),
         "name": str(data.get("name", "Unnamed Mission")),
         "frame": frame,
+        "map": str(data.get("map") or "").strip() or None,
         "defaults": defs,
         "geofence": gf,
         "tasks": norm_tasks,
@@ -386,9 +422,22 @@ class PlannerConfig(object):
         # (reactive_hard_m) is not relaxed.
         "squeeze_margins_m": (0.40, 0.30),
         "squeeze_m": 2.0,
+        # The full margin closes a 2.0 m door, but walls not seen yet look open: the drone flew 40-100 m along them for an opening before
+        # it squeezed (model, 2026-12-24). A way with a smaller margin is taken when it is this much shorter.
+        "squeeze_saves_m": 3.0,
+        # Not again for this long after the drone stood still in front of such a gap (two crates 1.7 m apart, 2026-12-24).
+        "shortcut_pause_s": 30.0,
+        # A way round this much longer than the straight line is not taken: it leads through ground nobody has seen, and the battery check
+        # before the start counted the straight way. Wait patience_s instead (somebody in a corridor walks on), then abort.
+        # The same number limits how far the drone goes away again from the nearest it has been to the waypoint: each new plan starts from
+        # where it is, so without that a waypoint inside a wall led it 27 m past, bit by bit (SITL, 2026-12-24).
+        "detour_max_extra_m": 15.0,
         "soft_halo_m": 1.45,            # soft clearance preference halo in A*
         "soft_cost_weight": 3.5,        # extra cost near obstacles so paths favor corridor centers
         "unknown_cell_cost": 1.35,      # mild penalty for traversing unseen cells
+        # The rest of the way counts this much in the A* order. 1.0 with unseen floor at 1.35 looked at nearly every open cell of a hall
+        "astar_weight": 1.35,
+        "plan_cells_per_tick": 1500,    # a longer search goes on in the next tick: 1500 cells x 60 us = 0.09 s on the Nano (estimate)
         "occ_hit_inc": 1.0,
         "occ_miss_dec": 0.25,
         "occ_thresh": 1.6,              # far hits require >= 2 scans; close hits (< 2.5 m) latch immediately
@@ -397,6 +446,8 @@ class PlannerConfig(object):
         "replan_period_s": 0.50,
         "lookahead_m": 0.95,
         "direct_clear_m": 1.25,         # min polar clearance along direct beam to skip detour
+        # The straight line must be clear for this long before a detour ends: beside a door or crate it changed every 0.1 s (2026-12-24)
+        "direct_hold_s": 0.5,
         "reactive_hard_m": 0.95,        # 0.40 m swept + 0.55 m reactive hard stop (leaves >= 0.45 m under lag)
         "reactive_soft_m": 1.35,        # onset of smooth reactive braking/tangential deflection
         "repulse_gain": 0.45,
@@ -458,12 +509,45 @@ class PlannerConfig(object):
         return cls(**dict((k, v) for k, v in (d or {}).items() if k in cls.DEFAULTS))
 
 
+def _line_clear(bf, n, o0, o1, res, p0, p1):
+    x0 = float(p0[0])
+    y0 = float(p0[1])
+    dx = float(p1[0]) - x0
+    dy = float(p1[1]) - y0
+    steps = max(2, int(math.ceil(math.hypot(dx, dy) / (res * 0.6))))
+    inv_res = 1.0 / res
+    inv_s = 1.0 / float(steps)
+    fx = (x0 - o0) * inv_res
+    fy = (y0 - o1) * inv_res
+    dfx = dx * inv_res * inv_s
+    dfy = dy * inv_res * inv_s
+    _floor = math.floor
+    for s in range(1, steps + 1):
+        ci = int(_floor(fx + dfx * s + 0.5))
+        cj = int(_floor(fy + dfy * s + 0.5))
+        if 0 <= ci < n and 0 <= cj < n:
+            if bf[ci * n + cj]:
+                return False
+    return True
+
+
+def _way_len(start_ne, path):
+    pts = [start_ne] + list(path)
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+
+
+def _way_to_goal(start_ne, path, goal_ne):
+    """Length of the way and on to the goal. A goal beyond the grid ends the way at the edge of the grid, 10 m off: compared with the
+    straight line to the goal itself, a way 20 m round looked short, and the door beside the drone was never tried (2026-12-24)."""
+    return _way_len(start_ne, path) + math.hypot(goal_ne[0] - path[-1][0], goal_ne[1] - path[-1][1])
+
+
 class LocalOccupancyGrid(object):
     """Lightweight 2D NED local occupancy grid updated from 72x5 deg obstacle_px4 polar bins.
 
     Built for Jetson Nano speed: 0.15 m cells over 20 m x 20 m (134 x 134), vectorized NumPy hit
-    updates and precomputed morphological inflation kernel; fast 8-connected A* with line-of-sight
-    string-pulling runs in ~1-3 ms on demand.
+    updates and precomputed morphological inflation kernel; 8-connected A* with line-of-sight string-pulling
+    (AStarSearch), carried over several ticks.
     """
 
     def __init__(self, cfg, origin_ne=(0.0, 0.0)):
@@ -542,9 +626,11 @@ class LocalOccupancyGrid(object):
         self._inflated_once = False
         return moved(extra) if extra is not None and extra.shape == (n, n) else self.occ
 
-    def free_near(self, goal_ne, from_ne, slack_m):
+    def free_near(self, goal_ne, from_ne, slack_m, drift_m=None):
         """goal_ne itself when it is free (or off the grid); else the nearest free point within slack_m that can be seen
-        from from_ne; else None."""
+        from from_ne; else, when drift_m (how wrong the position can be) is given and no mark is that near to goal_ne, so that
+        goal_ne is on its side of the obstacle for sure, the nearest one on that side; else None. The last one is for a waypoint close behind a crate: nothing beside it can be seen from in front of the crate, so until
+        2026-12-30 the drone hovered 3 m before it for 30 s and went home, with room on both sides."""
         self.rebuild_inflation()
         gi, gj = self.world_to_cell(goal_ne[0], goal_ne[1])
         if not self.in_bounds(gi, gj) or not self.blocked[gi, gj]:
@@ -561,7 +647,26 @@ class LocalOccupancyGrid(object):
                 break
             if self.segment_clear(from_ne, w[q]):
                 return w[q]
+        if drift_m is None:
+            return None
+        k = int(math.ceil(max(float(drift_m), self.res) / self.res))
+        if np.any(self.occ[max(0, gi - k):gi + k + 1, max(0, gj - k):gj + k + 1] >= self.cfg.occ_thresh):
+            return None
+        for q in np.argsort(d)[:200]:
+            if d[q] > slack_m:
+                break
+            if self._no_mark_between(goal_ne, w[q]):
+                return w[q]
         return None
+
+    def _no_mark_between(self, p0, p1):
+        """No cell with a mark of its own on the line p0 -> p1 (the margin round the marks does not count)."""
+        k = max(1, int(math.ceil(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / (0.4 * self.res))))
+        for i in range(k + 1):
+            c = self.world_to_cell(p0[0] + (p1[0] - p0[0]) * i / float(k), p0[1] + (p1[1] - p0[1]) * i / float(k))
+            if not self.in_bounds(*c) or self.occ[c] >= self.cfg.occ_thresh:
+                return False
+        return True
 
     def _make_disk(self, r_cells, r_m):
         offs = []
@@ -828,147 +933,209 @@ class LocalOccupancyGrid(object):
     def segment_clear(self, p0, p1):
         """Return True if straight segment p0 -> p1 in NED does not touch any inflated blocked cell."""
         self.rebuild_inflation()
-        x0 = float(p0[0])
-        y0 = float(p0[1])
-        dx = float(p1[0]) - x0
-        dy = float(p1[1]) - y0
-        dist = math.hypot(dx, dy)
-        steps = max(2, int(math.ceil(dist / (self.res * 0.6))))
-        inv_res = 1.0 / self.res
-        o0 = float(self.origin[0]) - self.half
-        o1 = float(self.origin[1]) - self.half
-        n = self.n_cells
-        bf = self._blocked_flat
-        inv_s = 1.0 / float(steps)
-        fx = (x0 - o0) * inv_res
-        fy = (y0 - o1) * inv_res
-        dfx = dx * inv_res * inv_s
-        dfy = dy * inv_res * inv_s
-        _floor = math.floor
-        for s in range(1, steps + 1):
-            ci = int(_floor(fx + dfx * s + 0.5))
-            cj = int(_floor(fy + dfy * s + 0.5))
-            if 0 <= ci < n and 0 <= cj < n:
-                if bf[ci * n + cj]:
-                    return False
-        return True
+        return _line_clear(self._blocked_flat, self.n_cells, float(self.origin[0]) - self.half, float(self.origin[1]) - self.half,
+                           self.res, p0, p1)
 
-    def plan_astar(self, start_ne, goal_ne, max_expansions=2500, goal_tol_m=0.25):
-        """8-connected A* on inflated grid with soft clearance halo + line-of-sight string-pulling.
+    def leg_clear(self, p0, p1, leave_m=1.25):
+        """segment_clear(), or p0 lies inside the margin and the segment leaves it within leave_m, over cells without a mark of their
+        own, and does not come back. A drone pushed into the margin could otherwise never keep a way: every leg starts blocked."""
+        if self.segment_clear(p0, p1):
+            return True
+        c = self.world_to_cell(p0[0], p0[1])
+        if not self.in_bounds(*c) or not self.blocked[c]:
+            return False
+        length = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        for k in range(1, int(min(length, float(leave_m)) / (0.6 * self.res)) + 1):
+            f = k * 0.6 * self.res / max(length, 1e-9)
+            p = (p0[0] + f * (p1[0] - p0[0]), p0[1] + f * (p1[1] - p0[1]))
+            c = self.world_to_cell(p[0], p[1])
+            if not self.in_bounds(*c) or self.occ[c] >= self.cfg.occ_thresh:
+                return False
+            if not self.blocked[c]:
+                return self.segment_clear(p, p1)
+        return False
 
-        Returns list of NED (n, e) waypoints starting after start_ne and ending at goal_ne,
-        or None if unreachable.
+    def plan_astar(self, start_ne, goal_ne, max_expansions=None, goal_tol_m=0.25):
+        """8-connected A* on inflated grid with soft clearance halo + line-of-sight string-pulling, in one go.
+
+        Returns list of NED (n, e) waypoints starting after start_ne and ending at goal_ne, or None. self.plan_status tells
+        why there is none: "no way" (cut off by marked cells) or "running" (max_expansions used up; None = no limit).
         """
-        self.rebuild_inflation()
-        si, sj = self.world_to_cell(start_ne[0], start_ne[1])
-        gi, gj = self.world_to_cell(goal_ne[0], goal_ne[1])
-        n = self.n_cells
-        off_grid = not self.in_bounds(gi, gj)   # goal beyond the grid: go as near to it as can be reached
+        search = AStarSearch(self, start_ne, goal_ne, goal_tol_m)
+        self.plan_status = search.advance(self.n_cells * self.n_cells if max_expansions is None else max_expansions)
+        return search.path
+
+
+class AStarSearch(object):
+    """One route search on a LocalOccupancyGrid that can be spread over several ticks: advance(cells) until status is no longer "running".
+
+    status "found": path holds the waypoints. "no way": the goal is cut off by marked cells, or the start is boxed in. Running out
+    of cells is never "no way": until 2026-12-24 one search ended after 2500 cells, the open floor of a hall used them up, and a
+    1 m crate on the way to a goal 10-16 m away ended the mission after 30 s ("waypoint unreachable").
+    Whether there is a way at all is known before the first cell: free cells are joined into areas (4 neighbours, as a diagonal step
+    needs both cells beside it free). The search keeps the walls of the moment it began; the caller checks the way it flies.
+    """
+
+    def __init__(self, grid, start_ne, goal_ne, goal_tol_m=0.25, margin_m=None):
+        """margin_m: plan with this margin, the grid keeps its own."""
+        keep = grid.margin_m
+        if margin_m is not None and margin_m != keep:
+            grid.set_margin(margin_m)
+        try:
+            grid.rebuild_inflation()
+            self._begin(grid, start_ne, goal_ne, goal_tol_m)
+        finally:
+            if grid.margin_m != keep:
+                grid.set_margin(keep)
+
+    def _begin(self, grid, start_ne, goal_ne, goal_tol_m):
+        self.grid = grid
+        self.longer_m = None        # length of the way with the full margin, when this looks for a narrower and shorter one
+        self.start_ne = np.array([float(start_ne[0]), float(start_ne[1])])
+        self.goal_ne = np.array([float(goal_ne[0]), float(goal_ne[1])])
+        self.margin_m = grid.margin_m
+        self.cells = 0              # cells expanded so far
+        self.path = None
+        self.dead_end = False       # the way stops in front of a wall: with this margin nothing seen so far leads on
+        self.status = "no way"
+        n = self.n = grid.n_cells
+        self.o0 = float(grid.origin[0]) - grid.half
+        self.o1 = float(grid.origin[1]) - grid.half
+        bf = self._bf = grid._blocked_flat      # rebuild_inflation() makes a new one each time, so this one stays as it is
+        si, sj = grid.world_to_cell(start_ne[0], start_ne[1])
+        gi, gj = grid.world_to_cell(goal_ne[0], goal_ne[1])
+        off_grid = not grid.in_bounds(gi, gj)   # goal beyond the grid: go as near to it as can be reached
         si = max(0, min(n - 1, si))
         sj = max(0, min(n - 1, sj))
         gi = max(0, min(n - 1, gi))
         gj = max(0, min(n - 1, gj))
-        bf = self._blocked_flat
+        # The way begins where the drone is, not in the middle of its cell: from there the first leg could graze a marked cell that it
+        # missed from the middle. The caller then dropped the way and searched again, the same way, for ever (hovering, 2026-12-24).
+        self._from = self.start_ne
+        if bf[si * n + sj]:
+            self._from = None
+            esc = self._escape(si, sj, gi, gj)
+            if esc is None:
+                return
+            si, sj = esc
+        area = self._area(si, sj)               # cells that can be reached, None: not known (no OpenCV)
 
-        goal_out = (float(goal_ne[0]), float(goal_ne[1]))
+        goal_out = grid.cell_to_world(gi, gj) if off_grid else (float(goal_ne[0]), float(goal_ne[1]))
         if off_grid:
-            goal_out = self.cell_to_world(gi, gj)
+            if area is not None and not area[gi, gj]:
+                ii, jj = np.nonzero(area)
+                hv = np.hypot(ii - gi, jj - gj)
+                k = int(np.argmin(hv))
+                if hv[k] >= math.hypot(si - gi, sj - gj) - 1.0 / grid.res:
+                    return                      # not even a step of 1 m forward
+                gi, gj = int(ii[k]), int(jj[k])
+                goal_out = grid.cell_to_world(gi, gj)
+                self.dead_end = hv[k] * grid.res > 1.0
         elif bf[gi * n + gj]:
             # If the nominal goal cell sits slightly inside the inflated margin (e.g. EKF drift),
             # snap to the nearest unblocked cell within the task's acceptance radius so we still
             # arrive safely with full clearance.
-            r_tol = max(1, int(math.ceil(float(goal_tol_m) / self.res)))
+            r_tol = max(1, int(math.ceil(float(goal_tol_m) / grid.res)))
             best_g = None
             best_d = float(goal_tol_m) + 1e-6
-            for di in range(-r_tol, r_tol + 1):
-                ni = gi + di
-                if not (0 <= ni < n):
-                    continue
-                row = ni * n
-                for dj in range(-r_tol, r_tol + 1):
-                    nj = gj + dj
-                    if 0 <= nj < n and not bf[row + nj]:
-                        wn, we = self.cell_to_world(ni, nj)
+            for ni in range(max(0, gi - r_tol), min(n, gi + r_tol + 1)):
+                for nj in range(max(0, gj - r_tol), min(n, gj + r_tol + 1)):
+                    if not bf[ni * n + nj] and (area is None or area[ni, nj]):
+                        wn, we = grid.cell_to_world(ni, nj)
                         d = math.hypot(wn - goal_ne[0], we - goal_ne[1])
                         if d <= best_d:
                             best_d = d
                             best_g = (ni, nj, wn, we)
             if best_g is None:
-                return None
+                return
             gi, gj = best_g[0], best_g[1]
             goal_out = (best_g[2], best_g[3])
+        elif area is not None and not area[gi, gj]:
+            return
 
-        # If drone drifted or a close transient hit inflated over start_ne, escape to the nearest
-        # free cell outside the hard inflation disk (up to _hard_r_cells + 1) WITHOUT crossing any
-        # raw occupied obstacle cell (never jumps across a real wall!).
-        if bf[si * n + sj]:
-            occ_flat = self._occ_flat
-            occ_thr = np.float32(self.cfg.occ_thresh)
-            max_r = max(5, self._hard_r_cells + 2)
-            best_c = None
-            best_d = 1e9
-            for r in range(1, max_r):
-                for di in range(-r, r + 1):
-                    ni = si + di
-                    if not (0 <= ni < n):
+        self._off_grid, self._goal_out = off_grid, goal_out
+        self._s, self._g = (si, sj), (gi, gj)
+        self._start_idx, self._goal_idx = si * n + sj, gi * n + gj
+        if self._start_idx == self._goal_idx:
+            self.path, self.status = [goal_out], "found"
+            return
+        # Per-cell traversal multiplier (1.0 + soft_pen + unknown_pen)
+        unk_add = np.float32(float(grid.cfg.unknown_cell_cost) - 1.0)
+        mult_arr = np.float32(1.0) + grid.soft_pen
+        if unk_add != 0.0:
+            mult_arr = np.where(grid.seen, mult_arr, mult_arr + unk_add)
+        self._mult = mult_arr.ravel().tolist()
+        self._w = float(grid.cfg.astar_weight)
+        nn = n * n
+        self._g_score = [1e18] * nn
+        self._came = [-1] * nn
+        self._closed = bytearray(nn)
+        self._g_score[self._start_idx] = 0.0
+        self._heap = [(0.0, 0.0, self._start_idx)]
+        self.status = "running"
+
+    def _area(self, si, sj):
+        if _cv2 is None:
+            return None
+        lab = _cv2.connectedComponents(np.logical_not(self.grid.blocked).astype(np.uint8), connectivity=4)[1]
+        return lab == lab[si, sj]
+
+    def _escape(self, si, sj, gi, gj):
+        """If drone drifted or a close transient hit inflated over start_ne, escape to the nearest
+        free cell outside the hard inflation disk (up to _hard_r_cells + 1) WITHOUT crossing any
+        raw occupied obstacle cell (never jumps across a real wall!)."""
+        n, bf = self.n, self._bf
+        occ_flat = self.grid._occ_flat
+        occ_thr = np.float32(self.grid.cfg.occ_thresh)
+        best_c = None
+        best_d = 1e9
+        for r in range(1, max(5, self.grid._hard_r_cells + 2)):
+            for di in range(-r, r + 1):
+                ni = si + di
+                if not (0 <= ni < n):
+                    continue
+                row = ni * n
+                for dj in range(-r, r + 1):
+                    if abs(di) != r and abs(dj) != r:
                         continue
-                    row = ni * n
-                    for dj in range(-r, r + 1):
-                        if abs(di) != r and abs(dj) != r:
-                            continue
-                        nj = sj + dj
-                        if 0 <= nj < n and not bf[row + nj]:
-                            # Verify straight ray from (si, sj) to (ni, nj) crosses zero raw occupied cells
-                            # AND never squeezes diagonally between orthogonal occupied corner neighbors
-                            # (prevents escaping through a sealed 1-cell 45-deg wall, box, or diamond).
-                            steps_e = max(abs(di), abs(dj))
-                            raw_ok = True
-                            pi_e, pj_e = si, sj
-                            for st_k in range(1, steps_e + 1):
-                                ei = int(round(si + di * (st_k / float(steps_e))))
-                                ej = int(round(sj + dj * (st_k / float(steps_e))))
-                                if occ_flat[ei * n + ej] >= occ_thr:
+                    nj = sj + dj
+                    if 0 <= nj < n and not bf[row + nj]:
+                        # Verify straight ray from (si, sj) to (ni, nj) crosses zero raw occupied cells
+                        # AND never squeezes diagonally between orthogonal occupied corner neighbors
+                        # (prevents escaping through a sealed 1-cell 45-deg wall, box, or diamond).
+                        steps_e = max(abs(di), abs(dj))
+                        raw_ok = True
+                        pi_e, pj_e = si, sj
+                        for st_k in range(1, steps_e + 1):
+                            ei = int(round(si + di * (st_k / float(steps_e))))
+                            ej = int(round(sj + dj * (st_k / float(steps_e))))
+                            if occ_flat[ei * n + ej] >= occ_thr:
+                                raw_ok = False
+                                break
+                            if ei != pi_e and ej != pj_e:
+                                if (occ_flat[pi_e * n + ej] >= occ_thr
+                                        or occ_flat[ei * n + pj_e] >= occ_thr):
                                     raw_ok = False
                                     break
-                                if ei != pi_e and ej != pj_e:
-                                    if (occ_flat[pi_e * n + ej] >= occ_thr
-                                            or occ_flat[ei * n + pj_e] >= occ_thr):
-                                        raw_ok = False
-                                        break
-                                pi_e, pj_e = ei, ej
-                            if not raw_ok:
-                                continue
-                            d = math.hypot(ni - gi, nj - gj)
-                            if d < best_d:
-                                best_d = d
-                                best_c = (ni, nj)
-                if best_c is not None:
-                    break
-            if best_c is None:
-                return None
-            si, sj = best_c
+                            pi_e, pj_e = ei, ej
+                        if not raw_ok:
+                            continue
+                        d = math.hypot(ni - gi, nj - gj)
+                        if d < best_d:
+                            best_d = d
+                            best_c = (ni, nj)
+            if best_c is not None:
+                break
+        return best_c
 
-        start_idx = si * n + sj
-        goal_idx = gi * n + gj
-        if start_idx == goal_idx:
-            return [goal_out]
-
-        # Precompute flat 1D per-cell traversal multiplier (1.0 + soft_pen + unknown_pen) once
-        unk_add = np.float32(float(self.cfg.unknown_cell_cost) - 1.0)
-        mult_arr = np.float32(1.0) + self.soft_pen
-        if unk_add != 0.0:
-            mult_arr = np.where(self.seen, mult_arr, mult_arr + unk_add)
-        cell_mult = mult_arr.ravel().tolist()
-
-        nn = n * n
-        g_score = [1e18] * nn
-        came_from = [-1] * nn
-        closed = bytearray(nn)
-        g_score[start_idx] = 0.0
-        di0 = abs(si - gi)
-        dj0 = abs(sj - gj)
-        h0 = (di0 + dj0) + (1.41421356 - 2.0) * (di0 if di0 < dj0 else dj0)
-        heap = [(h0, 0.0, start_idx)]
+    def advance(self, max_cells):
+        """Expand up to max_cells more cells. Returns the status."""
+        if self.status != "running":
+            return self.status
+        n, bf, w = self.n, self._bf, self._w
+        gi, gj = self._g
+        goal_idx = self._goal_idx
+        cell_mult, g_score, came_from, closed, heap = self._mult, self._g_score, self._came, self._closed, self._heap
         _heappop = heapq.heappop
         _heappush = heapq.heappush
         _diag_k = 1.41421356 - 2.0
@@ -978,15 +1145,17 @@ class LocalOccupancyGrid(object):
             (n - 1, 1, -1, 1.41421356), (n + 1, 1, 1, 1.41421356),
         )
         expansions = 0
-        found = False
-        while heap and expansions < max_expansions:
+        while heap:
+            if expansions >= max_cells:
+                self.cells += expansions
+                return self.status
             _, cur_g, cur = _heappop(heap)
             if closed[cur]:
                 continue
             closed[cur] = 1
             if cur == goal_idx:
-                found = True
-                break
+                self.cells += expansions
+                return self._finish(goal_idx, self._goal_out)
             expansions += 1
             ci = cur // n
             cj = cur - ci * n
@@ -1012,51 +1181,53 @@ class LocalOccupancyGrid(object):
                     if ddj < 0:
                         ddj = -ddj
                     hv = (ddi + ddj) + _diag_k * (ddi if ddi < ddj else ddj)
-                    _heappush(heap, (ng + hv, ng, nxt))
+                    _heappush(heap, (ng + w * hv, ng, nxt))
+        self.cells += expansions
+        # Everything within reach was looked at (only without OpenCV: _area() knows it before)
+        if self._off_grid:
+            ii, jj = np.divmod(np.flatnonzero(np.frombuffer(closed, dtype=np.uint8)), n)
+            hv = np.hypot(ii - gi, jj - gj)
+            k = int(np.argmin(hv))
+            if hv[k] < math.hypot(self._s[0] - gi, self._s[1] - gj) - 1.0 / self.grid.res:
+                best = int(ii[k]) * n + int(jj[k])
+                return self._finish(best, (self.o0 + int(ii[k]) * self.grid.res, self.o1 + int(jj[k]) * self.grid.res))
+        self.status = "no way"
+        return self.status
 
-        if not found and off_grid:
-            # nearest cell to the goal that was reached, if that is a step forward
-            best, best_h = None, math.hypot(si - gi, sj - gj) - 1.0 / self.res
-            for cur in np.flatnonzero(np.frombuffer(closed, dtype=np.uint8)).tolist():
-                hv = math.hypot(cur // n - gi, cur % n - gj)
-                if hv < best_h:
-                    best, best_h = cur, hv
-            if best is not None:
-                goal_idx, found = best, True
-                goal_out = self.cell_to_world(best // n, best % n)
-        if not found:
-            return None
-
-        # Reconstruct path in world coords
-        o0 = float(self.origin[0]) - self.half
-        o1 = float(self.origin[1]) - self.half
-        res = self.res
+    def _finish(self, goal_idx, goal_out):
+        """Way in world coordinates, with greedy line-of-sight shortcuts (string-pulling) for smooth, non-zigzag detours."""
+        n, res = self.n, self.grid.res
+        self.status = "found"
         raw_pts = []
         cur = goal_idx
-        while cur != start_idx:
+        while cur != self._start_idx:
             ci = cur // n
-            cj = cur - ci * n
-            raw_pts.append((o0 + ci * res, o1 + cj * res))
-            cur = came_from[cur]
-        raw_pts.append((o0 + si * res, o1 + sj * res))
+            raw_pts.append((self.o0 + ci * res, self.o1 + (cur - ci * n) * res))
+            cur = self._came[cur]
+        raw_pts.append((self.o0 + self._s[0] * res, self.o1 + self._s[1] * res) if self._from is None
+                       else (float(self._from[0]), float(self._from[1])))
         raw_pts.reverse()
         raw_pts[-1] = goal_out
-
-        # String-pulling (greedy line-of-sight shortcutting) for smooth, non-zigzag detours
+        self._mult = self._g_score = self._came = self._heap = None
+        # From inside the margin the way out of it comes first. Left out, the next leg ran through marked cells: the way was dropped and
+        # found again every other tick and the drone stood in the gap until the mission was given up (2026-12-24).
+        first = 0 if self._from is None else 1
         if len(raw_pts) <= 2:
-            return raw_pts[1:] if len(raw_pts) == 2 else raw_pts
+            self.path = raw_pts[first:] if len(raw_pts) == 2 else raw_pts
+            return self.status
         smoothed = [raw_pts[0]]
         idx = 0
         n_pts = len(raw_pts)
         while idx < n_pts - 1:
             far = n_pts - 1
             while far > idx + 1:
-                if self.segment_clear(raw_pts[idx], raw_pts[far]):
+                if _line_clear(self._bf, n, self.o0, self.o1, res, raw_pts[idx], raw_pts[far]):
                     break
                 far -= 1
             smoothed.append(raw_pts[far])
             idx = far
-        return smoothed[1:]
+        self.path = smoothed[first:]
+        return self.status
 
 
 # Core velocity filter, 2D QP, CBF-QP, EGO B-spline, ORCA, LidarBystanderTracker,
@@ -1209,6 +1380,8 @@ class MissionNav(object):
         self._deliver_hook_fired = False
         self._deliver_settle_since = None
         self._deliver_hold_since = None
+        self._map_tf = None            # frame "map": where the lidar map lies in the EKF's frame (set_map)
+        self._mk = None                # state of the marker search (_marker_step)
 
         # Obstacle grid & detour state
         self.grid = None
@@ -1217,6 +1390,7 @@ class MissionNav(object):
         self._spline_cache = None
         self._orca_pause_s = 0.0
         self._last_replan_t = -1e9
+        self._goal_near_m = None            # (waypoint, nearest the drone has been to it while looking for a way)
         self._blocked_since = None
         self._blocked_turn_dir = 0  # +1 CW / -1 CCW hysteresis latch for blocked-goal yaw inspection
         self._unknown_since = None
@@ -1258,6 +1432,14 @@ class MissionNav(object):
         self._flown_m = 0.0          # since the mission started; how far the position may have drifted
         self._last_pos_ne = None
         self._goal_shift = None      # (task number, moved waypoint)
+        self._search = None          # AStarSearch carried on from tick to tick
+        self._narrow_t = -1e9        # last time a narrower, shorter way was looked for
+        self._no_shortcut_until = -1e9
+        self._direct_ok_t = None     # since when the straight line has been clear
+        self._search_t0 = None       # hovering since then because the search is not finished
+        self._retry_s = 0.30         # between searches while there is no way
+        self._no_way_why = ""
+        self._plan_note = ""         # "way found" | "searching" | "no way", for the status
         self._stuck = None           # [since, position, last seen] of a deadlock
         self._squeeze_end_m = None   # _flown_m at which the full planning margin comes back
         self._depth_seen = None
@@ -1282,13 +1464,46 @@ class MissionNav(object):
                          "speed_scale": 1.0, "vio_marginal": False,
                          "tex_fresh": False, "yaw_bias_rad": 0.0, "ir_tex": None}
 
+    def set_map(self, tf):
+        """tf = (n, e, yaw) of the map's origin and x axis in EKF NED, or None. The last one known stays in use."""
+        if tf is not None and _finite(*tf):
+            self._map_tf = tuple(float(v) for v in tf)
+
+    def needs_map(self):
+        """Name of the map the waypoints are in, or None."""
+        return self.mission.get("map") if self.mission["frame"] == "map" else None
+
+    def _follow_map(self, tf, home, events):
+        """Take a new map place. Returns a reason to stop when it moves the waypoint too far."""
+        old = self._map_tf
+        if self.needs_map() is None or tf is None or not _finite(*tf) or old == tuple(tf):
+            return None
+        task = next((k for k in self.tasks[self.task_idx:] if k["type"] == "goto"), None)
+        a = self._task_goal_ned(task, home) if task is not None and old is not None else None
+        self.set_map(tf)
+        if a is None:
+            return None
+        b = self._task_goal_ned(task, home)
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        if d > MAP_STEP_MAX_M:
+            return "the lidar map moved the waypoint by %.1f m" % d
+        if d > 0.3:
+            events.append("the lidar map moved the waypoint by %.1f m" % d)
+        return None
+
     def _task_yaw(self, deg, home):
         """Mission heading (deg) -> EKF heading (rad)."""
-        off = float(home["yaw"]) if self.mission["frame"] == "home_heading" else 0.0
+        f = self.mission["frame"]
+        off = float(home["yaw"]) if f == "home_heading" else self._map_tf[2] if f == "map" else 0.0
         return wrap_pi(math.radians(float(deg)) + off)
 
     def _task_goal_ned(self, task, home):
         """Resolve task (n, e) into local EKF NED metres."""
+        if self.mission["frame"] == "map":
+            tn, te, dyaw = self._map_tf
+            c, s = math.cos(dyaw), math.sin(dyaw)
+            f, r = float(task["n"]), float(task["e"])
+            return tn + c * f - s * r, te + s * f + c * r
         if self.mission["frame"] == "home_heading":
             c, s = math.cos(float(home["yaw"])), math.sin(float(home["yaw"]))
             f, r = float(task["n"]), float(task["e"])
@@ -1297,9 +1512,30 @@ class MissionNav(object):
             return float(home["n"]) + float(task["n"]), float(home["e"]) + float(task["e"])
         return float(task["n"]), float(task["e"])
 
+    def route_need(self, home, pos_ne):
+        """(metres still to fly along the waypoints, metres from their end back home, s of hovering). 0 m back if it lands there."""
+        x, y, way, hover_s, back = float(pos_ne[0]), float(pos_ne[1]), 0.0, 0.0, True
+        for task in self.tasks[self.task_idx:]:
+            k = task["type"]
+            if k == "goto":
+                n, e = self._task_goal_ned(task, home)
+                way, x, y = way + math.hypot(n - x, e - y), n, e
+            elif k == "yaw_scan":
+                hover_s += abs(float(task["sweep_deg"])) / 14.0         # deg/s, as the drone turns
+            elif k in ("rth", "land"):
+                back = k == "rth"
+                break
+            else:
+                hover_s += float(task.get("duration_s") or 0.0)
+                if task.get("marker"):
+                    hover_s += MARKER_TURN_RAD / MARKER_TURN_RADS
+        # Home along the waypoints flown out: straight back may be a wall
+        out = way if self.task_idx == 0 else 0.0
+        return way, (max(math.hypot(float(home["n"]) - x, float(home["e"]) - y), out) if back else 0.0), hover_s
+
     def _waypoints_ned_preview(self, home):
         pts = []
-        if not isinstance(home, dict):
+        if not isinstance(home, dict) or (self.needs_map() is not None and self._map_tf is None):
             return pts
         for t in self.tasks:
             if t["type"] == "goto":
@@ -1307,6 +1543,49 @@ class MissionNav(object):
                 if _finite(gn, ge):
                     pts.append([round(float(gn), 3), round(float(ge), 3)])
         return pts
+
+    def _marker_wanted(self):
+        if self.done or self.task_idx >= len(self.tasks) or self.tasks[self.task_idx]["type"] != "deliver_hover":
+            return None
+        return self.tasks[self.task_idx].get("marker")
+
+    def _marker_step(self, t, pos_ne, vel_ne, yaw, fix, why, blind, events):
+        """(where to hover, yaw to hold or None, yaw rate, ready to deliver, reason to give up)"""
+        m = self._mk
+        if m is None:
+            m = self._mk = {"wp": pos_ne.copy(), "tgt": None, "yaw": yaw, "t0": t, "seen": -1e9, "fix_t": None,
+                            "turned": 0.0, "prev_yaw": yaw, "frames": 0, "off": None, "why": None}
+        if why not in (None, "ok", "not_locked", "stale"):
+            m["why"] = why
+        if fix is not None and fix["t"] != m["fix_t"]:
+            m["fix_t"] = fix["t"]
+            # The picture is up to 0.45 s old: where the drone was then
+            p = pos_ne - vel_ne * max(0.0, min(0.5, t - fix["t"])) + np.array([fix["n"], fix["e"]])
+            if float(np.linalg.norm(p - m["wp"])) > MARKER_MAX_OFF_M:
+                events.append("marker %.1f m from the waypoint ignored" % float(np.linalg.norm(p - m["wp"])))
+            else:
+                if m["tgt"] is None or t - m["seen"] > MARKER_LOST_S:
+                    events.append("marker seen %.2f m from the waypoint" % float(np.linalg.norm(p - m["wp"])))
+                    m["tgt"], m["yaw"] = p, yaw
+                elif float(np.linalg.norm(p - m["tgt"])) > 0.4:         # the position estimate moved
+                    m["tgt"] = p
+                else:
+                    m["tgt"] = m["tgt"] + 0.35 * (p - m["tgt"])
+                m["seen"], m["frames"] = t, int(fix.get("frames") or 0)
+                m["off"] = round(float(np.linalg.norm(m["tgt"] - m["wp"])), 2)
+        if m["tgt"] is not None and t - m["seen"] <= MARKER_LOST_S:
+            m["t0"], m["turned"], m["prev_yaw"] = t, 0.0, yaw
+            return m["tgt"], m["yaw"], 0.0, t - m["seen"] <= MARKER_FRESH_S and m["frames"] >= MARKER_FRAMES, None
+        aim = m["wp"] if m["tgt"] is None else m["tgt"]
+        if blind or t - m["t0"] < MARKER_LOOK_S:
+            m["prev_yaw"] = yaw
+            return aim, m["yaw"], 0.0, False, None
+        m["turned"] += wrap_pi(yaw - m["prev_yaw"])
+        m["prev_yaw"] = m["yaw"] = yaw
+        if m["turned"] >= MARKER_TURN_RAD:
+            return aim, yaw, 0.0, False, "marker %s %s: nothing delivered" % (
+                self._marker_wanted(), "seen but refused (%s)" % m["why"] if m["why"] else "not seen")
+        return aim, None, MARKER_TURN_RADS, False, None
 
     def _abort_action(self, task, reason, events, obs):
         pol = task.get("abort_policy", "rth")
@@ -1361,12 +1640,15 @@ class MissionNav(object):
             "task_type": cur_type,
             "wp_dist_m": round(float(wp_dist_m), 3) if (wp_dist_m is not None and _finite(wp_dist_m)) else None,
             "detour_active": bool(self._detour_active),
+            "plan": self._plan_note,
             "dynamic_obs_n": len(self._dyn_obs_now),
             "yaw_mode": str(self.last_yaw_mode),
             "yaw_scale": round(float(self.last_yaw_scale), 3),
             "yaw_bias_deg": round(float(self.last_yaw_bias_deg), 2),
             "tex_fresh": bool(self.last_tex_fresh),
             "progress_pct": pct,
+            "marker": self._marker_wanted(),
+            "marker_off_m": self._mk.get("off") if self._mk else None,
             "waypoints_ned": self._waypoints_ned_preview(home),
         }
         if extra_meta:
@@ -1395,9 +1677,12 @@ class MissionNav(object):
         self._hold_target = None
         self._detour_path = []
         self._detour_active = False
+        self._search = self._search_t0 = None
+        self._plan_note = ""
         self._spline_cache = None
         self._orca_pause_s = 0.0
         self._blocked_since = None
+        self._goal_near_m = None
         self._blocked_turn_dir = 0
         self._unknown_since = None
         self._intrusion_since = None
@@ -1416,6 +1701,7 @@ class MissionNav(object):
         self._deliver_hook_fired = False
         self._deliver_settle_since = None
         self._deliver_hold_since = None
+        self._mk = None
         if self.task_idx >= len(self.tasks):
             self.done = True
             self.phase = "complete"
@@ -1603,10 +1889,16 @@ class MissionNav(object):
             if self._byst_tracker is not None:
                 self._byst_tracker.reset()
         if self._prev_t is not None and t - self._prev_t > 1.0:
-            # not called for a while (mission held or paused): waiting starts anew
+            # not called for a while (mission held or paused): waiting starts anew, and the hold is not the task's time
+            # (a 65 s drop-out in a leg of 70 s ended the mission the moment it resumed, 2026-12-24)
+            if self._task_start_t is not None:
+                self._task_start_t += t - self._prev_t
             self._blocked_since = self._unknown_since = self._intrusion_since = self._stuck = None
+            self._search = self._search_t0 = None
+            self._scan_dwell_since = self._deliver_settle_since = None
+            self._vel_filt.reset()              # it stood still
             self._progress_hist = []
-        for attr in ("_task_start_t", "_blocked_since", "_unknown_since", "_intrusion_since",
+        for attr in ("_task_start_t", "_blocked_since", "_search_t0", "_unknown_since", "_intrusion_since",
                      "_scan_dwell_since", "_deliver_settle_since", "_deliver_hold_since",
                      "_yaw_align_t0", "_yaw_align_prog_t"):
             tv = getattr(self, attr, None)
@@ -1617,6 +1909,17 @@ class MissionNav(object):
         if self._last_depth_seen_t > t + 0.05:
             self._last_depth_seen_t = -1e9
         self._prev_t = t
+
+    def forget_obstacles(self, _step_ne=None):
+        """After a step of the position estimate the marks lie beside the walls: start with an empty map, as after take-off."""
+        if self.grid is not None:
+            self.grid.occ[:] = 0.0
+            self.grid.seen[:] = False
+            self.grid._near_clear_hits[:] = 0
+            self.grid.set_margin(self.cfg.clearance_margin_m)
+        self._depth_seen = None
+        self._search = self._squeeze_end_m = self._spline_cache = None
+        self._detour_path, self._detour_active = [], False
 
     def _update_depth_seen(self, t, pos_ne, yaw, bins):
         """Mark cells swept by forward +-35 deg D430 depth cone (outside 1.35 m low-table blind zone)."""
@@ -1737,6 +2040,13 @@ class MissionNav(object):
                                      request_hold=True, obs=obs)
 
         pos_ne = np.array([float(pos[0]), float(pos[1])], dtype=np.float64)
+
+        if self.needs_map() is not None:
+            why = self._follow_map(obs.get("map_tf"), home, events)
+            if self._map_tf is None:
+                why = "no place in the lidar map"
+            if why is not None:
+                return self._abort_action(self.tasks[self.task_idx], why, events, obs)
 
         # Initialize local occupancy grid centered on home, sized to cover all mission waypoints + margin
         if self.grid is None:
@@ -2051,14 +2361,30 @@ class MissionNav(object):
                 self._vel_filt.yaw_rate = 0.0
             else:
                 yr_des, _ = self._yaw_rate_cmd(yaw, hyaw, yr_max * float(ap["yaw_scale"]))
+            xy_tol, mk_ready = 0.18, True
+            if task.get("marker") and not self._deliver_hook_fired:
+                vel = obs.get("vel_ned") or (0.0, 0.0, 0.0)
+                aim, myaw, myr, mk_ready, no = self._marker_step(
+                    t, pos_ne, np.array([float(vel[0]), float(vel[1])]), yaw, obs.get("marker"), obs.get("marker_why"),
+                    bool(ap["pos_blind"]), events)
+                if no:
+                    return self._abort_action(task, no, events, obs)
+                hn, he, xy_tol = float(aim[0]), float(aim[1]), MARKER_TOL_M
+                self._hold_target = (hn, he, h_agl, yaw if myaw is None else myaw)
+                if self._mk["tgt"] is None:
+                    # Search from the height flown here, lower only over the sheet: lower sees less, higher has not been flown
+                    tgt_agl = max(tgt_agl, h_agl)
+                    vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
+                if not ap["pos_blind"]:
+                    yr_des = myr if myaw is None else self._yaw_rate_cmd(yaw, myaw, yr_max * float(ap["yaw_scale"]))[0]
             vxy_des = np.clip((np.array([hn, he]) - pos_ne) * self.cfg.pos_hold_kp, -0.30, 0.30)
             vxy_safe, abort_act = self._guard_stationary_task(
                 t, task, pos_ne, yaw, bins, vxy_des, events, obs, speed_cap=0.30)
             if abort_act is not None:
                 return abort_act
             alt_ok = abs(h - tgt_agl) <= float(task["accept_alt_m"])
-            xy_ok = float(np.linalg.norm(np.array([hn, he]) - pos_ne)) <= 0.18
-            if alt_ok and xy_ok:
+            xy_ok = float(np.linalg.norm(np.array([hn, he]) - pos_ne)) <= xy_tol
+            if alt_ok and xy_ok and mk_ready:
                 if self._deliver_settle_since is None:
                     self._deliver_settle_since = t
                 elif (t - self._deliver_settle_since) >= float(task["settle_s"]):
@@ -2066,6 +2392,9 @@ class MissionNav(object):
                         self._deliver_hook_fired = True
                         self._deliver_hold_since = t
                         act_name = task["action_name"]
+                        if self._mk is not None:
+                            events.append("over marker %s, %.2f m from where the waypoint was" % (
+                                task["marker"], self._mk["off"]))
                         if self.payload_hook is not None:
                             try:
                                 res = self.payload_hook(task, obs)
@@ -2105,9 +2434,12 @@ class MissionNav(object):
         dt = t - (self._blocked_since if self._blocked_since is not None else t) - 3.0
         return 0.0 if dt < 0.0 else math.radians(50.0) * (1.0 if int(dt / 6.0) % 2 == 0 else -1.0)
 
+    def _smaller_margins(self, margin_m):
+        return [m for m in self.cfg.squeeze_margins_m if m < margin_m - 1e-6]
+
     def _squeeze(self, events):
         """No way found: go on to the next smaller margin. False when there is none left."""
-        left = [m for m in self.cfg.squeeze_margins_m if m < self.grid.margin_m - 1e-6]
+        left = self._smaller_margins(self.grid.margin_m)
         if not left:
             return False
         self.grid.set_margin(left[0])
@@ -2119,7 +2451,8 @@ class MissionNav(object):
 
     def _waypoint_out_of_wall(self, goal_ne, pos_ne, events):
         """Drift puts a waypoint up to 1-3 % of the way off, so in a corridor it can land in a wall. Then the walls are
-        right and the number is wrong: aim for the nearest free spot in sight, within what the drift can explain."""
+        right and the number is wrong: aim for the nearest free spot in sight, within what the drift can explain. None in sight
+        and the drift is smaller than the gap to the obstacle: the waypoint is close behind it, aim for the nearest free spot on that side."""
         if self._goal_shift is not None:
             if self._goal_shift[0] == self.task_idx:
                 p = self._goal_shift[1]
@@ -2135,13 +2468,94 @@ class MissionNav(object):
         slack = min(float(self.cfg.wp_slack_max_m), max(float(self.cfg.wp_near_wall_m), float(self.cfg.wp_slack_pct) * self._flown_m))
         if slack < 2.0 * self.grid.res or float(np.linalg.norm(goal_ne - pos_ne)) > float(self.cfg.max_grid_hit_m) + 1.5:
             return goal_ne
-        q = self.grid.free_near(goal_ne, pos_ne, slack)
+        q = self.grid.free_near(goal_ne, pos_ne, slack, float(self.cfg.wp_slack_pct) * self._flown_m)
         if q is None or float(np.linalg.norm(q - goal_ne)) < 1e-6:
             return goal_ne
         self._goal_shift = (self.task_idx, q)
         events.append("waypoint %d is in or too near a wall, moved %.2f m (%.0f m flown)" % (
             self.task_idx + 1, float(np.linalg.norm(q - goal_ne)), self._flown_m))
         return q.copy()
+
+    def _plan_tick(self, t, pos_ne, goal_ne, tol, events):
+        """One bounded piece of route planning: at most plan_cells_per_tick cells and one margin. The search goes on in the next tick
+        (the drone flies the old way as long as its next piece is clear, or hovers). Until 2026-12-24 a blocked goal ran three
+        searches in one tick, about 0.45 s on the Nano against PX4's 1.0 s limit without a setpoint."""
+        s = self._search
+        if s is not None and s.longer_m is not None and not self._detour_path:
+            s = None                        # the way it was compared with is gone
+        if (s is None or (s.longer_m is None and s.margin_m != self.grid.margin_m)
+                or float(np.linalg.norm(s.start_ne - pos_ne)) > float(self.cfg.plan_accept_m)
+                or float(np.linalg.norm(s.goal_ne - goal_ne)) > 0.30):
+            self._last_replan_t = t
+            s = AStarSearch(self.grid, pos_ne, goal_ne, tol)
+        status = s.advance(int(self.cfg.plan_cells_per_tick))
+        self._search = s if status == "running" else None
+        if s.longer_m is not None:
+            if status != "running":
+                self._narrow_done(s, pos_ne, goal_ne, tol, events)
+            return
+        direct = float(np.linalg.norm(goal_ne - pos_ne))
+        way = _way_to_goal(pos_ne, s.path, goal_ne) if status == "found" else 0.0
+        self._no_way_why = "cut off by obstacles"
+        near = self._goal_near_m
+        if near is None or float(np.linalg.norm(near[0] - goal_ne)) > 0.30 or direct < near[1]:
+            near = self._goal_near_m = (np.array(goal_ne, dtype=np.float64), direct)
+        lost = direct > near[1] + float(self.cfg.detour_max_extra_m)
+        if lost:
+            status, self._no_way_why = "no way", "been %.0f m from it, now %.0f m" % (near[1], direct)
+        elif way > direct + float(self.cfg.detour_max_extra_m):
+            status, self._no_way_why = "no way", "the only way seen is %.0f m longer" % (way - direct)
+        if status == "found":
+            if not self._detour_active:
+                events.append("obstacle blocking leg -> A* detour (%d nodes)" % len(s.path))
+            self._take_way(s, pos_ne)
+            if s.dead_end:
+                way = float("inf")              # any way that leads on is better, also during shortcut_pause_s
+            if (way > direct + float(self.cfg.squeeze_saves_m) and t - self._narrow_t >= 2.0
+                    and (s.dead_end or t >= self._no_shortcut_until)
+                    and self._smaller_margins(self.grid.margin_m)):
+                self._narrow_t = t
+                self._search = AStarSearch(self.grid, pos_ne, goal_ne, tol, self._smaller_margins(self.grid.margin_m)[0])
+                self._search.longer_m = way
+            return
+        if status == "no way" and (lost or not self._squeeze(events)):
+            self._plan_note = "no way"
+            self._retry_s = 0.30 if s.cells <= int(self.cfg.plan_cells_per_tick) else 1.0
+            self._detour_path = []
+            self._spline_cache = None
+            if self._blocked_since is None:
+                self._blocked_since = t
+                events.append("no way to the waypoint, %s -> waiting" % self._no_way_why)
+            return
+        self._plan_note = "searching"
+        if self._detour_path and not self.grid.leg_clear(pos_ne, self._detour_path[0]):
+            self._detour_path = []
+            self._spline_cache = None
+
+    def _take_way(self, s, pos_ne):
+        self._detour_path = s.path
+        self._detour_active = True
+        self._blocked_since = None
+        self._blocked_turn_dir = 0
+        self._plan_note = "way found"
+        if self._bspline_opt is not None:
+            self._spline_cache = self._bspline_opt.optimize(pos_ne, s.path, self.grid)
+
+    def _narrow_done(self, s, pos_ne, goal_ne, tol, events):
+        """The search with a smaller margin has ended: fly that way if it saves enough."""
+        way = _way_to_goal(pos_ne, s.path, goal_ne) if s.status == "found" and not s.dead_end else float("inf")
+        if way == float("inf") or way > float(np.linalg.norm(goal_ne - pos_ne)) + float(self.cfg.detour_max_extra_m) or way > s.longer_m - float(self.cfg.squeeze_saves_m):
+            left = self._smaller_margins(s.margin_m)
+            if left:
+                self._search = AStarSearch(self.grid, pos_ne, goal_ne, tol, left[0])
+                self._search.longer_m = s.longer_m
+            return
+        self.grid.set_margin(s.margin_m)
+        self._squeeze_end_m = self._flown_m + float(self.cfg.squeeze_m)
+        room = self.cfg.swept_radius_m + s.margin_m
+        events.append("dead end with the full margin, a way with %.2f m to the walls leads on" % room if s.longer_m == float("inf")
+                      else "a way with %.2f m to the walls is %.0f m shorter" % (room, s.longer_m - way))
+        self._take_way(s, pos_ne)
 
     def _step_goto(self, t, dt, task, pos_ne, pos_d, yaw, h, home, bins, events, obs, bins_static=None):
         if bins_static is None:
@@ -2150,8 +2564,14 @@ class MissionNav(object):
             self._update_depth_seen(t, pos_ne, yaw, bins)
 
         if self._squeeze_end_m is not None and self._flown_m >= self._squeeze_end_m:
-            self._squeeze_end_m = None
+            narrow = self.grid.margin_m
             self.grid.set_margin(self.cfg.clearance_margin_m)
+            pts = [tuple(pos_ne)] + list(self._detour_path)
+            if self._detour_path and not all(self.grid.segment_clear(a, b) for a, b in zip(pts, pts[1:])):
+                self.grid.set_margin(narrow)            # the tight place is still ahead
+                self._squeeze_end_m = self._flown_m + float(self.cfg.squeeze_m)
+            else:
+                self._squeeze_end_m = None
         goal_ne = self._waypoint_out_of_wall(np.array(self._task_goal_ned(task, home), dtype=np.float64), pos_ne, events)
         tgt_agl = float(task["agl"])
         delta_goal = goal_ne - pos_ne
@@ -2223,12 +2643,21 @@ class MissionNav(object):
             ):
                 direct_depth_ok = False
 
-        if direct_polar_ok and direct_grid_ok and direct_depth_ok:
+        direct_ok = direct_polar_ok and direct_grid_ok and direct_depth_ok
+        if not direct_ok:
+            self._direct_ok_t = None
+        elif self._direct_ok_t is None or t < self._direct_ok_t:
+            self._direct_ok_t = t
+        if direct_ok and self._detour_path and t - self._direct_ok_t < float(self.cfg.direct_hold_s):
+            direct_ok = not self.grid.leg_clear(pos_ne, self._detour_path[0])       # stay on the detour a moment longer if it is clear
+        if direct_ok:
             if self._detour_active:
                 events.append("direct corridor clear -> resuming straight leg")
             self._detour_active = False
             self._detour_path = []
             self._spline_cache = None
+            self._search = self._search_t0 = None
+            self._plan_note = ""
             self._blocked_since = None
             self._blocked_turn_dir = 0
         else:
@@ -2236,16 +2665,17 @@ class MissionNav(object):
             prune_r = 0.50 if self.cfg.use_ego_bspline else 0.45
             while len(self._detour_path) > 1:
                 p0 = np.array(self._detour_path[0], dtype=np.float64)
-                if float(np.linalg.norm(p0 - pos_ne)) < prune_r:
+                d0 = float(np.linalg.norm(p0 - pos_ne))
+                if d0 < 0.15 or (d0 < prune_r and self.grid.leg_clear(pos_ne, self._detour_path[1])):
                     self._detour_path.pop(0)
                 else:
                     break
-            replan_dt = 0.30 if self._blocked_since is not None else float(self.cfg.replan_period_s)
+            replan_dt = self._retry_s if self._blocked_since is not None else float(self.cfg.replan_period_s)
             need_replan = ((not self._detour_path and self._blocked_since is None)
                            or ((t - self._last_replan_t) >= replan_dt))
             if not need_replan and self._detour_path:
                 # Replan immediately if next detour segment became blocked by newly seen obstacle
-                if not self.grid.segment_clear(pos_ne, self._detour_path[0]):
+                if not self.grid.leg_clear(pos_ne, self._detour_path[0]):
                     need_replan = True
 
             ap = self._last_ap
@@ -2307,34 +2737,23 @@ class MissionNav(object):
                         mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
                         phase="planning", reason="async planning", events=events,
                         obs=obs, wp_dist_m=dist_goal)
-            elif need_replan:
-                self._last_replan_t = t
-                tol = float(task["accept_radius_m"]) * 0.90
-                plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=tol)
-                while not plan and self._squeeze(events):
-                    self._last_replan_t = t
-                    plan = self.grid.plan_astar(pos_ne, goal_ne, goal_tol_m=tol)
-                if plan:
-                    if not self._detour_active:
-                        events.append("obstacle blocking leg -> A* detour (%d nodes)" % len(plan))
-                    self._detour_path = plan
-                    self._detour_active = True
-                    self._blocked_since = None
-                    self._blocked_turn_dir = 0
-                    if self._bspline_opt is not None:
-                        self._spline_cache = self._bspline_opt.optimize(pos_ne, plan, self.grid)
-                else:
-                    self._detour_path = []
-                    self._spline_cache = None
-                    if self._blocked_since is None:
-                        self._blocked_since = t
-                        events.append("no clear A* path to waypoint -> checking deadlock")
+            elif need_replan or self._search is not None:
+                self._plan_tick(t, pos_ne, goal_ne, float(task["accept_radius_m"]) * 0.90, events)
 
             if not self._detour_path:
                 if self._blocked_since is not None and (t - self._blocked_since) >= float(self.cfg.patience_s):
                     return self._abort_action(
-                        task, "waypoint unreachable (blocked > %.1f s)" % self.cfg.patience_s,
+                        task, "waypoint unreachable, %s (blocked > %.1f s)" % (self._no_way_why, self.cfg.patience_s),
                         events, obs)
+                searching = self._blocked_since is None         # not finished, or the next margin is next: no verdict yet
+                if not searching:
+                    self._search_t0 = None
+                elif self._search_t0 is None:
+                    self._search_t0 = t
+                elif t - self._search_t0 >= float(self.cfg.patience_s):
+                    return self._abort_action(
+                        task, "no way found in %.1f s, search not finished (%d cells)" % (
+                            self.cfg.patience_s, self._search.cells if self._search is not None else 0), events, obs)
                 # Hold XY while actively yawing the forward D430 depth cone toward the blocked goal
                 # (with +-180 deg branch-cut hysteresis & L1 richness turn direction); freeze if blind!
                 vd_des = self._alt_vel(h, tgt_agl, task["z_speed_ms"])
@@ -2353,14 +2772,15 @@ class MissionNav(object):
                         )
                 v_cmd, yr = self._vel_filt.step([0.0, 0.0, vd_des], yr_blk_des, dt,
                                                 task["accel_ms2"], task["jerk_ms3"],
-                                                emergency_brake=True, brake_accel=self.cfg.brake_accel_ms2)
+                                                emergency_brake=not searching, brake_accel=self.cfg.brake_accel_ms2)
                 if ap["pos_blind"]:
                     yr = 0.0
-                self.phase = "blocked"
+                self.phase = "planning" if searching else "blocked"
                 return self._pack_action(
                     mode="vel_ned", vn=v_cmd[0], ve=v_cmd[1], vd=v_cmd[2], yaw_rate=yr,
-                    phase="blocked", reason="waiting for clear path", events=events,
+                    phase=self.phase, reason="looking for a way" if searching else "no way, waiting for a clear path", events=events,
                     obs=obs, wp_dist_m=dist_goal)
+            self._search_t0 = None
 
         # ---- Pure-pursuit + EGO B-spline curvature-aware speed profiler ----
         ap = self._last_ap
@@ -2617,6 +3037,14 @@ class MissionNav(object):
                             or not 0.0 <= t - self._stuck[2] < 3.0):
                         self._stuck = [h0[0], pos_ne.copy(), t]
                         events.append("no progress for %.0f s, waiting" % (t - h0[0]))
+                        if self.grid.margin_m < self.cfg.clearance_margin_m - 1e-6:
+                            # The guard does not let the drone into this gap: look for a roomy way, and leave shortcuts alone for a while.
+                            # With no roomy way the smaller margins come back by themselves (_squeeze).
+                            self.grid.set_margin(self.cfg.clearance_margin_m)
+                            self._squeeze_end_m = self._search = self._spline_cache = None
+                            self._detour_path = []
+                            self._last_replan_t = -1e9
+                            self._no_shortcut_until = t + float(self.cfg.shortcut_pause_s)
                     self._stuck[2] = t
                     if t - self._stuck[0] >= float(self.cfg.patience_s):
                         return self._abort_action(

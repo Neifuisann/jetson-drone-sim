@@ -165,7 +165,10 @@ def estimate_floor_plane_ransac(depth_u16, fx=385.0, fy=385.0, cx=320.0, cy=240.
     p0 = pts[idx[:, 0]]
     p1 = pts[idx[:, 1]]
     p2 = pts[idx[:, 2]]
-    ns = np.cross(p1 - p0, p2 - p0)
+    ea, eb = p1 - p0, p2 - p0       # np.cross() written out: same result, without its axis handling
+    ns = np.empty_like(ea)
+    for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        ns[:, i] = ea[:, j] * eb[:, k] - ea[:, k] * eb[:, j]
     lens = np.linalg.norm(ns, axis=1)
     good = lens > np.float32(1e-4)
     if not good.any():
@@ -409,6 +412,7 @@ class Obstacles:
                 calib_w=self._w, calib_h=self._h, roll=roll_use, pitch=pitch_use,
                 mount_pitch_deg=self.mount_pitch_deg, hagl=hagl_use,
                 cam_dx=self.cam_dx, cam_dz=self.cam_dz, scale=self.scale,
+                step=8 if depth_u16.shape[1] >= 320 else max(1, depth_u16.shape[1] // 80),    # 80 columns also from 160 x 120
                 max_angle_deg=self.floor_ransac_max_deg, max_h_drop=0.12, max_h_rise=0.25,
             )
             self.last_floor_plane = fp
@@ -590,15 +594,18 @@ class Obstacles:
             agree[1:, :] += ((zi[:-1, :] > 0) & (np.abs(zi[1:, :] - zi[:-1, :]) <= thr[1:, :]))
             agree[:-1, :] += ((zi[1:, :] > 0) & (np.abs(zi[:-1, :] - zi[1:, :]) <= thr[:-1, :]))
             in_z = in_z & (agree >= self.fly_min_nbrs)
-        vy, vx = np.nonzero(in_z)
-        if not vy.size:
+        # np.nonzero(in_z), from the flat index
+        idx = np.flatnonzero(in_z)
+        if not idx.size:
             return out
-        zv = z[vy, vx] * scale
+        vy = np.repeat(np.arange(in_z.shape[0]), np.count_nonzero(in_z, axis=1))
+        vx = idx - vy * in_z.shape[1]
+        zv = z.ravel()[idx] * scale
         fl_y = np.float32(cp) * self._fb_y + np.float32(sp * cr) * self._db_y
         u_fl = (fl_y[vy] + np.float32(sp * sr) * self._rb_x[vx]) if (sp * sr != 0.0) else fl_y[vy]
         u_r1 = (np.float32(cr) * self._rb_x[vx] - np.float32(sr) * self._db_y[vy]) if sr != 0.0 else (np.float32(cr) * self._rb_x[vx])
         rng = zv * np.hypot(u_fl, u_r1)
-        dl_v = d_l[vy, vx]
+        dl_v = d_l.ravel()[idx]
         keep = (rng > self.rmin) & (rng < self.rmax)
         if self.floor_slope > 0.0:
             keep &= (dl_v < (h_lim - np.float32(self.floor_slope) * rng))
@@ -610,15 +617,22 @@ class Obstacles:
         bins = np.floor(az_deg / float(out_inc_deg) + 0.5).astype(np.int32) % nb
         r_min = np.full(nb, 1000000, dtype=np.int32)
         r_max = np.full(nb, -1, dtype=np.int32)
-        z_min = np.full(nb, np.float32(1e6), dtype=np.float32)
-        z_max = np.full(nb, np.float32(-1e6), dtype=np.float32)
-        np.minimum.at(r_min, bins, vy_k.astype(np.int32))
-        np.maximum.at(r_max, bins, vy_k.astype(np.int32))
-        np.minimum.at(z_min, bins, dl_k)
-        np.maximum.at(z_max, bins, dl_k)
-        row_span = r_max - r_min + 1
-        z_span = z_max - z_min
-        out[:] = (r_max >= r_min) & ((row_span >= int(min_rows)) | (z_span >= np.float32(min_z_span)))
+        # The points come row by row from the top and the last write to a bin stays: its lowest row, and backwards its highest.
+        # (ufunc.at() takes several times as long, far more so in numpy before 1.25.)
+        r_max[bins] = vy_k
+        r_min[bins[::-1]] = vy_k[::-1]
+        seen = r_max >= r_min
+        tall = r_max - r_min + 1 >= int(min_rows)
+        out[:] = seen & tall
+        thin = seen & ~tall
+        if thin.any():                          # the height only decides for bins with too few rows
+            few = thin[bins]
+            bf, df = bins[few], dl_k[few]
+            z_min = np.full(nb, np.float32(1e6), dtype=np.float32)
+            z_max = np.full(nb, np.float32(-1e6), dtype=np.float32)
+            np.minimum.at(z_min, bf, df)
+            np.maximum.at(z_max, bf, df)
+            out |= thin & (z_max - z_min >= np.float32(min_z_span))
         return out
 
     def virtual_lidar(self, depth_u16, roll=0.0, pitch=0.0, hagl=1.0,

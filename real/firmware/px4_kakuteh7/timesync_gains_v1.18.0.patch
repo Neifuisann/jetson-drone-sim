@@ -1,0 +1,64 @@
+diff --git a/src/lib/timesync/Timesync.cpp b/src/lib/timesync/Timesync.cpp
+index 078c60d..77c87de 100644
+--- a/src/lib/timesync/Timesync.cpp
++++ b/src/lib/timesync/Timesync.cpp
+@@ -78,12 +78,12 @@ void Timesync::update(const uint64_t now_us, const int64_t remote_timestamp_ns,
+ 					// Interpolate with a sigmoid function
+ 					double progress = (double)_sequence / (double)CONVERGENCE_WINDOW;
+ 					double p = 1.0 - exp(0.5 * (1.0 - 1.0 / (1.0 - progress)));
+-					_filter_alpha = p * ALPHA_GAIN_FINAL + (1.0 - p) * ALPHA_GAIN_INITIAL;
+-					_filter_beta = p * BETA_GAIN_FINAL + (1.0 - p) * BETA_GAIN_INITIAL;
++					_filter_alpha = p * _alpha_final + (1.0 - p) * ALPHA_GAIN_INITIAL;
++					_filter_beta = p * _beta_final + (1.0 - p) * BETA_GAIN_INITIAL;
+ 
+ 				} else {
+-					_filter_alpha = ALPHA_GAIN_FINAL;
+-					_filter_beta = BETA_GAIN_FINAL;
++					_filter_alpha = _alpha_final;
++					_filter_beta = _beta_final;
+ 				}
+ 
+ 				// Perform filter update
+diff --git a/src/lib/timesync/Timesync.hpp b/src/lib/timesync/Timesync.hpp
+index 4844713..0e02191 100644
+--- a/src/lib/timesync/Timesync.hpp
++++ b/src/lib/timesync/Timesync.hpp
+@@ -93,7 +93,14 @@ static constexpr uint32_t MAX_CONSECUTIVE_HIGH_DEVIATION = 10;
+ class Timesync
+ {
+ public:
+-	Timesync(uint8_t source = timesync_status_s::SOURCE_PROTOCOL_UNKNOWN) : _source(source) {};
++	/**
++	 * @param alpha_final, beta_final gains after convergence. The defaults suit about ten samples per second (MAVLink).
++	 * The filter works per sample, not per second: a caller that takes fewer samples needs larger gains, or
++	 * the estimate falls behind a drifting clock (one sample per second, 0.003, 60 ppm: 11 ms after 400 s).
++	 */
++	Timesync(uint8_t source = timesync_status_s::SOURCE_PROTOCOL_UNKNOWN, double alpha_final = ALPHA_GAIN_FINAL,
++		 double beta_final = BETA_GAIN_FINAL) :
++		_alpha_final(alpha_final), _beta_final(beta_final), _source(source) {};
+ 	~Timesync() = default;
+ 
+ 	void update(const uint64_t now_us, const int64_t remote_timestamp_ns, int64_t originate_timestamp_ns);
+@@ -133,6 +140,8 @@ private:
+ 	double _time_skew{0};
+ 
+ 	// Filter parameters
++	const double _alpha_final;
++	const double _beta_final;
+ 	double _filter_alpha{ALPHA_GAIN_INITIAL};
+ 	double _filter_beta{BETA_GAIN_INITIAL};
+ 
+diff --git a/src/modules/uxrce_dds_client/uxrce_dds_client.h b/src/modules/uxrce_dds_client/uxrce_dds_client.h
+index a7c1a5a..46b3130 100644
+--- a/src/modules/uxrce_dds_client/uxrce_dds_client.h
++++ b/src/modules/uxrce_dds_client/uxrce_dds_client.h
+@@ -203,7 +203,8 @@ private:
+ 	bool _session_created{false};
+ 	bool _timesync_converged{false};
+ 
+-	Timesync _timesync{timesync_status_s::SOURCE_PROTOCOL_DDS};
++	// one sample per second here, so larger final gains than MAVLink needs (see Timesync.hpp)
++	Timesync _timesync{timesync_status_s::SOURCE_PROTOCOL_DDS, 0.05, 0.01};
+ 
+ 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")};
+ 	perf_counter_t _loop_interval_perf{perf_alloc(PC_INTERVAL, MODULE_NAME": cycle interval")};

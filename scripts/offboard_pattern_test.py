@@ -24,6 +24,7 @@ A route ending in ";stay" is one way: it lands at the last point. The straight w
 does on the Jetson: it steers round what the lidar sees. Without it the points are flown blind, straight through walls.
 --exec URL leaves the flying to real/jetson/offboard_node.py: this script only plays the pilot. It takes off, changes to Position mode with
 centred sticks, sends the route as a mission over HTTP as the console does, and waits for the landing (--rth: the mission ends with rth).
+With --exec, environment: ROUTE_MAP=<name> = the points are x,y in that saved lidar map; ROUTE_THEN="x,y;..." = after the landing arm again and fly these.
 --rth (with --nav) then flies back to take-off with rth.py along the breadcrumbs, as an RTH on the drone does.
 """
 import argparse
@@ -106,7 +107,7 @@ class PatternTest(Node):
         self.waypoints = []  # [(x, y)] in the local NED frame
         self.one_way = self.use_nav = self.use_rth = self.going_home = False
         self.nav = self.vel = self.exec_url = self.pub_rc = self.exec_last = None
-        self.exec_stuck, self.exec_near = 0, 1e9
+        self.exec_stuck, self.exec_near, self.exec_first = 0, 1e9, False
         self.leg = 0  # index of the waypoint being flown to
         self.leg_from = (0.0, 0.0)
         self.sp_xy = [0.0, 0.0]  # commanded position, moved along the leg at self.speed
@@ -203,11 +204,19 @@ class PatternTest(Node):
                 self.set_phase("exec_start")
             elif once and ns != VehicleStatus.NAVIGATION_STATE_POSCTL:
                 self.command(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1, 3)
+        elif self.phase == "exec_ground":
+            if self.phase_ticks > 5 * RATE_HZ:
+                self.plan()
+                self.set_phase("arming")
         elif self.phase == "exec_start" and once:
             tasks = [{"type": "goto", "n": n - self.home0[0], "e": e - self.home0[1], "agl": self.alt} for n, e in self.waypoints]
             m = {"name": "route", "frame": "home_ned", "geofence": {"radius_m": 100.0},
                  "defaults": {"speed_ms": self.speed, "accept_radius_m": 0.5, "timeout_s": 600},
                  "tasks": tasks + [{"type": "rth", "height_m": self.alt} if self.use_rth else {"type": "land"}]}
+            if os.environ.get("ROUTE_MAP"):         # the --route points are x,y in this saved lidar map, not metres from take-off
+                m.update(frame="map", map=os.environ["ROUTE_MAP"])
+                m["tasks"][:len(tasks)] = [{"type": "goto", "x": x, "y": y, "agl": self.alt} for x, y in self.route]
+                self.waypoints = [(x, -y) for x, y in self.route]            # about where they are for the EKF, to tell reached or not
             code, r = self.http("/mission/start", {"mission": m})
             self.get_logger().info("mission/start -> %s %s" % (code, r.get("msg")))
             if code == 200:
@@ -215,9 +224,18 @@ class PatternTest(Node):
             elif self.phase_ticks > 30 * RATE_HZ:
                 self.result = (False, "mission not accepted: %s" % r.get("msg"))
         elif self.phase == "exec_fly":
-            self.exec_near = min(self.exec_near, math.hypot(self.pos.x - self.waypoints[-1][0], self.pos.y - self.waypoints[-1][1]))
+            # a round trip starts at its last waypoint: that counts only once the first one was reached (a flight that got lost at 60 m passed, 2026-12-24)
+            self.exec_first = self.exec_first or math.hypot(self.pos.x - self.waypoints[0][0], self.pos.y - self.waypoints[0][1]) < 2.0
+            if self.exec_first:
+                self.exec_near = min(self.exec_near, math.hypot(self.pos.x - self.waypoints[-1][0], self.pos.y - self.waypoints[-1][1]))
             if self.status.arming_state != VehicleStatus.ARMING_STATE_ARMED:
                 # accept radius 0.5 m + the 1.5 m a waypoint inside a wall may move; an early return is a failure
+                then = os.environ.pop("ROUTE_THEN", "") if self.exec_near < 2.0 else ""
+                if then:                           # a second flight from where it landed: "x,y;..." like --route
+                    self.get_logger().info("landed %.2f m from the last waypoint, next flight in 5 s: %s" % (self.exec_near, then))
+                    self.route, self.exec_first, self.exec_near = parse_route(then), False, 1e9
+                    self.set_phase("exec_ground")
+                    return
                 self.result = (self.exec_near < 2.0, "mission flown by offboard_node.py, came to %.2f m from the last waypoint, landed and disarmed %.2f m from take-off (EKF)" % (
                     self.exec_near, math.hypot(self.pos.x - self.home0[0], self.pos.y - self.home0[1])))
             elif once:

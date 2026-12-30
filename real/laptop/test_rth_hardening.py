@@ -1491,7 +1491,7 @@ class TestMilestone3UnifiedNavHardening(unittest.TestCase):
                 "yaw": 0.0, "h": 1.05, "home": home, "bins": obs_b, "bins_fresh": True, "fresh": True,
             })
             lat.append((time.perf_counter() - t0) * 1e3)
-            time.sleep(0.005)
+            time.sleep(0.05)            # 20 Hz as in the node; at 5 ms every step shares the CPU with the search
         self.assertLess(float(np.percentile(lat, 95)), 2.0,
                         "async step_exec p95=%.2f ms" % float(np.percentile(lat, 95)))
         # Advance task -> stale plan with old epoch must be discarded

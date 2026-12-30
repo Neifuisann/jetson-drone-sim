@@ -66,6 +66,7 @@ def parse_vehicle_status_v4_cdr(raw):
 
     Live-verified against PX4 v1.18 /fmu/out/vehicle_status_v4 (88 bytes total):
       abs  4..11: uint64 timestamp
+      abs 12..19: uint64 armed_time
       abs 28:     uint8  arming_state
       abs 44:     uint8  nav_state_user_intention
       abs 45:     uint8  nav_state
@@ -80,7 +81,9 @@ def parse_vehicle_status_v4_cdr(raw):
     ts = struct.unpack_from("<Q", raw, 4)[0]
     return {
         "timestamp": int(ts),
+        "armed_time": int(struct.unpack_from("<Q", raw, 12)[0]),
         "arming_state": int(raw[28]),
+        "nav_wanted": int(raw[44]),
         "nav_state": int(raw[45]),
         "accepts_offboard_setpoints": bool(raw[48]),
         "failsafe": bool(raw[62]),
@@ -165,8 +168,21 @@ def ingest_vio_json(executive, vj, t_sample):
         n_feat=n_feat,
         vel_src=vj.get("vel_src"),
     )
+    if hasattr(executive, "update_source_pos"):
+        # vio_pos is what the EKF gets only while a source is active; holdover and land repeat the EKF's own position
+        own = str(src) not in ("none", "holdover", "land") and isinstance(vj.get("vio_pos"), (list, tuple))
+        ep, age = vj.get("ekf_pos"), vj.get("ekf_age")
+        ep_ok = isinstance(ep, (list, tuple)) and len(ep) >= 2 and isinstance(age, (int, float)) and age <= 0.5
+        executive.update_source_pos(t_sample, vj["vio_pos"] if own and len(vj["vio_pos"]) >= 2 else None, ep if ep_ok else None)
     if hasattr(executive, "update_home_anchor"):
         executive.update_home_anchor(t_sample, vj.get("home_anchor"))
+    on_map = str(src) in ("lidar", "lidar_r2")          # "lidar_odom" is no map
+    if hasattr(executive, "update_trail_anchor"):
+        executive.update_trail_anchor(t_sample, vj.get("trail_anchor"), on_map, own_map=bool(vj.get("map_self")))
+    if hasattr(executive, "update_map_place"):
+        executive.update_map_place(t_sample, vj.get("map_place"))
+    if hasattr(executive, "update_map_owed"):
+        executive.update_map_owed(t_sample, vj.get("corr_m") if on_map else None)
     att_deg = vj.get("att_deg")
     if isinstance(att_deg, (list, tuple)) and len(att_deg) >= 2 and hasattr(executive, "update_attitude"):
         try:
@@ -270,9 +286,13 @@ def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=No
                     bins = oj.get("bins")
                     if age_w < 5.0 and isinstance(bins, list) and len(bins) == OBS_NB:
                         last_shm["obs_t"] = ot
-                        executive.update_obstacles(t_now - age_w, bins)
+                        # "depth_on" false = started without the depth camera: not a fault
+                        dep = oj.get("depth") if oj.get("depth_on") else None
+                        executive.update_obstacles(t_now - age_w, bins, depth=dep)
+                        executive.update_people(t_now - age_w, oj.get("people"), oj.get("people_age"))
                         obs_ok = True
-    if pad_path and getattr(executive.cfg, "pad_guidance_enabled", False):
+    marker = executive.wants_marker() if pad_path and hasattr(executive, "wants_marker") else None
+    if pad_path and (marker or getattr(executive.cfg, "pad_guidance_enabled", False)):
         pj = _read_json_safe(pad_path)
         if isinstance(pj, dict):
             try:
@@ -286,7 +306,10 @@ def ingest_shm_files(executive, vio_path, obs_path, t_now, last_shm, now_wall=No
                     age_w = max(0.0, now_wall - pt)
                     if age_w < 2.0:
                         last_shm["pad_t"] = pt
-                        ingest_pad_json(executive, pj, t_now - age_w)
+                        if marker:
+                            executive.update_marker_fix(t_now - age_w, pj.get("fix"))
+                        else:
+                            ingest_pad_json(executive, pj, t_now - age_w)
     if ir_tex_path and hasattr(executive, "update_ir_texture"):
         tj = _read_json_safe(ir_tex_path)
         if isinstance(tj, dict):
@@ -482,6 +505,8 @@ class CommandBridge(object):
                 ok, msg = self.exec.start_mission(t, nav)
                 if not ok:
                     self.exec.cfg.geofence_radius_m, self.exec.cfg.min_agl_m, self.exec.cfg.max_agl_m = prev_gf
+                else:       # the executive takes these back when the mission is over
+                    self.exec.base_limits = (self._base_geofence_r, self._base_min_agl_m, self._base_max_agl_m)
                 return (200 if ok else 409), {"ok": ok, "msg": msg, "state": self.exec.state}
 
             if path == "/mission/pause":
@@ -631,6 +656,8 @@ def main():
                     help="Also subscribe directly to /fmu/in/obstacle_distance (useful in SITL)")
     ap.add_argument("--no-vio-req", action="store_true", help="Allow running without VIO supervisor (flow-only SITL)")
     ap.add_argument("--no-bat-req", action="store_true", help="Allow running without battery telemetry (SITL)")
+    ap.add_argument("--no-return-charge", action="store_true",
+                    help="do not turn home, or refuse a route, when the pack does not cover the way back")
     ap.add_argument("--no-rc-req", action="store_true", help="Allow running without RC manual_control (SITL)")
     ap.add_argument("--mission", default="", help="Optional mission JSON/YAML to pre-stage (does NOT auto-start)")
     ap.add_argument("--geofence-r", type=float, default=15.0, help="Geofence cylinder radius from home, m")
@@ -661,7 +688,7 @@ def main():
     from rclpy.parameter import Parameter
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.serialization import deserialize_message
-    from px4_cdr import PolledSubs
+    from px4_cdr import LeanLoop, PolledSubs
 
     rclpy.init()
     node = rclpy.create_node("offboard_exec", parameter_overrides=[Parameter("use_sim_time", value=args.sim)])
@@ -696,6 +723,7 @@ def main():
         require_vio=(not args.no_vio_req),
         require_battery=(not args.no_bat_req),
         require_rc=(not args.no_rc_req),
+        return_charge_check=(not args.no_return_charge),
         geofence_radius_m=args.geofence_r,
         vel_aid_mission=args.vel_aid_mission,
         max_agl_m=args.max_agl,
@@ -706,6 +734,10 @@ def main():
     transport = Ros2DdsTransport(node, now_us)
     executive = OffboardExecutive(config=cfg, transport=transport)
     bridge = CommandBridge(executive, now_s)
+    # Home and the way out of the running flight, once a second in RAM: a program that starts again in the air takes them back.
+    flight_file = os.path.join(os.path.dirname(args.state_file), ".offboard_flight.json") if args.state_file else ""
+    executive.join_flight(_read_json_safe(flight_file) if flight_file else None)
+    flight_w = {"t": 0.0}
 
     if args.mission:
         m_loaded = load_mission(args.mission)
@@ -778,7 +810,9 @@ def main():
                 m = deserialize_message(raw, px4m.VehicleStatus)
                 parsed = {
                     "timestamp": int(getattr(m, "timestamp", 0) or 0),
+                    "armed_time": int(getattr(m, "armed_time", 0) or 0),
                     "arming_state": int(m.arming_state),
+                    "nav_wanted": int(getattr(m, "nav_state_user_intention", -1)),
                     "nav_state": int(m.nav_state),
                     "failsafe": bool(m.failsafe),
                     "system_id": int(getattr(m, "system_id", 1) or 1),
@@ -794,6 +828,7 @@ def main():
                     t, parsed["arming_state"], parsed["nav_state"],
                     failsafe=parsed["failsafe"],
                     pre_flight_checks_pass=parsed["pre_flight_checks_pass"],
+                    armed_time=parsed.get("armed_time", 0), nav_wanted=parsed.get("nav_wanted"),
                 )
 
     def on_ack_raw(raw):
@@ -905,6 +940,7 @@ def main():
                "nav": executive._status.get("nav_state"), "phase": ra.get("phase"), "reason": ra.get("reason"),
                "vel": out.get("vel_ned"), "pos_sp": out.get("pos_ned"), "yawspeed": out.get("yawspeed"),
                "pos": [lp.get("x"), lp.get("y"), lp.get("z")], "yaw": lp.get("heading"),
+               "depth_ok": executive._depth_lost_t is None,
                "home_d": executive.home_dist_m(), "min_obs": executive.min_obstacle_m(t),
                "vio_src": executive._vio.get("source"), "vio_q": executive._vio.get("vio_q"),
                "vio_n_feat": executive._vio.get("n_feat"),
@@ -943,7 +979,7 @@ def main():
             return
         with bridge.lock:
             ingest_shm(t)
-            executive.step(t)
+            executive.tick(t)
             tick_ms = (time.monotonic() - w0) * 1e3
             tick_hist.append(tick_ms)
             log_tick(t, tick_ms)
@@ -962,6 +998,12 @@ def main():
                               "shadow_follow": bool(cfg.dry_run and cfg.dry_run_shadow_follow)}
         if args.state_file:
             write_status_atomic(args.state_file, st)
+        if flight_file and time.monotonic() - flight_w["t"] >= 1.0:
+            flight_w["t"] = time.monotonic()
+            with bridge.lock:
+                fl = executive.export_flight(now_s())
+            if fl is not None:
+                write_status_atomic(flight_file, fl)
 
     srv = start_ipc_server(bridge, host="127.0.0.1", port=args.http_port)
     print("offboard_node: started (dry_run=%s, rate=%.1f Hz, ipc=127.0.0.1:%d, state=%s)" % (
@@ -969,11 +1011,15 @@ def main():
 
     # tick() drains the PolledSubs itself; a separate 25 Hz drain timer only added rclpy executor wake-ups
     # (main thread 14.8 % of a Nano core idle with it, 2026-12-19).
-    node.create_timer(1.0 / args.rate, tick)
-    node.create_timer(0.20, write_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
+    loop = LeanLoop(node) if poll is not None else node
+    loop.create_timer(1.0 / args.rate, tick)
+    loop.create_timer(0.20, write_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     try:
-        rclpy.spin(node)
+        if poll is not None:
+            loop.spin()
+        else:
+            rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except Exception:  # noqa: BLE001

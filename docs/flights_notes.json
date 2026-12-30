@@ -364,7 +364,32 @@
  },
  "2026-12-23_20_34_34": {
   "flight": "#17.2",
-  "what": "RTH from 14.6 m in 62 s: 0.17 m by the EKF at touchdown; stood still 4.5 s. All ESCs silent after disarm (parameter flash erase): third arming refused",
+  "what": "RTH from 14.6 m in 62 s: landed 1.2-1.5 m beside the take-off spot (pilot), while the EKF said 0.17 m: 95 s without a map fix, heading 13-19 deg off, 3 map fixes over home lost again; stood still 4.5 s. All ESCs silent after disarm (parameter flash erase): third arming refused",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "sess269/log100": {
+  "flight": "#18.1",
+  "what": "RTH from 13.3 m in 39 s, then 110 s of hovering over home without landing: up to 68 % of the lidar data arrived damaged (probably a loose wire), RTH gave up at the first unknown sector. Landed by the pilot, 0.72 m by the EKF",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-24_18_34_07": {
+  "flight": "#18.2",
+  "what": "RTH from 16.8 m stopped 4.9 m from home (twice): up to 94 % of the lidar data damaged, way ahead unknown, RTH held for good. Landed by the pilot, 0.34 m by the EKF",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-24_19_39_46": {
+  "flight": "#19.1",
+  "what": "RTH from 15.9 m in 40 s, landed 0.3 m off by the lidar (pilot: great). Lidar data clean again after the replug",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-24_19_41_39": {
+  "flight": "#19.2",
+  "what": "RTH from 22.4 m in 61 s, landed about 1 m off (pilot), 1.6 m by the lidar, 0.1 m by the EKF: the take-off picture measured 1.84 m and was refused (limit 1.6 m)",
+  "doc": "journal/2026-12-22_map-lock-and-vio.md"
+ },
+ "2026-12-24_19_44_11": {
+  "flight": "#19.3",
+  "what": "RTH from 13.9 m in 45 s, corrected 0.5 m by the take-off picture, landing great (pilot). Motor controllers silent after the landing",
   "doc": "journal/2026-12-22_map-lock-and-vio.md"
  }
 }

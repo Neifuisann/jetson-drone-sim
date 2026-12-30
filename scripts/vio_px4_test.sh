@@ -43,7 +43,12 @@
 #                           "--person '50,0.8;5,0.8|1.0|0'" ("" = repair only)
 #     --exec                the flight is flown by real/jetson/offboard_node.py (mission over HTTP, obstacle_px4.py bins),
 #                           needs --route; offboard_pattern_test.py --exec only plays the pilot. --exec-args "..." for the node
+#                           (reads the obstacle state file as on the drone; touch <log prefix>_depth_off = D430 silent)
+#                           (BAT_REQ=" " and --px4-params "SIM_BAT_DRAIN 200;SIM_BAT_MIN_PCT 0": with a battery that runs down)
 #     --obstacles           also run real/jetson/obstacle_px4.py --sim (verifies /fmu/in/obstacle_distance)
+#     --drone-loop          offboard_node.py and obstacle_px4.py run WITHOUT --sim, so on px4_cdr.LeanLoop and polled topics as on the drone (with
+#                           --sim they use rclpy's executor)
+#     --no-depth            obstacle_px4.py without the depth camera: the lidar alone looks over the 1.5 m crate at (0, 7) and the drone flies into it
 #     --route name|"x,y;.." offboard_pattern_test.py --route (room = 68 m loop around the indoor room)
 #     --side m --alt m --speed m/s   square pattern (defaults 3.0, 1.5, 0.7) when no --route
 #     --record DIR          ros2 bag of /scan, truth, OpenVINS poses, EKF2 position + attitude, FC IMU (for
@@ -109,10 +114,12 @@ WORLD=indoor MODEL=x500_full VIO_CFG="$ROOT/sim/openvins_fc" MAP_DIR=""
 BELLY_SIM=0 BELLY_PORT="${BELLY_PORT:-14670}" BELLY_ARGS=""
 FLIGHT_ARGS="" SCORE_ARGS="" PLOT_DIR="${PLOT_DIR:-$ROOT/diag_plots/cycle_${DIAG_CYCLE:-latest}}" NO_PLOT=0 SUITE=0 PX4_EXTRA_PARAMS=""
 REALISM_SUITE=0 REALISM_MODE="" DRY_RUN=0 RTH_CASES="blank" RTH_REPS=1 RTH_OUT=""
-EXEC=0 EXEC_ARGS="" PEOPLE_ARGS=""
+DRONE_LOOP=0 NO_DEPTH=0 EXEC=0 EXEC_ARGS="" PEOPLE_ARGS=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--ev) EV="$2"; shift 2 ;;
+		--drone-loop) DRONE_LOOP=1; shift ;;
+		--no-depth) NO_DEPTH=1; shift ;;
 		--profile) PROFILE="$2"; shift 2 ;;
 		--world) WORLD="$2"; shift 2 ;;
 		--model) MODEL="$2"; shift 2 ;;
@@ -684,8 +691,11 @@ elif [[ -n "$DRIFT" ]]; then
 	PIDS+=($!)
 	POSE_TOPIC=/vio_drift/poseimu
 fi
+NODE_SIM="--sim" OBS_SIM="--sim"
+[[ "$DRONE_LOOP" == 1 ]] && NODE_SIM="" OBS_SIM="--lidar-z 0.07 --lidar-rmin 0.15 --cam-pitch 0 --cam-z 0 --cam-x 0 --depth-rmin 0.2 --fx 337.2"
+[[ "$NO_DEPTH" == 1 ]] && OBS_SIM="$OBS_SIM --no-depth"
 if [[ "$OBSTACLES" == 1 ]]; then
-	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/obstacle_px4.py' --sim" > "${P}_obs.log" 2>&1 &
+	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/obstacle_px4.py' $OBS_SIM --state-file '${P}_obs.json' --sim-depth-off '${P}_depth_off'" > "${P}_obs.log" 2>&1 &
 	PIDS+=($!)
 fi
 if [[ "$EV" == supervisor ]]; then
@@ -701,6 +711,9 @@ if [[ "$EV" == supervisor ]]; then
 	[[ -n "$MAP_DIR" ]] && SARGS="$SARGS --map-dir $MAP_DIR"
 	[[ "$INITFC" == 1 ]] && SARGS="$SARGS --init-topic /ov_msckf/init_state"
 	[[ "$BELLY_SIM" == 1 && "$BRIDGE_ARGS" != *--belly-port* ]] && SARGS="$SARGS --belly-port $BELLY_PORT"
+	# PX4 v1.17 here never calls the height above ground valid when the rangefinder is the height reference; v1.18 on the drone does.
+	# Until 2026-12-30 every --belly-sim run therefore flew without the belly velocity ("no rangefinder" in belly_vel_*.csv).
+	[[ "$BELLY_SIM" == 1 && "$MODEL" == x500_full* ]] && SARGS="$SARGS --sim-hagl-v118"
 	[[ "$BRIDGE_ARGS" != *--state-file* ]] && SARGS="$SARGS --state-file ${P}_sup/.vio_px4.json"
 	echo "[vio_px4_test] EV supervisor (pose=$POSE_TOPIC, scan=$SCAN_TOPIC, map=${LMAP:-auto}, map_dir=${MAP_DIR:-default}, belly=${BELLY_SIM})"
 	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/pos_supervisor.py' $SARGS --log '${P}_sup'" > "${P}_ev.log" 2>&1 &
@@ -752,7 +765,7 @@ fi
 FLIGHT=0
 if [[ "$EXEC" == 1 ]]; then
 	EXEC_PORT=$((14690 + PX4_INSTANCE))
-	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/offboard_node.py' --sim --enable-live --obs-topic --no-bat-req --geofence-r 100 --http-port $EXEC_PORT --state-file '${P}_exec.json' --vio-state '${P}_sup/.vio_px4.json' --pad-state '' --ir-tex-state '' --log '${P}_exec' $EXEC_ARGS" > "${P}_exec.log" 2>&1 &
+	setsid bash -c "source '$ROOT/scripts/env.sh' && exec python3 -u '$ROOT/real/jetson/offboard_node.py' $NODE_SIM --enable-live --obs-state '${P}_obs.json' ${BAT_REQ:---no-bat-req} --geofence-r 100 --http-port $EXEC_PORT --state-file '${P}_exec.json' --vio-state '${P}_sup/.vio_px4.json' --pad-state '' --ir-tex-state '' --log '${P}_exec' $EXEC_ARGS" > "${P}_exec.log" 2>&1 &
 	PIDS+=($!)
 	FLIGHT_ARGS="$FLIGHT_ARGS --exec http://127.0.0.1:$EXEC_PORT"
 	sleep 3
@@ -786,10 +799,11 @@ if [[ -n "${EVPID:-}" ]]; then
 	wait "$EVPID" 2>/dev/null || true
 fi
 NEW_ULOG="$(find "$ULOG_DIR" -name '*.ulg' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2- || true)"
-SCORE_LINE=""
+SCORE_LINE="" HIT_LINE=""
 SCORE_RC=0
 if [[ -n "$NEW_ULOG" && "$NEW_ULOG" != "$PREV_ULOG" ]]; then
 	cp "$NEW_ULOG" "${P}.ulg"
+	HIT_LINE="$(python3 "$ROOT/scripts/sim_hit_check.py" "${P}.ulg" 2>&1)" || { [[ "$HIT_LINE" == *HIT* ]] && FLIGHT=1; }
 	SCORE_ARR=()
 	[[ -n "$SCORE_ARGS" ]] && eval "SCORE_ARR=($SCORE_ARGS)"
 	[[ "$FLIGHT_ARGS" == *--waypoints* && "$SCORE_ARGS" != *--waypoints* ]] && SCORE_ARR+=(--waypoints)
@@ -811,6 +825,7 @@ elif [[ -n "$SCORE_ARGS" ]]; then
 	SCORE_RC=1
 fi
 echo "[vio_px4_test] flight: $(tail -1 "${P}_flight.log")"
+echo "[vio_px4_test] hit check: ${HIT_LINE:-no log}"
 tail -3 "${P}_ev.log" 2>/dev/null || true
 cat "${P}_ekf.log" | tail -1
 tail -4 "${P}_vioeval.log"

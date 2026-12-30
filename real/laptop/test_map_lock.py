@@ -173,6 +173,48 @@ class TestSavedMapLock(unittest.TestCase):
         self.assertLess(math.hypot(r["pose"][0] - near[0], r["pose"][1] - near[1]), ps.MATCH_AGREE_M)
         self.assertGreaterEqual(r["margin"], ps.MATCH_MIN_MARGIN)
 
+    def one_flight_map(self, segs, home, sessions=1):
+        """Saved map whose flight took off at home (map x, y, yaw). The usual rule is switched off: only the take-off rule can lock."""
+        g = wall_map(segs, self.path, sessions)
+        g.save(self.path, poses=np.array([[0.0] + list(home), [1.0, 2.0, 0.0, 0.0]]), rmax=np.array(12.0), n_sessions=np.array(sessions))
+        self.addCleanup(setattr, ps, "MATCH_MIN_SCORE", ps.MATCH_MIN_SCORE)
+        ps.MATCH_MIN_SCORE = 9.0
+        return ps.AutoMap(mode="auto", map_dir=self.td.name)
+
+    def test_same_take_off_spot_locks_a_one_flight_map_at_any_heading(self):
+        segs = HALL + STUBS
+        for turn in (0.0, 1.6, -2.8):
+            T = (2.4, 0.7, ps.wrap_pi(0.4 + turn))  # 0.5 m beside the taught spot
+            am = self.one_flight_map(segs, (2.0, 1.0, 0.4))
+            self.fly(am, segs, T, n=12)
+            self.assertTrue(am.run_match()[0], (turn, am.info))
+            x, y, yaw = am.prior_from_hint(ekf(0.0, 0.0, 0.0))
+            self.assertLess(math.hypot(x - T[0], y - T[1]), 0.15)
+            self.assertLess(abs(ps.wrap_pi(yaw - T[2])), 0.05)
+
+    def test_take_off_rule_stays_out_elsewhere(self):
+        segs, home = HALL + STUBS, (2.0, 1.0, 0.4)
+        for T in ((-4.0, 2.0, 0.4), (-5.0, -2.0, 0.4), (5.5, -2.0, 0.4)):  # not (-3, -1): its mirror image is the taught spot
+            am = self.one_flight_map(segs, home)
+            self.fly(am, segs, T)
+            self.assertFalse(am.run_match()[0], "taken off at %s, taught at %s" % (T, home))
+        am = self.one_flight_map(segs, home, sessions=5)
+        self.fly(am, segs, home)
+        self.assertFalse(am.run_match()[0], "a map from several flights has no single take-off spot")
+        am = self.one_flight_map(segs, home)
+        am.add_probe(1.0, rays(segs, ps._se2_mul(home, (-4.0, 0.0, 0.0))).astype(np.float32), ekf(-4.0, 0.0, 0.0))
+        self.fly(am, segs, home, t0=12.0)
+        self.assertFalse(am.run_match()[0], "4 m from its own take-off by now")
+
+    def test_take_off_spot_is_forgotten_when_the_position_jumps(self):
+        am = self.one_flight_map(HALL + STUBS, (2.0, 1.0, 0.4))
+        t = self.fly(am, HALL + STUBS, (2.0, 1.0, 0.4), n=6)
+        self.assertEqual(am._start_ek[:2], (0.0, 0.0))
+        am.add_probe(t, rays(HALL + STUBS, (2.0, 1.0, 0.4)), ekf(6.0, 0.0, 0.0))
+        self.assertIsNone(am._start_ek)
+        self.fly(am, HALL + STUBS, (2.0, 1.0, 0.4), t0=t + 0.5, start=(6.0, 0.0))
+        self.assertIsNone(am._start_ek)
+
     def test_views_are_kept_from_different_spots_and_dropped_after_a_landing(self):
         am = ps.AutoMap(mode="auto", map_dir=self.td.name)
         am.status, am.candidates = "searching", ["x"]

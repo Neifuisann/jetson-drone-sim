@@ -31,6 +31,10 @@ Why each default is what it is:
                          at 3.65 V/cell (debounced 2.0 s) triggers seamless Mission -> RTH handoff.
   vel_aid_max_s=30 s     RTH goes on slowly on belly velocity when position is lost (flight #13 stood still 36 s);
                          dead reckoning on it was off by p90 0.8 m after 20 s, worst 1.4 m after 40 s.
+  late inputs            Position older than 0.5 s or obstacles older than 1 s: stand still, go on after 1 s of fresh data, hold for
+                         good after late_hold_s=10 s. An invalid position or one older than 1.0 s still ends the task at once.
+  EKF reset              Hold on a step over 0.30 m, a velocity step over 0.5 m/s or a turn over 5 deg. A mission or RTH goes on by itself
+                         only after a position step of at most 1.0 m under an unbroken position source (reset_resume_*).
   state JSON in /dev/shm Atomic write to /dev/shm/drone_vio/.offboard.json (tmpfs RAM, never SD
                          card, avoiding the 37 s dirty-page stalls seen in log85).
 """
@@ -43,9 +47,14 @@ import time
 import numpy as np
 
 try:
-    from rth import SeenGround
+    from rth import RTH_DEFAULTS, SeenGround, corridor_clearance_multi
 except ImportError:      # rth.py not beside this file
-    SeenGround = None
+    RTH_DEFAULTS, SeenGround, corridor_clearance_multi = {}, None, None
+try:
+    from nav_primitives import vec_norm
+except ImportError:      # nav_primitives.py not beside this file
+    def vec_norm(v):
+        return float(np.linalg.norm(v))
 try:
     from flight_physics import OnlineBatteryModel, OnlineFlightPhysics
 except ImportError:
@@ -117,6 +126,7 @@ STATE_HOLDING = "HOLDING"
 STATE_LANDING = "LANDING"
 STATE_CANCELLED = "CANCELLED"
 STATE_FAULT = "FAULT"
+RUNNING_STATES = (STATE_ENTERING, STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING, STATE_LANDING)
 
 NAN = float("nan")
 
@@ -238,7 +248,10 @@ class ExecConfig(object):
         # Lidar home snapshot (pos_supervisor -> .vio_px4.json home_anchor, home_anchor.py): RTH aims at home + the
         # measured EKF error. Flight #12 RTH 3 (2026-12-20) landed ~1.2 m off the take-off spot on EKF home.
         "home_anchor_enabled": True,
+        "max_home_err_m": 2.6,            # as home_anchor.py max_err_m
         "max_home_anchor_age_s": 1.0,     # .vio_px4.json is written at ~5 Hz
+        "owed_ok_s": 2.0,                 # see update_map_owed
+        "trail_shift_max_m": 3.0,         # largest drift the pictures of the way out may correct (trail_anchor.py)
         "max_home_lock_age_s": 2.0,       # a lock older than this is not passed on (RTH keeps the last one)
         "max_bat_age_s": 3.0,
         "require_vio": True,
@@ -276,6 +289,15 @@ class ExecConfig(object):
         "bat_max_sag_comp_v_cell": 0.25,
         "bat_max_valid_current_a": 120.0,
         "crit_bat_hard_loaded_v_cell": 3.30,
+        # Charge to get back (2026-12-24). 42 real flights use 333-352 mAh/min (most of them) at 20.4 A, whatever they do; 22 real returns took
+        # way / 0.55 m/s + 15 s, one in ten over + 35 s. "15 % left" alone turns home 15 m out with 4 % to spare, and the FC lands
+        # by itself at 7 %. bat_capacity_mah = BAT1_CAPACITY, so that it matches the FC's "remaining".
+        "return_charge_check": True,
+        "bat_capacity_mah": 3300.0,
+        "return_speed_ms": 0.45,        # best average of a real return; at 0.50 a slow one from 100 m lands with 4 %
+        "return_overhead_s": 35.0,
+        "return_reserve_rem": 0.10,
+        "return_min_current_a": 20.0,   # never assume less than a hover; a box or wind raises the measured current
         "max_mission_duration_s": 270.0,  # 4.5 min safe mission budget (log13 5.4 min -> 3.64 V/cell)
         # ESC thermal telemetry (telemetry-only by default: log13 AM32 2.22 EDT ADC/VREF drift showed
         # spurious 111 C + 21.8 V at 5.3 A/motor; opt-in gate only once calibrated sensor verified)
@@ -322,6 +344,19 @@ class ExecConfig(object):
         "vio_degraded_speed_ms": 0.35,
         "max_ekf_reset_step_m": 0.30,
         "max_ekf_vel_reset_ms": 0.50,
+        # A heading reset smaller than this is no reason to stop. 4 of the 5 resets over the limits in the 37 flights of 2026-12-16..23
+        # were the first heading fusion right after lift-off, with a change of 0.00-0.01 deg.
+        "max_ekf_hdg_reset_deg": 5.0,
+        # After a position reset the EKF is back on the source home was laid in (2026-12-03 log77 0.32 m, log80 0.62 m: the source moved
+        # 0.01 m), so home and the targets are right as they are and the task goes on. Only if the source was unbroken from 3 s before
+        # to 1 s after the reset, the steps add up to at most this, and the EKF agrees with it for reset_resume_ok_s.
+        "reset_resume_max_m": 1.0,
+        "reset_resume_ok_s": 3.0,
+        "reset_resume_gap_m": 0.30,     # largest distance EKF - source then. In flight without a reset: median 0.07, 95 % 0.25, max 0.28 m
+        # Late obstacle or position messages (a helper starting again takes 1 s): one late tick ended the mission or RTH for good
+        # until 2026-12-24.
+        "late_ok_s": 1.0,
+        "late_hold_s": 10.0,
         "ekf_reset_abort": True,
         "fc_loss_timeout_s": 2.0,
         # Geofence (cylinder centered on home)
@@ -337,10 +372,21 @@ class ExecConfig(object):
         "swept_radius_m": 0.40,
         "critical_obs_m": 0.75,
         "hard_stop_obs_m": 0.85,  # 0.40 m swept radius + 0.45 m minimum clearance
-        "slowdown_obs_m": 1.60,
-        "obs_delay_s": 0.25,
-        "brake_accel_ms2": 1.20,  # conservative below MPC_ACC_HOR=1.5 m/s^2
+        # A hard stop takes 0.68 s x speed: velocity response fitted on 973 s of 24 automatic flights (error 0.024 m/s on unseen parts),
+        # 14 logged stops 0.52-0.59 s with the command already falling. Before 2026-12-24: 0.25 s x v + v^2 / 2.4, too short below 1 m/s.
+        # On top the picture is old: the lidar turns 6 times a second, its scan is 0.23 s (median) to 0.34 s old when obstacle_px4.py
+        # hands it on; the age since then is measured (_obs["t"]).
+        "stop_time_s": 0.68,
+        "obs_lag_s": 0.35,
+        "stop_gain": 3.0,         # 1/s, see _obstacle_limit: slowing with the distance alone overshoots, the drone is about 1 s behind
+        "slowdown_obs_m": 1.90,   # 0.85 m + 0.85 m/s x (0.68 + 0.35 + about 0.15 s)
         "block_unknown_sector": True,
+        # D430 silent (obstacle_px4.py "depth": false, itself after 0.5 s). The lidar reads infinity as clear and sees one height
+        # only, so nothing else shows it. In 1,612 airborne console samples of 6 flights it never happened (2026-12-24).
+        "depth_lost_s": 0.3,
+        "depth_blind_speed_ms": 0.30,
+        "depth_blind_look_m": 0.80,
+        "depth_lost_rth_s": 3.0,
         # Hard kinematic output clamps (matched to Kakute H7 PX4 v1.18 MPC limits)
         "max_xy_vel_ms": 0.85,
         "max_z_up_ms": 0.50,
@@ -364,6 +410,11 @@ class ExecConfig(object):
         "pad_min_lock_frames": 3,
         "pad_max_age_s": 0.45,
         "pad_max_home_disagreement_m": 1.25,
+        # Our own printed sheet, seen often enough, beats the position estimate: flight #17 run 2 landed 1.2-1.5 m off.
+        # Use each ID on one sheet only; a sheet at B needs other IDs.
+        "pad_home_ids": (45, 16, 23),
+        "pad_home_id_frames": 8,
+        "pad_home_id_max_disagreement_m": RTH_DEFAULTS.get("pad_max_offset_m", 0.0),   # one number for the gate and RTH: 2.5 m
         "pad_min_h_m": 0.25,
         "pad_max_h_m": 2.40,
         "pad_acquire_timeout_s": 2.5,
@@ -558,9 +609,11 @@ class BreadcrumbTrail(object):
         self.max_pts = int(max_pts)
         self.loop_prune_m = float(loop_prune_m)
         self.points = []
+        self.step_m = self.spacing_m
 
     def reset(self, home=None):
         self.points = []
+        self.step_m = self.spacing_m    # doubles each time the trail is full
         if home is not None and home.get("valid"):
             self.points.append((float(home["n"]), float(home["e"])))
 
@@ -584,7 +637,7 @@ class BreadcrumbTrail(object):
             self.points.append(pt)
             return True
         last = self.points[-1]
-        if math.hypot(pt[0] - last[0], pt[1] - last[1]) < self.spacing_m:
+        if math.hypot(pt[0] - last[0], pt[1] - last[1]) < self.step_m:
             return False
         # Safe loop pruning: if revisiting within loop_prune_m of an earlier safe breadcrumb
         # (inside its guaranteed obstacle-free clearance disk), prune the redundant loop.
@@ -596,13 +649,87 @@ class BreadcrumbTrail(object):
                     self.points = self.points[:idx + 1]
                     break
         if len(self.points) >= self.max_pts:
-            # Keep home (index 0) and downsample older tail minimally
-            self.points = [self.points[0]] + self.points[2:]
+            # Every second one goes, all along the way. Until 2026-12-24 those next to home went first: past 225 m the last leg home had none
+            self.points = self.points[::2]
+            self.step_m *= 2.0
         self.points.append(pt)
         return True
 
+    def way_home(self, n, e, bins=None, heading=None, standoff_m=0.90, look_m=4.5):
+        """Metres home from (n, e): to the crumb nearest home that is in clear sight (as RTH takes it, 4.5 m) and along the trail from there,
+        without a view the whole trail. A second trip beside the first one doubled the trail: 80 m "home" while over home."""
+        if not self.points:
+            return 0.0
+        p = np.array(self.points, dtype=np.float64)
+        along = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(p, axis=0).T)))) if len(p) > 1 else np.zeros(1)
+        v = p - np.array([float(n), float(e)])
+        d = np.hypot(v[:, 0], v[:, 1])
+        way = float(along[-1] + d[-1])
+        if bins is None or corridor_clearance_multi is None or not _finite(heading):
+            return way
+        sel = np.flatnonzero(d <= look_m)
+        if sel.size:
+            a = float(heading) + np.arange(OBS_NB) * math.radians(OBS_INC_DEG)
+            b = np.asarray(bins, dtype=np.int64)
+            free, unk = corridor_clearance_multi(np.column_stack((np.cos(a), np.sin(a))), b, np.where(b >= OBS_UNKNOWN, 0.0, b * 0.01),
+                                                 v[sel] / np.maximum(d[sel], 0.05)[:, None], standoff_m)
+            ok = sel[((~unk) & (free >= d[sel])) | (d[sel] < 0.45)]
+            if ok.size:
+                way = min(way, float(along[ok[0]] + d[ok[0]]))
+        return way
+
     def as_list(self):
         return list(self.points)
+
+
+class PositionError(object):
+    """How far off the position may be (m), 9 times out of 10: 0.25 + 0.40 x sqrt(metres flown since the last lidar map fix).
+
+    Fitted on 17 flights with a lidar reference (2026-12-23), VIO and belly velocity from any moment on: right in 86-97 % of cases
+    up to 30 m of way (72-90 % for VIO alone). The 0.35 m that goes to the EKF without a map fix is right in 32 % after 4-7 m, 4 % after 20 m. It cannot know
+    about a map lock at the wrong place. Journal 2026-12-22 section 26.
+    """
+
+    MAP_M = 0.30                # a lidar map fix itself: 0.1-0.35 m against landings and reference tracks
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.way = 0.0          # m since the last map fix (or arming)
+        self.steps = 0.0        # EKF resets since then, m
+        self.home = 0.0         # error of home itself in the map: it was taken before the first fix
+        self.fixed = False
+        self.owed = None        # with a map fix: what the EKF has not taken of it yet, m
+        self._p = None
+
+    @staticmethod
+    def rule(way):
+        return 0.25 + 0.40 * math.sqrt(max(0.0, way))
+
+    def update(self, x, y, map_fix, owed=0.0):
+        """A fix counts when the EKF has taken it: flight #17.2 landed 1.2-1.5 m off with a fresh fix and 1.7 m still to correct."""
+        if not _finite(x, y):
+            return
+        self.owed = float(owed) if map_fix else None
+        if map_fix and not self.fixed:
+            self.fixed = True
+            if self.way > 1.0:
+                self.home = self.rule(self.way)
+        if map_fix and owed <= 0.3:
+            self.way, self.steps, self._p = 0.0, 0.0, (x, y)
+            return
+        if self._p is None:
+            self._p = (x, y)
+        d = math.hypot(x - self._p[0], y - self._p[1])
+        if d >= 0.3:                    # shorter steps are noise
+            self.way += d if d < 1.0 else 0.0       # longer ones a jump of the estimate
+            self._p = (x, y)
+
+    def m(self, home_seen=False):
+        """home_seen: the lidar picture taken at the take-off spot matches now, so home itself is right."""
+        now = (self.rule(self.way) if self.owed is None else self.rule(0.0) + self.owed) + self.steps
+        return math.sqrt(now * now + self.MAP_M ** 2 + (0.0 if home_seen else self.home ** 2))
 
 
 class PadGuidanceGate(object):
@@ -614,7 +741,7 @@ class PadGuidanceGate(object):
       3. Image contrast (`contrast >= pad_min_contrast`)
       4. Attitude tilt bound (`max(|roll|, |pitch|) <= pad_max_tilt_deg`)
       5. Valid AGL band (`pad_min_h_m <= h <= pad_max_h_m`)
-      6. EKF-home agreement (`|pad_vec - home_vec| <= pad_max_home_disagreement_m`)
+      6. EKF-home agreement (`|pad_vec - home_vec| <= pad_max_home_disagreement_m`; wider for our own sheet IDs)
 
     Any gate failure returns `(None, reason)` so RTH falls back automatically to Tier 2/3 land.
     """
@@ -622,11 +749,14 @@ class PadGuidanceGate(object):
     def __init__(self, cfg):
         self.cfg = cfg
 
-    def evaluate(self, fix, fix_t, t_now, roll_rad, pitch_rad, h_m, home_vec_ne=None, att_fresh=True):
-        if not self.cfg.pad_guidance_enabled:
+    def evaluate(self, fix, fix_t, t_now, roll_rad, pitch_rad, h_m, home_vec_ne=None, att_fresh=True, sheet="A"):
+        """sheet: "A" = the one at home for RTH, "B" = the one at the delivery place (needs no pad_guidance_enabled)."""
+        if sheet == "A" and not self.cfg.pad_guidance_enabled:
             return None, "disabled"
         if not isinstance(fix, dict):
             return None, "no_fix"
+        if (fix.get("sheet") or "A") != sheet:
+            return None, "other_sheet"
         if not fix.get("locked"):
             return None, "not_locked"
         if fix_t is None or not _age_ok(t_now, fix_t, self.cfg.pad_max_age_s):
@@ -659,7 +789,10 @@ class PadGuidanceGate(object):
                 return None, "insufficient_frames: invalid"
         if home_vec_ne is not None and len(home_vec_ne) >= 2 and _finite(home_vec_ne[0], home_vec_ne[1]):
             dis_m = math.hypot(n_f - float(home_vec_ne[0]), e_f - float(home_vec_ne[1]))
-            if dis_m > float(self.cfg.pad_max_home_disagreement_m):
+            ids = fix.get("ids")
+            own = (isinstance(ids, (list, tuple)) and len(ids) > 0 and set(ids) <= set(self.cfg.pad_home_ids)
+                   and _finite(fix.get("frames")) and int(fix["frames"]) >= int(self.cfg.pad_home_id_frames))
+            if dis_m > float(self.cfg.pad_home_id_max_disagreement_m if own else self.cfg.pad_max_home_disagreement_m):
                 return None, "home_disagreement: %.2f m" % dis_m
         clean = dict(fix)
         clean["n"] = n_f
@@ -722,6 +855,9 @@ class OffboardExecutive(object):
 
         # Latest telemetry snapshots
         self._armed_prev = False
+        self._armed_time = 0           # the FC's own time of the last arming, us (0 = not known)
+        self._join = None              # None, "ask" (just started), "wait" (the drone was armed already) or "air" (and flying): no home from here, see join_flight()
+        self._join_saved = None
         self._rth_fence_r = 0.0  # fence of the running RTH (_way_home_radius at its start)
         self._live_one_flight = False  # set_live(): LIVE for one flight, dry-run again at disarm
         self._sc_cand = None           # (up, t) of an SC change waiting for rc_rth_debounce_s
@@ -744,6 +880,11 @@ class OffboardExecutive(object):
         }
         self._prev_rc = None
         self._rc_rate_exceeded = False
+        self._depth_lost_t = None
+        self._people = None
+        self._depth_blind_logged = False
+        self._return_short_since = None
+        self._cur_avg = None          # A, 20 s average in the air
         self._bat = {"t": -1e9, "connected": False, "voltage_v": NAN, "current_a": NAN,
                      "remaining": NAN, "cell_count": 0, "warning": 0, "v_cell": None, "v_cell_ema": None,
                      "sag_v_cell": 0.0, "v_cell_rest": None, "v_cell_rest_ema": None}
@@ -760,6 +901,12 @@ class OffboardExecutive(object):
         self._att = {"t": -1e9, "roll": 0.0, "pitch": 0.0}
         self._ir_tex = {"t": -1e9, "data": None}
         self._home_anchor = {"t": -1e9, "data": None}
+        self._trail_anchor = {"t": -1e9, "data": None, "map": False}
+        self._trail_used = self._home_matched = self._map_flown = False
+        self._map_place = (-1e18, None)
+        self._map_owed = (-1e9, 0.0)
+        self._owed_kept, self._owed_ok_t = 0.0, None    # last large correction not proven taken; map samples without one since
+        self.base_limits = None       # (radius, min AGL, max AGL) to go back to while a mission's own geofence is on the config
         self._obs = {"t": -1e9, "bins": None}
         self._vel_aid_t = -1e9      # last belly velocity reported as sent to the EKF
         self._vel_aid_last = -1e9   # last tick RTH was allowed to go on with it
@@ -768,6 +915,9 @@ class OffboardExecutive(object):
         self._mapped = None
         self._pad_fix = None
         self._pad_fix_t = None
+        self._pos_err = PositionError()
+        self._marker_fix = None        # sheet B, for a delivery; kept apart so RTH can never land on it
+        self._marker_fix_t = None
         self._pad_gate = PadGuidanceGate(self.cfg)
         self._pad_gate_reason = "disabled" if not self.cfg.pad_guidance_enabled else "no_fix"
         self._overhead_clear = False
@@ -777,6 +927,14 @@ class OffboardExecutive(object):
         self._pilot_override_flag = False
         self._ekf_reset_detected = False
         self._ekf_reset_step_m = 0.0
+        self._reset = None              # the resets behind _ekf_reset_detected: t0, t1, sum_m, only_xy, source unbroken, why
+        self._reset_from = None         # state the hold for it interrupted
+        self._reset_ok_since = None
+        self._hdg_rate = 0.0
+        self._src_hist = collections.deque(maxlen=60)       # (t, n, e, EKF - source m, vn, ve) at 5 Hz, None = no healthy source
+        self._late_since = self._late_ok_since = None
+        self._late_hold = False         # holding because of late inputs
+        self._way_cache = None          # (t, home, m) for return_margin()
         self._low_bat_since = None
         self._crit_bat_since = None
         self._esc_hot_since = None
@@ -787,6 +945,7 @@ class OffboardExecutive(object):
         self._mission_paused_by_vio = False
         self._mission_start_t = None
         self._hold_pose = None
+        self._hold_z = None              # (z to hold, z reset counter, last z)
         self._mission_paused = False
         self._last_cmd_out = None
 
@@ -824,24 +983,87 @@ class OffboardExecutive(object):
         self._log_event(t, msg)
         return True, msg
 
-    def update_status(self, t, arming_state, nav_state, failsafe=False, pre_flight_checks_pass=True):
+    def join_flight(self, saved):
+        """Called once at the start of the program, with what export_flight() saved last (or None).
+
+        If the FC turns out to be armed already, the program was started or restarted in a flight. Until 2026-12-24 the spot it happened to be
+        over became home, and SC up would have landed there. Now home comes from the saved flight, or from the ground if it has not
+        taken off yet; else there is none and RTH is refused."""
+        self._join, self._join_saved = "ask", saved if isinstance(saved, dict) else None
+
+    def export_flight(self, t):
+        """Home and the way out as a small dict for join_flight(), or None when there is no flight."""
+        lp = self._lpos
+        if not (self._armed_prev and self._join is None and self.home["valid"] and lp["xy_valid"] and _finite(lp["x"], lp["y"])):
+            return None
+        return {"t": t, "armed_time": self._armed_time, "xy_rst": lp.get("xy_rst", 0), "pos": [lp["x"], lp["y"]], "home": dict(self.home),
+                "crumbs": [[round(p[0], 2), round(p[1], 2)] for p in self.breadcrumbs.points],
+                "err": [self._pos_err.way, self._pos_err.steps, self._pos_err.home, self._pos_err.fixed], "map_flown": self._map_flown}
+
+    def _try_join(self, t):
+        """Take the saved home back if it is from this flight and from the same position frame."""
+        s, lp = self._join_saved, self._lpos
+        if s is None or not (lp["xy_valid"] and _finite(lp["x"], lp["y"])):
+            return
+        self._join_saved = None
+        try:
+            dt, h = t - float(s["t"]), s["home"]
+            jump = math.hypot(lp["x"] - float(s["pos"][0]), lp["y"] - float(s["pos"][1]))
+            home = make_home_record(n=h["n"], e=h["e"], d=h["d"], yaw=h["yaw"], h_ground=h["h_ground"], t_set=h["t_set"], valid=True, source="saved")
+            crumbs = [(float(p[0]), float(p[1])) for p in s["crumbs"]]
+            err = s.get("err") or [0.0, 0.0, 0.0, False]
+            way, steps, home_err = float(err[0]), float(err[1]), float(err[2])
+            fixed = bool(err[3])
+            why = None
+            if not (0.0 <= dt <= 300.0) or not _finite(home["n"], home["e"], home["d"], home["yaw"], jump):
+                why = "it is %.0f s old" % dt
+            elif self._armed_time and s["armed_time"] and int(s["armed_time"]) != int(self._armed_time):
+                why = "it is from another flight"
+            elif int(lp["xy_rst"]) != int(s["xy_rst"]) or jump > 1.0 + 1.5 * dt:
+                why = "the position was reset or jumped %.1f m" % jump
+        except (KeyError, IndexError, TypeError, ValueError):
+            why = "it cannot be read"
+        if why is not None:
+            self._log_event(t, "started in flight: saved home not used, %s. RTH has no home" % why)
+            return
+        self.home, self.breadcrumbs.points, self._join = home, crumbs, None
+        # What RTH thinks of its own position must not start from zero either: it skipped the search for the sheet (2026-12-24).
+        pe = self._pos_err
+        pe.way, pe.steps, pe.home, pe.fixed = pe.way + way + jump, pe.steps + steps, max(pe.home, home_err), pe.fixed or fixed
+        self._map_flown = self._map_flown or bool(s.get("map_flown"))
+        self._airborne = True
+        self._log_event(t, "started in flight: home taken back, N=%.2f E=%.2f, %.0f s old" % (home["n"], home["e"], dt))
+
+    def update_status(self, t, arming_state, nav_state, failsafe=False, pre_flight_checks_pass=True, armed_time=0, nav_wanted=None):
         t = _valid_t(t)
         if t is None:
             return
         armed = (int(arming_state) == ARMING_STATE_ARMED)
+        if armed:
+            self._armed_time = int(armed_time or 0)
+            if self._join == "ask":
+                self._join = "wait"
+                self._log_event(t, "started with the drone already armed")
+        elif self._join is not None:
+            self._join = self._join_saved = None
         self._status = {
             "t": t,
             "arming_state": int(arming_state),
             "nav_state": int(nav_state),
             "failsafe": bool(failsafe),
+            # Our setpoints stopped (program restarted), so the FC fell back from Offboard to Position. The flag stays up until they are
+            # back, so it must not keep RTH from starting (SITL 2026-12-24: refused until the battery was empty).
+            "offboard_lost": bool(failsafe and nav_wanted == NAV_OFFBOARD and int(nav_state) == NAV_POSCTL),
             "pre_flight_checks_pass": bool(pre_flight_checks_pass),
         }
         if armed and not self._armed_prev:
+            self._pos_err.reset()
+            self._owed_kept, self._owed_ok_t = 0.0, None
+            self._trail_used = self._home_matched = self._map_flown = False
             # Fresh arming transition: only reset/recapture home when actually landed (or home unset),
             # never allowing a rapid mid-air disarm+rearm glitch to wipe home/breadcrumbs!
             self._airborne = False
-            self._ekf_reset_detected = False
-            self._ekf_reset_step_m = 0.0
+            self._clear_reset()
             if self._land["landed"] or not self.home["valid"]:
                 self.home = make_home_record(h_ground=self.cfg.h_ground_default_m, valid=False, source="none")
                 self.breadcrumbs.reset()
@@ -877,6 +1099,11 @@ class OffboardExecutive(object):
             return
         self._land = {"t": t, "landed": bool(landed), "ground_contact": bool(ground_contact)}
         armed = (self._status["arming_state"] == ARMING_STATE_ARMED)
+        if self._join == "wait" and not landed:
+            self._join = "air"                 # a landing later on, at B for example, does not make that place home
+        if self._join == "wait" and self._join_saved is None:
+            self._join = None                  # armed, but still on the ground: this is home
+            self._try_capture_home(t, source="arming")
         if armed and not landed:
             if not self._airborne:
                 self._airborne = True
@@ -916,30 +1143,50 @@ class OffboardExecutive(object):
             vxy_changed = (prev["vxy_rst"] is not None and int(vxy_reset_counter) != prev["vxy_rst"])
             z_changed = (prev["z_rst"] is not None and int(z_reset_counter) != prev["z_rst"])
             hdg_changed = int(heading_reset_counter) != prev["hdg_rst"]
-            step_m = math.hypot(float(x) - prev["x"], float(y) - prev["y"])
+            dt = t - prev["t"]
+            jump_m = math.hypot(float(x) - prev["x"], float(y) - prev["y"])
+            # The step without what was flown and turned since the last message: 0.4 s late at 0.8 m/s looked like a step of 0.32 m
+            dt_v = dt if 0.0 < dt <= 1.0 and _finite(prev["vx"], prev["vy"]) else 0.0
+            step_ne = [float(x) - prev["x"], float(y) - prev["y"]]
+            if dt_v:
+                step_ne = [step_ne[0] - prev["vx"] * dt_v, step_ne[1] - prev["vy"] * dt_v]
+            step_m = math.hypot(step_ne[0], step_ne[1])
+            turn = abs(wrap_pi(float(heading) - prev["heading"] - self._hdg_rate * dt_v)) if _finite(heading, prev["heading"]) else 0.0
+            hdg_step = hdg_changed and math.degrees(turn) > self.cfg.max_ekf_hdg_reset_deg
+            if not hdg_changed and 0.005 < dt <= 0.5 and _finite(heading, prev["heading"]):
+                self._hdg_rate = wrap_pi(float(heading) - prev["heading"]) / dt
             z_step = abs(float(z) - prev["z"]) if _finite(z, prev["z"]) else 0.0
             v_step = math.hypot(float(vx) - prev["vx"], float(vy) - prev["vy"]) if _finite(vx, vy, prev["vx"], prev["vy"]) else 0.0
-            if (xy_changed or vxy_changed or z_changed or hdg_changed) and self.state in (
-                STATE_ENTERING, STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING
-            ):
-                if (step_m > self.cfg.max_ekf_reset_step_m
-                        or (z_changed and z_step > self.cfg.max_ekf_reset_step_m)
-                        or (vxy_changed and v_step > self.cfg.max_ekf_vel_reset_ms)
-                        or hdg_changed):
-                    self._ekf_reset_detected = True
+            running = self.state in (STATE_ENTERING, STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH, STATE_HOLDING)
+            why = []
+            if xy_changed or vxy_changed or z_changed or hdg_changed:
+                if step_m > self.cfg.max_ekf_reset_step_m:
+                    why.append("EKF reset step %.2f m (> %.2f m)" % (step_m, self.cfg.max_ekf_reset_step_m))
+                    if self._armed_prev and not self._land["landed"]:       # VIO that starts on the ground also steps
+                        self._pos_err.steps += step_m
+                if z_changed and z_step > self.cfg.max_ekf_reset_step_m:
+                    why.append("EKF height reset %.2f m (> %.2f m)" % (z_step, self.cfg.max_ekf_reset_step_m))
+                if vxy_changed and v_step > self.cfg.max_ekf_vel_reset_ms:
+                    why.append("EKF velocity reset %.2f m/s (> %.2f m/s)" % (v_step, self.cfg.max_ekf_vel_reset_ms))
+                if hdg_step:
+                    why.append("EKF heading reset %.1f deg (> %.1f deg)" % (math.degrees(turn), self.cfg.max_ekf_hdg_reset_deg))
+                if running and why:
+                    self._note_reset(t, why, step_ne, only_xy=(xy_changed and len(why) == 1 and step_m > self.cfg.max_ekf_reset_step_m))
                     self._ekf_reset_step_m = max(self._ekf_reset_step_m, step_m, z_step if z_changed else 0.0)
-                    self._log_event(t, "EKF reset detected (xy_rst=%d->%d, z_rst=%s->%d, vxy_rst=%s->%d, hdg_rst=%d->%d, step=%.2f m, dz=%.2f m, dv=%.2f m/s)" % (
+                    self._log_event(t, "EKF reset detected (xy_rst=%d->%d, z_rst=%s->%d, vxy_rst=%s->%d, hdg_rst=%d->%d, step=%.2f m, dz=%.2f m, dv=%.2f m/s, turn=%.1f deg)" % (
                         prev["xy_rst"], int(xy_reset_counter), str(prev["z_rst"]), int(z_reset_counter),
                         str(prev["vxy_rst"]), int(vxy_reset_counter),
-                        prev["hdg_rst"], int(heading_reset_counter), step_m, z_step, v_step))
-            elif step_m > max(0.50, self.cfg.max_ekf_reset_step_m * 1.5) and (t - prev["t"]) < 0.25 and self.state in (
+                        prev["hdg_rst"], int(heading_reset_counter), step_m, z_step, v_step, math.degrees(turn)))
+                elif running and self._reset is not None:
+                    self._note_reset(t, [], step_ne, only_xy=True)       # small, but it counts towards the sum
+            elif jump_m > max(0.50, self.cfg.max_ekf_reset_step_m * 1.5) and dt < 0.25 and self.state in (
                 STATE_ACTIVE_MISSION, STATE_ACTIVE_RTH
             ):
-                self._ekf_reset_detected = True
-                self._ekf_reset_step_m = max(self._ekf_reset_step_m, step_m)
-                self._log_event(t, "EKF sudden position jump %.2f m detected" % step_m)
+                self._note_reset(t, ["EKF position jump %.2f m without a reset" % jump_m], step_ne, only_xy=False)
+                self._ekf_reset_step_m = max(self._ekf_reset_step_m, jump_m)
+                self._log_event(t, "EKF sudden position jump %.2f m detected" % jump_m)
 
-            if self.seen_ground is not None and (hdg_changed or step_m > self.cfg.max_ekf_reset_step_m):
+            if self.seen_ground is not None and (hdg_step or max(step_m, jump_m) > self.cfg.max_ekf_reset_step_m):
                 self.seen_ground.reset()        # what was seen before the jump now lies somewhere else
 
         hdg_ok = _finite(heading)
@@ -965,6 +1212,8 @@ class OffboardExecutive(object):
             "hdg_rst": int(heading_reset_counter),
         }
         armed = (self._status["arming_state"] == ARMING_STATE_ARMED)
+        if self._join in ("wait", "air"):
+            self._try_join(t)
         if armed and not self.home["valid"]:
             self._try_capture_home(t, source="liftoff" if self._airborne else "arming")
         h = self.current_agl()
@@ -980,7 +1229,9 @@ class OffboardExecutive(object):
         if (armed and self._airborne and xy_valid and self.seen_ground is not None and _finite(x, y, h, self._lpos["heading"])
                 and self._obs["bins"] is not None and _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s)
                 and str(self._vio.get("source")) not in ("none", "holdover")):
-            self.seen_ground.update(t, (x, y), self._lpos["heading"], h, self._obs["bins"])
+            # Without depth only the ground flown over counts, not what the lidar calls clear.
+            self.seen_ground.update(t, (x, y), self._lpos["heading"], h, self._obs["bins"] if self._depth_lost_t is None
+                                    else np.full(OBS_NB, OBS_UNKNOWN, dtype=np.uint16))
         # Step OnlineFlightPhysics automatically only when real motor outputs u were supplied recently
         acc_est = None
         if v_xy_valid and v_z_valid and _finite(vx, vy, vz):
@@ -997,6 +1248,122 @@ class OffboardExecutive(object):
             if (self._phys_model is not None and acc_est is not None
                     and self._last_motors_u is not None and _age_ok(t, self._last_motors_t, 0.5)):
                 self.update_flight_physics(t, vel_ned=(vx, vy, vz), acc_ned=acc_est, u=self._last_motors_u)
+
+    def _note_reset(self, t, why, step_ne, only_xy):
+        self._ekf_reset_detected = True
+        if self._reset is None:
+            self._reset = {"t0": t, "sum_m": 0.0, "ne": [0.0, 0.0], "only_xy": True, "why": []}
+            self._reset_from = None
+        r = self._reset
+        r["t1"], r["unbroken"] = t, None
+        r["sum_m"] += math.hypot(step_ne[0], step_ne[1])
+        r["ne"] = [r["ne"][0] + step_ne[0], r["ne"][1] + step_ne[1]]
+        r["only_xy"] = r["only_xy"] and only_xy
+        r["why"] += [w for w in why if len(r["why"]) < 3]
+        self._reset_ok_since = None
+
+    def _clear_reset(self):
+        self._ekf_reset_detected = False
+        self._ekf_reset_step_m = 0.0
+        self._reset = self._reset_from = self._reset_ok_since = None
+
+    def update_source_pos(self, t, src_ne, ekf_ne):
+        """Position sent to the EKF (None without a healthy source of its own) and the EKF's own, both at t, from pos_supervisor."""
+        t = _valid_t(t)
+        if t is None:
+            return
+        if src_ne is None or ekf_ne is None or not _finite(src_ne[0], src_ne[1], ekf_ne[0], ekf_ne[1]):
+            self._src_hist.append((t, None))
+            return
+        lp = self._lpos
+        v = (lp["vx"], lp["vy"]) if _finite(lp["vx"], lp["vy"]) else (0.0, 0.0)
+        self._src_hist.append((t, float(src_ne[0]), float(src_ne[1]),
+                               math.hypot(float(ekf_ne[0]) - float(src_ne[0]), float(ekf_ne[1]) - float(src_ne[1])), v[0], v[1]))
+
+    def _source_unbroken(self, t0, t1):
+        """The source gave positions from 3 s before the reset at t0 to 1 s after t1, without a gap over 1 s or a step of its own.
+        If it stepped or came back only then, home may lie in another frame: no."""
+        h = [s for s in self._src_hist if t0 - 3.0 <= s[0] <= t1 + 1.2]
+        if len(h) < 4 or h[0][0] > t0 - 2.0 or h[-1][0] < t1 + 0.6 or any(s[1] is None for s in h):
+            return False
+        return all(self._src_follows(a, b) for a, b in zip(h, h[1:]))
+
+    @staticmethod
+    def _src_follows(a, b):
+        """Source position b is where a and the velocity lead, within 0.25 m."""
+        if a[1] is None or b[1] is None:
+            return False
+        dt = b[0] - a[0]
+        return 0.0 < dt <= 1.0 and math.hypot(b[1] - a[1] - a[4] * dt, b[2] - a[2] - a[5] * dt) <= 0.25
+
+    def _check_reset_over(self, t):
+        """Go on after a position reset that put the EKF back on its source. Home, targets and breadcrumbs stay where they are."""
+        r = self._reset
+        if r is None or not self._ekf_reset_detected or self.state != STATE_HOLDING:
+            return
+        if r["unbroken"] is None and t >= r["t1"] + 1.2:
+            r["unbroken"] = self._source_unbroken(r["t0"], r["t1"])
+            if not (r["only_xy"] and r["sum_m"] <= self.cfg.reset_resume_max_m and r["unbroken"]):
+                self._log_event(t, "holding for good: %s" % (
+                    "not a position step alone" if not r["only_xy"] else "%.2f m in all" % r["sum_m"]
+                    if r["sum_m"] > self.cfg.reset_resume_max_m else "the position source was interrupted or stepped too"))
+        elif r["unbroken"] and not self._src_follows(self._src_hist[-2], self._src_hist[-1]):
+            r["unbroken"] = False       # lost or moved while waiting: it may come back in another frame
+            self._log_event(t, "holding for good: the position source was interrupted or stepped after the EKF reset")
+        last = self._src_hist[-1] if self._src_hist else None
+        good = (r["unbroken"] and r["only_xy"] and r["sum_m"] <= self.cfg.reset_resume_max_m and self._supervisor_ok(t)
+                and last is not None and last[1] is not None and _age_ok(t, last[0], 1.0) and last[3] <= self.cfg.reset_resume_gap_m
+                and not self._pilot_override_flag)
+        if not good:
+            self._reset_ok_since = None
+            return
+        if self._reset_ok_since is None or t < self._reset_ok_since:
+            self._reset_ok_since = t
+        if t - self._reset_ok_since < self.cfg.reset_resume_ok_s:
+            return
+        back, step, step_ne = self._reset_from, r["sum_m"], r["ne"]
+        self._clear_reset()
+        for c in (self.mission_ctrl, self.rth_ctrl):
+            c = getattr(c, "rth", c)
+            if hasattr(c, "forget_obstacles"):
+                c.forget_obstacles(step_ne)     # marked where they were before the step
+        self._log_event(t, "EKF is back on its position source after %.2f m: %s" % (
+            step, "going on, home and targets unchanged" if back is not None else "still holding for another reason"))
+        if back == STATE_ACTIVE_MISSION and self.mission_ctrl is not None:
+            self.state, self.active_mode, self.last_reason = STATE_ACTIVE_MISSION, "mission", "ekf_reset_over_resume_mission"
+        elif back == STATE_ACTIVE_RTH and self.rth_ctrl is not None:
+            raw = getattr(self.rth_ctrl, "rth", self.rth_ctrl)
+            if getattr(raw, "phase", None) not in ("hold", "cancel", "land"):
+                self.state, self.active_mode, self.last_reason = STATE_ACTIVE_RTH, "rth", "ekf_reset_over_resume_rth"
+            else:
+                self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=self._last_rth_use_bc, reason="ekf_reset_over_rth")
+
+    def _wait_for_inputs(self, t):
+        """True while the position or obstacle messages are late: the drone stands still. Everything above in step() has run: sticks, SC,
+        cancel, battery, and the end of the task for an invalid position or one older than 1.0 s."""
+        late = []
+        if not _age_ok(t, self._lpos["t"], self.cfg.max_lpos_age_s):
+            late.append("position %.1f s old" % (t - self._lpos["t"]))
+        if self.cfg.require_obs and self._obs["bins"] is not None and not _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s):
+            late.append("obstacles %.1f s old" % (t - self._obs["t"]))
+        if late:
+            self._late_ok_since = None
+            if self._late_since is None:
+                self._late_since = t
+                self._log_event(t, "standing still, inputs are late: %s" % ", ".join(late))
+            elif t - self._late_since >= self.cfg.late_hold_s:
+                self._enter_hold(t, "inputs late for %.0f s: %s" % (t - self._late_since, ", ".join(late)))
+                self._late_hold = True
+        elif self._late_since is None:
+            return False
+        elif self._late_ok_since is None:
+            self._late_ok_since = t
+        elif t - self._late_ok_since >= self.cfg.late_ok_s:
+            self._log_event(t, "inputs are fresh again after %.1f s, going on" % (t - self._late_since))
+            self._late_since = self._late_ok_since = None
+            return False
+        self._emit_setpoint(t, False, True, vel_ned=(0.0, 0.0, 0.0), yawspeed=0.0)
+        return True
 
     def update_rc(self, t, roll, pitch, yaw, throttle, valid=True, aux=None, sticks_moving=False):
         t = _valid_t(t)
@@ -1083,6 +1450,9 @@ class OffboardExecutive(object):
             "v_cell_rest": v_cell_rest,
             "v_cell_rest_ema": v_rest_ema,
         }
+        if self._airborne and math.isfinite(cur) and 5.0 <= cur <= float(self.cfg.bat_max_valid_current_a):
+            k = 1.0 - math.exp(-dt / 20.0)
+            self._cur_avg = cur if self._cur_avg is None else self._cur_avg + k * (cur - self._cur_avg)
         # Diagnostic-only 1-RC battery RLS (never alters bat_sag_comp_enabled=False or 3.30 V/cell floor)
         if self._bat_model is not None and connected and cc > 0 and math.isfinite(v) and math.isfinite(cur):
             if self._bat_model.n_cells != cc:
@@ -1093,6 +1463,51 @@ class OffboardExecutive(object):
             snap = self._bat_model.step(t, v, cur, discharged_mah=dm)
             if isinstance(snap, dict) and snap.get("valid"):
                 self._bat_snap = snap
+
+    def _charge_for(self, way_m, extra_s=0.0):
+        """Share of the pack (0-1) to fly way_m and land, at the current flown now, without the reserve."""
+        a = max(float(self.cfg.return_min_current_a), self._cur_avg or 0.0)
+        s = float(way_m) / max(0.1, float(self.cfg.return_speed_ms)) + float(self.cfg.return_overhead_s) + float(extra_s)
+        return s * a / 3.6 / max(1.0, float(self.cfg.bat_capacity_mah))
+
+    def way_home_m(self):
+        """Metres home along the breadcrumbs, from the one nearest home that is in clear sight, or None."""
+        d = self.home_dist_m()
+        if d is None or not _finite(self._lpos["x"], self._lpos["y"]):
+            return None
+        fresh = self._obs["bins"] is not None and _age_ok(self._lpos["t"], self._obs["t"], self.cfg.max_obs_age_s)
+        way = self.breadcrumbs.way_home(self._lpos["x"], self._lpos["y"], self._obs["bins"] if fresh else None, self._lpos["heading"])
+        return max(d, way)
+
+    def return_margin(self, t=None):
+        """Share of the pack left over after flying home, landing and the reserve; None if not known. With t (step(), 20 Hz) the way home
+        may be 0.5 s old: looking for the crumb in sight took 8 % of a step, and the rule waits 3 s anyway."""
+        rem = self._bat["remaining"]
+        if not self.cfg.return_charge_check or not self._bat["connected"] or not math.isfinite(rem):
+            return None
+        key = (self.home["n"], self.home["e"])
+        c = self._way_cache
+        if t is not None and c is not None and c[1] == key and 0.0 <= t - c[0] < 0.5:
+            way = c[2]
+        else:
+            way = self.way_home_m()
+            self._way_cache = (t, key, way) if t is not None else None
+        if way is None:
+            return None
+        return rem - self._charge_for(way) - float(self.cfg.return_reserve_rem)
+
+    def _route_refusal(self, controller):
+        """Why the pack cannot fly this mission and come back, or None."""
+        rem = self._bat["remaining"]
+        if (not (self.cfg.return_charge_check and self.cfg.require_battery) or not math.isfinite(rem)
+                or not hasattr(controller, "route_need")):
+            return None
+        way, back, hover_s = controller.route_need(self.home, (self._lpos["x"], self._lpos["y"]))
+        need = self._charge_for(way + back, hover_s) + float(self.cfg.return_reserve_rem)
+        if need <= rem:
+            return None
+        return "battery: %.0f m out, %.0f m back and %.0f s hover need %.0f %%, %.0f %% left" % (
+            way, back, hover_s, need * 100, rem * 100)
 
     def _battery_gate_voltages(self):
         """Return (v_gate, v_loaded, v_rest) cell voltages for battery safety gating.
@@ -1257,6 +1672,99 @@ class OffboardExecutive(object):
         self._home_anchor = {"t": float(t), "data": dict(ha)}
         return True
 
+    def update_trail_anchor(self, t, tr, on_map, own_map=False):
+        """pos_supervisor's trail_anchor dict (ok, err_n, err_e, snap_age_s), None when switched off; on_map: a lidar map is the source;
+        own_map: it was built in this flight, in the EKF's own frame, so it does not move the EKF away from the pictures."""
+        t = _valid_t(t)
+        if t is not None:
+            self._trail_anchor = {"t": float(t), "data": dict(tr) if isinstance(tr, dict) else None, "map": bool(on_map)}
+            if on_map and not own_map and not self._trail_used:
+                self._map_flown = True
+
+    def _home_shift_obs(self, t):
+        """(home_shift, home_pending) for RTH: the home picture first, then the pictures of the way out (trail_anchor.py).
+
+        The way-out pictures are used only if no saved lidar map has given the position since arming: without one they help (0.54 -> 0.31 m on
+        13 flights, 2026-12-24). A map moves the EKF in flight, and pictures from before and after do not fit together: on
+        rec_20261223_094834 they would have put home 2.4 m wrong. Once used they stay in use when a map takes over, because
+        RTH keeps the last shift and the EKF moves away from it; if they then fall silent the shift is taken back."""
+        shift, pending = self._home_anchor_obs(t)
+        ha = self._home_anchor["data"]
+        if shift is not None:
+            self._trail_used, self._home_matched = False, True
+            return shift, pending
+        if self._home_matched:
+            if ha is not None and ha.get("inside"):
+                return None, pending        # it matched on this visit and pauses: RTH keeps its value, better than the way-out pictures
+            self._home_matched = False
+        tr = self._trail_anchor
+        d = tr["data"]
+        if d is None and not self._trail_used:
+            return None, pending
+        if (d is not None and d.get("ok") and _age_ok(t, tr["t"], self.cfg.max_home_anchor_age_s)
+                and _finite(d.get("snap_age_s"), d.get("err_n"), d.get("err_e")) and float(d["snap_age_s"]) <= self.cfg.max_home_anchor_age_s
+                and math.hypot(float(d["err_n"]), float(d["err_e"])) <= self.cfg.trail_shift_max_m
+                and not self._map_flown):
+            self._trail_used = True
+            return (float(d["err_n"]), float(d["err_e"])), pending
+        if self._trail_used and tr["map"]:
+            self._trail_used = False
+            return (0.0, 0.0), pending
+        return None, pending
+
+    def update_map_place(self, t, place):
+        """Where the lidar map lies in the EKF's frame: {"map": name, "tf": [n, e, yaw], "sure": bool} from pos_supervisor.py, or None."""
+        t = _valid_t(t)
+        if t is None:
+            return
+        ok = isinstance(place, dict) and isinstance(place.get("tf"), (list, tuple)) and len(place["tf"]) == 3 and _finite(*place["tf"])
+        self._map_place = (float(t), dict(place) if ok else None)
+
+    def _map_tf_for(self, ctrl, t):
+        """-> (tf or None, why not) for a mission whose waypoints are points of the lidar map."""
+        name = ctrl.needs_map() if hasattr(ctrl, "needs_map") else None
+        if name is None:
+            return None, None
+        t_p, p = self._map_place
+        if p is None or not _age_ok(t, t_p, self.cfg.max_home_anchor_age_s):
+            return None, "the drone has not found its place in the lidar map yet: hover still"
+        stem = lambda q: str(q or "").rsplit("/", 1)[-1].replace(".npz", "")  # noqa: E731
+        if stem(p.get("map")) != stem(name):
+            return None, "the mission is for map %s, the drone uses %s" % (stem(name), stem(p.get("map")))
+        if not p.get("sure"):
+            return None, "the place in the lidar map is not confirmed yet"
+        return tuple(float(v) for v in p["tf"]), None
+
+    def update_map_owed(self, t, corr_m):
+        """Metres of map correction pos_supervisor has not handed to the EKF yet (corr_m), None unless the lidar map is the source.
+        RTH does not start its descent while this is large: on flight #17 (2026-12-23) it was 1.7 m, and the drone landed there.
+        There each fix was lost on the next scan, so a silent map proves nothing: the last large value stays for RTH (_map_owed_open)
+        until the map has given owed_ok_s of samples without one."""
+        t = _valid_t(t)
+        if t is None:
+            return
+        gap = not _age_ok(t, self._map_owed[0], self.cfg.max_home_anchor_age_s)
+        self._map_owed = (float(t), float(corr_m) if _finite(corr_m) else 0.0)
+        if not _finite(corr_m):
+            self._owed_ok_t = None
+        elif float(corr_m) > RTH_DEFAULTS.get("map_owed_max_m", 0.0):
+            self._owed_kept, self._owed_ok_t = float(corr_m), None
+        elif self._owed_ok_t is None or gap or t < self._owed_ok_t:
+            self._owed_ok_t = float(t)
+        elif t - self._owed_ok_t >= self.cfg.owed_ok_s:
+            self._owed_kept = 0.0
+
+    def pos_err_m(self, t):
+        """How far off home may be, m (PositionError)."""
+        return self._pos_err.m(home_seen=self._home_anchor_obs(t)[0] is not None)
+
+    def _map_owed_m(self, t):
+        return self._map_owed[1] if _age_ok(t, self._map_owed[0], self.cfg.max_home_anchor_age_s) else 0.0
+
+    def _map_owed_open(self, t):
+        """The correction RTH has to wait for: the last large one, also after the map fell silent, else the one owed now."""
+        return self._owed_kept or self._map_owed_m(t)
+
     def _home_anchor_obs(self, t):
         """(home_shift (N, E) or None, home_pending) for RTH from a fresh home_anchor snapshot."""
         ha = self._home_anchor["data"]
@@ -1269,7 +1777,7 @@ class OffboardExecutive(object):
         lock_age = ha.get("lock_age_s")
         en, ee = ha.get("err_n"), ha.get("err_e")
         if (ha.get("ok") and _finite(lock_age, en, ee) and float(lock_age) <= self.cfg.max_home_lock_age_s
-                and math.hypot(float(en), float(ee)) <= 1.6):
+                and math.hypot(float(en), float(ee)) <= self.cfg.max_home_err_m):
             return (float(en), float(ee)), False
         return None, bool(ha.get("ready") and ha.get("inside"))
 
@@ -1379,13 +1887,33 @@ class OffboardExecutive(object):
         t = _valid_t(t)
         if t is None:
             return
-        self._pad_fix = dict(fix) if isinstance(fix, dict) else None
+        self._pad_fix = dict(fix) if isinstance(fix, dict) and (fix.get("sheet") or "A") == "A" else None
         self._pad_fix_t = t
 
-    def update_obstacles(self, t, bins):
+    def wants_marker(self):
+        """Sheet the running mission task looks for ("B"), else None."""
+        if self.state != STATE_ACTIVE_MISSION:
+            return None
+        return ((self._last_mission_action or {}).get("meta") or {}).get("marker")
+
+    def update_marker_fix(self, t, fix):
+        """Belly camera fix of a delivery sheet (see mission_nav deliver_hover "marker")."""
         t = _valid_t(t)
         if t is None:
             return
+        self._marker_fix = dict(fix) if isinstance(fix, dict) and (fix.get("sheet") or "A") != "A" else None
+        self._marker_fix_t = t
+
+    def update_obstacles(self, t, bins, depth=None):
+        """depth: False = the depth camera is expected and silent, True = alive, None = not known or not used."""
+        t = _valid_t(t)
+        if t is None:
+            return
+        if depth is False:
+            if self._depth_lost_t is None or self._depth_lost_t > t:
+                self._depth_lost_t = t
+        else:
+            self._depth_lost_t = None
         if bins is not None and len(bins) == OBS_NB:
             try:
                 arr = np.asarray(bins, dtype=np.float64)
@@ -1394,6 +1922,29 @@ class OffboardExecutive(object):
             bad = (~np.isfinite(arr)) | (arr < 0.0) | (arr >= float(OBS_UNKNOWN))
             clean = np.where(bad, float(OBS_UNKNOWN), np.clip(arr, 0.0, float(OBS_UNKNOWN)))
             self._obs = {"t": t, "bins": np.rint(clean).astype(np.uint16)}
+
+    def update_people(self, t, people, age=0.0):
+        """Walking people from obstacle_px4.py (people_track.py): offsets from the drone at t - age. None = nobody follows them."""
+        self._people = None
+        t = _valid_t(t)
+        lp = self._lpos
+        if t is None or not isinstance(people, list) or not _finite(lp["x"], lp["y"]):
+            return
+        t -= float(age) if _finite(age) else 0.0
+        out = []
+        for p in people:
+            if isinstance(p, dict) and _finite(p.get("dn"), p.get("de"), p.get("vn"), p.get("ve"), p.get("r")):
+                out.append({"id": p.get("id"), "pn": lp["x"] + float(p["dn"]), "pe": lp["y"] + float(p["de"]),
+                            "vn": float(p["vn"]), "ve": float(p["ve"]), "r": float(p["r"])})
+        self._people = {"t": t, "xy_rst": lp.get("xy_rst"), "list": out}
+
+    def _people_now(self, t):
+        """People moved on to the time t, or None: the planners then use their own tracker on the 72 sectors."""
+        p = self._people
+        if p is None or not 0.0 <= t - p["t"] <= 0.6 or p["xy_rst"] != self._lpos.get("xy_rst"):
+            return None
+        dt = t - p["t"]
+        return [dict(q, pn=q["pn"] + q["vn"] * dt, pe=q["pe"] + q["ve"] * dt) for q in p["list"]]
 
     def update_rth_perception(self, mapped=None, pad_fix=None, overhead_clear=False, t=None):
         clean_mapped = None
@@ -1405,7 +1956,7 @@ class OffboardExecutive(object):
             except (TypeError, ValueError, IndexError):
                 clean_mapped = None
         self._mapped = clean_mapped
-        self._pad_fix = dict(pad_fix) if isinstance(pad_fix, dict) else None
+        self._pad_fix = dict(pad_fix) if isinstance(pad_fix, dict) and (pad_fix.get("sheet") or "A") == "A" else None
         self._overhead_clear = bool(overhead_clear)
         if t is not None:
             self._rth_perc_t = _valid_t(t)
@@ -1436,6 +1987,8 @@ class OffboardExecutive(object):
     # ------------------------------------------------------------------
 
     def _try_capture_home(self, t, source="arming"):
+        if self._join is not None:
+            return False                       # joined a running flight: here is not home
         lp = self._lpos
         if not (lp["xy_valid"] and lp["z_valid"] and _finite(lp["x"], lp["y"], lp["z"], lp["heading"])):
             return False
@@ -1454,6 +2007,9 @@ class OffboardExecutive(object):
         t = _valid_t(t)
         if t is None:
             return False, "cannot set home: non-finite timestamp"
+        if self.state in RUNNING_STATES:
+            # Targets, fence and landing place all count from home: pressed 3.4 m out, B at 9.0 m became 12.3 m (2026-12-24)
+            return False, "home stays where it is while a task is running (%s): cancel it first" % self.state
         self.cmd_seq += 1
         lp = self._lpos
         if n is None or e is None:
@@ -1478,6 +2034,7 @@ class OffboardExecutive(object):
             return False, "cannot set home: non-finite coordinates"
         h_g = lp["dist_bottom"] if (lp["dist_bottom_valid"] and lp["dist_bottom"] < 0.6) else self.cfg.h_ground_default_m
         self.home = make_home_record(n=n_v, e=e_v, d=d_v, yaw=yaw_v, h_ground=h_g, t_set=t, valid=True, source="manual")
+        self._join = self._join_saved = None
         self.breadcrumbs.reset(self.home)
         self._log_event(t, "home set manually: N=%.2f E=%.2f" % (n_v, e_v))
         return True, "home set to N=%.2f E=%.2f" % (n_v, e_v)
@@ -1495,10 +2052,8 @@ class OffboardExecutive(object):
         if self._obs["bins"] is None or not _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s):
             return None
         b = self._obs["bins"]
-        known = b[b < OBS_UNKNOWN]
-        if len(known) == 0:
-            return None
-        return float(np.min(known)) * 0.01
+        near = b.min() if len(b) else OBS_UNKNOWN       # OBS_UNKNOWN is the largest value, so this is the nearest known bin
+        return None if near >= OBS_UNKNOWN else float(near) * 0.01
 
     def home_dist_m(self):
         lp = self._lpos
@@ -1563,8 +2118,8 @@ class OffboardExecutive(object):
             rec("posctl_sb_mid", True, "")
         else:
             ok_sb, msg_sb = self._sb_in_middle(t)
-            rec("posctl_sb_mid", ok_sb and (not st["failsafe"]),
-                "FC failsafe active" if st["failsafe"] else msg_sb)
+            fs = st["failsafe"] and not st.get("offboard_lost")
+            rec("posctl_sb_mid", ok_sb and (not fs), "FC failsafe active" if fs else msg_sb)
 
         # 3. Local position valid & fresh
         lp = self._lpos
@@ -1666,6 +2221,9 @@ class OffboardExecutive(object):
         self.cmd_seq += 1
         if controller is None:
             return False, "no mission controller supplied"
+        if self.state in RUNNING_STATES:
+            # Untouched: PREFLIGHT_FAIL here stopped the setpoints with the FC still in Offboard (2026-12-24).
+            return False, "a task is running (%s): cancel it first" % self.state
         ready = self.check_entry_ready(t, allow_active_offboard_handoff=False)
         if not ready["ok"]:
             self.state = STATE_PREFLIGHT_FAIL
@@ -1678,6 +2236,23 @@ class OffboardExecutive(object):
             self._log_event(t, "mission entry rejected: %s" % self.last_reason)
             return False, self.last_reason
 
+        tf, no_map = self._map_tf_for(controller, t)
+        if no_map is not None:
+            self.last_reason = no_map
+            self._log_event(t, "mission entry rejected: %s" % no_map)
+            return False, no_map
+        if tf is not None:
+            controller.set_map(tf)
+        no_way = self._route_refusal(controller)
+        if no_way is not None:
+            self.last_reason = no_way
+            self._log_event(t, "mission entry rejected: %s" % no_way)
+            return False, no_way
+        if self._depth_lost_t is not None:
+            self.last_reason = "depth camera silent: low obstacles would not be seen"
+            self._log_event(t, "mission entry rejected: %s" % self.last_reason)
+            return False, self.last_reason
+
         self.mission_ctrl = adapt_controller(controller)
         self.rth_ctrl = None
         self._last_mission_action = None
@@ -1685,7 +2260,7 @@ class OffboardExecutive(object):
         self._last_rth_landing_tier = None
         self._pilot_override_flag = False
         self._rc_rate_exceeded = False
-        self._ekf_reset_detected = False
+        self._clear_reset()
         self._mission_paused = False
         self._rth_paused_by_vio = False
         self._vio_ok_since = None
@@ -1699,14 +2274,17 @@ class OffboardExecutive(object):
         if t is None:
             return False, "invalid timestamp"
         self.cmd_seq += 1
+        if self.state in (STATE_ACTIVE_RTH, STATE_LANDING) or (self.state == STATE_ENTERING and self.target_mode == "rth"):
+            return False, "RTH or landing is running (%s): cancel it first" % self.state
         try:
             h_req = float(height_m)
         except (TypeError, ValueError):
             return False, "invalid RTH height_m: non-numeric"
-        if not math.isfinite(h_req) or not (self.cfg.min_agl_m <= h_req <= self.cfg.max_agl_m):
-            return False, "invalid RTH height_m=%.3f outside [%.2f, %.2f] m" % (
-                h_req, self.cfg.min_agl_m, self.cfg.max_agl_m)
+        _, lo, hi = self.base_limits or (0.0, self.cfg.min_agl_m, self.cfg.max_agl_m)
+        if not math.isfinite(h_req) or (self.state not in RUNNING_STATES and not lo <= h_req <= hi):
+            return False, "invalid RTH height_m=%.3f outside [%.2f, %.2f] m" % (h_req, lo, hi)
         self._last_rth_height = h_req
+        h_req = self._rth_height(h_req)
         self._last_rth_use_bc = bool(use_breadcrumbs)
         self._rth_fence_r = self._way_home_radius()
         expected_active_nav = NAV_POSCTL if self.cfg.dry_run else NAV_OFFBOARD
@@ -1719,6 +2297,8 @@ class OffboardExecutive(object):
                 self.last_reason = "RTH handoff failed: home or local position invalid"
                 self._enter_hold(t, self.last_reason)
                 return False, self.last_reason
+            if self.base_limits is not None:
+                self.cfg.max_agl_m = max(self.cfg.max_agl_m, h_req)     # a ceiling too low to land from
             bc = self.breadcrumbs.as_list() if use_breadcrumbs else None
             self.rth_ctrl = adapt_controller(rth_controller) if rth_controller is not None else self.rth_factory(
                 self.home, breadcrumbs=bc, height_m=h_req, reason=reason)
@@ -1729,8 +2309,7 @@ class OffboardExecutive(object):
             self.last_reason = str(reason)
             self._mission_paused = False
             self._rc_rate_exceeded = False
-            self._ekf_reset_detected = False
-            self._ekf_reset_step_m = 0.0
+            self._clear_reset()
             # Reset VIO timers so vio_loss_rth gets a fresh grace window instead of self-killing on +0.05 s
             self._vio_bad_since = None
             self._vio_ok_since = None
@@ -1755,7 +2334,6 @@ class OffboardExecutive(object):
                 and vc >= self.cfg.crit_bat_land_v_cell
                 and v_loaded is not None and v_loaded > self.cfg.crit_bat_hard_loaded_v_cell))
             if blocking or not bat_usable:
-                self.state = STATE_PREFLIGHT_FAIL
                 # Only what actually blocks RTH (2026-12-19 flight #9: listing the mission battery reserve
                 # "battery_ok: 3.63V" next to the real cause read as if the battery had refused RTH).
                 reasons = list(blocking)
@@ -1766,6 +2344,9 @@ class OffboardExecutive(object):
                     else:
                         reasons.append("battery below critical %.2f V/cell (v_cell=%s)" % (
                             self.cfg.crit_bat_land_v_cell, ("%.2fV" % vc) if vc is not None else "None"))
+                if self.state in RUNNING_STATES:
+                    return False, "; ".join(reasons)        # a mission is starting or runs: it goes on
+                self.state = STATE_PREFLIGHT_FAIL
                 self.last_reason = "; ".join(reasons)
                 self._log_event(t, "RTH entry rejected: %s" % self.last_reason)
                 return False, self.last_reason
@@ -1778,7 +2359,7 @@ class OffboardExecutive(object):
         self._last_rth_landing_tier = None
         self._pilot_override_flag = False
         self._rc_rate_exceeded = False
-        self._ekf_reset_detected = False
+        self._clear_reset()
         self._vio_bad_since = None
         self._vio_ok_since = None
         self._rth_paused_by_vio = False
@@ -1788,11 +2369,26 @@ class OffboardExecutive(object):
         return True, "entering Offboard for RTH (%.1f s pre-stream, %d breadcrumbs%s)" % (
             self.cfg.prestream_s, len(bc) if bc else 0, ", DRY-RUN" if self.cfg.dry_run else "")
 
+    def _rth_height(self, h):
+        """RTH height inside the limits in force, never too low to land from. Refusing it let a mission with a 1.4 m ceiling fly on
+        after SC up, which asks for 1.5 m (2026-12-24)."""
+        lowest = RTH_DEFAULTS.get("fallback_land_handoff_h_m", 0.0) + RTH_DEFAULTS.get("height_reach_m", 0.0)
+        return max(lowest, self.cfg.min_agl_m, min(self.cfg.max_agl_m, float(h)))
+
+    def _restore_limits(self):
+        """The mission's own geofence ends with it, else the next flight has it too."""
+        if self.base_limits is not None:
+            self.cfg.geofence_radius_m, self.cfg.min_agl_m, self.cfg.max_agl_m = self.base_limits
+            self.base_limits = None
+
     def pause_mission(self, t):
         t = _valid_t(t)
         if t is None:
             return False, "invalid timestamp"
         self.cmd_seq += 1
+        if self.state == STATE_HOLDING and self._reset_from == STATE_ACTIVE_MISSION:
+            self._reset_from, self._mission_paused = None, True         # do not go on by itself after the EKF reset
+            return True, "mission paused (was holding after an EKF reset)"
         if self.state != STATE_ACTIVE_MISSION:
             return False, "cannot pause in state %s" % self.state
         self._mission_paused = True
@@ -1811,6 +2407,8 @@ class OffboardExecutive(object):
             return False, "FC left Offboard; fresh mission start required"
         if self._pilot_override_flag:
             return False, "pilot override latched; fresh mission start required"
+        if self._ekf_reset_detected and self.cfg.ekf_reset_abort:
+            return False, "holding after an EKF reset: start RTH, or cancel and start again"
         self._mission_paused = False
         self.state = STATE_ACTIVE_MISSION
         self.active_mode = "mission"
@@ -1819,6 +2417,7 @@ class OffboardExecutive(object):
         return True, "mission resumed"
 
     def _clear_active_timers(self):
+        self._late_since = self._late_ok_since = None
         self._mission_paused = False
         self._rth_paused_by_vio = False
         self._mission_paused_by_vio = False
@@ -1884,16 +2483,31 @@ class OffboardExecutive(object):
         self._low_bat_since = None
         self._crit_bat_since = None
         self._vio_bad_since = None
+        self._late_since = self._late_ok_since = None
         self._log_event(t, "ENTERING Offboard (%s): pre-streaming current pose for %.1f s" % (
             target_mode, self.cfg.prestream_s))
 
     def _enter_hold(self, t, reason):
         lp = self._lpos
         self.state = STATE_HOLDING
+        self._hold_z = None
         self.last_reason = str(reason)
+        self._late_since = self._late_ok_since = None
+        self._late_hold = False
         if _finite(lp["x"], lp["y"], lp["z"], lp["heading"]):
             self._hold_pose = (lp["x"], lp["y"], lp["z"], lp["heading"])
         self._log_event(t, "HOLDING: %s" % reason)
+
+    def _hold_vd(self, t):
+        """Down speed that keeps the height of the hold. With 0 the drone sank from 1.60 to 0.75 m in 110 s (first flight of 2026-12-24)
+        and rose from 1.33 to 2.35 m in 8 s (the second): PX4 then only holds its own estimate of the climb rate."""
+        lp, z0 = self._lpos, self._hold_z
+        if not lp["z_valid"] or not _finite(lp["z"]) or not _age_ok(t, lp["t"], self.cfg.max_lpos_age_s):
+            return 0.0
+        if z0 is None or z0[1] != lp["z_rst"] or abs(lp["z"] - z0[2]) > 0.30:      # first tick, or the height estimate jumped: hold from here
+            z0 = (lp["z"], lp["z_rst"], lp["z"])
+        self._hold_z = (z0[0], z0[1], lp["z"])
+        return max(-0.25, min(0.25, 0.6 * (z0[0] - lp["z"])))
 
     # ------------------------------------------------------------------
     # Safety checks during active flight
@@ -1942,17 +2556,35 @@ class OffboardExecutive(object):
                     NAV_NAMES.get(expected_nav, str(expected_nav)), NAV_NAMES.get(nav, str(nav)))
         return None
 
-    def _apply_safety_shield(self, t, vn, ve, vd, yaw_rate, allow_low_descent=False):
-        """Independent executive velocity clamp: obstacle hard-stop, geofence, and MPC limits."""
-        # NaN guard
-        if not _finite(vn, ve, vd, yaw_rate):
-            return 0.0, 0.0, 0.0, 0.0, ["non-finite setpoint zeroed"]
-        notes = []
-        v_xy = np.array([float(vn), float(ve)], dtype=np.float64)
-        speed = float(np.linalg.norm(v_xy))
-        yaw = self._lpos["heading"]
+    def _depth_blind(self, t):
+        """True once obstacle_px4.py says the D430 depth stream it expects is silent. None (older file, bins topic) = not known."""
+        return self._depth_lost_t is not None and (t - self._depth_lost_t) >= self.cfg.depth_lost_s
 
-        # 1. Obstacle proximity shield
+    def _seen_ahead(self, t, u):
+        """Ground along unit vector u seen or flown over. On the way home look no further than home: the drone stood there, and
+        looking past it stopped the return 0.57 m short (SITL 2026-12-24)."""
+        x, y, h = self._lpos["x"], self._lpos["y"], self.current_agl()
+        if self.seen_ground is None or not _finite(h, x, y):
+            return False
+        look = self.cfg.depth_blind_look_m
+        if self.home["valid"]:
+            hv = np.array([self.home["n"] - x, self.home["e"] - y], dtype=np.float64)
+            shift = getattr(self.rth_ctrl, "_home_shift", None)     # RTH flies to home as the lidar pictures correct it
+            if shift is not None:
+                hv = hv + np.asarray(shift, dtype=np.float64)
+            d = float(np.linalg.norm(hv))
+            if d <= 0.45:                   # still over the take-off footprint
+                return True
+            if float(hv.dot(u)) > 0.95 * d:
+                look = min(look, d)
+        # Near home the way out is one flown strip, 0.8 m wide. Asking for the full width let 0.1-0.2 m beside it stop the return for
+        # 36 s (SITL 2026-12-24), so up to about 0.2 m to the side is accepted at depth_blind_speed_ms; the lidar shield still counts.
+        return self.seen_ground.clear_ahead(t, (x, y), u, look, h, half_m=0.10)
+
+    def _obstacle_limit(self, t, v_xy, notes):
+        """Slow or stop a horizontal velocity for obstacles, unknown sectors and a silent depth camera."""
+        speed = vec_norm(v_xy)
+        yaw = self._lpos["heading"]
         if self.cfg.require_obs:
             if self._obs["bins"] is None or not _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s):
                 v_xy[:] = 0.0
@@ -1974,26 +2606,56 @@ class OffboardExecutive(object):
 
                 if speed > 1e-4:
                     clear_m = np.where(bins >= OBS_UNKNOWN, np.inf, bins.astype(np.float64) * 0.01)
-                    # Physics-based kinematic braking shield: v_max(room) = sqrt((a*tau)^2 + 2*a*room) - a*tau
-                    # Guarantees stopping before hard_stop_obs_m under CP_DELAY=0.25 s and MPC_ACC_HOR braking.
+                    # As fast as still stops before hard_stop_obs_m: room = v x (response + age of the picture), and the speed the
+                    # drone really has decides: faster than that line, the command goes below it (stop_gain).
+                    v_now = max(0.0, float(np.dot([self._lpos["vx"], self._lpos["vy"]], v_hat)))
                     idx_near = np.flatnonzero((along > 0.05) & (clear_m < self.cfg.slowdown_obs_m))
                     if len(idx_near) > 0:
-                        a_b = max(0.2, float(self.cfg.brake_accel_ms2))
-                        tau = max(0.0, float(self.cfg.obs_delay_s))
-                        a_tau = a_b * tau
+                        t_stop = self.cfg.stop_time_s + self.cfg.obs_lag_s + max(0.0, t - self._obs["t"])
                         max_allowed = speed
                         for k in idx_near:
                             room = (clear_m[k] - self.cfg.hard_stop_obs_m) / float(along[k])
                             if room <= 0.0:
                                 max_allowed = 0.0
                                 break
-                            v_brake = math.sqrt(a_tau * a_tau + 2.0 * a_b * room) - a_tau
-                            max_allowed = min(max_allowed, max(0.0, v_brake))
+                            max_allowed = min(max_allowed, room / t_stop,
+                                              max(0.0, v_now + self.cfg.stop_gain * (room - v_now * t_stop)))
                         if max_allowed < speed:
                             v_xy = v_hat * max_allowed
                             speed = max_allowed
                             if max_allowed <= 1e-4:
                                 notes.append("obs_hard_stop")
+
+        # The lidar reports "clear" over a table the silent depth camera would have shown: only ground seen this flight, slowly.
+        speed = vec_norm(v_xy)
+        if speed > 1e-4 and self._depth_blind(t):
+            seen = self._seen_ahead(t, v_xy / speed)
+            v_xy = v_xy * (min(1.0, self.cfg.depth_blind_speed_ms / speed) if seen else 0.0)
+            notes.append("depth_blind_slow" if seen else "depth_blind_stop")
+        return v_xy
+
+    def _check_depth_health(self, t):
+        blind = self._depth_blind(t)
+        if blind != self._depth_blind_logged:
+            self._depth_blind_logged = blind
+            self._log_event(t, "depth camera silent: only over ground seen this flight, at most %.2f m/s" % self.cfg.depth_blind_speed_ms
+                            if blind else "depth camera is back")
+        if (blind and self.state == STATE_ACTIVE_MISSION
+                and t - self._depth_lost_t >= self.cfg.depth_lost_rth_s):
+            self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=True, reason="depth_camera_lost")
+
+    def _apply_safety_shield(self, t, vn, ve, vd, yaw_rate, allow_low_descent=False):
+        """Independent executive velocity clamp: obstacle hard-stop, geofence, and MPC limits."""
+        # NaN guard
+        if not _finite(vn, ve, vd, yaw_rate):
+            return 0.0, 0.0, 0.0, 0.0, ["non-finite setpoint zeroed"]
+        notes = []
+        v_xy = np.array([float(vn), float(ve)], dtype=np.float64)
+        speed = vec_norm(v_xy)
+        yaw = self._lpos["heading"]
+
+        # 1. Obstacle proximity shield
+        v_xy = self._obstacle_limit(t, v_xy, notes)
 
         # 2. Geofence horizontal soft clamp (prevent moving further outside radius; allow returning inward!)
         if self.home["valid"] and _finite(self._lpos["x"], self._lpos["y"]):
@@ -2005,7 +2667,7 @@ class OffboardExecutive(object):
                 out_u = np.array([rn / r_dist, re / r_dist], dtype=np.float64)
                 v_out = float(v_xy.dot(out_u))
                 if v_out > 0.0:
-                    v_xy = v_xy - out_u * v_out
+                    v_xy = self._obstacle_limit(t, v_xy - out_u * v_out, notes)     # along the fence is a new direction
                     notes.append("geofence_xy_clamp")
 
         # 3. Altitude bounds (NED vd > 0 is DOWN, vd < 0 is UP)
@@ -2024,7 +2686,7 @@ class OffboardExecutive(object):
             max_xy = min(max_xy, self.cfg.vio_degraded_speed_ms)
 
         # 5. Hard kinematic clamps
-        sp_now = float(np.linalg.norm(v_xy))
+        sp_now = vec_norm(v_xy)
         if sp_now > max_xy:
             v_xy = v_xy * (max_xy / sp_now)
         vd = max(-self.cfg.max_z_up_ms, min(self.cfg.max_z_dn_ms, float(vd)))
@@ -2039,6 +2701,7 @@ class OffboardExecutive(object):
         rcfg = getattr(raw, "cfg", None)
         if isinstance(rcfg, dict):
             rcfg["pad_skip_align_without_lock"] = True
+            rcfg["pad_max_offset_m"] = float(self.cfg.pad_home_id_max_disagreement_m)
             rcfg["acquire_timeout_s"] = float(self.cfg.pad_acquire_timeout_s)
 
     def _build_obs(self, t, dt, pilot_override=False):
@@ -2069,15 +2732,24 @@ class OffboardExecutive(object):
             fix_out = self._pad_fix if perc_fresh else None
             self._pad_gate_reason = "disabled"
             perc_fed = (self._rth_perc_t is not None)
+        marker, marker_why = None, None
+        if self._marker_fix is not None and self.wants_marker():
+            marker, marker_why = self._pad_gate.evaluate(
+                self._marker_fix, self._marker_fix_t, t, self._att["roll"] if att_fresh else NAN,
+                self._att["pitch"] if att_fresh else NAN, h, att_fresh=att_fresh, sheet=self.wants_marker())
+            if marker is not None:
+                marker["t"] = self._marker_fix_t
         ir_tex_fresh = (self._ir_tex["data"] is not None
                         and _age_ok(t, self._ir_tex["t"], self.cfg.max_ir_tex_age_s))
         ir_tex_out = dict(self._ir_tex["data"]) if ir_tex_fresh else None
-        home_shift, home_pending = self._home_anchor_obs(t)
+        home_shift, home_pending = self._home_shift_obs(t)
         return {
             "t": float(t),
             "dt": float(dt),
             "home_shift": home_shift,
             "home_pending": home_pending,
+            "map_owed_m": self._map_owed_open(t),
+            "pos_err_m": self.pos_err_m(t),
             "pos_ned": (lp["x"], lp["y"], lp["z"]),
             "vel_ned": (lp["vx"], lp["vy"], lp["vz"]),
             "yaw": lp["heading"],
@@ -2090,7 +2762,10 @@ class OffboardExecutive(object):
             "bins_fresh": bins_fresh,
             "home": dict(self.home),
             "mapped": self._mapped if perc_fresh else None,
+            "dynamic_obs": self._people_now(float(t)),
             "fix": fix_out,
+            "marker": marker,
+            "marker_why": marker_why,
             "fresh": fresh,
             "pilot_override": bool(pilot_override),
             "overhead_clear": bool(self._overhead_clear) if perc_fresh else False,
@@ -2161,14 +2836,28 @@ class OffboardExecutive(object):
         for attr in ("_t_enter", "_mode_cmd_sent_t", "_mode_cmd_last_t",
                      "_t_land_start", "_t_land_cmd",
                      "_low_bat_since", "_crit_bat_since", "_esc_hot_since",
-                     "_vio_bad_since", "_vio_ok_since", "_mission_start_t"):
+                     "_vio_bad_since", "_vio_ok_since", "_mission_start_t", "_return_short_since",
+                     "_late_since", "_late_ok_since", "_reset_ok_since"):
             tv = getattr(self, attr, None)
             if tv is not None and tv > t + 0.05:
                 setattr(self, attr, t)
 
     def step(self, t):
         """Run one executive tick at timestamp t (s). Returns current status summary dict."""
+        self.tick(t)
+        return self.status(_valid_t(t))
+
+    def tick(self, t):
+        """step() without the status dict: offboard_node.py calls this 20 times a second and asks for the status 5 times a second.
+        The dict nobody read was 7 % of the program's time in a replayed RTH (2026-12-24)."""
         t = _valid_t(t)
+        self._run_tick(t)
+        # What status() leaves behind for later ticks: the list of sent setpoints and the way home return_margin() keeps for 0.5 s
+        self._prune_pub_hist(t)
+        if self._airborne:
+            self.return_margin(t)
+
+    def _run_tick(self, t):
         if t is None:
             if self.state not in (STATE_IDLE, STATE_PREFLIGHT_FAIL, STATE_CANCELLED, STATE_FAULT):
                 self.state = STATE_FAULT
@@ -2177,17 +2866,21 @@ class OffboardExecutive(object):
                 self._last_rth_action = None
                 self._clear_active_timers()
                 self.last_reason = "non-finite step timestamp -> stopping stream"
-            return self.status()
+            return
         self._rebase_on_clock_jump(t)
         dt = (t - self._last_step_t) if self._last_step_t is not None else (1.0 / self.cfg.rate_hz)
         dt = max(0.0, min(dt, 0.5))
         self._last_step_t = t
 
         self._check_rc_rth_switch(t)
+        if self._armed_prev and _age_ok(t, self._lpos["t"], self.cfg.max_lpos_age_s):
+            self._pos_err.update(self._lpos["x"], self._lpos["y"], self._vio["source"] == "lidar"
+                                 and _age_ok(t, self._vio["t"], self.cfg.max_vio_age_s), self._map_owed_m(t))
 
         # Nothing to stream in passive states
         if self.state in (STATE_IDLE, STATE_PREFLIGHT_FAIL, STATE_CANCELLED, STATE_FAULT):
-            return self.status(t)
+            self._restore_limits()
+            return
 
         # 1. Check FC heartbeat / status loss first
         if not _age_ok(t, self._status["t"], self.cfg.fc_loss_timeout_s):
@@ -2198,7 +2891,7 @@ class OffboardExecutive(object):
             self._clear_active_timers()
             self.last_reason = "FC heartbeat lost (age=%.2f s)" % (t - self._status["t"])
             self._log_event(t, "FAULT: %s -> stopping Offboard stream" % self.last_reason)
-            return self.status(t)
+            return
 
         # 2. Landing completion & pilot-override monitor
         if self.state == STATE_LANDING:
@@ -2213,16 +2906,16 @@ class OffboardExecutive(object):
                 self._last_rth_action = None
                 self._clear_active_timers()
                 self._log_event(t, "landing complete -> IDLE")
-                return self.status(t)
+                return
             # Pilot takeover ALWAYS overrides landing (never stream or re-send AUTO_LAND against pilot!)
             ov_reason = self._check_pilot_override(t)
             if ov_reason is not None:
                 self.cancel(t, reason=ov_reason, pilot=True)
-                return self.status(t)
+                return
             if self._status["nav_state"] == NAV_AUTO_LAND:
                 # Auto.Land accepted and active: stop streaming Offboard setpoints
                 self._land_accepted = True
-                return self.status(t)
+                return
             if self._land_cmd_rejected is not None:
                 rej = self._land_cmd_rejected
                 if self._status["nav_state"] == NAV_OFFBOARD:
@@ -2234,7 +2927,7 @@ class OffboardExecutive(object):
                 self._last_rth_action = None
                 self._clear_active_timers()
                 self._log_event(t, "FAULT: %s -> handed off to POSCTL" % self.last_reason)
-                return self.status(t)
+                return
             # Re-send Auto.Land command briefly while keeping gentle hold until FC switches to AUTO_LAND
             land_start = self._t_land_start if self._t_land_start is not None else t
             if (t - land_start) <= self.cfg.land_mode_timeout_s:
@@ -2242,7 +2935,7 @@ class OffboardExecutive(object):
                 if (t - (self._t_land_cmd if self._t_land_cmd is not None else 0.0)) >= 0.4:
                     self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_LAND)
                     self._t_land_cmd = t
-                return self.status(t)
+                return
             # Timed out waiting for AUTO_LAND -> hand FC cleanly back to POSCTL and stop stream
             if self._status["nav_state"] == NAV_OFFBOARD:
                 self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_POSCTL)
@@ -2253,16 +2946,16 @@ class OffboardExecutive(object):
             self._last_rth_action = None
             self._clear_active_timers()
             self._log_event(t, "FAULT: %s -> handed off to POSCTL" % self.last_reason)
-            return self.status(t)
+            return
 
         # 3. Highest-priority pilot takeover & FC failsafe check (EVERY active tick)
         ov_reason = self._check_pilot_override(t)
         if ov_reason is not None:
             self.cancel(t, reason=ov_reason, pilot=True)
-            return self.status(t)
-        if self._status["failsafe"]:
+            return
+        if self._status["failsafe"] and not (self.state == STATE_ENTERING and self._status.get("offboard_lost")):
             self.cancel(t, reason="FC failsafe active", pilot=False)
-            return self.status(t)
+            return
 
         # 4. Local position freshness / validity check (including v_xy_valid & finite heading!)
         lp = self._lpos
@@ -2278,7 +2971,7 @@ class OffboardExecutive(object):
             self._clear_active_timers()
             self.last_reason = "local position invalid/stale (age=%.2f s) -> stopping stream" % lpos_age
             self._log_event(t, "FAULT: %s" % self.last_reason)
-            return self.status(t)
+            return
 
         # 5. ENTERING state: 20 Hz 2.0 s current-pose pre-stream -> DO_SET_MODE (1, 6) -> verify ACK + OFFBOARD
         if self.state == STATE_ENTERING:
@@ -2294,7 +2987,7 @@ class OffboardExecutive(object):
                     if self.state == STATE_ACTIVE_MISSION:
                         self._mission_start_t = t
                     self._log_event(t, "DRY-RUN shadow %s active (no FC commands published)" % self.active_mode)
-                return self.status(t)
+                return
 
             if self._mode_cmd_sent_t is None:
                 if elapsed >= self.cfg.prestream_s:
@@ -2302,14 +2995,14 @@ class OffboardExecutive(object):
                     self._mode_cmd_sent_t = t
                     self._mode_cmd_last_t = t
                     self._log_event(t, "sent DO_SET_MODE(1, 6) Offboard after %.2f s pre-stream" % elapsed)
-                return self.status(t)
+                return
 
             if self._mode_cmd_rejected is not None:
                 if self._status["nav_state"] == NAV_OFFBOARD:
                     self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_POSCTL)
                 self.cancel(t, reason="Offboard entry rejected (ack=%d)" % self._mode_cmd_rejected, pilot=False)
                 self.state = STATE_PREFLIGHT_FAIL
-                return self.status(t)
+                return
 
             ack_ok = (self._mode_cmd_acked or not self.cfg.require_cmd_ack)
             nav_ok = (self._status["nav_state"] == NAV_OFFBOARD)
@@ -2319,7 +3012,7 @@ class OffboardExecutive(object):
                 if self.state == STATE_ACTIVE_MISSION:
                     self._mission_start_t = t
                 self._log_event(t, "Offboard confirmed -> %s" % self.state)
-                return self.status(t)
+                return
 
             if (t - self._mode_cmd_sent_t) >= self.cfg.mode_ack_timeout_s:
                 if nav_ok:
@@ -2330,37 +3023,43 @@ class OffboardExecutive(object):
                     self._mode_cmd_acked, NAV_NAMES.get(self._status["nav_state"], str(self._status["nav_state"]))),
                     pilot=False)
                 self.state = STATE_PREFLIGHT_FAIL
-                return self.status(t)
+                return
 
             if (not self._mode_cmd_acked and not nav_ok
                     and self._mode_cmd_last_t is not None and (t - self._mode_cmd_last_t) >= 0.4):
                 self._emit_command(t, CMD_DO_SET_MODE, *PX4_MODE_OFFBOARD)
                 self._mode_cmd_last_t = t
-            return self.status(t)
+            return
 
         # 6. Runtime health monitors (EKF reset, battery reserve, VIO degradation, hard geofence)
         if self._ekf_reset_detected and self.cfg.ekf_reset_abort and self.state != STATE_HOLDING:
-            self._enter_hold(t, "EKF reset step %.2f m (> %.2f m)" % (
-                self._ekf_reset_step_m, self.cfg.max_ekf_reset_step_m))
+            if self._reset is not None and self._reset_from is None:
+                self._reset_from = self.state
+            self._enter_hold(t, "; ".join(self._reset["why"]) if self._reset is not None else "EKF reset")
+        self._check_reset_over(t)
 
         self._check_battery_health(t)
         if self.state == STATE_LANDING:
-            return self.status(t)
+            return
         self._check_esc_health(t)
         self._check_mission_budget(t)
         self._check_vio_health(t)
+        self._check_depth_health(t)
         self._check_geofence_hard(t)
         if self.state == STATE_LANDING:
-            return self.status(t)
+            return
 
         # 7. HOLDING state: command zero velocity / hold pose and keep Offboard alive for pilot or resume
         if self.state == STATE_HOLDING:
-            self._emit_setpoint(t, False, True, vel_ned=(0.0, 0.0, 0.0), yawspeed=0.0)
-            return self.status(t)
+            self._emit_setpoint(t, False, True, vel_ned=(0.0, 0.0, self._hold_vd(t)), yawspeed=0.0)
+            return
 
-        # 8. Dispatch active controller (Mission or RTH)
+        # 8. Late inputs: stand still and wait. Then the active controller (Mission or RTH)
+        if self._wait_for_inputs(t):
+            return
         obs = self._build_obs(t, dt, pilot_override=False)
         if self.state == STATE_ACTIVE_MISSION:
+            obs["map_tf"] = self._map_tf_for(self.mission_ctrl, t)[0]
             action = self.mission_ctrl.step_exec(obs)
             self._last_mission_action = action
             for ev in action.get("events") or ():
@@ -2381,13 +3080,13 @@ class OffboardExecutive(object):
                     for ev in action.get("events") or ():
                         self._log_event(t, "[rth] %s" % ev)
                     self._execute_action(t, action, is_rth=True)
-                return self.status(t)
+                return
             if action.get("done") and not action.get("request_land"):
                 self._enter_hold(t, action.get("reason") or "mission complete (holding)")
                 self._emit_setpoint(t, False, True, vel_ned=(0.0, 0.0, 0.0), yawspeed=0.0)
-                return self.status(t)
+                return
             self._execute_action(t, action, is_rth=False)
-            return self.status(t)
+            return
 
         if self.state == STATE_ACTIVE_RTH:
             action = self.rth_ctrl.step_exec(obs)
@@ -2395,9 +3094,7 @@ class OffboardExecutive(object):
             for ev in action.get("events") or ():
                 self._log_event(t, "[rth] %s" % ev)
             self._execute_action(t, action, is_rth=True)
-            return self.status(t)
-
-        return self.status(t)
+            return
 
     def _check_battery_health(self, t):
         if not self.cfg.require_battery:
@@ -2412,15 +3109,23 @@ class OffboardExecutive(object):
                   or rem_low
                   or bt["warning"] >= 1)
         is_crit = self._battery_is_critical()
+        # An RTH held by an EKF reset, or by late inputs that are back: with a healthy position fly home while there is charge, or it hovers until it has to land
+        # there. Not in the tick of the reset: first see where the position settles and whether _check_reset_over() goes on by itself.
+        settling = self._reset is not None and 0.0 <= t - self._reset["t1"] < self.cfg.reset_resume_ok_s + 2.0
+        rth_held = (self.state == STATE_HOLDING and self.active_mode == "rth" and self._supervisor_ok(t) and not settling
+                    and (self._ekf_reset_detected
+                         or (self._late_hold and _age_ok(t, self._lpos["t"], self.cfg.max_lpos_age_s)
+                             and (not self.cfg.require_obs or _age_ok(t, self._obs["t"], self.cfg.max_obs_age_s)))))
+        mission_held = self.state == STATE_HOLDING and self.active_mode == "mission" and not settling
 
         if is_low:
             if self._low_bat_since is None:
                 self._low_bat_since = t
             elif ((t - self._low_bat_since) >= self.cfg.bat_debounce_s
                   and (self.state == STATE_ACTIVE_MISSION
-                       or (self.state == STATE_HOLDING
-                           and (self.active_mode == "mission"
-                                or (self._rth_paused_by_vio and self._supervisor_ok(t)))))):
+                       or mission_held or rth_held
+                       or (self.state == STATE_HOLDING and not settling
+                           and self._rth_paused_by_vio and self._supervisor_ok(t)))):
                 self._log_event(t, "low battery (v_cell_ema=%s, v_loaded=%s, rem=%s) -> automatic RTH" % (
                     ("%.2fV" % vc) if vc is not None else "?",
                     ("%.2fV" % v_loaded) if v_loaded is not None else "?",
@@ -2429,6 +3134,23 @@ class OffboardExecutive(object):
                                reason="low_battery_auto_rth")
         else:
             self._low_bat_since = None
+
+        margin = self.return_margin(t)
+        short = margin is not None and margin <= 0.0
+        if short and hasattr(self.mission_ctrl, "route_need") and self.state == STATE_ACTIVE_MISSION:
+            # A mission that lands at its end, nearer than home, goes on.
+            way, back, _ = self.mission_ctrl.route_need(self.home, (self._lpos["x"], self._lpos["y"]))
+            short = back > 0.0 or way >= self.way_home_m()
+        if not short:
+            self._return_short_since = None
+        elif self._return_short_since is None:
+            self._return_short_since = t
+        elif (t - self._return_short_since >= self.cfg.bat_debounce_s
+              and (self.state == STATE_ACTIVE_MISSION or rth_held or mission_held)):
+            way = self.way_home_m()
+            self._log_event(t, "%.0f %% battery left, %.0f m home needs %.0f %% + %.0f %% reserve -> automatic RTH" % (
+                rem * 100, way, self._charge_for(way) * 100, self.cfg.return_reserve_rem * 100))
+            self.start_rth(t, height_m=self._last_rth_height, use_breadcrumbs=True, reason="return_charge_auto_rth")
 
         if is_crit:
             if self._crit_bat_since is None:
@@ -2517,9 +3239,10 @@ class OffboardExecutive(object):
             if forced:
                 self.cfg.dry_run = False
                 self._live_one_flight = True
-            ok, msg = self.start_rth(t, height_m=self.cfg.rc_rth_height_m, use_breadcrumbs=True,
+            ok, msg = self.start_rth(t, height_m=self._rth_height(self.cfg.rc_rth_height_m), use_breadcrumbs=True,
                                      reason="rc_switch_rth")
             if ok:
+                self._restore_limits()      # the height stays under the mission's ceiling
                 self._sc_rth_active = True
                 self._log_event(t, "SC up: RTH started%s" % (" (LIVE until disarm)" if forced else ""))
             else:
@@ -2782,6 +3505,13 @@ class OffboardExecutive(object):
     # Shared status snapshot (/dev/shm/drone_vio/.offboard.json contract)
     # ------------------------------------------------------------------
 
+    def _prune_pub_hist(self, now_t):
+        """Keep the times of the setpoints sent in the last 2 s (offboard_hz)."""
+        if now_t is None:
+            now_t = self._last_step_t if self._last_step_t is not None else time.time()
+        while self._pub_hist and ((now_t - self._pub_hist[0]) > 2.0 or self._pub_hist[0] > now_t + 0.05):
+            self._pub_hist.popleft()
+
     def status(self, t=None):
         """Return JSON-serializable status dict matching /dev/shm/drone_vio/.offboard.json contract."""
         now_t = _valid_t(t)
@@ -2789,8 +3519,7 @@ class OffboardExecutive(object):
             now_t = _valid_t(self._last_step_t)
         if now_t is None:
             now_t = float(time.time())
-        while self._pub_hist and ((now_t - self._pub_hist[0]) > 2.0 or self._pub_hist[0] > now_t + 0.05):
-            self._pub_hist.popleft()
+        self._prune_pub_hist(now_t)
         off_hz = round(len(self._pub_hist) / 2.0, 1) if len(self._pub_hist) >= 2 else 0.0
 
         ready = self.check_entry_ready(now_t, allow_active_offboard_handoff=(self.state == STATE_ACTIVE_MISSION))
@@ -2811,6 +3540,8 @@ class OffboardExecutive(object):
             "task_idx": int(m_meta.get("task_idx", 0)),
             "task_count": int(m_meta.get("task_count", 0)),
             "task_type": str(m_meta.get("task_type", "")),
+            "marker": self.wants_marker(),
+            "marker_off_m": m_meta.get("marker_off_m"),
             "wp_dist_m": wp_d,
             "detour_active": bool(m_meta.get("detour_active", False)),
             "progress_pct": int(m_meta.get("progress_pct", 0)),
@@ -2874,6 +3605,9 @@ class OffboardExecutive(object):
                 "ekf_vel_suspect": bool(self._vio.get("ekf_vel_suspect", False)),
                 "geofence_dist_m": round(hd, 3) if (hd is not None and _finite(hd)) else None,
                 "geofence_radius_m": round(self.cfg.geofence_radius_m, 2),
+                "depth_ok": self._depth_lost_t is None,
+                "pos_err_m": round(self.pos_err_m(self._last_step_t), 2) if (self._airborne and self._last_step_t is not None) else None,
+                "return_margin": (lambda m: None if m is None else round(m, 3))(self.return_margin(t) if self._airborne else None),
                 "min_obs_m": round(min_obs, 3) if (min_obs is not None and _finite(min_obs)) else None,
                 "battery_v_cell": round(self._bat["v_cell"], 3) if (self._bat["v_cell"] is not None and _finite(self._bat["v_cell"])) else None,
                 "battery_v_cell_ema": round(self._bat["v_cell_ema"], 3) if (self._bat.get("v_cell_ema") is not None and _finite(self._bat["v_cell_ema"])) else None,
@@ -2913,7 +3647,7 @@ def write_status_atomic(path, status_dict):
             os.makedirs(d, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(status_dict, f, allow_nan=False)
+            f.write(json.dumps(status_dict, allow_nan=False))     # json.dump() uses the slow pure-Python encoder
         os.replace(tmp, path)
         return True
     except (OSError, ValueError):

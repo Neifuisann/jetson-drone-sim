@@ -57,6 +57,7 @@ DEPTH_LOCK = os.path.expanduser("~/.cache/ps4cam/startup.lock")
 DEFAULT = {"mode": "flight", "lidar": True, "supervisor": True, "lidar_map": "auto", "depth": True,
            "alternate": True, "exposure": 0}
 APPLY_KEYS = ("mode", "lidar", "supervisor", "lidar_map", "depth", "alternate", "exposure", "gain", "calib")
+ARMED_RETRY_S = 4
 BACKOFF = (30, 60, 120)
 HEALTHY_S = 120.0     # a run this long counts as good: backoff starts again at 5 s
 APPLY_GRACE_S = 30.0  # bench_ctl.py's own stop + start of the container takes up to ~15 s
@@ -77,6 +78,8 @@ def uptime():
 
 
 def container_running():
+    """True / False, or None when Docker gives no answer. Until 2026-12-24 no answer counted as "not running": a Docker that hung for
+    11 s would have made this script restart the whole stack, in flight too."""
     # Same low-overhead Docker probe as the dashboard. Retain standalone startup.
     try:
         from bench_ctl import _docker_status
@@ -87,10 +90,13 @@ def container_running():
         pass
     try:
         out = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
-                                      stderr=subprocess.DEVNULL, timeout=10)
+                                      stderr=subprocess.STDOUT, timeout=10)
         return out.decode().strip() == "true"
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-        return False
+    except subprocess.CalledProcessError as e:
+        # no such container = it does not run (--rm); every other failure says nothing about the container
+        return False if b"no such object" in (e.output or b"").lower() else None
+    except (subprocess.TimeoutExpired, OSError):
+        return None
 
 
 def d430_present():
@@ -228,14 +234,19 @@ def main():
     fails = 0
     next_try = None
     last_wait = None
+    gone = 0          # clear "not running" answers in a row
     while True:
         try:
             now_m = time.monotonic()
+            running = container_running()
+            gone = gone + 1 if running is False else 0
             if os.path.exists(NO_AUTOSTART):
                 why = "off: %s exists" % NO_AUTOSTART
             elif os.path.exists(USER_STOP):
                 why = "off: VIO was stopped by hand (Start VIO again, or reboot)"
-            elif container_running():
+            elif running is None:
+                why = "waiting: Docker does not answer"
+            elif running:
                 why = None
                 if a.dry_run:
                     log("VIO is running: nothing to do")
@@ -243,6 +254,8 @@ def main():
                 if started_at is not None and now_m - started_at >= HEALTHY_S and fails:
                     log("VIO ran %.0f s: backoff reset" % (now_m - started_at))
                     fails = 0
+            elif started_at is not None and gone < 3 and not a.dry_run:
+                why = "waiting: VIO is gone, making sure"
             elif recent_apply():
                 why = "waiting: an /apply is in progress"
             elif not d430_present():
@@ -263,13 +276,14 @@ def main():
                     if ran < HEALTHY_S:
                         fails += 1
                     log("VIO is not running (last start held %.0f s)" % ran)
-                ok = False
+                ok = armed = False
                 try:
                     r = apply(body)
                     ok = isinstance(r, dict) and r.get("ok", True) is not False
                     msg = r.get("msg") if isinstance(r, dict) else str(r)
                     log("start VIO (%s, %s): %s" % (src, json.dumps(body), msg))
-                    if not ok:
+                    armed = not ok and "ARMED" in str(msg)
+                    if not ok and not armed:
                         fails += 1
                 except Exception as e:
                     log("start VIO failed: %s" % e)
@@ -278,7 +292,9 @@ def main():
                 if ok:
                     first = False
                     started_at = now_after
-                next_try = now_after + BACKOFF[min(fails, len(BACKOFF) - 1)]
+                # Refused because the state file of the dead stack is still fresh (under 5 s) and says armed: waiting 60 s for that left
+                # the drone without position, lidar and RTH in flight.
+                next_try = now_after + (ARMED_RETRY_S if armed else BACKOFF[min(fails, len(BACKOFF) - 1)])
                 why = None
             if a.dry_run and why:
                 log(why)

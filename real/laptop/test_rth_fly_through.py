@@ -146,6 +146,29 @@ def test_near_waypoint_a_little_beside_the_nose_does_not_freeze(monkeypatch):
         assert moved > 0.05, (off, moved, math.degrees(turned), c.phase)
 
 
+HALL = [[7.0, 0.0, 0.1, 10.1, 3.0], [-7.0, 0.0, 0.1, 10.1, 3.0], [0.0, 10.0, 7.0, 0.1, 3.0], [0.0, -10.0, 7.0, 0.1, 3.0],
+        [0.0, 7.0, 0.66, 0.66, 3.0]]     # a 1.32 m block 2.24 m from the far wall
+
+
+def test_gap_of_2_24_m_is_flown_through_not_crept_through(monkeypatch):
+    """PX4 SITL 2026-12-23: 13 s at 0-0.17 m/s while leaving the gap. Way out 0.95 m from the wall: RTH gave up, 8 of 8."""
+    monkeypatch.setattr(sys.modules[__name__], "ROOM", HALL)
+    for y in (8.60, 8.88, 8.95):
+        monkeypatch.setitem(SCENES, "gap", ([(0, 0), (-5.3, 2.5), (-5.3, y), (4.9, y)], 0, [], None))
+        r = fly("gap", params={"async_plan": False})
+        assert r["phase"] == "land" and r["end"] < 0.35 and r["stopped"] < 1.5 and r["time"] < 37.0, (y, r)
+        assert r["wall"] > min(9.9 - y, 1.04) - 0.06, (y, r)
+
+
+def test_person_standing_in_the_gap_is_flown_round(monkeypatch):
+    """The nearest breadcrumb is blocked for good: aim further along it, so the planner looks for the way round. 0 of 20 before."""
+    person = [0.0, 8.40, 0.2, 0.2, 3.0]
+    monkeypatch.setattr(sys.modules[__name__], "ROOM", HALL + [person])
+    monkeypatch.setitem(SCENES, "blocked", ([(0, 0), (-5.3, 2.5), (-5.3, 8.6), (4.9, 8.6)], 0, [], None))
+    r = fly("blocked", params={"async_plan": False})
+    assert r["phase"] == "land" and r["end"] < 0.35 and r["wall"] > 0.90, r
+
+
 def test_switch_gives_the_old_behaviour_back():
     r = fly("straight", params={"fly_while_turning": False})
     assert r["phase"] == "land" and r["stopped"] > 8.0, r

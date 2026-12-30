@@ -4,6 +4,11 @@
   /camera/infra1/image_rect_raw   mono8, left IR  (OpenVINS cam0)
   /camera/infra2/image_rect_raw   mono8, right IR (OpenVINS cam1)
   /camera/depth/image_rect_raw    16UC1, mm, in the left IR camera's frame (off with --no-depth)
+  /camera/infra1|2/half           mono8 320x240, cv2.pyrDown of the two above
+  /camera/depth/small             16UC1 160x120, every 4th pixel of every 4th row
+The last three are what the nodes in flight use, at 15 Hz. The 640x480 topics are sent only while somebody subscribes
+(a recording, depth_capture.py): CycloneDDS copies every picture through loopback UDP once per reader, and at full size
+that was 14 MB/s to obstacle_px4.py and pos_supervisor.py, which keep every 4th pixel or nothing (2026-12-30).
 
 USB 2 (the drone, 2026-11-19): the camera shares the Jetson's one 480 Mbit/s hub with the Wi-Fi
 radio and the FC. 640x480 @ 15 fps IR pair + depth (18.4 MB/s) had no dropped frame in 5 min next
@@ -33,7 +38,8 @@ walls, single-frame 20-34 cm speckles that made PX4 brake backwards in log67); w
     label every frame (dotted frames fill more). With emitter_on_off switched on BEFORE the stream
     started the labels came out inverted (probe 1); it is switched on after the first frames, and if
     the label said "dotted" for the frames that fill less (by > 4 points over ~30 frames each) the
-    labels are flipped and that is logged. When the dots do not show (sunlight, saturated) both fill
+    labels are flipped and that is logged. Only until the labels proved right once on that stream (2026-12-24:
+    29 false flips in 9 of 28 logs). When the dots do not show (sunlight, saturated) both fill
     alike and the choice does not matter for depth or for KLT. If the metadata label does not
     alternate for 30 frames (1 s; 2026-12-03 a start labelled every frame "dotted", no IR reached
     OpenVINS) the frame counter's parity is used instead and the fill check finds the phase.
@@ -129,6 +135,9 @@ try:
 except Exception:
     _gpu_accel = None
 
+# What the nodes in flight listen to (--full-pics: off). The full pictures go out only while somebody subscribes to them.
+SMALL_DEPTH_TOPIC, DEPTH_SUB = "/camera/depth/small", 4     # every 4th pixel, all that obstacle_px4.py ever used
+HALF_IR_TOPIC = "/camera/infra%d/half"                      # cv2.pyrDown, what OpenVINS did itself (downsample_cameras)
 BLACK = 17.0  # grey level with no light (hall sweep 2026-11-21, docs/journal)
 MD = rs.frame_metadata_value if rs is not None else None
 DEFAULT_IR_TEXTURE_SHM = "/dev/shm/drone_vio/.ir_texture.json"
@@ -463,6 +472,20 @@ class _ImageBuf(object):
             src_mv = memoryview(np.ascontiguousarray(src_buf)).cast("B")
         self.mv[:] = src_mv
         return self.stamp(t)
+
+    def sub_from(self, src_buf, t, width, height, n):
+        """Every n-th pixel of every n-th row of a width x height picture."""
+        src = np.frombuffer(src_buf, dtype=np.uint16 if self.bpp == 2 else np.uint8).reshape(height, width)[::n, ::n]
+        np.copyto(self.ensure(src.shape[1], src.shape[0]), src)
+        return self.stamp(t)
+
+
+def _listened(pub):
+    """Somebody subscribes to this publisher (True when rclpy cannot say)."""
+    try:
+        return pub.get_subscription_count() > 0
+    except AttributeError:
+        return True
 
 
 class ToneMapper:
@@ -857,6 +880,8 @@ class AutoExposure:
         self._writing = False
         self._stop = False
         self.oor_streak = 0
+        self.redo = False           # write self.cmd in full again, see update()
+        self.redo_n = 0
         self._grad_prev_b = None
         self._grad_prev_score = None
         self._grad_boost = 1.0
@@ -966,9 +991,17 @@ class AutoExposure:
         new = self.split(exp_act * gain_act * ratio)
         if abs(new[0] - e_c) <= max(2, 0.01 * e_c) and abs(new[1] - g_c) <= 1:
             self.oor_streak = 0
+            if not shown and self.t_cmd is not None and self.redo_n < 3:
+                # not at a limit: the camera never took this command (write failed). Send it again, at most 3 times:
+                # each write costs 0.27 s of depth, and a camera that only rounds the value must not be written for ever
+                self.redo_n += 1
+                self.redo = True
+                self.t_cmd = now
+                self.ev.set()
             return  # at a limit
         self.oor_streak = 0
         self.cmd = new
+        self.redo_n = 0
         self.t_cmd = now
         self.ev.set()
 
@@ -980,6 +1013,8 @@ class AutoExposure:
             if self._stop:
                 break
             e, g = self.cmd
+            if self.redo:
+                self.redo, done = False, (None, None)
             try:
                 with self.lock:
                     s = self.sensor_fn()
@@ -1071,6 +1106,31 @@ ROTATIONS_FLU = {
 
 # The IMU messages OpenVINS gets are FLU (fc_mavlink_imu.py --ros flips y and z); FRD->FLU is
 # diag(1,-1,-1), so R_cam_FLU = R_cam_FRD * diag(1,-1,-1): negate columns 2 and 3.
+def halve_calib(text):
+    """A Kalibr camera file for the 640x480 topics -> the same cameras on /camera/infra1|2/half.
+
+    OpenVINS with downsample_cameras: true halves the picture with cv2.pyrDown and fx, fy, cx, cy with it. With this file,
+    downsample_cameras: false and the half-size topics it gets the same pixels and the same numbers."""
+    out, n = [], {"intrinsics": 0, "resolution": 0, "rostopic": 0}
+    for ln in text.split("\n"):
+        key = ln.split(":", 1)[0].strip()
+        ind = ln[:len(ln) - len(ln.lstrip())]
+        if key in ("intrinsics", "resolution"):
+            v = [float(x) for x in ln.split("[", 1)[1].split("]", 1)[0].split(",")]
+            if key == "resolution" and any(int(x) % 2 for x in v):
+                raise ValueError("odd picture size %r" % (v,))
+            ln = "%s%s: [%s]" % (ind, key, ", ".join(str(int(x) // 2) if key == "resolution" else repr(x / 2.0) for x in v))
+            n[key] += 1
+        elif key == "rostopic":
+            topic = ln.split(":", 1)[1].strip()
+            ln = "%srostopic: %s" % (ind, topic.replace("/image_rect_raw", "/half"))
+            n[key] += topic.endswith("/image_rect_raw")
+        out.append(ln)
+    if set(n.values()) != {2}:
+        raise ValueError("not a stereo camera file for the image_rect_raw topics: %r" % (n,))
+    return "\n".join(out)
+
+
 def frd_to_flu(R):
     return [[r[0], -r[1], -r[2]] for r in R]
 
@@ -1345,9 +1405,10 @@ class Camera:
                     or abs(depth.get_option(rs.option.gain) - a.gain) > 1)
         return bad
 
-    def recover(self, stop):
-        """Reopen until frames flow again: first a plain restart, then hardware resets, backing off."""
-        attempt = 0
+    def recover(self, stop, reset=False):
+        """Reopen until frames flow again: first a plain restart (reset=True: not even that), then hardware resets,
+        backing off."""
+        attempt = 1 if reset else 0
         while not stop():
             if self.open(reset=attempt > 0):
                 return True
@@ -1371,6 +1432,10 @@ def main():
     ap.add_argument("--fps", type=int, default=15,
                     help="camera rate; 15 (default) is what USB 2 carries with room for Wi-Fi (docs/jetson.md)")
     ap.add_argument("--profile-ir", action="store_true", help="report IR worker stage timings every 5 seconds")
+    ap.add_argument("--halve-calib", nargs=2, metavar=("IN", "OUT"),
+                    help="no camera: write the OpenVINS camera file for the half-size topics and exit")
+    ap.add_argument("--full-pics", dest="small_pics", action="store_false",
+                    help="only the 640x480 topics, as before 2026-12-30 (vio_bench.sh --full-pics sets it for all nodes)")
     ap.add_argument("--half-depth", action="store_true",
                     help="30 Hz passive IR trial, copy depth on alternate frames only (15 Hz on USB 3)")
     ap.add_argument("--no-depth", dest="depth", action="store_false",
@@ -1455,6 +1520,10 @@ def main():
                     help="OpenCV worker threads (default 1: avoids 4-core spin-wait oversubscription on Jetson Nano; "
                          "0 = OpenCV default)")
     a = ap.parse_args()
+    if a.halve_calib:
+        with open(a.halve_calib[0]) as f:
+            _atomic_write_text(a.halve_calib[1], halve_calib(f.read()))
+        return 0
     if cv2 is not None and a.cv_threads > 0 and hasattr(cv2, "setNumThreads"):
         cv2.setNumThreads(a.cv_threads)
     if a.stereo_sgbm:
@@ -1528,6 +1597,9 @@ def main():
     node = rclpy.create_node("rs_ir_pub")
     pubs = [node.create_publisher(Image, "/camera/infra%d/image_rect_raw" % i, 5) for i in (1, 2)]
     pub_d = node.create_publisher(Image, "/camera/depth/image_rect_raw", 5) if a.depth else None
+    pub_ds = node.create_publisher(Image, SMALL_DEPTH_TOPIC, 5) if a.depth and a.small_pics else None
+    pubs_h = ([node.create_publisher(Image, HALF_IR_TOPIC % i, 5) for i in (1, 2)]
+              if a.small_pics and cv2 is not None else None)
     pub_e = node.create_publisher(Vector3Stamped, "/camera/infra1/exposure", 5)
 
     # Pre-allocated ROS Image messages (zero per-frame >128 KB mmap/munmap page faults on Jetson Nano).
@@ -1536,6 +1608,30 @@ def main():
     m_ir2 = _ImageBuf(Image, intr.width, intr.height, "camera_infra2_optical_frame", "mono8", 1)
     m_d_alt = _ImageBuf(Image, intr.width, intr.height, "camera_infra1_optical_frame", "16UC1", 2) if pub_d else None
     m_d_w = _ImageBuf(Image, intr.width, intr.height, "camera_infra1_optical_frame", "16UC1", 2) if pub_d else None
+    dw, dh = (intr.width + DEPTH_SUB - 1) // DEPTH_SUB, (intr.height + DEPTH_SUB - 1) // DEPTH_SUB
+    m_ds_alt, m_ds_w = [_ImageBuf(Image, dw, dh, "camera_infra1_optical_frame", "16UC1", 2) if pub_ds else None
+                        for _ in range(2)]
+    m_h1, m_h2 = [_ImageBuf(Image, intr.width // 2, intr.height // 2, "camera_infra%d_optical_frame" % i, "mono8", 1)
+                  if pubs_h else None for i in (1, 2)]
+
+    def send_depth(full, small, src, t, w, h):
+        """Every 4th pixel always, the full picture only for somebody who listens (depth_capture.py, cam_tilt_check.py)."""
+        if pub_ds is not None:
+            pub_ds.publish(small.sub_from(src, t, w, h, DEPTH_SUB))
+        if pub_ds is None or _listened(pub_d):
+            pub_d.publish(full.fill_from(src, t, w, h))
+
+    def send_ir(k, full, half, img, t):
+        """img: the finished picture (it may already be full.view). Half size always, full size for a listener."""
+        if pubs_h is not None:
+            hv = half.ensure(img.shape[1] // 2, img.shape[0] // 2)
+            got = cv2.pyrDown(img, dst=hv, dstsize=(hv.shape[1], hv.shape[0]))
+            if got is not hv and not np.shares_memory(got, hv):
+                np.copyto(hv, got)
+            pubs_h[k].publish(half.stamp(t))
+        if pubs_h is None or _listened(pubs[k]):
+            pubs[k].publish(full.stamp(t) if img is full.view else full.fill_from(img, t, img.shape[1], img.shape[0]))
+
     em_msg = Vector3Stamped()
     em_msg.header.frame_id = "camera_infra1_optical_frame"
 
@@ -1552,13 +1648,17 @@ def main():
     last_fn = None
     t_print = time.monotonic()
     t_frame = time.monotonic()
+    t_ir = time.monotonic()  # last IR pair handed on
+    n_no_ir = 0              # framesets since then: none after a stall of the whole Jetson, which is no reason to reopen
+    ir_wait = 3.0            # s without one, while framesets still come, before the camera is reopened
+    lat = None               # s, arrival - mid-exposure stamp (EMA), for frames without a global time stamp
     domain = None
     stall_ms = max(1, int(a.stall * 1000))
     no_md = [False]
     exp_sum = gain_sum = mean_sum = 0.0
     # --alternate: depth fill (EMA, %) per raw metadata label, and whether the labels are flipped
     alt = {"fill": {0: None, 1: None}, "nfill": {0: 0, 1: 0}, "inv": False, "flips": 0, "nd": 0, "nc": 0,
-           "same": 0, "last_m": None, "parity": False, "ns": 0, "phase_confirmed": False}
+           "same": 0, "last_m": None, "parity": False, "ns": 0, "phase_confirmed": False, "md_ok": False}
     last_clean_t = 0.0
     last_depth_fn = None
 
@@ -1606,13 +1706,13 @@ def main():
                         ToneMapper.apply(img2_c, lut_c, dst=v2)
                     if a.profile_ir:
                         mapped = time.monotonic()
-                    pubs[0].publish(m_ir1.stamp(t_c))
-                    pubs[1].publish(m_ir2.stamp(t_c))
+                    send_ir(0, m_ir1, m_h1, v1, t_c)
+                    send_ir(1, m_ir2, m_h2, v2, t_c)
                 else:
                     if a.profile_ir:
                         mapped = time.monotonic()
-                    pubs[0].publish(m_ir1.fill_from(img1_c, t_c, img1_c.shape[1], img1_c.shape[0]))
-                    pubs[1].publish(m_ir2.fill_from(img2_c, t_c, img2_c.shape[1], img2_c.shape[0]))
+                    send_ir(0, m_ir1, m_h1, img1_c, t_c)
+                    send_ir(1, m_ir2, m_h2, img2_c, t_c)
                 sec_e, nsec_e = _ros_stamp(t_c)
                 em_msg.header.stamp.sec = sec_e
                 em_msg.header.stamp.nanosec = nsec_e
@@ -1623,10 +1723,10 @@ def main():
                 nd_inc = 0
                 if a.stereo_sgbm and pub_d is not None:
                     du, _ = passive_stereo_depth(img1_c, img2_c, fx=intr.fx, baseline=cam.baseline)
-                    pub_d.publish(m_d_w.fill_from(du, t_c, du.shape[1], du.shape[0]))
+                    send_depth(m_d_w, m_ds_w, du, t_c, du.shape[1], du.shape[0])
                     nd_inc = 1
                 elif d_arr_c is not None and pub_d is not None:
-                    pub_d.publish(m_d_w.fill_from(d_arr_c, t_d_c, d_arr_c.shape[1], d_arr_c.shape[0]))
+                    send_depth(m_d_w, m_ds_w, d_arr_c, t_d_c, d_arr_c.shape[1], d_arr_c.shape[0])
                     nd_inc = 1
                 with ir_cond:
                     if a.profile_ir:
@@ -1671,7 +1771,8 @@ def main():
         # the fill check below then finds the phase.
         alt["same"] = alt["same"] + 1 if m is not None and m == alt["last_m"] else 0
         alt["last_m"] = m
-        if m is None or alt["same"] >= 30:  # 1 s: longer than an exposure write burst (~4 frames)
+        by_parity = m is None or alt["same"] >= 30
+        if by_parity:  # 1 s: longer than an exposure write burst (~4 frames)
             if not alt["parity"]:
                 alt["parity"] = True
                 print("alternate: emitter metadata %s - labelling by frame-number parity" % (
@@ -1690,6 +1791,16 @@ def main():
                     and alt["nfill"][0] >= 15 and alt["nfill"][1] >= 15
                     and max(f0, f1_) >= 20.0):
                 inv = f0 > f1_ + 8.0 if not alt["inv"] else not (f1_ > f0 + 8.0)
+                # The camera's own label was right in all 28 logs to 2026-12-24: 29 flips, every one taken back within
+                # about 45 s. They came from views where the dotted picture fills less, and OpenVINS got the dotted
+                # pictures meanwhile. So once the labels proved right on this stream, the fill no longer overrules
+                # them (the parity guess: it still does).
+                if by_parity:
+                    alt["md_ok"] = False
+                elif f1_ > f0 + 8.0:
+                    alt["md_ok"] = True
+                elif alt["md_ok"]:
+                    inv = False
                 if inv != alt["inv"]:
                     alt["inv"], alt["flips"] = inv, alt["flips"] + 1
                     print("alternate: frames labelled %s fill more (%.0f vs %.0f %%): labels %s" % (
@@ -1717,13 +1828,25 @@ def main():
         return float(a.alt_exp_max if a.alternate else a.ae_exp_knee), float(a.ae_gain_base), False
     try:
         while rclpy.ok():
+            ir_dead = time.monotonic() - t_ir > ir_wait and n_no_ir >= 30
             try:
+                if ir_dead:
+                    # librealsense fills a stream that stopped with its last frame, so framesets go on coming (depth
+                    # alive) with the same or an unpaired IR frame: wait_for_frames alone never notices.
+                    raise RuntimeError("no new IR pair")
                 fs = cam.pipe.wait_for_frames(stall_ms)
+                n_no_ir += 1
             except RuntimeError:
                 stalls += 1
-                print("no frames for %.1f s - reopening the camera" % (time.monotonic() - t_frame), flush=True)
-                if not cam.recover(lambda: not rclpy.ok()):
+                if ir_dead:
+                    print("no new IR pair for %.1f s although frames come - reopening the camera" % (
+                        time.monotonic() - t_ir), flush=True)
+                else:
+                    print("no frames for %.1f s - reopening the camera" % (time.monotonic() - t_frame), flush=True)
+                if not cam.recover(lambda: not rclpy.ok(), reset=ir_dead and ir_wait > 3.0):
                     break
+                ir_wait = min(ir_wait * 2.0, 60.0) if ir_dead else ir_wait  # depth goes too: not every 3 s
+                t_ir, n_no_ir = time.monotonic(), 0
                 if tone is not None:
                     tone.reset()
                 reopens += 1
@@ -1735,6 +1858,7 @@ def main():
                 alt["fill"] = {0: None, 1: None}
                 alt["nfill"] = {0: 0, 1: 0}
                 alt["phase_confirmed"] = False
+                alt["md_ok"] = alt["inv"] = False  # a new stream: the camera's own labels until the fill says otherwise
                 alt["same"] = 0
                 alt["last_m"] = None
                 t_frame = time.monotonic()
@@ -1771,15 +1895,24 @@ def main():
                     print("camera settings were lost (projector/exposure) - re-applied", flush=True)
             if t_skip is not None and now < t_skip:
                 continue
-            if domain is None:
-                domain = f1.get_frame_timestamp_domain()
+            # Per frame: until librealsense has matched the clocks (after it reconnected by itself, or right after a
+            # start) frames carry the camera's own clock, seconds since its boot, which must never become a stamp.
+            dom_f = f1.get_frame_timestamp_domain()
+            if dom_f != domain:
+                domain = dom_f
                 print("timestamp domain:", domain, flush=True)
             exp_us, gain, have_md = exposure_of(f1)
             half = exp_us * 0.5e-6
             gt = domain == rs.timestamp_domain.global_time
             # global time stamps the end of the exposure: stamp its middle (module docstring)
-            t_raw = f1.get_timestamp() * 1e-3 - half if gt else time.time()
-            t = t_raw if (math.isfinite(t_raw) and t_raw >= 0.0) else time.time()
+            t_arr = time.time()
+            t_raw = f1.get_timestamp() * 1e-3 - half if gt else float("nan")
+            if math.isfinite(t_raw) and t_raw >= 0.0:
+                t = t_raw
+                if 0.0 <= t_arr - t < 0.3:
+                    lat = t_arr - t if lat is None else 0.98 * lat + 0.02 * (t_arr - t)
+            else:
+                t = t_arr - (lat if lat is not None else half)
             if a.alternate:
                 fd = fs.get_depth_frame()
                 prev_flips = alt["flips"]
@@ -1805,7 +1938,7 @@ def main():
                                 curr_exp_gain=(exp_us, gain))
                             dsat["sum"] += f_sat
                             dsat["n"] += 1
-                        pub_d.publish(m_d_alt.fill_from(d_src, td_ok, intr.width, intr.height))
+                        send_depth(m_d_alt, m_ds_alt, d_src, td_ok, intr.width, intr.height)
                         n_depth += 1
                     alt["nd"] += 1
                     continue
@@ -1879,6 +2012,7 @@ def main():
                         free_slots.append(old_slot)
                     ir_q["overrun"] += 1
                 ir_q["item"] = (slot, has_d, t, exp_us, gain, mean, lut, t_d)
+                t_ir, n_no_ir = now, 0
                 if a.profile_ir:
                     ir_q["queued"] = time.monotonic()
                 ir_cond.notify()

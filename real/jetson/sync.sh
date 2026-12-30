@@ -62,6 +62,8 @@ SCRIPT_FILES=(
 	real/jetson/fc_mavlink_imu.py
 	real/jetson/flight_physics.py
 	real/jetson/home_anchor.py
+	real/jetson/trail_anchor.py
+	real/jetson/gps_place.py
 	real/jetson/rs_ir_pub.py
 	real/jetson/rs_usb_check.py
 	real/jetson/rs_alt_ae_probe.py
@@ -86,6 +88,7 @@ SCRIPT_FILES=(
 	real/jetson/xy_fusion.py
 	real/jetson/visual_reloc.py
 	real/jetson/obstacle_px4.py
+	real/jetson/people_track.py
 	real/jetson/lidar_loc.py
 	real/jetson/imu_health.py
 	real/jetson/nav_primitives.py
@@ -125,11 +128,13 @@ GPU_PY_FILES=(
 	real/jetson/gpu/__init__.py
 	real/jetson/gpu/accel.py
 	real/jetson/gpu/vpi_backend.py
+	real/jetson/gpu/selftest.py
 )
 GPU_REQUIRED_FILES=(
 	real/jetson/gpu/Makefile
 	real/jetson/gpu/CMakeLists.txt
 	real/jetson/gpu/include/drone_gpu_api.h
+	real/jetson/gpu/build_native.sh
 )
 
 validate_local() {
@@ -242,6 +247,8 @@ jrsync "${SCRIPT_FILES[@]}" "${EXTRA_SCRIPTS[@]}" "$J":~/drone_ws/scripts/
 # to both ~/drone_ws/gpu/ (host build location) and ~/drone_ws/scripts/gpu/ (mounted at /scripts/gpu inside Docker).
 jrsync --exclude '*.so' --exclude '*.o' --exclude '__pycache__' --exclude 'build' real/jetson/gpu/ "$J":~/drone_ws/gpu/
 jrsync --exclude '*.so' --exclude '*.o' --exclude '__pycache__' --exclude 'build' real/jetson/gpu/ "$J":~/drone_ws/scripts/gpu/
+# C++ versions of the hot NumPy loops, built and checked on the Nano. Until 2026-12-30 they were never built there and the nodes ran NumPy.
+jssh 'cd drone_ws/scripts/gpu && ./build_native.sh' || echo "WARNING: no native kernels on the Jetson, the nodes use NumPy (slower, same results)"
 
 # Flashing from the Jetson needs pyserial (pure Python, from this laptop) and PX4's px_uploader.py
 if [ -d /usr/lib/python3/dist-packages/serial ]; then jrsync /usr/lib/python3/dist-packages/serial "$J":~/drone_ws/pylib/; fi

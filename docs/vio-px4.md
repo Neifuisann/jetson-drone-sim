@@ -102,7 +102,8 @@ The checks and buttons are in [flight-console.md](flight-console.md). By hand:
 
 1. FC first, then the Jetson: `vio_bench.sh --px4 --lidar` once the FC is up. **If the FC reboots, restart
    the Jetson stack**: after one, `vio_px4.py` saw stamps jump (25 s "lag"), opened 64 sessions and sent
-   nothing. The agent may need ~40 s to re-establish the DDS session after a start.
+   nothing. Since 2026-12-24 (not flown) `pos_supervisor.py` sees such a restart (reset counters fall, or the position jumps over 2 m uncounted), drops the
+   old map lock and searches the maps again; before, it pulled the drone by up to 2.7 m in a model. Restarting stays the rule. The agent may need ~40 s to re-establish the DDS session after a start.
 2. Hold the drone still on the ground ~2 s (OpenVINS initialises from stillness), then check
    `vio_px4: sent ~75 in 5 s`, `session 1`, and once it moves `q` >= 50; on a still drone with few features
    it reads q ~41 and EKF2 flies on flow alone, as intended.
@@ -303,7 +304,7 @@ a body-frame velocity to the `/fmu/in/vehicle_visual_odometry` message it alread
 - **Chain**: `belly_cam.sh` (decoded picture -> grey 640x360 at 15 fps on the hardware converter -> GDP over TCP
   127.0.0.1:5612) -> `belly_flow.py` (host Python 3.6, KLT + RANSAC rigid fit against a keyframe, one UDP packet
   per frame to 127.0.0.1:14670) -> `belly_vel.py` inside `pos_supervisor.py` (FC gyro removes roll/pitch, the
-  rangefinder gives scale, `belly_calib.json` gives lens gain, camera rotation and the 0.22 m camera lever) -> 8 Hz
+  rangefinder gives scale, `belly_calib.json` (rotation corrected by 9 deg on 2026-12-24, not flown) gives lens gain, camera rotation and the 0.22 m camera lever) -> 8 Hz
   velocity with sigma 0.12 m/s + 10 % of speed. When neither lidar nor VIO gives a position, the message carries
   the velocity alone (position and attitude NaN).
 - **FC**: `EKF2_EV_CTRL` 9 -> 13 (bit 2, velocity), applied 2026-12-12 15:34 (`real/params/kakuteh7_px4_belly_vel.params`,
@@ -324,6 +325,9 @@ a body-frame velocity to the `/fmu/in/vehicle_visual_odometry` message it alread
 - **Calibration**: offline on log142 (`real/laptop/belly_flow_eval.py`, journal 2026-12_kakute-h7-px4). Lens gain
   1.33 over a 150 deg equidistant model (~113 deg), from gyro-driven image motion. Against the EKF: error median
   0.042 m/s (PB04 0.067), in turns 0.045 (PB04 0.102). Scale reads 0.90 of the EKF; not settled (no checkerboard yet).
+- **Half-size tracking** (2026-12-30, not on the Jetson, not flown): `belly_flow.py` tracks at 320x180 and goes to 640x360 while the floor gives
+  few points. 34 % less time per frame (median, log142 on the laptop), same speed error within 0.003 m/s. `--scale 1` is the old way
+  ([journal](journal/2026-12-30_cpu-budget.md)).
 - **Load** (bench, full flight stack running, VIO still initialising): CPU idle 10 % without the tracker, 6 % at
   15 fps, 3 % at 30 fps. 6.5 ms per frame alone, 20-35 ms under load (nice 5, OpenVINS first).
 - **Status 2026-12-12**: EKF fuses it on the bench (`cs_ev_vel` true with `cs_opt_flow` true). Props-off hand-move

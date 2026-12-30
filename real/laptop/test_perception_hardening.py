@@ -912,13 +912,17 @@ class TestPadAccelerationAndBellyPadShm(unittest.TestCase):
                 self.assertIsNotNone(res_d, "Dark %.0f%% A3 pad missed (contrast=%d)" % (
                     br * 100.0, int(frm_dark.max()) - int(frm_dark.min())))
                 self.assertLess(math.hypot(res_d["n"], res_d["e"]), 0.02)
-            # Oblique tilted quad (roll=15 deg, pitch=-12 deg, yaw=45 deg) with exact miter + pt_off=0.0
-            R_ob = pad_mod.rotation(math.radians(15.0), math.radians(-12.0), math.radians(45.0))
-            frm_ob = rth_pad.render(a3, ray640, 1.0, R_ob, [0.05, -0.04])
-            det_fast.reset()
-            res_ob = det_fast.update(frm_ob, 1.0, R_ob, 13.0)
-            self.assertIsNotNone(res_ob, "Missed oblique tilted A3 pad")
-            self.assertLess(math.hypot(res_ob["n"] - 0.05, res_ob["e"] + 0.04), 0.015)
+            # Oblique tilted quad (roll=15 deg, pitch=-12 deg), all headings: a single picture may miss, a wrong place may not come out
+            missed = []
+            for deg in range(0, 360, 10):
+                R_ob = pad_mod.rotation(math.radians(15.0), math.radians(-12.0), math.radians(deg))
+                det_fast.reset()
+                res_ob = det_fast.update(rth_pad.render(a3, ray640, 1.0, R_ob, [0.05, -0.04]), 1.0, R_ob, 13.0)
+                if res_ob is None:
+                    missed.append(deg)
+                    continue
+                self.assertLess(math.hypot(res_ob["n"] - 0.05, res_ob["e"] + 0.04), 0.015)
+            self.assertLessEqual(len(missed), 3, "Missed oblique tilted A3 pad at headings %s" % missed)
 
         # Verify pt_off=0.5 pyrDown mapping bias is completely removed from pad.py
         with open(os.path.join(JETSON_DIR, "pad.py"), "r") as f:

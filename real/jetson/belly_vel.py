@@ -22,6 +22,14 @@ real/laptop/belly_flow_eval.py -> belly_calib.json):
              at 1.45x std inflation ("ok soft", never refreshes strong lock; log31 2026-12-18 with the
              160-corner FB+NCC+MAD belly_flow.py: 20 <= nin < 25 moving median error 0.105 m/s vs 0.118 m/s
              for 25-34, recovering 214/220 dim-hallway tracking-weak ticks).
+  frame time each packet says how long after the previous one it arrived. The pictures themselves come every 2 camera periods
+             (belly_cam.sh: 15 of 30 fps), and mostly only the arrival jitters: 9-29 % of the flown frames came a period early
+             or late although the floor had moved for 2. Dividing by the arrival time read such a frame 1.9x or 0.65x, and the
+             mean of the pairs about 4 % high. So up to 2.9 periods count as one step of 2 (true for 99 % of them); above that a
+             picture may really have been left out (18 % at 3-3.5 periods, about half at 3.5-4.5), and the frame gets the whole
+             number of steps that fits the last clear frame (<= 0.4 s old) best, or its arrival time if there is none. When
+             the usual interval (median of 31) is not within 15 % of 2 periods (another camera rate, an overloaded Jetson), the
+             rounded arrival time is used as before.
   async log  CSV writes run on a background daemon thread so SD card dirty-page writeback never stalls
              pos_supervisor.py's 10 Hz EV tick (docs/gotchas.md).
   std 0.12 m/s + 10 % of speed (1.25x when 25 <= nin_med < 35, 1.45x when soft 20 <= nin_med < 25):
@@ -331,7 +339,7 @@ class BellyOnlineCalibrator(object):
 
 class BellyVel(object):
     def __init__(self, calib_path, flag_path=None, enabled=True, lat_s=0.06, avg_s=0.25, gate=0.4,
-                 h_min=0.12, h_max=3.0, tilt_max_deg=25.0, std0=0.12, cam_above_rng=0.0, log_path=None, fps=30,
+                 h_min=0.12, h_max=3.0, tilt_max_deg=25.0, std0=0.12, cam_above_rng=0.0, log_path=None, fps=30, flow_fps=15,
                  ground_gate=1.0, dt_max=0.22, min_nin=25, min_good=0.50,
                  soft_min_nin=20, soft_min_good=0.65, soft_hold_s=3.0,
                  yaw_min_nin=16, yaw_min_good=0.75, yaw_wz_min=0.20, yaw_wz_max=1.20,
@@ -372,6 +380,9 @@ class BellyVel(object):
         self.std0 = std0
         self.cam_above_rng = cam_above_rng
         self.fps = fps
+        self.flow_fps = float(flow_fps)             # belly_cam.sh FLOW_FPS
+        self.dts = collections.deque(maxlen=31)     # arrival intervals, for the usual one
+        self._clear = None                          # (t_capture, v) of the last frame whose time step was clear
         self.gyro = collections.deque(maxlen=600)   # (n, gx, gy, gz) body FRD rad/s
         self.ekf = collections.deque(maxlen=300)    # (n, v_body3, hagl, hagl_valid)
         self.frames = collections.deque(maxlen=90)  # (t_capture, vf, vr, nin, good)
@@ -395,7 +406,7 @@ class BellyVel(object):
         if log_path:
             fpath = log_path[:-4] + "_frames.csv" if log_path.endswith(".csv") else (log_path + "_frames.csv")
             try:
-                self.flog = _AsyncTextWriter(fpath, "t_capture,vf,vr,gx,gy,gz,h,nin\n")
+                self.flog = _AsyncTextWriter(fpath, "t_capture,vf,vr,gx,gy,gz,h,nin,dt,dt_raw\n")
             except OSError:
                 self.flog = None
             try:
@@ -570,6 +581,24 @@ class BellyVel(object):
             return None
         return best
 
+    def _frame_dts(self, t, dt_raw):
+        """-> (possible times between the two pictures, clear step?) from the time between their arrivals ("frame time" above)."""
+        self.dts.append(dt_raw)
+        usual = sorted(self.dts)[len(self.dts) // 2] * self.flow_fps
+        if len(self.dts) < 15 or abs(usual - 1.0) > 0.15:
+            return [max(1, int(round(dt_raw * self.fps))) / float(self.fps)], False     # whole periods of the 30 fps camera
+        n = dt_raw * self.flow_fps
+        if n < 1.45:
+            return [1.0 / self.flow_fps], True
+        if self._clear is None or not 0.0 < t - self._clear[0] <= 0.4:
+            return [dt_raw], False
+        k = int(n - 0.45)
+        return [k / self.flow_fps, (k + 1) / self.flow_fps], False
+
+    def _frame_vel(self, d, w, h, dt):
+        """Body velocity (forward, right) from the picture motion d over dt."""
+        return self.Q.T.dot(d - self.Ag.dot(w[:2] * dt)) / self.k * h / dt - w[2] * self.lever
+
     def on_frame(self, p):
         """p: belly_flow.py packet (dict)."""
         if not isinstance(p, dict):
@@ -598,12 +627,12 @@ class BellyVel(object):
         if not (math.isfinite(dt_raw) and 0.01 < dt_raw < self.dt_max):
             self.frames.append((t, 0.0, 0.0, nin, False))
             return
-        # the camera runs at a fixed 30 fps (belly_cam.sh decimates to 15 fps): motion spans whole frame periods
-        dt = max(1, int(round(dt_raw * self.fps))) / float(self.fps)
-        if not (math.isfinite(dx) and math.isfinite(dy)) or not (0.01 < dt < self.dt_max):
+        dts, clear = self._frame_dts(t, dt_raw)
+        dts = [dt for dt in dts if 0.01 < dt < self.dt_max]
+        if not (math.isfinite(dx) and math.isfinite(dy)) or not dts:
             self.frames.append((t, 0.0, 0.0, nin, False))
             return
-        w = self._gyro_mean(t - dt, t)
+        w = self._gyro_mean(t - dts[0], t)
         e = self._ekf_at(t)
         if w is None or e is None or not e[3]:
             self.frames.append((t, 0.0, 0.0, nin, False))
@@ -612,16 +641,18 @@ class BellyVel(object):
         if not (math.isfinite(h) and self.h_min <= h <= self.h_max):
             self.frames.append((t, 0.0, 0.0, nin, False))
             return
-        trans = np.array([dx, dy]) - self.Ag.dot(w[:2] * dt)
-        vcam = self.Q.T.dot(trans) / self.k * h / dt
-        v = vcam - w[2] * self.lever
+        v = [self._frame_vel(np.array([dx, dy]), w, h, dt) for dt in dts]
+        i = 0 if len(v) == 1 else min(range(len(v)), key=lambda j: math.hypot(v[j][0] - self._clear[1][0], v[j][1] - self._clear[1][1]))
+        v = v[i]
         if not (math.isfinite(float(v[0])) and math.isfinite(float(v[1]))):
             self.frames.append((t, 0.0, 0.0, nin, False))
             return
         self.frames.append((t, float(v[0]), float(v[1]), nin, True))
+        if clear and nin >= self.soft_min_nin:
+            self._clear = (t, v)
         if self.flog is not None:
             # per frame, before averaging and delay compensation: for measuring the delay against the gyro
-            self.flog.write("%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%d\n" % (t, v[0], v[1], w[0], w[1], w[2], h, nin))
+            self.flog.write("%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%d,%.4f,%.4f\n" % (t, v[0], v[1], w[0], w[1], w[2], h, nin, dts[i], dt_raw))
 
     # ---- output -------------------------------------------------------------------------------------------
     def _check_flag(self, now):

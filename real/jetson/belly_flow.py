@@ -16,13 +16,20 @@ frame), dx, dy, dyaw (rigid floor motion previous -> this frame in "unit height"
 lens model, NaN when lost), nin (RANSAC inliers). No gyro, height or scale here: pos_supervisor.py has the FC's gyro
 and rangefinder and applies belly_calib.json (lens gain from the gyro, camera->body rotation, lever).
 Why each default is what it is (all measured offline on log142, 2026-12-12, real/laptop/belly_track.py):
-  640x360    the resolution belly_calib.json was fitted at; 6.5 ms/frame on the Nano (1 core at 1.48 GHz),
-             320x180 is 2.3 ms but has 12 % fewer inliers on the same floor.
+  640x360    the picture that comes in and the size belly_calib.json was fitted at.
+  --scale 0  (default since 2026-12-30, not flown) AutoTracker: tracks at 320x180, and at 640x360 while the floor gives few points
+             (bare floor at night: half size read 7 % slow there). log142 on the laptop: 1.58 ms a frame (median) instead of 2.41, p90 2.6
+             instead of 6.4, speed error against the EKF 0.048 instead of 0.046 m/s. real/laptop/analysis/belly_bench.py measures it.
+             --scale 1 = always full size, as flown until then; --scale 2 = always half size.
   keyframe   tracked against a keyframe, renewed after 0.5 s, 8 deg or < 25 inliers (was 15 deg / < 30;
              log30 2026-12-18 showed unrotated patch NCC drops from 90 % at 8 deg to 42-63 % at 12-15 deg
              during 360 deg yaw turns). Local 5x5 Shi-Tomasi eigenvalues + warm-started 15x15 L3 / 9x9 L0
              KLT + 1/4-scale specular mask keep Nano runtime ~17-22 ms/frame (was 72-86 ms -> appsink queue
              backup and +360..+500 ms ev_vel lag). appsink max-buffers=1 prevents stale frame queuing.
+  repeats    a picture that is the same as the last one in every pixel is no measurement: it is sent as lost (NaN, 0 inliers), not
+             as "standing still", and the next new picture gets the time since the last new one. A camera that repeats its picture
+             read 0.0 m/s with > 100 inliers. Real pictures never match: 10,679 pairs of 12 recordings, still on the floor and in
+             flight, differ in at least 49 % of the pixels (sensor noise). Costs about 0.01 ms a frame on the laptop.
   mask       legs and the antenna wire in the lower corners move with the drone and are cut out.
   nice 5     OpenVINS and the supervisor come first.
   cv-threads 1 (default since 2026-12-16): avoids OpenCV multi-thread spin-wait oversubscription on the
@@ -268,12 +275,33 @@ def specular_mask(g, base_mask):
     return base_mask, None, 0.0
 
 
+class RepeatCheck(object):
+    """True when a picture equals the one before it in every pixel. Keeps a reference, not a copy: give it a new array each time."""
+
+    def __init__(self):
+        self.prev = None
+        self.n = 0
+
+    def __call__(self, g):
+        p, self.prev = self.prev, g
+        if p is None or p.shape != g.shape or not np.array_equal(p[::8], g[::8]):   # every 8th row settles nearly all
+            return False
+        if not np.array_equal(p, g):
+            return False
+        self.n += 1
+        return True
+
+
 class Tracker(object):
     """Specular-immune, gyro-prior equidistant KLT tracker with Kalal (2010) FB check,
     MAD-Kabsch IRLS refit, adaptive low-contrast CLAHE, and Foroosh (2002) phase-corr fallback."""
 
-    def __init__(self, w, h, use_phase_fallback=True, use_vpi=None):
-        self.w, self.h = int(w), int(h)
+    def __init__(self, w, h, use_phase_fallback=True, use_vpi=None, scale=1, half_detect=False):
+        self.half_detect = bool(half_detect)
+        self.scale = max(1, int(scale))         # 2: step() halves the picture first
+        # corners at least 10 px apart, KLT pyramid levels, forward-backward limit in px: at half size half the pixels, one level less
+        self.dist, self.levels, self.fb_px = (10, 3, 1.2) if self.scale == 1 else (5, 2, 0.8)
+        self.w, self.h = int(w) // self.scale, int(h) // self.scale
         self.mask = mask_img(self.w, self.h)
         self.use_phase_fallback = bool(use_phase_fallback)
         want_vpi = (os.environ.get("BELLY_USE_VPI", "0") == "1") if use_vpi is None else bool(use_vpi)
@@ -341,7 +369,15 @@ class Tracker(object):
             self.key_pts = None
             self.key_rays = self.key_ok = None
             return
-        pts = cv2.goodFeaturesToTrack(self.key_img, 160, 0.01, 10, mask=mask, blockSize=5)
+        if self.half_detect:
+            # Corners looked for at half size (3x3 blocks), tracked at full size: finding them was the slowest step of a frame, 4.1 of
+            # 7.5 ms on the laptop, for the same velocity (belly_bench.py 2026-12-30: slope 0.997, p95 against EKF 0.126, was 0.122 m/s).
+            hs = (self.w // 2, self.h // 2)
+            pts = cv2.goodFeaturesToTrack(cv2.resize(self.key_img, hs, interpolation=cv2.INTER_AREA), 160, 0.01, self.dist // 2,
+                                          mask=cv2.resize(mask, hs, interpolation=cv2.INTER_NEAREST), blockSize=3)
+            pts = None if pts is None else pts * 2.0 + 0.5
+        else:
+            pts = cv2.goodFeaturesToTrack(self.key_img, 160, 0.01, self.dist, mask=mask, blockSize=5)
         if pts is not None and len(pts) > 0:
             # Enforce exact absolute Shi-Tomasi eigenvalue floor on pre-CLAHE candidate patches only
             # (6.5x faster than full-frame cornerMinEigenVal on Jetson Nano; rejects blank-floor white noise).
@@ -403,8 +439,9 @@ class Tracker(object):
         (sx, sy), resp = cv2.phaseCorrelate(prev_r, roi, window=self._han)
         if not (math.isfinite(sx) and math.isfinite(sy) and math.isfinite(resp)) or resp < 0.22:
             return None
-        step_x = -2.0 * sx / self._f
-        step_y = -2.0 * sy / self._f
+        px = 0.5 * self.w / self._pw            # picture pixels per pixel of the 160 x 90 crop
+        step_x = -px * sx / self._f
+        step_y = -px * sy / self._f
         if math.hypot(step_x, step_y) > 1.5:
             return None
         return float(step_x), float(step_y), float(d_yaw), int(round(resp * 100.0))
@@ -413,6 +450,8 @@ class Tracker(object):
         """returns (dx, dy, dyaw, nin) previous frame -> this frame, NaNs when lost or on the first frame."""
         if not math.isfinite(d_yaw):
             d_yaw = 0.0
+        if self.scale > 1:
+            g = cv2.resize(g, (self.w, self.h), interpolation=cv2.INTER_AREA)
         force_cl = None if self.key_img is None else self._key_clahe
         g_enh, g_clean, mask, spec_frac, diff_std, clahe_on = self._preprocess(g, force_clahe=force_cl)
         if self.key_img is None:
@@ -433,11 +472,11 @@ class Tracker(object):
                 p_init = self._predict_pts_from_gyro(self.key_pts, self.key_rays, pred_dyaw)
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(
                     self.key_img, g_enh, self.key_pts, p_init,
-                    winSize=(15, 15), maxLevel=3, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                    winSize=(15, 15), maxLevel=self.levels, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
                 )
             else:
                 nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.key_img, g_enh, self.key_pts, None,
-                                                      winSize=(15, 15), maxLevel=3)
+                                                      winSize=(15, 15), maxLevel=self.levels)
             st = (st.ravel() == 1) if st is not None else np.zeros(len(self.key_pts), dtype=bool)
             if int(st.sum()) >= 12:
                 p0_st = self.key_pts[st].reshape(-1, 2)
@@ -457,7 +496,7 @@ class Tracker(object):
                 fb_ok = (st_b.ravel() == 1) if st_b is not None else np.zeros(len(p0_st), dtype=bool)
                 if back is not None:
                     fb_err = np.linalg.norm(back.reshape(-1, 2) - p0_st, axis=1)
-                    fb_ok = fb_ok & (fb_err <= 1.2)
+                    fb_ok = fb_ok & (fb_err <= self.fb_px)
                 else:
                     fb_ok = np.zeros(len(p0_st), dtype=bool)
                 ncc_ok = _patch_ncc(self.key_img, g_enh, p0_st, p1_st, half=2) >= MIN_PATCH_NCC
@@ -536,6 +575,57 @@ class Tracker(object):
         return float(step_x), float(step_y), float(step_yaw), nin
 
 
+class AutoTracker(object):
+    """Half-size tracking while the floor has enough detail, full size when it has not.
+
+    Half size (320x180) takes about half the CPU and reads the same velocity on a floor with marks (belly_bench.py). On the
+    bare hall floor at night it finds too few corners and follows the drone's own shadow or falls back to phase correlation
+    (belly_20261212_200535_0001: 7 % slow), so there the 640x360 tracker takes over. The other tracker starts on the frame
+    of the change, so no frame is lost by it.
+    """
+
+    WEAK_NIN = 16           # inliers at half size: under it the frame counts as weak
+    WEAK_SUM = 1.5          # leaky count (x 0.8 a frame) of weak frames that brings the full size in
+    STRONG_NIN = 24         # inliers at full size, for all of the last second, before half size is tried again
+    HOLD_S = (3.0, 24.0)    # s at full size before that; doubles up to the second while the trials fail within 3 s
+
+    def __init__(self, w, h, use_phase_fallback=True, use_vpi=None):
+        self.half = Tracker(w, h, use_phase_fallback, use_vpi, scale=2)
+        self.full = Tracker(w, h, use_phase_fallback, use_vpi, scale=1, half_detect=True)
+        self.cur, self.weak, self.t_sw, self.t_bad, self.hold = self.half, 0.0, None, None, self.HOLD_S[0]
+        self.n_full = 0
+
+    last_mode = property(lambda self: self.cur.last_mode)
+    spec_frac = property(lambda self: self.cur.spec_frac)
+    scale = property(lambda self: self.cur.scale)
+
+    def _switch(self, to, g, t):
+        to.key_img, to._last_dyaw = None, self.cur._last_dyaw
+        mode = self.cur.last_mode
+        to.step(g, t)                   # first frame of a tracker: only takes the keyframe
+        to.last_mode = mode
+        self.cur, self.weak, self.t_sw, self.t_bad = to, 0.0, t, t
+
+    def step(self, g, t, d_yaw=0.0):
+        if self.t_sw is None or t < self.t_sw:
+            self.t_sw = self.t_bad = t
+        r = self.cur.step(g, t, d_yaw)
+        klt = self.cur.last_mode == "klt"
+        if self.cur is self.half:
+            if self.cur.last_mode != "init":
+                self.weak = 0.8 * self.weak + (0.0 if klt and r[3] >= self.WEAK_NIN else 1.0)
+            if self.weak > self.WEAK_SUM:
+                self.hold = min(self.HOLD_S[1], 2.0 * self.hold) if t - self.t_sw < 3.0 else self.HOLD_S[0]
+                self._switch(self.full, g, t)
+        else:
+            self.n_full += 1
+            if not (klt and r[3] >= self.STRONG_NIN):
+                self.t_bad = t
+            if t - self.t_sw >= self.hold and t - self.t_bad >= 1.0:
+                self._switch(self.half, g, t)
+        return r
+
+
 def _read_json_safe(path):
     try:
         with open(path, "r") as f:
@@ -570,7 +660,7 @@ def _is_rth_landing_active(offboard_doc, now_wall=None, max_age_s=3.0):
     mis_d = offboard_doc.get("mission")
     if isinstance(mis_d, dict):
         mphase = str(mis_d.get("phase", "")).lower()
-        if mphase in ("land", "rth"):
+        if mphase in ("land", "rth") or mis_d.get("marker"):      # marker: a delivery looks for the sheet at B
             return True
     return False
 
@@ -723,6 +813,8 @@ class PadShmRunner(object):
         det = self._ensure_detector()
         h_m, roll_r, pitch_r, yaw_r = pose
         R = self._pad_mod.rotation(roll_r, pitch_r, yaw_r)
+        mis = ob.get("mission") if str(ob.get("state", "")).upper() == "ACTIVE_MISSION" else None
+        det.want = str((mis.get("marker") if isinstance(mis, dict) else None) or "A")
         fix = det.update(g, h_m, R, nm)
         self.det_calls += 1
         self._write_atomic({"t": round(nw, 4), "active": True, "fix": fix})
@@ -752,6 +844,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=5612, help="belly_cam.sh's tcpserversink (GDP)")
     ap.add_argument("--size", default="640x360")
+    ap.add_argument("--scale", type=int, default=0, choices=(0, 1, 2),
+                    help="track at 1/scale of --size: 1 = as flown until 2026-12-24, 2 = 320x180, 0 = 2 while the floor has enough detail, else 1")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--udp", default="127.0.0.1:14670")
     ap.add_argument("--log-dir", default=os.path.expanduser("~/drone_ws/data/belly_flow"))
@@ -791,12 +885,13 @@ def main():
         print("belly_flow: no stream on 127.0.0.1:%d yet (belly_cam.sh with BELLY_FLOW=1)" % a.port, flush=True)
         time.sleep(3)
     print("belly_flow: 127.0.0.1:%d -> udp %s:%d" % (a.port, dst[0], dst[1]), flush=True)
-    tr = Tracker(w, h)
+    tr = AutoTracker(w, h) if a.scale == 0 else Tracker(w, h, scale=a.scale)
     pad_runner = (PadShmRunner(pad_size="A3", pad_shm_path=a.pad_shm_path,
                                offboard_path=a.offboard_state, vio_path=a.vio_state,
                                max_hz=a.pad_hz) if a.pad_shm else None)
     log = open_log(a.log_dir)
-    prev_m = None
+    repeat = RepeatCheck()
+    prev_m = None   # arrival of the last new picture
     n = 0
     win = collections.deque(maxlen=300)  # (t_m, tracked, nin, proc_ms)
     last_stats_m = 0.0
@@ -815,12 +910,20 @@ def main():
             g = fr if fr.ndim == 2 else cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
             if g.shape[1] != w or g.shape[0] != h:
                 g = cv2.resize(g, (w, h), interpolation=cv2.INTER_AREA)
-            dx, dy, dyaw, nin = tr.step(g, p0)
-            if pad_runner is not None:
-                pad_runner.step(g, now_mono=p0, now_wall=t)
+            same = repeat(g)
+            if same:
+                dx = dy = dyaw = float("nan")
+                nin = 0
+                if repeat.n == 1 or repeat.n % 150 == 0:
+                    print("belly_flow: the camera repeats its picture (%d so far)" % repeat.n, flush=True)
+            else:
+                dx, dy, dyaw, nin = tr.step(g, p0)
+                if pad_runner is not None:
+                    pad_runner.step(g, now_mono=p0, now_wall=t)
             proc = (time.monotonic() - p0) * 1e3
             dt = max(0.0, p0 - prev_m) if prev_m is not None else 0.0
-            prev_m = p0
+            if not same:
+                prev_m = p0
             pkt = {"t": t, "dt": dt, "dx": dx, "dy": dy, "dyaw": dyaw, "nin": nin, "seq": n}
             try:
                 sk.sendto(json.dumps(pkt).encode(), dst)
@@ -840,7 +943,7 @@ def main():
                       "tracked": sum(1 for x in rec if x[1]) / float(max(1, len(rec))),
                       "nin_med": float(np.median([x[2] for x in rec])) if rec else 0.0,
                       "proc_ms_p50": pr[len(pr) // 2] if pr else 0.0,
-                      "proc_ms_p95": pr[int(len(pr) * 0.95)] if pr else 0.0, "frames": n}
+                      "proc_ms_p95": pr[int(len(pr) * 0.95)] if pr else 0.0, "frames": n, "repeats": repeat.n}
                 try:
                     tmp_st = "%s.%d.tmp" % (a.stats, os.getpid())
                     with open(tmp_st, "w") as fo:

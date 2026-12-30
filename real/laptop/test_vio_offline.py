@@ -24,6 +24,14 @@ class TestVioOffline(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 vo.make_config(td, ["no_such_key=1"])
 
+    def test_timeshift(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "kalibr_imucam_chain.yaml")
+            vo.make_config(td)
+            self.assertEqual(open(f).read().count("timeshift_cam_imu: 0.0098"), 2)
+            vo.make_config(td, timeshift=0.02)
+            self.assertEqual(open(f).read().count("timeshift_cam_imu: 0.02000"), 2)
+
     def test_cdr_image(self):
         im = np.arange(12, dtype=np.uint8).reshape(3, 4)
         fid = b"cam\0"

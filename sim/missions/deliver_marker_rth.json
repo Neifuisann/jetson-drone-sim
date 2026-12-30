@@ -1,0 +1,12 @@
+{
+  "id": "deliver_marker_rth",
+  "name": "5 m forward, deliver over sheet B, RTH",
+  "frame": "home_heading",
+  "defaults": {"speed_ms": 0.50, "accel_ms2": 0.70, "yaw_rate_deg_s": 15.0, "accept_radius_m": 0.25, "timeout_s": 70.0, "abort_policy": "rth"},
+  "geofence": {"radius_m": 12.0, "min_agl_m": 0.30, "max_agl_m": 2.50},
+  "tasks": [
+    {"type": "goto", "n": 5.0, "e": 0.0, "agl": 1.10},
+    {"type": "deliver_hover", "marker": "B", "agl": 0.85, "settle_s": 1.0, "duration_s": 2.0, "action_name": "release_payload"},
+    {"type": "rth", "height_m": 1.05, "use_breadcrumbs": true}
+  ]
+}

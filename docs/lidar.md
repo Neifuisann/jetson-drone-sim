@@ -19,6 +19,14 @@ buck's supply, every motor current surge (M-C low = full drive) shifted the TX l
 sees and 87-100 % of the packets were corrupted. With a GND wire from the lidar connector to
 pin 9, twisted with TX, the data is 95-100 % clean at every motor setting.
 
+**Damaged data in flight (2026-12-24, flight #18):** clean on the ground, 24-94 % bad packets in the air, framing errors but no overruns. RTH stood still because of it
+([journal 40](journal/2026-12-22_map-lock-and-vio.md)). The check line "Lidar wire" shows bad packets now and the worst since the start. To find the wire: lidar running, motors off, bend the ground wire
+(pin 9), the data wire (pin 10) and the lidar's own plug one at a time and watch this count; a good wire stays at 0 bad:
+
+```bash
+ssh jetson 'while sleep 1; do cat /dev/shm/drone_vio/.lidar_link.json; echo; done'
+```
+
 One-time pin setup (from the laptop, `real/jetson/sync.sh` copies the files), then on the Jetson:
 
 ```bash
@@ -37,7 +45,7 @@ Run (in the container; `/scripts` is `~/drone_ws/scripts`):
 ```
 
 `/scan` (`sensor_msgs/LaserScan`, frame `laser`, 360 bins of 1 degree, nearest echo per bin,
-`inf` = no echo), one message per revolution, like the sim's `/scan`. The node also publishes a
+`inf` = no echo, `nan` = not measured: lost packet or something nearer than `range_min`, since 2026-12-24), one message per revolution, like the sim's `/scan`. The node also publishes a
 static TF `base_link -> laser` from `mount_x/y/z`, `mount_yaw` (degrees) and `upside_down`.
 Options and protocol notes are at the top of `real/jetson/ydlidar_s2.py`.
 

@@ -12,7 +12,8 @@ the Jetson's own AP DroneJetson5G (10.43.0.0/24, wifi_mode.sh ap), localhost, an
                           own state.json is ~100 KB, too much for the tunnel every second)
   GET  /ir.jpg            the newest left IR image (or OpenVINS's track image) as JPEG (fallback;
                           live IR goes as H.264 RTP to UDP 5601 on wfb, Wi-Fi or cable: see ir_encoder(),
-                          and belly camera RTP 127.0.0.1:5602 relays to UDP 5600 when wfb-tun is absent)
+                          and belly camera RTP 127.0.0.1:5602 relays to UDP 5600 when wfb-tun is absent, in a
+                          process of its own: belly_relay())
   POST /apply             {"exposure": us, "gain": g, "depth": bool, "calib": "kalibr"} -> (re)start
                           vio_bench.sh with these, vio_view's 30 m reset off (field walks).
                           exposure 0 = rs_ir_pub.py's exposure controller (gain ignored)
@@ -54,10 +55,12 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -109,27 +112,41 @@ IR_TAP_PORT = 5610
 IR_OUT_PORT = 5601
 BELLY_IN_PORT = 5602
 BELLY_OUT_PORT = 5600
-IR_KBPS = 1000       # cable / wfb tunnel (FEC 1/2 = 2 Mbit/s on air)
+IR_KBPS = 1000       # cable
+# wfb tunnel, which sends everything twice: 1000 kbit/s was 2 Mbit/s on air (1000 until 2026-12-24). Two recorded IR clips,
+# x264: 600 costs 0.6-1.0 dB of PSNR (39.8 -> 39.2, 40.9 -> 39.9).
+IR_KBPS_WFB = int(os.environ.get("IR_KBPS_WFB", "600"))
+IR_GOP = int(os.environ.get("IR_GOP", "8"))  # I-frame every 0.5 s at 15 fps (15 until 2026-12-24); 0.1 dB, and a lost packet heals sooner
 IR_KBPS_WIFI = 600   # Wi-Fi unicast: tiny airtime next to 1200 kbps belly H.264 + 5 Hz /flight
+CLIENT_HOLD = 1.5    # another address gets the video only after the current one was silent this long
+# macroblocks per H.264 slice (320 = 4 slices). 0 = one slice: with slices the Nano's encoder loses memory, 0.26 MB/s here, 1.3 MB/s
+# in belly_cam.sh (2026-12-24)
+IR_SLICE_MB = int(os.environ.get("IR_SLICE_MB", "0"))
 
 _CLIENT = {"ip": None, "t": 0.0}
 _CLIENT_LOCK = threading.Lock()
 
 
 def note_client(ip):
-    """Record the polling dashboard client IP (GET /flight, /status, /vio)."""
-    now = time.time()
+    """Record the polling dashboard client IP (GET /flight, /status, /vio). The current one keeps the video while it
+    polls (CLIENT_HOLD): two pollers, or one laptop on cable and Wi-Fi at once, used to swap it at every request, and
+    each swap restarts the IR encoder (about 1 s of no picture). Monotonic time: the Jetson clock is set by hours at start-up."""
+    now = time.monotonic()
     with _CLIENT_LOCK:
-        # Never let a local 127.0.0.1 probe steal video from a live remote laptop client
-        if ip.startswith("127.") and _CLIENT["ip"] and not _CLIENT["ip"].startswith("127.") and (now - _CLIENT["t"] < CLIENT_TTL):
-            return
+        cur, age = _CLIENT["ip"], now - _CLIENT["t"]
+        if cur and ip != cur:
+            # Never let a local 127.0.0.1 probe steal video from a live remote laptop client
+            if ip.startswith("127.") and age < CLIENT_TTL:
+                return
+            if not cur.startswith("127.") and age < CLIENT_HOLD:
+                return
         _CLIENT["ip"] = ip
         _CLIENT["t"] = now
 
 
 def active_client():
     """Return (ip, age_s) if a dashboard client polled within CLIENT_TTL, else (None, None)."""
-    now = time.time()
+    now = time.monotonic()
     with _CLIENT_LOCK:
         ip, t = _CLIENT["ip"], _CLIENT["t"]
     if not ip or now - t >= CLIENT_TTL:
@@ -140,7 +157,7 @@ def active_client():
 def video_target():
     """Return (dest_ip, ir_kbps, wfb_up) for live unicast video, or (None, 0, False) when idle."""
     if os.path.exists(WFB_TUN):
-        return IR_DEST[0], IR_KBPS, True
+        return IR_DEST[0], IR_KBPS_WFB, True
     ip, _age = active_client()
     if not ip:
         return None, 0, False
@@ -185,12 +202,22 @@ def client_ok(ip):
 # Flight mode defaults to lightweight telemetry + lidar (~120 KB/s, without the 9.2 MB/s stereo IR
 # streams: recording raw IR images next to live VIO + obstacles filled Linux's ~355 MB dirty cache
 # every 37.4 s in log85, stalling obstacle_distance for 1-2 s and triggering 11x CollisionPrevention Hold).
-FLIGHT_TOPICS = ["/fmu_imu", "/camera/infra1/exposure", "/ov_msckf/poseimu",
+# The 245 Hz IMU was 49 % of all messages of a flight bag (31,041 of 63,376 in rec_20261224_124140) and the recorder used 23 % of a Nano core
+# in flight, while every tool that reads it from a bag also needs the pictures. So it is recorded with pictures only; the FC's log has it anyway.
+FLIGHT_TOPICS = ["/camera/infra1/exposure", "/ov_msckf/poseimu",
                  "/fmu/out/vehicle_attitude", "/fmu/out/vehicle_local_position_v1",
                  "/fmu/out/vehicle_odometry", "/fmu/out/vehicle_status_v1", "/fmu/out/vehicle_status_v4",
                  "/fmu/in/vehicle_visual_odometry", "/fmu/in/obstacle_distance", "/scan"]
 FLIGHT_IMAGE_TOPICS = ["/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw"]
 MIN_FREE_GB = 3.0
+
+
+def flight_topics(images):
+    """What /rec_start records in flight mode. Pictures in RAM (ir_ram_rec.py, ~/drone_ws/data/.ir_ram) count as pictures."""
+    with_ir = bool(images) or os.path.exists(os.path.join(DATA, ".ir_ram"))
+    return (["/fmu_imu"] if with_ir else []) + FLIGHT_TOPICS + (FLIGHT_IMAGE_TOPICS if images else [])
+
+
 MIN_MEM_MB = 300
 
 
@@ -461,6 +488,12 @@ def mem_avail_mb():
     return -1
 
 
+def radio_line():
+    """Last line of wfb_drone.sh's radio log (temperature, TX power, driver drops), "" without the radio."""
+    lines = tail("/run/wfb/radio.log", 400).strip().splitlines()
+    return lines[-1][:200] if lines else ""
+
+
 def wfb_uplink():
     """Last stats of the laptop -> Jetson tunnel receiver (wfb_drone.sh logs to /run/wfb)."""
     txt = tail("/run/wfb/tun_rx.log", 3000).splitlines()
@@ -489,8 +522,10 @@ def wfb_uplink():
 
 _LOG = {"ino": None, "off": 0, "pub": None, "pub_hz": None, "stalls": 0, "usb": None,
         "usb2_fallback": False, "init": False, "ov_t": None, "lidar_pts": None, "lidar_bad": 0,
-        "restarts": 0, "rest": ""}
+        "restarts": 0, "rest": "", "pub_t": 0.0, "lidar_t": 0.0}
 _LOG_LOCK = threading.Lock()
+# A report line older than this counts as "stopped" (rs_ir_pub.py writes one every 5 s, ydlidar_s2.py every 10 s, OpenVINS several a second)
+CAM_LINE_S, LIDAR_LINE_S, OV_LINE_S = 15.0, 25.0, 10.0
 
 
 def cam_health():
@@ -508,7 +543,7 @@ def cam_health():
         if st.st_ino != s["ino"] or st.st_size < s["off"]:  # new log (Apply rewrites it)
             s.update(ino=st.st_ino, off=0, pub=None, pub_hz=None, stalls=0, usb=None,
                      usb2_fallback=False, init=False, ov_t=None, lidar_pts=None, lidar_bad=0,
-                     restarts=0, rest="")
+                     restarts=0, rest="", pub_t=0.0, lidar_t=0.0)
         now = time.time()
         if st.st_size > s["off"]:
             initial_catchup = (s["off"] == 0)
@@ -519,9 +554,11 @@ def cam_health():
             lines = (s["rest"] + data.decode("utf-8", "replace")).split("\n")
             s["rest"] = lines.pop()[-2000:]
             saw_ov = False
+            t_line = st.st_mtime if initial_catchup else now
             for line in lines:
                 if "lished " in line and "Hz" in line:
                     s["pub"] = line.strip()[-260:]
+                    s["pub_t"] = t_line
                     m = re.search(r"lished\s+([0-9.]+)\s+Hz", line)
                     if m:
                         s["pub_hz"] = float(m.group(1))
@@ -532,6 +569,7 @@ def cam_health():
                     mp = re.search(r"(\d+)\s+pts/rev,\s+\d+\s+packets,\s+(\d+)\s+bad", line)
                     if mp:
                         s["lidar_pts"] = int(mp.group(1))
+                        s["lidar_t"] = t_line
                         s["lidar_bad"] = int(mp.group(2))
                 elif "on USB " in line and "RealSense" in line:
                     mu = re.search(r"on USB ([0-9.]+):", line)
@@ -553,11 +591,18 @@ def cam_health():
                     s["ov_t"] = None
                     saw_ov = False
             if saw_ov:
-                s["ov_t"] = st.st_mtime if initial_catchup else now
-        ov_alive = bool(s["init"] and s["ov_t"] is not None and (now - s["ov_t"]) < 4.0)
-        return {"publisher": s["pub"], "pub_hz": s["pub_hz"], "stalls": s["stalls"], "usb": s["usb"],
-                "usb2_fallback": s["usb2_fallback"], "initialised": s["init"], "ov_alive": ov_alive,
-                "lidar_pts": s["lidar_pts"], "lidar_bad": s["lidar_bad"], "restarts_in_log": s["restarts"]}
+                s["ov_t"] = t_line
+        ov_age = now - s["ov_t"] if s["ov_t"] is not None else 1e9
+        ov_alive = bool(s["init"] and ov_age < 4.0)
+        # the last line of a dead process must not read as good for ever
+        pub_hz, lidar_pts = s["pub_hz"], s["lidar_pts"]
+        if pub_hz is not None and now - s["pub_t"] > CAM_LINE_S:
+            pub_hz = 0.0
+        if lidar_pts is not None and now - s["lidar_t"] > LIDAR_LINE_S:
+            lidar_pts = 0
+        return {"publisher": s["pub"], "pub_hz": pub_hz, "stalls": s["stalls"], "usb": s["usb"],
+                "usb2_fallback": s["usb2_fallback"], "initialised": bool(s["init"] and ov_age < OV_LINE_S), "ov_alive": ov_alive,
+                "lidar_pts": lidar_pts, "lidar_bad": s["lidar_bad"], "restarts_in_log": s["restarts"]}
 
 
 AUTO_LOG_STOP_DISARM_S = 8.0   # wait 8 s after disarm before auto-stopping (captures landing + stillness tail)
@@ -679,7 +724,7 @@ class Recorder:
             self._auto_disarmed_since = None
             args = read_json(os.path.join(DATA, ".vio_args.json")) or {}
             if args.get("mode") == "flight":
-                self.topics = FLIGHT_TOPICS + (FLIGHT_IMAGE_TOPICS if images else [])
+                self.topics = flight_topics(images)
             else:
                 self.topics = TOPICS
             self.has_images = any("image_rect_raw" in t for t in self.topics)
@@ -1021,6 +1066,15 @@ def resolve_lidar_map(req, data_dir=None):
     return lmap, None
 
 
+def fc_armed():
+    """True when the running stack said within the last 5 s that the FC is armed. A dead stack says nothing, so it can be started in flight."""
+    v = state_file(".vio_px4.json")
+    fc_d = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
+    st_fc = fc_d.get("status") if isinstance(fc_d.get("status"), dict) else {}
+    return bool(isinstance(v, dict) and _num(v.get("age"), 99.0) < 5.0
+                and _num(st_fc.get("age"), 99.0) < 5.0 and st_fc.get("arming_state") == 2)
+
+
 class Vio:
     def __init__(self):
         self.lock = threading.Lock()
@@ -1029,6 +1083,8 @@ class Vio:
     def apply(self, req, rec):
         if not isinstance(req, dict):
             return False, "bad settings"
+        if fc_armed():
+            return False, "FC is ARMED: a restart takes position, lidar and RTH away for about 30 s. Disarm first"
         if rec.active():
             return False, "recording: stop it first"
         exp_f = _num(req.get("exposure", 0))
@@ -1098,6 +1154,8 @@ class Vio:
             return True, "VIO starting (%s, %s, %s): hold still" % (mode, rs, calib if mode == "bench" else "drone kalibr")
 
     def stop(self, rec):
+        if fc_armed():
+            return False, "FC is ARMED: disarm before stopping VIO"
         if rec.active():
             rec.stop("VIO stopped")
         open(USER_STOP, "w").close()  # before the stop, so vio_autostart.py never sees a "crash"
@@ -1107,11 +1165,7 @@ class Vio:
 
     def shutdown(self, rec):
         """Cleanly stop recording + VIO, sync ext4, and power off when passwordless /sbin/poweroff is configured."""
-        v = state_file(".vio_px4.json")
-        fc_d = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
-        st_fc = fc_d.get("status") if isinstance(fc_d.get("status"), dict) else {}
-        if (isinstance(v, dict) and _num(v.get("age"), 99.0) < 5.0
-                and _num(st_fc.get("age"), 99.0) < 5.0 and st_fc.get("arming_state") == 2):
+        if fc_armed():
             return {"ok": False, "msg": "FC is ARMED: disarm before shutting down the Jetson"}
         rc_s, _ = sh(["sudo", "-n", "-l", "/sbin/poweroff"], timeout=5)
         if rc_s != 0:
@@ -1189,21 +1243,24 @@ def lidar_maps():
         return []
 
 
-def _ir_gst_args(dest_ip, out_port, kbps):
-    """Build gst-launch-1.0 pipeline args: Jetson NVMM hardware block on L4T, x264enc fallback elsewhere."""
+def _ir_gst_args(dest_ip, out_port, kbps, slice_mb=0):
+    """Build gst-launch-1.0 pipeline args: Jetson NVMM hardware block on L4T, x264enc fallback elsewhere.
+    slice_mb > 0 cuts each picture into slices: a lost packet then spoils a strip instead of the whole picture."""
     if os.path.exists("/etc/nv_tegra_release"):
         pipe = ("tcpserversrc host=127.0.0.1 port=%d ! rawvideoparse format=gray8 width=640 height=480 "
                 "framerate=15/1 ! videoconvert ! video/x-raw,format=I420 ! nvvidconv "
                 "! video/x-raw(memory:NVMM),format=NV12 ! nvv4l2h264enc bitrate=%d control-rate=1 "
-                "iframeinterval=15 idrinterval=15 insert-sps-pps=true preset-level=1 maxperf-enable=1 "
+                "iframeinterval=%d idrinterval=%d insert-sps-pps=true preset-level=1 maxperf-enable=1 %s"
                 "! h264parse config-interval=-1 ! rtph264pay pt=96 mtu=1300 config-interval=-1 "
-                "! udpsink host=%s port=%d sync=false async=false" % (IR_TAP_PORT, kbps * 1000, dest_ip, out_port))
+                "! udpsink host=%s port=%d sync=false async=false"
+                % (IR_TAP_PORT, kbps * 1000, IR_GOP, IR_GOP,
+                   "bit-packetization=false slice-header-spacing=%d " % slice_mb if slice_mb > 0 else "", dest_ip, out_port))
     else:
         pipe = ("tcpserversrc host=127.0.0.1 port=%d ! rawvideoparse format=gray8 width=640 height=480 "
                 "framerate=15/1 ! videoconvert ! video/x-raw,format=I420 "
-                "! x264enc bitrate=%d tune=zerolatency speed-preset=ultrafast key-int-max=15 "
+                "! x264enc bitrate=%d tune=zerolatency speed-preset=ultrafast key-int-max=%d "
                 "! h264parse config-interval=-1 ! rtph264pay pt=96 mtu=1300 config-interval=-1 "
-                "! udpsink host=%s port=%d sync=false async=false" % (IR_TAP_PORT, kbps, dest_ip, out_port))
+                "! udpsink host=%s port=%d sync=false async=false" % (IR_TAP_PORT, kbps, IR_GOP, dest_ip, out_port))
     return ["gst-launch-1.0", "-q"] + pipe.split(" ")
 
 
@@ -1226,7 +1283,7 @@ def _stop_proc(p):
 def ir_encoder():
     """Hardware H.264 of the left IR (ir_tap.py in the VIO container sends raw GRAY8 frames to
     127.0.0.1:5610) -> RTP -> UDP 5601 on the laptop (10.5.0.1 when wfb-tun exists, else the active
-    polling client IP with age < 10 s: 600 kbps on Wi-Fi, 1000 kbps on cable/wfb). Stops cleanly as
+    polling client IP with age < 10 s: 600 kbps on Wi-Fi and wfb, 1000 kbps on cable). Stops cleanly as
     soon as the client expires or changes IP so zero packets are sent into thin air."""
     # Encoders left by an earlier bench_ctl (Sync kills it by MainPID; its gst child lived on as an orphan
     # holding port 5610, so every new one failed to bind and was relaunched each second, 2026-12-03).
@@ -1235,11 +1292,18 @@ def ir_encoder():
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     proc = None
     cur_cfg = None
+    slice_mb, errors = IR_SLICE_MB, 0
     while True:
         dest_ip, kbps, _wfb = video_target()
         want_cfg = (dest_ip, kbps) if dest_ip else None
         if proc is not None and proc.poll() is not None:
+            if proc.returncode != 0 and slice_mb > 0:  # 0 = ir_tap.py went away (EOS)
+                errors += 1
+                if errors >= 2:
+                    print("ir encoder: failed twice, going on without slices", flush=True)
+                    slice_mb = 0
             proc, cur_cfg = None, None
+            time.sleep(0.25)
         if want_cfg != cur_cfg:
             _stop_proc(proc)
             proc, cur_cfg = None, None
@@ -1248,7 +1312,7 @@ def ir_encoder():
             continue
         if proc is None:
             try:
-                proc = subprocess.Popen(_ir_gst_args(dest_ip, IR_OUT_PORT, kbps), stdin=subprocess.DEVNULL,
+                proc = subprocess.Popen(_ir_gst_args(dest_ip, IR_OUT_PORT, kbps, slice_mb), stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 cur_cfg = want_cfg
             except Exception as e:  # noqa: BLE001
@@ -1259,70 +1323,115 @@ def ir_encoder():
         time.sleep(0.25)
 
 
-def belly_relay():
-    """When wfb-tun is absent (Wi-Fi or cable mode), bind UDP 127.0.0.1:5602 where belly-cam.service
-    streams RTP H.264, and forward datagrams to (active_client_ip, 5600) ONLY while client age < 10 s.
-    Closes 127.0.0.1:5602 immediately if wfb-tun appears so wfb_tx never conflicts."""
-    rx = None
+def relay_loop(ctl_fd, in_port, out_port, tun_path):
+    """Forward the belly RTP packets from 127.0.0.1:in_port to the address last written to ctl_fd (one per line, "-" =
+    nobody); returns when ctl_fd closes. Lets go of in_port while the wfb tunnel exists: wfb_tx reads it then."""
     tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
     except OSError:
         pass
-    while True:
-        if os.path.exists(WFB_TUN):
-            if rx is not None:
-                try:
+    rx, ip, rest, t_check, t_bind = None, None, b"", -1.0, -1.0
+    try:
+        while True:
+            now = time.monotonic()
+            if now - t_check >= 0.1:
+                t_check = now
+                tun = os.path.exists(tun_path)
+                if tun and rx is not None:
                     rx.close()
-                except OSError:
-                    pass
-                rx = None
-            time.sleep(0.25)
-            continue
-        if rx is None:
+                    rx = None
+                elif not tun and rx is None and now >= t_bind:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+                        s.setblocking(False)
+                        s.bind(("127.0.0.1", in_port))
+                        rx = s
+                    except OSError:
+                        s.close()
+                        t_bind = now + 1.0
+            ready = select.select([ctl_fd] + ([rx] if rx is not None else []), [], [], 0.1)[0]
+            if ctl_fd in ready:
+                data = os.read(ctl_fd, 4096)
+                if not data:
+                    return
+                lines = (rest + data).split(b"\n")
+                rest = lines.pop()
+                if lines:
+                    want = lines[-1].decode("ascii", "replace").strip()
+                    ip = want if want not in ("", "-") else None
+            if rx is not None and rx in ready:
+                for _ in range(64):  # a whole I-frame per wake-up, then look at ctl_fd again
+                    try:
+                        pkt = rx.recv(65535)
+                    except OSError:
+                        break
+                    if ip:
+                        try:
+                            tx.sendto(pkt, (ip, out_port))
+                        except OSError:
+                            pass
+    finally:
+        tx.close()
+        if rx is not None:
+            rx.close()
+
+
+def _start_relay(own_process=True):
+    """-> (process or thread, fd to write the address to)"""
+    args = (BELLY_IN_PORT, BELLY_OUT_PORT, WFB_TUN)
+    if own_process:
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--relay-child", "--belly-in-port", str(args[0]),
+                              "--belly-port", str(args[1]), "--wfb-tun-path", args[2]],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return p, p.stdin.fileno()
+    r, w = os.pipe()
+    t = threading.Thread(target=relay_loop, args=(r,) + args, daemon=True)
+    t.start()
+    return t, w
+
+
+def belly_relay():
+    """When wfb-tun is absent (Wi-Fi or cable mode), forward belly-cam.service's RTP H.264 from 127.0.0.1:5602 to
+    (active_client_ip, 5600), ONLY while client age < 10 s. The packets go through a process of their own (relay_loop):
+    as a thread here, every recv and send had to win the interpreter lock back from the HTTP, log and check threads, up to
+    5 ms each time (docs/wfb-field.md has the numbers). This thread only tells it the address. If the process
+    dies 3 times within 5 s of its start, the same loop runs as a thread."""
+    child, fd, sent, t0, quick = None, -1, None, 0.0, 0
+    while True:
+        dead = child is not None and (child.poll() is not None if hasattr(child, "poll") else not child.is_alive())
+        if child is None or dead:
+            if dead:
+                quick = quick + 1 if time.monotonic() - t0 < 5.0 else 0
+                print("belly relay stopped, starting it again", flush=True)
+                if hasattr(child, "poll"):
+                    child.stdin.close()
+                else:
+                    os.close(fd)
+                time.sleep(0.5)
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-                s.settimeout(0.20)
-                s.bind(("127.0.0.1", BELLY_IN_PORT))
-                rx = s
-            except OSError:
-                try:
-                    s.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                child, fd = _start_relay(own_process=quick < 3)
+            except OSError as e:
+                print("belly relay: %s" % e, flush=True)
+                child, quick = None, 3
                 time.sleep(1.0)
                 continue
-        try:
-            pkt, _src = rx.recvfrom(65535)
-        except socket.timeout:
-            continue
-        except OSError:
+            sent, t0 = None, time.monotonic()
+        want = active_client()[0] or "-"
+        if want != sent:
             try:
-                rx.close()
+                os.write(fd, (want + "\n").encode("ascii"))
+                sent = want
             except OSError:
                 pass
-            rx = None
-            time.sleep(0.2)
-            continue
-        if os.path.exists(WFB_TUN):
-            try:
-                rx.close()
-            except OSError:
-                pass
-            rx = None
-            continue
-        ip, _age = active_client()
-        if ip:
-            try:
-                tx.sendto(pkt, (ip, BELLY_OUT_PORT))
-            except OSError:
-                pass
+        time.sleep(0.1)
 
 
 def belly_running():
-    rc, out = sh(["pgrep", "-f", "[n]vv4l2h264enc"], timeout=5)
+    # the camera's own pipeline: "nvv4l2h264enc" also matched the IR encoder, so a dead belly camera read as running
+    rc, out = sh(["pgrep", "-f", "[v]4l2src device="], timeout=5)
     return rc == 0
 
 
@@ -1388,7 +1497,10 @@ def flight_state():
         bf["age"] = round(time.time() - t_bf, 2) if t_bf is not None else 999.0
     else:
         bf = None
-    return {"vio_px4": state_file(".vio_px4.json"), "obstacles": state_file(".obstacles.json"),
+    obs, link = state_file(".obstacles.json"), state_file(".lidar_link.json")
+    if obs is not None and link is not None and link["age"] < 5.0:
+        obs["lidar_bad_pct"] = _num(link.get("bad_pct"))
+    return {"vio_px4": state_file(".vio_px4.json"), "obstacles": obs,
             "offboard": state_file(".offboard.json"),
             "ir_texture": state_file(".ir_texture.json"),
             "pad_fix": state_file(".pad_fix.json"),
@@ -1623,7 +1735,7 @@ def checks():
         fb_s = " (USB 2 passive fallback: replug USB 3 for dots)" if ch.get("usb2_fallback") else ""
         add("D430 camera stream", lvl, "%.1f Hz, stalls %d, %s%s" % (hz, ch.get("stalls", 0), usb_s, fb_s))
     add("OpenVINS initialised", "ok" if ch["initialised"] else "warn",
-        "yes" if ch["initialised"] else "not yet: hold the drone still on the ground")
+        "yes" if ch["initialised"] else "not yet, or silent for %.0f s: hold the drone still on the ground" % OV_LINE_S)
     v = state_file(".vio_px4.json")
     vlvl, vdet = eval_vio_check(v, ch)
     add("VIO -> FC (vio_px4)", vlvl, vdet)
@@ -1649,8 +1761,8 @@ def checks():
         # Nano, 2026-12-03: depth 6-15 Hz in, ~7 Hz processed, lidar 5-6 Hz -> 6.6-9.3 Hz to PX4
         r = _num(o.get("rate_hz"), 0.0)
         lvl = "ok" if r >= 6 else ("warn" if r >= 3 else "fail")
-        if not o.get("depth") or (args.get("lidar") and not o.get("lidar")):
-            lvl = "warn" if lvl == "ok" else lvl
+        if (o.get("depth_on", True) and not o.get("depth")) or (args.get("lidar") and not o.get("lidar")):
+            lvl = "fail"                         # the drone stops in the air without either of them
         dhz = _num(o.get("depth_hz"))
         if dhz is not None and dhz < 3:
             # depth is the only sensor for things above/below the lidar plane (a 0.8 m table); 1.5 Hz at
@@ -1665,7 +1777,19 @@ def checks():
     if args.get("lidar") and ch.get("lidar_pts") is not None and ch["lidar_pts"] < 20:
         add("Lidar scan points", "fail", "%d pts/rev (%d bad packets): UART framing or lidar blocked"
             % (ch["lidar_pts"], ch.get("lidar_bad", 0)))
+    link = state_file(".lidar_link.json")
+    if args.get("lidar") and link is not None and link["age"] < 5.0:
+        # 2026-12-24: clean on the ground, up to 94 % damaged in the air (188703 framing errors, no overrun): a loose wire.
+        # Other flights: under 1 %, one with 6 %. The worst share since the start stays visible after the landing.
+        bad, worst = _num(link.get("bad_pct"), 0.0), _num(link.get("max_pct"), 0.0)
+        add("Lidar wire", "fail" if bad >= 5 else ("warn" if worst >= 10 else "ok"),
+            "%.0f %% damaged packets now, worst %.0f %% since the start" % (bad, worst))
     add("Jetson load", "ok" if sy["load"] < 7 else "warn", "%.1f (OpenVINS slows above ~7)" % sy["load"])
+    # 2026-12-24: the belly encoder lost 1.3 MB/s; at 250 MB available the Nano swapped, load 13-15, VIO restarted.
+    # Normal with everything running: about 2800 MB available.
+    mem = _num(sy.get("mem_mb"))
+    if mem is not None:
+        add("Jetson memory", "ok" if mem >= 1000 else ("warn" if mem >= 500 else "fail"), "%d MB free (about 2800 is normal)" % mem)
     return out
 
 
@@ -1711,7 +1835,7 @@ def make_handler(rec, vio):
                 vdest, _vkbps, _vwfb = video_target()
                 st_snap = _static_snapshot()
                 self.reply({"vio_running": st_snap["running"], "vio_args": read_json(os.path.join(DATA, ".vio_args.json")),
-                            "rec": rec.status(), "sys": system(), "uplink": wfb_uplink(), "cam": cam_health(),
+                            "rec": rec.status(), "sys": system(), "uplink": wfb_uplink(), "radio": radio_line(), "cam": cam_health(),
                             "belly": st_snap["belly"], "host": socket.gethostname(), "wifi_ip": st_snap["wifi_ip"],
                             "d430_speed": st_snap.get("d430_speed"),
                             "lidar_maps": lidar_maps(), "video_dest": vdest})
@@ -1829,7 +1953,11 @@ def main():
     ap.add_argument("--belly-in-port", type=int, default=BELLY_IN_PORT)
     ap.add_argument("--belly-port", type=int, default=BELLY_OUT_PORT)
     ap.add_argument("--wfb-tun-path", default=WFB_TUN)
+    ap.add_argument("--relay-child", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.relay_child:
+        relay_loop(0, a.belly_in_port, a.belly_port, a.wfb_tun_path)
+        return
     IR_TAP_PORT, IR_OUT_PORT = a.ir_tap_port, a.ir_port
     BELLY_IN_PORT, BELLY_OUT_PORT = a.belly_in_port, a.belly_port
     WFB_TUN = a.wfb_tun_path

@@ -1019,7 +1019,7 @@ class TestFullEndToEndAutonomyChain(unittest.TestCase):
         dep_table = np.full(oe.OBS_NB, obx.UNKNOWN, dtype=np.int64)
         dep_table[0:4] = 80  # 0.80 m < standoff_m (1.00 m) table edge!
         merged_obs = obx.merge(lid_clear, dep_table)
-        for _ in range(120):
+        for _ in range(400):         # waits spot_block_hold_s (15 s) for the way to clear, then holds
             tb = round(tb + 0.05, 4)
             ex_b.update_status(tb, oe.ARMING_STATE_ARMED, oe.NAV_OFFBOARD)
             ex_b.update_local_position(tb, 0.05, 0.0, -1.05, 0.0, 0.0, 0.0, 0.0, dist_bottom=1.05, dist_bottom_valid=True)

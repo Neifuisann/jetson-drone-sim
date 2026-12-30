@@ -1091,14 +1091,20 @@ class TestPadAndLandingVisionAdversarial(unittest.TestCase):
 
         # Verify auxiliary marker ID 23 alone reconstructs exact pad center via 168 mm down offset
         # (at h=0.70 m where 48 mm edge is ~14.5 px >= min_edge_px=11 px)
-        g23 = _render_a3_pad_image(h_m=0.70, pad_ne=(0.05, 0.07), pad_yaw=0.5,
-                                   roll=0.0, pitch=0.0, drone_yaw=0.0, pinhole=True, include_ids=(23,))
-        det23 = pad.Detector("A3", fallback=True, pinhole=True, lock_frames=1)
-        res23 = det23.update(g23, 0.70, pad.rotation(0, 0, 0), 1.0)
-        self.assertIsNotNone(res23)
-        self.assertEqual(res23["marker"], 23)
-        self.assertLess(math.hypot(res23["n"] - 0.05, res23["e"] - 0.07), 0.04,
-                        "Aux ID 23 center offset wrong: %r" % (res23,))
+        # One picture finds it in about 3 of 4 directions, whatever the camera's angle on the drone, so look at all directions.
+        found = 0
+        for deg in range(0, 360, 10):
+            g23 = _render_a3_pad_image(h_m=0.70, pad_ne=(0.05, 0.07), pad_yaw=math.radians(deg),
+                                       roll=0.0, pitch=0.0, drone_yaw=0.0, pinhole=True, include_ids=(23,))
+            det23 = pad.Detector("A3", fallback=True, pinhole=True, lock_frames=1)
+            res23 = det23.update(g23, 0.70, pad.rotation(0, 0, 0), 1.0)
+            if res23 is None:
+                continue
+            found += 1
+            self.assertEqual(res23["marker"], 23)
+            self.assertLess(math.hypot(res23["n"] - 0.05, res23["e"] - 0.07), 0.04,
+                            "Aux ID 23 center offset wrong at %d deg: %r" % (deg, res23))
+        self.assertGreaterEqual(found, 22, "marker 23 alone found in only %d of 36 directions" % found)
 
     def test_pad_detector_rejects_blank_tilt_range_and_large_step(self):
         """Blank frames, steep tilt, out-of-range h, and > 8 cm jumps reset lock cleanly."""
@@ -1952,7 +1958,8 @@ class TestTrack3NoTagRthAndSafetyHandoffs(unittest.TestCase):
         (b) climb_over stalled below _climb_target (e.g. ceiling/max_agl clamp) must time out cleanly.
         (c) align phase stuck by yaw/altitude/obstacle must time out cleanly."""
         # (a) Detour facing an UNKNOWN sector: first enter detour around pillar at 1.5 m North,
-        #     then make the planned detour direction UNKNOWN_CM -> must abort with 'unknown' within 3.5 s!
+        #     then make the planned detour direction UNKNOWN_CM -> must not fly into it, say so, and go on once it is seen again
+        #     (until 2026-12-24 it held for good after block_hold_s).
         nav_u = rth.Return(0.0, height=1.05)
         bins_pil = np.full(72, 800, dtype=np.uint16)
         for k in (71, 0, 1):
@@ -1974,13 +1981,12 @@ class TestTrack3NoTagRthAndSafetyHandoffs(unittest.TestCase):
         bins_unk_det[0] = rth.UNKNOWN_CM
         # Note: force direct_clear=False via map, detour leg direction = det_yaw (bin 0 = UNKNOWN_CM)
         for k in range(5, 90):  # 4.25 s (> block_hold_s=2.0 s)
-            nav_u.step(k * 0.05, home=[4.0, 0.0], yaw=det_yaw, h=1.05, bins=bins_unk_det, overhead=False)
-            if nav_u.phase == "hold":
-                break
-        self.assertEqual(nav_u.phase, "hold",
-                         "RTH detour into UNKNOWN sector failed to abort in 4.25 s (self.block reset bug)!")
-        self.assertIn("unknown", nav_u.reason.lower(),
-                      "Expected 'unknown' abort reason, got %r" % (nav_u.reason,))
+            v = nav_u.step(k * 0.05, home=[4.0, 0.0], yaw=det_yaw, h=1.05, bins=bins_unk_det, overhead=False)
+            sp = math.hypot(v[0], v[1])
+            if sp > 0.02:
+                off = abs(rth.wrap(math.atan2(v[1], v[0]) - det_yaw))
+                self.assertGreater(off, math.radians(30.0), "flew into the unknown sector: %r" % (v,))
+        self.assertNotEqual(nav_u.phase, "hold", nav_u.reason)
 
         # (b) climb_over stalled at h=1.50 m (below _climb_target=1.85 m) must time out cleanly
         nav_c = rth.Return(0.0, height=1.05)

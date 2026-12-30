@@ -1,0 +1,40 @@
+{
+  "id": "deliver_map_rth",
+  "name": "Deliver at a point of the hall map, home",
+  "frame": "map",
+  "defaults": {
+    "speed_ms": 0.5,
+    "accel_ms2": 0.7,
+    "yaw_rate_deg_s": 15.0,
+    "accept_radius_m": 0.25,
+    "timeout_s": 70.0,
+    "abort_policy": "rth"
+  },
+  "geofence": {
+    "radius_m": 12.0,
+    "min_agl_m": 0.3,
+    "max_agl_m": 2.5
+  },
+  "tasks": [
+    {
+      "type": "goto",
+      "agl": 1.1,
+      "x": 5.0,
+      "y": 0.0
+    },
+    {
+      "type": "deliver_hover",
+      "marker": "B",
+      "agl": 0.85,
+      "settle_s": 1.0,
+      "duration_s": 2.0,
+      "action_name": "release_payload"
+    },
+    {
+      "type": "rth",
+      "height_m": 1.05,
+      "use_breadcrumbs": true
+    }
+  ],
+  "map": "hall_merged_20261220"
+}

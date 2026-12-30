@@ -2,7 +2,7 @@
 
 Pick by task. Topic docs describe how things are now; `journal/` keeps the dated evidence.
 
-**Next flight:** [handoff-2026-12-23.md](handoff-2026-12-23.md) (flight #15 checklist). **Every flight so far, with its logs:** [flights.md](flights.md).
+**Next flight:** [handoff-2026-12-24.md](handoff-2026-12-24.md) (checklist after flight #18: lidar wire first). **Every flight so far, with its logs:** [flights.md](flights.md). **What to do next, ranked:** [ideas.md](ideas.md).
 **Every command:** [commands.md](commands.md).
 
 | Task | Read |
@@ -69,11 +69,14 @@ Pick by task. Topic docs describe how things are now; `journal/` keeps the dated
 | VIO into PX4: first runs, SITL suites, why each supervisor default changed (Dec 2-19) | [journal/2026-12_vio-px4-early.md](journal/2026-12_vio-px4-early.md) |
 | VIO and clearance handoff (Dec 13) | [journal/2026-12-13_vio-handoff.md](journal/2026-12-13_vio-handoff.md) |
 | Two-IMU watchdog tests (Dec) | [journal/2026-12_dual-imu-health.md](journal/2026-12_dual-imu-health.md) |
+| Plan: A to B indoors, outdoors with GPS, indoors, 300 m | [indoor-outdoor-route.md](indoor-outdoor-route.md) |
 | Offboard executive and missions: SITL runs (Dec) | [journal/2026-12_offboard-mission.md](journal/2026-12_offboard-mission.md) |
 | GPU stack and Colab runs (Dec) | [journal/2026-12_colab-gpu-opt.md](journal/2026-12_colab-gpu-opt.md) |
 | Review of the flight logs up to Dec 13 | [journal/2026-12-13_flight-log-review.md](journal/2026-12-13_flight-log-review.md) |
 | Map and heartbeat tests (Dec 13) | [journal/2026-12-13_map-heartbeat.md](journal/2026-12-13_map-heartbeat.md) |
-| Old handoffs, state on that day | [2026-11-25](journal/2026-11-25_kakute-h7-handoff.md), [12-04](journal/2026-12-04_handoff.md), [12-19](journal/2026-12-19_handoff.md), [12-20](journal/2026-12-20_handoff.md), [12-22](journal/2026-12-22_handoff.md) (flight #13 check and goal map) |
+| Old handoffs, state on that day | [2026-11-25](journal/2026-11-25_kakute-h7-handoff.md), [12-04](journal/2026-12-04_handoff.md), [12-19](journal/2026-12-19_handoff.md), [12-20](journal/2026-12-20_handoff.md), [12-22](journal/2026-12-22_handoff.md) (flight #13 check and goal map), [12-23](journal/2026-12-23_handoff.md) (flights #15 to #17) |
+| VIO first: FC clock 10 ms off in flight, frame rate, TideSense, belly speed in VIO, why depth stays (Dec 30) | [journal/2026-12-30_vio-first.md](journal/2026-12-30_vio-first.md) |
+| Same accuracy for less CPU: measurements, what was rejected (Dec 30) | [journal/2026-12-30_cpu-budget.md](journal/2026-12-30_cpu-budget.md) |
 | What was moved, renamed or deleted on 2026-12-23 | [journal/2026-12-23_cleanup.md](journal/2026-12-23_cleanup.md) |
 
 ## Writing docs here

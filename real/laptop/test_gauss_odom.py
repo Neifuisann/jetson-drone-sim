@@ -150,11 +150,13 @@ def test_lidar_drift_alone_subscribes_to_the_scan():
     expr = re.search(r"\n    lidar_enabled = (.*)\n", src).group(1)
 
     class A(object):
-        no_lidar, lidar_drift = False, True
+        no_lidar, lidar_drift, trail_anchor = False, True, False
     env = {"a": A, "gmap": None, "self_map": None, "auto_mode": "none"}
     assert eval(expr, env)
     A.lidar_drift = False
     assert not eval(expr, env)
+    A.trail_anchor = True           # trail_anchor.py needs the scan too (2026-12-24)
+    assert eval(expr, env)
 
 
 def test_small_ekf_reset_keeps_the_tie():

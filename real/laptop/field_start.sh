@@ -228,7 +228,7 @@ if [ -n "$RADIO_CARD" ]; then
     bad "no answer over the radio yet: the window will use the cable until the link is up"
   fi
   sleep 2
-  "$REPO/real/laptop/wfb_gs.sh" status | tail -n 2 | sed 's/^/      /'
+  python3 "$REPO/real/laptop/wfb_stats.py" | sed 's/^/      /' || true
 else
   python3 "$REPO/real/laptop/jetson_link.py" | sed 's/^/      /'
 fi

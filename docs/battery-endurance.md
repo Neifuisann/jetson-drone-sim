@@ -10,6 +10,15 @@ high (online R 0.013 ohm/cell), so the mAh count sets the warnings: replay (`rea
 LOW 7.9 min, Land 8.6 min, EMERG 8.9 min airborne; log140 (8.3 min) LOW at 8.0 min only. Capacity is for the pack flown
 in log142; a partly charged pack is over-estimated (the voltage line 3.30-4.20 V reads high), so start full.
 
+**Way home (2026-12-24, in the repo, not flown):** 42 real flights use 296-367 mAh/min (median 341, most 333-352, 20.4 A), 10.3 % of the 3300 mAh a
+minute. `offboard_exec.py` turns a mission home when `remaining` is down to way / 0.45 m/s + 35 s at the current flown now (20 A at least)
++ 10 %, for 3 s; way = along the breadcrumbs. That is 18 % left 5 m out, 22 % at 15 m, 35 % at 50 m, 48 % at 85 m. Before, it was the FC's 15 %
+everywhere, and the FC lands by itself at 7 %. A route that does not fit is refused before the start; one that ends with `land` needs no way
+back. Flown by hand, the console says "Battery only just covers the way back". Replay of 34 real flights: never fires; 23 real returns used at most
+the forecast + reserve (21 of 23 without the reserve). Straight out at 0.45 m/s from 95 %, it turns at about 100 m: the most this pack
+allows with a return, without a box and without wind. Off: `--no-return-charge`. If `BAT1_CAPACITY` changes, change `bat_capacity_mah` too.
+The check also runs while a mission is blocked and waiting. `vio_px4_test.sh` switches it off (`--no-bat-req`), and its simulated pack lasts 165 s: a long run there ends in a landing on the way (2026-12-25).
+
 Status 2026-12-07, from log94 and log95 (`data_bench/fclog/`), T810 quad 3087 g, 4S Ovonic 5200 mAh.
 Until 2026-12-12 nothing here was applied to the FC. Proposals: `real/params/proposed/kakuteh7_px4_bat_*.params`.
 Re-run on a new log: `python3 real/laptop/bat_endurance.py <ulog> [--a-scale 1.165] [--power W]`.

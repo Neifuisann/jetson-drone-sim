@@ -461,7 +461,7 @@ class FusionEKF(object):
 
     def _enforce_pd(self):
         """Guarantee P is strictly finite, symmetric, and positive definite with bounded variances."""
-        if not np.all(np.isfinite(self.P)):
+        if not np.isfinite(self.P).all():
             self.P = np.diag([
                 self.p0_xy ** 2, self.p0_xy ** 2, self.p0_yaw ** 2,
                 self.p0_belly ** 2, self.p0_belly ** 2,
@@ -469,9 +469,8 @@ class FusionEKF(object):
             return
         P = 0.5 * (self.P + self.P.T)
         # Fast Cholesky PD check (~3 us for 5x5); only pay eigh repair cost if needed
-        diag_min = float(min(P[0, 0], P[1, 1], P[2, 2], P[3, 3], P[4, 4]))
-        diag_max = float(max(P[0, 0], P[1, 1], P[2, 2], P[3, 3], P[4, 4]))
-        need_repair = (diag_min < 1e-8 or diag_max > 100.0)
+        diag = P.diagonal().tolist()
+        need_repair = (min(diag) < 1e-8 or max(diag) > 100.0)
         if not need_repair:
             try:
                 np.linalg.cholesky(P)

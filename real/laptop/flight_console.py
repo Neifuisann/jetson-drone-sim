@@ -12,7 +12,8 @@ Order of a flight day (docs/flight-console.md):
   1 Run checks       laptop link (wfb radio or 5 GHz Hotspot), Jetson (scripts in sync, D430, USB-TTL to
                      the FC, services, disk), FC over its USB-C on this laptop (pre-arm, sensors, battery,
                      RC + kill switch, critical params, smooth_move profile, last motor test) or over DDS.
-                     Each failed line that has a fix gets a button. Checks are real/laptop/preflight.py.
+                     Problems first: what is wrong, what to do, the Fix button beside it, the full text. "Copy all"
+                     and <session>/checks_<time>.txt have the whole report. Checks are real/laptop/preflight.py.
   2 Motor test       props OFF: each motor alone at 15 % for 2 s; it must draw current (log67's motor 1
                      drew none at full command). Once per day / after any crash.
   3 Start VIO        Jetson: vio_bench.sh --px4 --lidar --supervisor [--lidar-map <map>.npz]
@@ -54,10 +55,10 @@ from position_status import position_announcement, position_status, status_age, 
 # RTH cruise height: RTH climbs to this (or keeps a higher current height, capped at 2.5 m in rth.py) before flying
 # home, so low furniture is under it (pilot request after flight #10, 2026-12-19; was 1.05 m). No upward sensor.
 RTH_HEIGHT_M = 1.5
-from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, video_pipe, wfb_local  # noqa: E402
+from bench_gui import BELLY_PORT, IR_PORT, IrPoller, Link, Poller, lab, video_pipe  # noqa: E402
+from wfb_stats import link_quality  # noqa: E402
 
 REPO = pf.REPO
-LEVEL_COL = {"ok": "#43a047", "warn": "#fb8c00", "fail": "#e53935", "info": "#0288d1"}
 UNKNOWN = 65535
 ALT_DEFAULT = pf.VIO_ALTERNATE  # "dots" checkbox; preflight.py's "Start VIO" fix uses the same (docs/flight-console.md)
 DEFAULT_LIDAR_MAP = "auto"
@@ -163,6 +164,8 @@ def concise_rth_reason(raw_reason):
             msg = "no local position"
         elif "home_valid" in pl or "home_invalid" in pl or "home position not captured" in pl:
             msg = "no home point"
+        elif "depth camera" in pl or "depth_camera" in pl:
+            msg = "depth camera silent"
         elif "obs_fresh" in pl or "obstacle bins missing" in pl:
             msg = "no obstacle data"
         elif "no_critical_obstacle" in pl or "nearest obstacle" in pl:
@@ -191,6 +194,10 @@ def concise_rth_reason(raw_reason):
             msg = "range jump"
         elif "forward sector unknown" in pl:
             msg = "forward sector unknown"
+        elif "landing spot blocked" in pl:
+            msg = "landing spot blocked"
+        elif "landing spot not clear" in pl:
+            msg = "landing spot not clear"
         elif "fc heartbeat" in pl:
             msg = "F C link lost"
         elif "disarmed" in pl:
@@ -279,6 +286,9 @@ class RthVoiceMonitor(object):
         self._crit_bat_since = None
         self._crit_bat_last_spoken = -1e9
         self._crit_bat_active = False
+        self._short_since = None
+        self._short_said = -1e9
+        self._obs_bad = (None, 0.0)
 
     @staticmethod
     def _tail_is_rth_refusal(ev_tail):
@@ -354,10 +364,31 @@ class RthVoiceMonitor(object):
             return []
         return [("esc_silent", "Motor controllers do not answer. Unplug the battery, wait, and plug it in again.", True, 30.0)]
 
-    def update(self, ob, v_px4, now):
-        """Process one /flight snapshot. Returns list of (key, spoken_text, priority, cooldown_s)."""
+    def _obstacle_callout(self, v, o, t):
+        """Armed and the lidar is silent, or nothing sends obstacles at all: the drone then stops by itself, also under RTH, and nothing else
+        says why. After 1.5 s, so one late state file stays quiet (25 of the 26 flown sessions since 2026-12-12 had not one such
+        snapshot)."""
+        fc = v.get("fc") if isinstance(v, dict) and isinstance(v.get("fc"), dict) else {}
+        st = fc.get("status") if isinstance(fc.get("status"), dict) else {}
+        bad = None
+        if isinstance(v, dict) and status_age(v) < 3.5 and st.get("arming_state") == 2:
+            if not isinstance(o, dict) or _age(o) >= 2.0:
+                bad = ("obs_none", "No obstacle data. The drone does not see walls.")
+            elif o.get("lidar_on") and not o.get("lidar"):
+                bad = ("lidar_silent", "Lidar silent. Obstacles only seen in front.")
+            elif (_num(o.get("lidar_bad_pct")) or 0.0) >= 15.0:
+                bad = ("lidar_wire", "Lidar data damaged. Land and check the lidar wire.")
+        if bad is None or bad[0] != self._obs_bad[0] or t < self._obs_bad[1]:
+            self._obs_bad = (bad[0] if bad else None, t)
+        if bad is None or t - self._obs_bad[1] < 1.5:
+            return []
+        return [(bad[0], bad[1], True, 15.0)]
+
+    def update(self, ob, v_px4, now, obstacles=False):
+        """Process one /flight snapshot. Returns list of (key, spoken_text, priority, cooldown_s).
+        obstacles: the obstacle state of the snapshot, None when it has none; False = not asked."""
         t = float(now)
-        out = []
+        out = [] if obstacles is False else self._obstacle_callout(v_px4, obstacles, t)
 
         # 1. RTH executive state transitions
         if isinstance(ob, dict) and _age(ob, 0.0) < 3.5:
@@ -484,6 +515,22 @@ class RthVoiceMonitor(object):
             v_gate = v_cell
             hard_floor = False
 
+        # Flying by hand: the pack only just covers the way home (offboard_exec.py return_margin). A mission turns by itself.
+        margin = _num(saf.get("return_margin")) if isinstance(ob, dict) and _age(ob, 0.0) < 3.5 else None
+        if armed and margin is not None and margin <= 0.0 and str(ob.get("active_mode") or "none") == "none":
+            if self._short_since is None or t < self._short_since:
+                self._short_since = t
+            if t - self._short_since >= 3.0 and t - self._short_said >= 30.0:
+                self._short_said = t
+                out.append(("return_charge", "Battery only just covers the way back. Come home now.", True, 30.0))
+        else:
+            self._short_since = None
+
+        err = _num(saf.get("pos_err_m")) if isinstance(ob, dict) and _age(ob, 0.0) < 3.5 else None
+        if (err is not None and err >= 1.0 and str(ob.get("active_mode") or "") == "rth"
+                and str((ob.get("rth") or {}).get("phase") or "") == "acquire"):
+            out.append(("pos_err", "Home may be %.0f metres off. Watch the landing." % max(1.0, round(err)), True, 60.0))
+
         is_crit = bool(
             (armed or bat_warn >= 2)
             and ((v_gate is not None and v_gate <= self.crit_bat_v_cell) or hard_floor or bat_warn >= 2)
@@ -594,15 +641,57 @@ class FlightPoller(QtCore.QThread):
     def __init__(self, link):
         super().__init__()
         self.link = link
+        self.scan_warn = False  # GNOME's Wi-Fi settings are open. Looked up here: reading all of /proc took the GUI thread 5-10 ms
 
     def run(self):
+        t_scan = -1e9
         while True:
             t0 = time.monotonic()
+            if t0 - t_scan > 3.0:
+                t_scan = t0
+                self.scan_warn = self.link.name in ("wifi_ap", "wifi") and pf.gnome_settings_running()
             self.flight.emit(self.link.get("/flight", timeout=1.2) if self.link.base else None)
             dt = time.monotonic() - t0
             period = 0.10 if self.link.name in ("wifi_ap", "cable") else 0.20
             if dt < period:
                 time.sleep(period - dt)
+
+
+class Newest(QtCore.QObject):
+    """Hands the newest object of a poller thread to the GUI thread. When the GUI was busy, the ones in between are dropped: a plain
+    queued signal would play them all, late, one after the other. put() runs in the poller's thread (direct connection)."""
+    _wake = QtCore.pyqtSignal()
+
+    def __init__(self, slot, parent=None):
+        super().__init__(parent)
+        self._slot, self._lock, self._obj, self._pending = slot, threading.Lock(), None, False
+        self.dropped = 0
+        self._wake.connect(self._deliver, QtCore.Qt.QueuedConnection)
+
+    def put(self, obj):
+        with self._lock:
+            self._obj, wake = obj, not self._pending
+            self._pending = True
+            self.dropped += not wake
+        if wake:
+            self._wake.emit()
+
+    def _deliver(self):
+        with self._lock:
+            obj, self._obj, self._pending = self._obj, None, False
+        self._slot(obj)
+
+
+def _script_text(out):
+    """(last line, everything) a script printed, without colour codes and empty lines."""
+    lines = [ln.rstrip() for ln in re.sub(r"\x1b\[[0-9;]*m", "", out or "").splitlines() if ln.strip()]
+    return (lines[-1].strip() if lines else ""), "\n".join(lines)
+
+
+def _css(w, css):
+    """setStyleSheet() only when it changes: Qt re-styles and re-lays out the widget even for the same text."""
+    if w.styleSheet() != css:
+        w.setStyleSheet(css)
 
 
 C_GREEN, C_ORANGE, C_RED, C_BLUE, C_HOME, C_DIM = "#30d158", "#ff9f0a", "#ff453a", "#0a84ff", "#ffd60a", "#9aa4b2"
@@ -655,13 +744,16 @@ class FrameSource(QtCore.QThread):
     """Decoder thread for one RTP H.264 port (bench_gui.video_pipe). It builds the QImage here and keeps
     only the newest one; the GUI is told once per frame it has not fetched yet. The old console sent
     every decoded numpy frame through the Qt event queue to a QLabel: while the GUI thread was busy
-    (labels re-laid out the window at 10 Hz) frames piled up and then played in bursts."""
+    (labels re-laid out the window at 10 Hz) frames piled up and then played in bursts.
+    The decoder thread also scales the frame to the size it is drawn at (`want`, set by paint_video) and turns it into the
+    screen's pixel format, so the GUI thread only copies pixels (2026-12-24: docs/flight-console.md "Video path")."""
     ready = QtCore.pyqtSignal()
 
     def __init__(self, port):
         super().__init__()
         self.port = port
         self.img = None
+        self.want = None       # (w, h) in pixels of the place it is drawn at, None = not drawn yet
         self.last_mono = 0.0   # IrPoller reads this to switch its /ir.jpg fallback off
         self.http_img = None   # IR only: /ir.jpg fallback when no UDP video arrives
         self.http_mono = 0.0
@@ -698,10 +790,30 @@ class FrameSource(QtCore.QThread):
             return 0.0
         return (len(ts) - 1) / max(ts[-1] - ts[0], 0.05)
 
-    def gaps(self, window=10.0, gap=0.3):
+    def gaps(self, window=10.0, gap=0.15):
         """Pauses longer than `gap` s between frames in the last `window` s: the stutter count."""
         ts = self._recent(window)
         return sum(1 for a, b in zip(ts, ts[1:]) if b - a > gap)
+
+    def put_frame(self, a):
+        """Decoder thread: a BGR frame in, the newest QImage out. An older one the GUI has not drawn yet is replaced, never queued."""
+        h, w = a.shape[:2]
+        want = self.want
+        if want and want != (w, h):
+            a = cv2.resize(a, want, interpolation=cv2.INTER_AREA if want[0] * 2 <= w else cv2.INTER_LINEAR)
+            w, h = want
+        px = cv2.cvtColor(a, cv2.COLOR_BGR2BGRA)
+        q = QtGui.QImage(px.data, w, h, int(px.strides[0]), QtGui.QImage.Format_RGB32)
+        q.pixels = px  # QImage only points at the array: keep it alive as long as the image
+        m = time.monotonic()
+        with self._lock:
+            self.img = q
+            self.last_mono = m
+            self._ts.append(m)
+            emit = not self._pending
+            self._pending = True
+        if emit:
+            self.ready.emit()
 
     def run(self):
         while True:
@@ -713,17 +825,7 @@ class FrameSource(QtCore.QThread):
                 ok, a = cap.read()
                 if not ok:
                     break
-                h, w = a.shape[:2]
-                q = QtGui.QImage(a.data, w, h, int(a.strides[0]), QtGui.QImage.Format_BGR888).copy()
-                m = time.monotonic()
-                with self._lock:
-                    self.img = q
-                    self.last_mono = m
-                    self._ts.append(m)
-                    emit = not self._pending
-                    self._pending = True
-                if emit:
-                    self.ready.emit()
+                self.put_frame(a)
             cap.release()
             time.sleep(0.5)
 
@@ -734,7 +836,12 @@ def paint_video(g, r, src, big):
     if img is not None and img.width() > 0:
         s = min(r.width() / img.width(), r.height() / img.height())
         w, h = img.width() * s, img.height() * s
-        t = QtCore.QRectF(r.x() + (r.width() - w) / 2.0, r.y() + (r.height() - h) / 2.0, w, h)
+        dpr = g.device().devicePixelRatioF()
+        src.want = (max(2, int(w * dpr)), max(2, int(h * dpr)))
+        if (img.width(), img.height()) == src.want:  # the normal case: scaled in the decoder thread, copy the pixels 1:1
+            t = QtCore.QRectF(int(r.x() + (r.width() - w) / 2.0), int(r.y() + (r.height() - h) / 2.0), src.want[0] / dpr, src.want[1] / dpr)
+        else:
+            t = QtCore.QRectF(r.x() + (r.width() - w) / 2.0, r.y() + (r.height() - h) / 2.0, w, h)
         g.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, not big)
         g.drawImage(t, img)
         g.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, False)
@@ -759,6 +866,20 @@ class MapModel:
         self.yaw_deg = None   # NED yaw, clockwise from north
         self.home = None      # (n, e, d) EKF
         self.home_locked = False
+        self._polys = {}      # _poly()
+
+    def _poly(self, key, lst):
+        """The track as a QPolygonF in metres (east, -north), kept between repaints: only new points are added. Turning up to 12000 points
+        into pixels one by one in Python took longer than the rest of the map."""
+        c = self._polys.get(key)
+        if c is None or c[0] is not lst or c[1] > len(lst) or (lst and c[2] is not lst[0]):
+            c = self._polys[key] = [lst, 0, lst[0] if lst else None, QtGui.QPolygonF()]
+        for p in lst[c[1]:]:
+            xy = _xy(p)
+            if xy is not None:
+                c[3].append(QtCore.QPointF(xy[1], -xy[0]))
+        c[1], c[2] = len(lst), lst[0] if lst else None
+        return c[3]
 
     def clear(self):
         self.ekf, self.vio, self.ov = [], [], []
@@ -770,7 +891,8 @@ class MapModel:
             return
         if not lst or math.hypot(xy[0] - lst[-1][0], xy[1] - lst[-1][1]) > 0.02:
             lst.append(xy)
-            del lst[:-6000]
+            if len(lst) > 6600:  # in blocks: each cut makes _poly() start over
+                del lst[:-6000]
 
     def add(self, ekf, vio):
         ekf_xy = _xy(ekf)
@@ -785,13 +907,15 @@ class MapModel:
         g.fillRect(r, QtGui.QColor("#0f1317"))
         if r.width() <= 1.0 or r.height() <= 1.0:
             return
-        ekf_pts = [xy for xy in (_xy(p) for p in self.ekf) if xy is not None]
-        vio_pts = [xy for xy in (_xy(p) for p in self.vio) if xy is not None]
-        ov_pts = [xy for xy in (_xy(p) for p in self.ov) if xy is not None]
+        ekf_pts, vio_pts, ov_pts = (self._poly(k, getattr(self, k)) for k in ("ekf", "vio", "ov"))
         wp_pts = [xy for xy in (_xy(p) for p in self.waypoints) if xy is not None]
         pos_xy = _xy(self.pos)
         home_xy = _xy(self.home)
-        pts = ekf_pts + vio_pts + ov_pts + wp_pts
+        pts = list(wp_pts)
+        for poly in (ekf_pts, vio_pts, ov_pts):
+            if poly.size():
+                b = poly.boundingRect()
+                pts += [(-b.top(), b.left()), (-b.bottom(), b.right())]
         if pos_xy is not None:
             pts = pts + [pos_xy]
         if home_xy is not None:
@@ -836,8 +960,14 @@ class MapModel:
             n += step
         for lst, col, wd in ((ov_pts, "#55606e", 2), (vio_pts, "#6b7785", 1.5), (ekf_pts, "#4fc3f7", 2.2)):
             if len(lst) >= 2:
-                g.setPen(QtGui.QPen(QtGui.QColor(col), wd))
-                g.drawPolyline(QtGui.QPolygonF([m(a, b) for a, b in lst]))
+                pen = QtGui.QPen(QtGui.QColor(col), wd)
+                pen.setCosmetic(True)  # its width in pixels, not metres
+                g.save()
+                g.translate(cx - ce * s, cy + cn * s)
+                g.scale(s, s)
+                g.setPen(pen)
+                g.drawPolyline(lst)
+                g.restore()
         if wp_pts:
             if len(wp_pts) >= 2:
                 g.setPen(QtGui.QPen(QtGui.QColor(C_GREEN), 1.8 if big else 1.2, QtCore.Qt.DashLine))
@@ -985,8 +1115,9 @@ class Stage(QtWidgets.QWidget):
         super().__init__()
         self.m = main
         self.order = list(self.VIEWS)
-        self.hits = []  # (rect, action)
-        self.setMinimumSize(900, 640)
+        self.hits = []      # (rect, action)
+        self.top_hits = []  # the ones of the top bar
+        self.setMinimumSize(640, 420)  # was 900 x 640: with the side panel the window could not fit a 1366 x 768 screen
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
 
@@ -1009,31 +1140,51 @@ class Stage(QtWidgets.QWidget):
         else:
             super().keyPressEvent(ev)
 
-    def paintEvent(self, _):
-        m = self.m
+    def rects(self):
+        """{view: its rectangle}, plus "ball" and "numbers". One place for the layout: painting and update_view() use it."""
+        W, H = float(self.width()), float(self.height())
+        B = float(int(max(180.0, min(270.0, H * 0.25))))
+        pad, tele_w = 8.0, 300.0
+        th = B - 2 * pad
+        tw = max(1.0, min(th * 4.0 / 3.0, (W - tele_w - th - 6 * pad) / 3.0))
+        out = {self.order[0]: QtCore.QRectF(0, self.TOP, W, H - self.TOP - B)}
+        x = pad
+        for name in self.order[1:]:
+            out[name] = QtCore.QRectF(x, H - B + pad, tw, th)
+            x += tw + pad
+        ball = out["ball"] = QtCore.QRectF(x + pad, H - B + pad, th, th)
+        out["numbers"] = QtCore.QRectF(ball.right() + 2 * pad, H - B + pad, W - ball.right() - 3 * pad, th)
+        return out
+
+    def update_view(self, name):
+        """Repaint one view only: a new video frame does not need a new map, ball and top bar."""
+        self.update(self.rects()[name].toAlignedRect())
+
+    def paintEvent(self, ev):
+        m, rc = self.m, self.rects()
+        dirty = ev.region()
+
+        def needs(r):
+            return dirty.intersects(r.toAlignedRect())
         g = QtGui.QPainter(self)
         g.setRenderHint(QtGui.QPainter.Antialiasing)
         W, H = float(self.width()), float(self.height())
-        g.fillRect(QtCore.QRectF(0, 0, W, H), QtGui.QColor("#000000"))
+        main_r = rc[self.order[0]]
+        dock = QtCore.QRectF(0, main_r.bottom(), W, H - main_r.bottom())
         self.hits = []
-        B = max(180.0, min(270.0, H * 0.25))
-        main_r = QtCore.QRectF(0, self.TOP, W, H - self.TOP - B)
-        g.save()
-        g.setClipRect(main_r)
-        m.paint_view(self.order[0], g, main_r, True)
-        m.paint_main_overlay(g, main_r, self.order[0])
-        g.restore()
-
-        dock = QtCore.QRectF(0, H - B, W, B)
-        g.fillRect(dock, QtGui.QColor("#0b0d10"))
-        pad = 8.0
-        tele_w = 300.0
-        comp = B - 2 * pad
-        th = B - 2 * pad
-        tw = min(th * 4.0 / 3.0, (W - tele_w - comp - 6 * pad) / 3.0)
-        x = pad
-        for i, name in enumerate(self.order[1:]):
-            rr = QtCore.QRectF(x, H - B + pad, tw, th)
+        if needs(main_r):
+            g.save()
+            g.setClipRect(main_r)
+            m.paint_view(self.order[0], g, main_r, True)
+            m.paint_main_overlay(g, main_r, self.order[0])
+            g.restore()
+        if needs(dock):
+            g.fillRect(dock, QtGui.QColor("#0b0d10"))
+        for name in self.order[1:]:
+            rr = rc[name]
+            self.hits.append((rr, lambda n=name: self.show_main(n)))
+            if not needs(rr):
+                continue
             g.save()
             g.setClipRect(rr)
             m.paint_view(name, g, rr, False)
@@ -1043,12 +1194,328 @@ class Stage(QtWidgets.QWidget):
             g.drawRoundedRect(rr, 4, 4)
             _chip(g, rr.left() + 4, rr.top() + 4, "%d  %s" % (self.VIEWS.index(name) + 1, self.TITLE[name]),
                   QtGui.QColor(0, 0, 0, 170), "#ffffff", 11)
-            self.hits.append((rr, lambda n=name: self.show_main(n)))
-            x += tw + pad
-        cr = QtCore.QRectF(x + pad, H - B + pad, comp, comp)
-        m.paint_compass(g, cr)
-        m.paint_telemetry(g, QtCore.QRectF(cr.right() + 2 * pad, H - B + pad, W - cr.right() - 3 * pad, th))
-        m.paint_topbar(g, QtCore.QRectF(0, 0, W, self.TOP), self)
+        if needs(rc["ball"].adjusted(-2, -4, 2, 2)):
+            m.paint_compass(g, rc["ball"])
+        if needs(rc["numbers"]):
+            m.paint_telemetry(g, rc["numbers"])
+        top = QtCore.QRectF(0, 0, W, self.TOP)
+        if needs(top):
+            self.top_hits = []
+            m.paint_topbar(g, top, self)
+        self.hits += self.top_hits
+
+
+class AutoText(QtWidgets.QTextEdit):
+    """Read-only text as tall as its content: wraps anywhere (paths and Python errors have no spaces), can be selected and copied, and
+    leaves the mouse wheel to the list around it. While something is selected the text is not replaced, so live values cannot take a
+    selection away."""
+
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QtGui.QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setFocusPolicy(QtCore.Qt.ClickFocus)
+        self.document().setDocumentMargin(0)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self._html = None
+
+    def show_html(self, h):
+        """True when the height changed."""
+        if h == self._html or self.textCursor().hasSelection():
+            return False
+        self._html = h
+        self.setHtml(h)
+        return self.fit()
+
+    def fit(self):
+        self.document().setTextWidth(self.viewport().width())
+        h = max(1, int(math.ceil(self.document().size().height())))
+        if h == self.height():
+            return False
+        self.setFixedHeight(h)
+        return True
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if ev.size().width() != ev.oldSize().width():
+            self.fit()
+
+    def wheelEvent(self, ev):
+        ev.ignore()
+
+
+class CheckCard(QtWidgets.QFrame):
+    """One problem: what is wrong (bold), what to do, the Fix button beside it, and the whole text of the check. A long text (Python or
+    ssh error, list of files) is folded behind "Show the full text"."""
+    LONG, BADGE = 260, {"fail": ("FAIL", "#c62828", "#ffffff"), "warn": ("WARN", "#ffb300", "#000000"), "ok": ("NOW OK", "#2e7d32", "#ffffff"),
+                        "info": ("INFO", "#0277bd", "#ffffff")}
+
+    def __init__(self, view, c, say=None):
+        super().__init__()
+        self.view, self.c, self.open, self.level = view, c, say is not None, None
+        self.say = say  # (what is wrong, what to do) for a card that is no check
+        self.setObjectName("card")
+        self.badge = QtWidgets.QLabel()
+        self.badge.setAlignment(QtCore.Qt.AlignCenter)
+        self.text = AutoText()
+        self.more = QtWidgets.QPushButton()
+        self.more.setCursor(QtCore.Qt.PointingHandCursor)
+        self.more.setStyleSheet("text-align:left;border:0;padding:2px 0;color:#ffffff;text-decoration:underline")
+        self.more.clicked.connect(self._toggle)
+        self.fix = QtWidgets.QPushButton("Fix")
+        self.fix.setMinimumSize(64, 36)
+        self.fix.setStyleSheet("QPushButton{font-weight:bold;background:#0a63c9;color:#ffffff;border:0;border-radius:5px}"
+                               "QPushButton:disabled{background:#39424e;color:#aab3bf}")
+        self.fix.clicked.connect(lambda: view.on_fix(self.c["fix"]))
+        g = QtWidgets.QGridLayout(self)
+        g.setContentsMargins(8, 8, 8, 8)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(2)
+        g.addWidget(self.badge, 0, 0, QtCore.Qt.AlignTop)
+        g.addWidget(self.text, 0, 1)
+        g.addWidget(self.fix, 0, 2, QtCore.Qt.AlignTop)
+        g.addWidget(self.more, 1, 1)
+        g.setColumnStretch(1, 1)
+        self.refresh()
+
+    def _toggle(self):
+        self.open = not self.open
+        self.text.setTextCursor(QtGui.QTextCursor(self.text.document()))  # a selection would hold the old text
+        self.refresh()
+
+    def refresh(self):
+        """True when the height changed."""
+        c, px = self.c, self.view.px
+        lvl, detail = c["level"], str(c["detail"])
+        if (lvl, px) != self.level:
+            self.level = (lvl, px)
+            t, bg, fg = self.BADGE.get(lvl, self.BADGE["fail"])
+            self.badge.setText(t)
+            self.badge.setFixedWidth(int(px * 4.3))
+            self.badge.setStyleSheet("background:%s;color:%s;font-weight:bold;font-size:%dpx;border-radius:4px;padding:3px 0" % (bg, fg, px - 1))
+            self.setStyleSheet("#card{background:#1c222b;border:0;border-left:5px solid %s;border-radius:4px}" % bg)
+        head, todo = self.say or pf.explain(c) if lvl in ("fail", "warn") else ("%s: good now" % c["name"], "")
+        lines = detail.count("\n") + 1
+        long = lines > 2 or len(detail) > self.LONG
+        body = html.escape(detail)
+        if long and lines > 2:
+            body = '<span style="font-family:monospace">%s</span>' % body
+        h = ['<p style="margin:0;font-size:%dpx;font-weight:bold;color:#ffffff">%s</p>' % (px + 2, html.escape(head))]
+        if todo:
+            h.append('<p style="margin:3px 0 0 0;font-size:%dpx;color:#9bd8ff"><b>Do:</b> %s</p>' % (px, html.escape(todo)))
+        name = html.escape("%s / %s" % (pf.GROUP_NAME.get(c["group"], c["group"]), c["name"]))
+        h.append('<p style="margin:3px 0 0 0;font-size:%dpx;color:#e3e7ec;white-space:pre-wrap">%s%s</p>' % (
+            px - 1, name, "" if long and not self.open else ": " + body))
+        self.more.setText("Hide the full text" if self.open else "Show the full text (%s)" % (
+            "%d lines" % lines if lines > 2 else "%d characters" % len(detail)))
+        moved = self.more.isHidden() == long
+        self.more.setVisible(long)
+        self.fix.setVisible(c.get("fix") in pf.FIXES and lvl != "ok")
+        return self.text.show_html("".join(h)) or moved
+
+
+class ChecksView(QtWidgets.QWidget):
+    """The "Pre-flight checks" tab: FAIL first, then WARN, each as a CheckCard; the rest folded into one line below.
+
+    The old table had 4 columns in a 500 px panel. The longest check name set the width of its column, 33 px were left for the text, so
+    every word was cut ("Jets...") and one row filled the screen (2026-12-24, 1920 x 1165).
+
+    Live values (Main._refresh_live_table, 2 Hz) change a card in its place. Cards do not move or go until the next run: one that
+    becomes good says NOW OK, a new problem is added below the others."""
+
+    def __init__(self, on_fix):
+        super().__init__()
+        self.on_fix, self.checks, self.cards, self.path = on_fix, [], {}, None
+        self.px = max(14, QtGui.QFontInfo(self.font()).pixelSize())
+        self._dirty, self._busy, self._ok_open, self._action = set(), False, False, None
+        self.copy = QtWidgets.QPushButton("Copy all")
+        self.copy.setToolTip("The whole report as text, nothing cut")
+        self.copy.clicked.connect(self._copy)
+        self.small, self.large = QtWidgets.QPushButton("A-"), QtWidgets.QPushButton("A+")
+        self.small.clicked.connect(lambda: self.zoom(-2))
+        self.large.clicked.connect(lambda: self.zoom(2))
+        self.big = QtWidgets.QPushButton("Full page")
+        self.big.setCheckable(True)
+        self.big.setToolTip("Wider list, without the buttons below. Goes back by itself when the FC arms")
+        bar = QtWidgets.QHBoxLayout()
+        for w in (self.copy, self.big, self.small, self.large):
+            w.setMinimumHeight(30)
+            bar.addWidget(w, 1 if w in (self.copy, self.big) else 0)
+        for w in (self.small, self.large):
+            w.setFixedWidth(44)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)  # one that comes and goes re-wraps every text
+        self.inner = QtWidgets.QWidget()
+        self.inner.setObjectName("inner")
+        self.scroll.setStyleSheet("#inner{background:#0f1216} QTextEdit{background:transparent;border:0;selection-background-color:#0a63c9}")
+        self.list = QtWidgets.QVBoxLayout(self.inner)
+        self.list.setContentsMargins(0, 0, 4, 0)
+        self.list.setSpacing(6)
+        self.hint = AutoText()
+        self.ok_btn = QtWidgets.QPushButton()
+        self.ok_btn.setMinimumHeight(30)
+        self.ok_btn.clicked.connect(self._toggle_ok)
+        self.ok_text = AutoText()
+        for w in (self.hint, self.ok_btn, self.ok_text):
+            self.list.addWidget(w)
+        self.list.addStretch(1)
+        self.ok_btn.hide()
+        self.ok_text.hide()
+        self.scroll.setWidget(self.inner)
+        self.file = QtWidgets.QLineEdit()  # not a label: a long path can be scrolled and copied
+        self.file.setReadOnly(True)
+        self.file.setFrame(False)
+        self.file.hide()
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(4, 4, 4, 4)
+        v.setSpacing(4)
+        v.addLayout(bar)
+        v.addWidget(self.scroll, 1)
+        v.addWidget(self.file)
+        self._hint("Press Run checks.")
+
+    # ---- content
+    def show_results(self, checks, path=None):
+        self.checks, self.path = checks, path
+        for card in self.cards.values():
+            self._drop(card)
+        self.cards = {}
+        self.show_action(None)
+        for i in pf.problems_first(checks):
+            if checks[i]["level"] in ("fail", "warn"):
+                self._add(i)
+        self._hint("" if self.cards else "No problems found.")
+        self._fill_ok()
+        self.file.setText("Full text saved: %s" % path if path else "")
+        self.file.setCursorPosition(0)
+        self.file.setVisible(bool(path))
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def show_action(self, title, text=""):
+        """A Fix that did not work: its whole answer on top of the list. None takes it away."""
+        if self._action is not None:
+            self._drop(self._action)
+            self._action = None
+        if title:
+            self._action = CheckCard(self, {"group": "Fix", "name": title, "level": "fail", "detail": text, "fix": None},
+                                     ("This Fix did not work: %s" % title, "Read the text below, then press Fix or run the checks again."))
+            self.list.insertWidget(0, self._action)
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def changed(self, i):
+        """Line i has a new level or text (they are in self.checks). Drawn by flush()."""
+        self._dirty.add(i)
+
+    def flush(self):
+        if not self._dirty or not self.isVisible():  # hidden: showEvent does it
+            return
+        dirty, self._dirty = self._dirty, set()
+        bar = self.scroll.verticalScrollBar()
+        top = next((w for w in self._shown() if w.geometry().bottom() > bar.value()), None)
+        off = top.y() - bar.value() if top is not None else 0
+        moved = rest = False
+        for i in sorted(dirty):
+            if i >= len(self.checks):
+                continue
+            if i in self.cards:
+                moved |= self.cards[i].refresh()
+            elif self.checks[i]["level"] in ("fail", "warn"):
+                self._add(i)
+                self._hint("")
+                moved = rest = True
+            else:
+                rest = True
+        if rest:
+            moved |= self._fill_ok()
+        if moved and top is not None:  # what the user reads stays where it is, also when a text above it needs another line
+            self.list.activate()
+            QtCore.QCoreApplication.sendPostedEvents(self.inner, QtCore.QEvent.LayoutRequest)
+            bar.setValue(top.y() - off)
+
+    def _shown(self):
+        return [w for w in (self.list.itemAt(k).widget() for k in range(self.list.count())) if w is not None and not w.isHidden()]
+
+    def _add(self, i):
+        card = self.cards[i] = CheckCard(self, self.checks[i])
+        card.fix.setEnabled(not self._busy)
+        self.list.insertWidget(self.list.indexOf(self.hint), card)
+
+    def _drop(self, w):
+        self.list.removeWidget(w)
+        w.hide()
+        w.deleteLater()
+
+    def _hint(self, t):
+        self.hint.setVisible(bool(t))
+        self.hint.show_html('<p style="margin:6px;font-size:%dpx;color:#ffffff">%s</p>' % (self.px + 1, t))
+
+    def _fill_ok(self):
+        idx = [i for i in pf.problems_first(self.checks) if i not in self.cards]
+        n_info = sum(self.checks[i]["level"] == "info" for i in idx)
+        self.ok_btn.setVisible(bool(idx))
+        self.ok_btn.setText("%s  %d checks OK%s" % ("Hide" if self._ok_open else "Show", len(idx) - n_info, ", %d for information" % n_info if n_info else ""))
+        self.ok_text.setVisible(self._ok_open and bool(idx))
+        if not self._ok_open:
+            return False
+        return self.ok_text.show_html("".join(
+            '<p style="margin:0 0 4px 0;font-size:%dpx;color:#e3e7ec;white-space:pre-wrap"><b style="color:%s">%s&nbsp; %s</b>&nbsp; %s</p>' % (
+                self.px, "#7ddc84" if self.checks[i]["level"] == "ok" else "#9bd8ff", self.checks[i]["level"].upper(),
+                html.escape(self.checks[i]["name"]), html.escape(str(self.checks[i]["detail"]))) for i in idx))
+
+    # ---- buttons
+    def _toggle_ok(self):
+        self._ok_open = not self._ok_open
+        self._fill_ok()
+
+    def _copy(self):
+        QtWidgets.QApplication.clipboard().setText(pf.report_text(self.checks) if self.checks else "Checks not run")
+        self.copy.setText("Copied")
+        QtCore.QTimer.singleShot(1500, lambda: self.copy.setText("Copy all"))
+
+    def zoom(self, d):
+        self.px = max(12, min(30, self.px + d))
+        for w in list(self.cards.values()) + ([self._action] if self._action else []):
+            w.refresh()
+        self._fill_ok()
+
+    def set_busy(self, busy):
+        if busy != self._busy:
+            self._busy = busy
+            for w in self.cards.values():
+                w.fix.setEnabled(not busy)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.flush()
+
+
+class AutoSplit(QtWidgets.QSplitter):
+    """A splitter that sets its own sizes for the window (sizes(total) -> list) until the user drags it."""
+
+    def __init__(self, orientation, sizes, widgets):
+        super().__init__(orientation)
+        self._sizes, self.dragged = sizes, False
+        self.setHandleWidth(7)
+        for k, w in enumerate(widgets):
+            self.addWidget(w)
+            self.setCollapsible(k, False)
+        self.splitterMoved.connect(lambda *_: setattr(self, "dragged", True))
+
+    def arrange(self, force=False):
+        self.dragged = self.dragged and not force
+        if not self.dragged:
+            total = self.width() if self.orientation() == QtCore.Qt.Horizontal else self.height()
+            self.setSizes([max(1, int(x)) for x in self._sizes(total)])
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.arrange()
 
 
 class Main(QtWidgets.QWidget):
@@ -1067,6 +1534,8 @@ class Main(QtWidgets.QWidget):
         self.st = None
         self.fl = None
         self.busy = False
+        self._checking = False
+        self._flying = False  # armed, as tick() last saw it: _heights()
         self.position = None
         self.last_log_t = 0.0
         self.copy_proc = None
@@ -1127,20 +1596,16 @@ class Main(QtWidgets.QWidget):
         grid.setColumnStretch(1, 1)
         grid.setRowStretch(len(rows), 1)
         self.lbl["sess"].setText(os.path.relpath(self.slog.dir, REPO))
-        status_w = QtWidgets.QWidget()
-        status_w.setLayout(grid)
+        status_in = QtWidgets.QWidget()
+        status_in.setLayout(grid)
+        status_w = QtWidgets.QScrollArea()  # its 16 rows must not decide how tall the window is
+        status_w.setWidgetResizable(True)
+        status_w.setFrameShape(QtWidgets.QFrame.NoFrame)
+        status_w.setWidget(status_in)
 
         # --- checks
-        self.table = QtWidgets.QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["", "Check", "Detail", "Fix"])
-        hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
-        hh.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setWordWrap(True)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.view = ChecksView(self.do_fix)
+        self.view.big.toggled.connect(self.do_big)
         self.verdict = QtWidgets.QLabel("press Run checks")
         f = self.verdict.font()
         f.setPointSize(f.pointSize() + 4)
@@ -1151,7 +1616,7 @@ class Main(QtWidgets.QWidget):
         self.fc_chk.setChecked(True)
 
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self.table, "Pre-flight checks")
+        self.tabs.addTab(self.view, "Pre-flight checks")
         self.tabs.addTab(status_w, "Status details")
 
         # --- buttons & selectors
@@ -1252,7 +1717,9 @@ class Main(QtWidgets.QWidget):
         g5 = QtWidgets.QGridLayout()
         self.aut_lbl = QtWidgets.QLabel("offboard_node offline (manual flight)")
         self.aut_lbl.setWordWrap(True)
-        self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+        self.aut_lbl.setAlignment(QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft)
+        self.aut_lbl.setMinimumHeight(2 * self.aut_lbl.fontMetrics().lineSpacing())
+        _css(self.aut_lbl, "color:%s" % C_DIM)
         g5.addWidget(self.aut_lbl, 0, 0, 1, 3)
         g5.addWidget(btn("rth_go", "Start RTH", self.do_rth_start,
                          "Start autonomous Return-to-Home via offboard_node (:14680); pilot override cancels"), 1, 0)
@@ -1279,11 +1746,11 @@ class Main(QtWidgets.QWidget):
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
-        self.log.setFixedHeight(84)
+        self.log.setMinimumHeight(48)
 
-        side = QtWidgets.QWidget()
-        side.setMinimumWidth(500)
-        side.setMaximumWidth(640)
+        # Two splitters: the panel is as wide, and the list and the message log as tall, as the user wants them. The buttons scroll
+        # when the screen is too low for all of them: before, the window needed 1131 px and its lower edge was off a 1080 px screen.
+        self.side = side = QtWidgets.QWidget()
         sv = QtWidgets.QVBoxLayout(side)
         sv.setContentsMargins(6, 0, 0, 0)
         sv.setSpacing(6)
@@ -1291,18 +1758,27 @@ class Main(QtWidgets.QWidget):
         hr.addWidget(self.verdict, 1)
         hr.addWidget(self.fc_chk)
         sv.addLayout(hr)
-        sv.addWidget(self.tabs, 1)
-        sv.addWidget(group("Link / Jetson / FC", g1))
-        sv.addWidget(group("VIO", g2))
-        sv.addWidget(group("Autonomy (RTH / Mission)", g5))
-        sv.addWidget(group("Flight log", g3))
-        sv.addWidget(group("Map", g4))
-        sv.addWidget(self.log)
-
+        self.controls = QtWidgets.QWidget()
+        cv = QtWidgets.QVBoxLayout(self.controls)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(4)
+        for title, lay in (("Link / Jetson / FC", g1), ("VIO", g2), ("Autonomy (RTH / Mission)", g5), ("Flight log", g3), ("Map", g4)):
+            lay.setContentsMargins(8, 2, 8, 6)
+            cv.addWidget(group(title, lay))
+        self.ctl_scroll = QtWidgets.QScrollArea()
+        self.ctl_scroll.setWidgetResizable(True)
+        self.ctl_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.ctl_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.ctl_scroll.setWidget(self.controls)
+        self.ctl_scroll.setMinimumWidth(self.controls.minimumSizeHint().width() + self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent))
+        self.ctl_scroll.setMinimumHeight(120)
+        self.tabs.setMinimumHeight(150)
+        self.vsplit = AutoSplit(QtCore.Qt.Vertical, self._heights, (self.tabs, self.ctl_scroll, self.log))
+        sv.addWidget(self.vsplit, 1)
+        self.hsplit = AutoSplit(QtCore.Qt.Horizontal, self._widths, (self.stage, side))
         root = QtWidgets.QHBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
-        root.addWidget(self.stage, 1)
-        root.addWidget(side, 0)
+        root.addWidget(self.hsplit)
 
         # --- threads
         self.belly.ready.connect(self._on_video)
@@ -1312,14 +1788,17 @@ class Main(QtWidgets.QWidget):
         self.irthread = self.ir  # IrPoller watches its last_mono
         self.ir_http_t = 0.0
         self.poller = Poller(self.link)
-        self.poller.status.connect(self.on_status)
+        self._status_in = Newest(self.on_status, self)
+        self.poller.status.connect(self._status_in.put, QtCore.Qt.DirectConnection)
         self.poller.vio.connect(self.on_vio)
         self.poller.start()
         self.irpoller = IrPoller(self.link, self.ir)
-        self.irpoller.ir.connect(self.on_ir)
+        self._ir_in = Newest(self.on_ir, self)
+        self.irpoller.ir.connect(lambda jpg: self._ir_in.put(QtGui.QImage.fromData(jpg)), QtCore.Qt.DirectConnection)  # decoded there
         self.irpoller.start()
         self.fpoll = FlightPoller(self.link)
-        self.fpoll.flight.connect(self.on_flight)
+        self._flight_in = Newest(self.on_flight, self)
+        self.fpoll.flight.connect(self._flight_in.put, QtCore.Qt.DirectConnection)
         self.fpoll.start()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -1349,9 +1828,9 @@ class Main(QtWidgets.QWidget):
                     ["bash", ap_script, "join"],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60,
                 )
-                lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
-                summary = lines[-1] if lines else ("rc=%d" % p.returncode)
+                last, full = _script_text(p.stdout)
                 ok = p.returncode == 0
+                summary = (last if ok else full) or ("rc=%d" % p.returncode)  # it failed: the reason is often not in the last line
                 self.slog.write("auto_wifi_ap", {"ok": ok, "rc": p.returncode, "msg": summary})
                 self.say_sig.emit("5 GHz Wi-Fi %s: %s" % (
                     "ready" if ok else "not joined (click 5 GHz Wi-Fi to retry)", summary))
@@ -1360,6 +1839,38 @@ class Main(QtWidgets.QWidget):
                 self.say_sig.emit("5 GHz Wi-Fi auto-join error: %s" % e)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------- layout of the side panel
+    def _widths(self, w):
+        """Stage, panel: the panel is about 31 % wide, with "Full page" 60 %."""
+        side = min(w - self.stage.minimumWidth() - 7, int(w * 0.6)) if self.view.big.isChecked() else min(620, int(w * 0.31))
+        return [w - max(500, side), max(500, side)]
+
+    def _heights(self, h):
+        """Checks, buttons, messages. On a low screen not everything fits: on the ground the checks keep 300 px, armed the buttons go first."""
+        log = 78
+        ctl = min(self.controls.sizeHint().height() + 2, h - 14 - log - (150 if self._flying else 300))
+        return [h - 14 - log - ctl, ctl, log]
+
+    def do_big(self, on):
+        self.view.big.setText("Back to buttons" if on else "Full page")
+        self.ctl_scroll.setVisible(not on)
+        self.vsplit.arrange(force=True)
+        self.hsplit.arrange(force=True)
+
+    def show_checks_tab(self):
+        self.tabs.setCurrentIndex(0)
+
+    def _say_autonomy(self, txt, css):
+        """The line above the RTH buttons. Its box only ever grows: a text that needs one line more or less must not move the buttons
+        away from under the mouse."""
+        self.aut_lbl.setText(txt)
+        _css(self.aut_lbl, css)
+        h = self.aut_lbl.heightForWidth(self.aut_lbl.width())
+        if h > self.aut_lbl.minimumHeight():
+            self.aut_lbl.setMinimumHeight(h)
+
+    # ---------- map choice, clock
     def _on_map_activated(self, _idx):
         self._map_user_picked = True
 
@@ -1414,17 +1925,24 @@ class Main(QtWidgets.QWidget):
                 rc, out = p.returncode, p.stdout or ""
             except Exception as e:  # noqa: BLE001
                 rc, out = -1, str(e)
-            last = ([re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in out.splitlines() if ln.strip()] or ["no output"])[-1]
-            self.slog.write("auto_clock", {"off_s": round(off, 2), "rc": rc, "msg": last})
+            last, full = _script_text(out)
+            self.slog.write("auto_clock", {"off_s": round(off, 2), "rc": rc, "msg": last, "output": full})
             if rc == 3:  # not installed yet: say it once, not every minute
                 self._clock_next_t = float("inf")
-            self.say_sig.emit("Jetson clock set" if rc == 0 else "Jetson clock not set: %s" % last)
+            self.say_sig.emit("Jetson clock set" if rc == 0 else "Jetson clock not set: %s" % (full or "no output"))
             self._clock_busy = False
         threading.Thread(target=run, daemon=True).start()
         return True
 
     def msg(self, text):
-        self.log.appendPlainText(time.strftime("%H:%M:%S ") + text)
+        """One message in the log pane (last 1000 lines) and in <session>/messages.log (all of them)."""
+        line = time.strftime("%H:%M:%S ") + str(text)
+        self.log.appendPlainText(line)
+        try:
+            with open(os.path.join(self.slog.dir, "messages.log"), "a", encoding="utf-8", errors="replace") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
     def run_bg(self, name, fn, done=None):
         """fn() -> (ok, msg) in a thread; done(ok, msg) back on the GUI thread."""
@@ -1437,6 +1955,7 @@ class Main(QtWidgets.QWidget):
                 ok, m = fn()
             except Exception as e:  # noqa: BLE001
                 ok, m = False, "%s: %s" % (type(e).__name__, e)
+                self.slog.write("traceback", {"name": name, "msg": pf.error_text(e)})
             self.slog.write("action", {"name": name, "ok": ok, "msg": m if isinstance(m, (str, dict, list)) else str(m)})
             self.done_sig.emit((name, ok, m, done))
         threading.Thread(target=run, daemon=True).start()
@@ -1461,6 +1980,7 @@ class Main(QtWidgets.QWidget):
         rec = self.rec()
         active = rec.get("active", False)
         running = up and self.st.get("vio_running")
+        self.view.set_busy(self.busy)
         for k, b in self.b.items():
             b.setEnabled(not self.busy)
         if self.busy:
@@ -1486,7 +2006,7 @@ class Main(QtWidgets.QWidget):
         live = bool(ob_up and not (ob or {}).get("dry_run", True))
         self.b["rth_live"].setText("RTH button: LIVE (this flight) - commands go to the FC" if live
                                    else "RTH button: DRY-RUN (SC switch up is always LIVE)")
-        self.b["rth_live"].setStyleSheet("color:#ff453a;font-weight:bold" if live else "")
+        _css(self.b["rth_live"], "color:#ff453a;font-weight:bold" if live else "")
         self.b["rth_live"].setEnabled(ob_up and not ob_active)
 
     # ---------- checks + fixes
@@ -1494,63 +2014,55 @@ class Main(QtWidgets.QWidget):
         fc_on = self.fc_chk.isChecked()  # no FC USB here = over the Jetson (pf.fc_dds_checks)
 
         def fn():
-            return True, pf.run_all(fc_on=fc_on, log=self.slog)
+            try:
+                return True, pf.run_all(fc_on=fc_on, log=self.slog)
+            except Exception as e:  # noqa: BLE001 - run_all catches the errors of each group; this is the rest
+                return False, pf.error_text(e)
+        self._checking = True
+        self.verdict.setText("CHECKING, about 15 s ...")
+        self.verdict.setStyleSheet("color:#ffffff")
+        self.show_checks_tab()
         self.run_bg("checks", fn, self.show_checks)
 
     def _update_verdict_banner(self, speak=False):
+        if self._checking:
+            return
         nf = sum(c["level"] == "fail" for c in self.checks)
         nw = sum(c["level"] == "warn" for c in self.checks)
         if nf:
             self.verdict.setText("NOT READY: %d FAIL, %d WARN" % (nf, nw))
-            self.verdict.setStyleSheet("color:#e53935")
+            self.verdict.setStyleSheet("color:#ff6b60")
             if speak:
                 say("Not ready. %d checks failed." % nf)
         else:
             self.verdict.setText("READY (%d WARN)" % nw if nw else "READY")
-            self.verdict.setStyleSheet("color:#fb8c00" if nw else "color:#43a047")
+            self.verdict.setStyleSheet("color:#ffb300" if nw else "color:#7ddc84")
             if speak:
                 say("Ready." if not nw else "Ready, with %d warnings." % nw)
 
     def show_checks(self, ok, res):
-        if not ok:
-            self.msg("checks FAILED: %s" % res)
-            return
+        self._checking = False
+        if not ok:  # never leave the last run's READY on the screen
+            res = [pf.check("link", "Laptop checks", pf.FAIL, str(res))]
         self.checks = res
-        self.table.setRowCount(0)
         for c in res:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            it = QtWidgets.QTableWidgetItem(c["level"].upper())
-            it.setForeground(QtGui.QColor(LEVEL_COL[c["level"]]))
-            f = it.font()
-            f.setBold(True)
-            it.setFont(f)
-            self.table.setItem(r, 0, it)
-            self.table.setItem(r, 1, QtWidgets.QTableWidgetItem(c["name"]))
-            self.table.setItem(r, 2, QtWidgets.QTableWidgetItem(c["detail"]))
-            if c.get("name") == "Collision prevention":
-                m_cp = re.search(r"CP_DIST\s+([0-9.]+)\s*m", str(c.get("detail") or ""))
-                if m_cp:
-                    try:
-                        cp_v = float(m_cp.group(1))
-                        if 0.2 <= cp_v <= 4.0:
-                            self.obs.cp = cp_v
-                    except ValueError:
-                        pass
-            if c.get("fix") and c["fix"] in pf.FIXES:
-                b = QtWidgets.QPushButton("Fix")
-                b.setToolTip(pf.FIXES[c["fix"]][0])
-                b.clicked.connect(lambda _=False, k=c["fix"]: self.do_fix(k))
-                self.table.setCellWidget(r, 3, b)
-        self.table.resizeRowsToContents()
+            m_cp = re.search(r"CP_DIST\s+([0-9.]+)\s*m", str(c.get("detail") or "")) if c.get("name") == "Collision prevention" else None
+            if m_cp:
+                try:
+                    cp_v = float(m_cp.group(1))
+                    if 0.2 <= cp_v <= 4.0:
+                        self.obs.cp = cp_v
+                except ValueError:
+                    pass
         # Apply local source warnings before reading the verdict aloud.
         if self.fl:
             self._refresh_live_table(self.fl)
+        path = pf.save_report(self.slog.dir, res)
+        self.view.show_results(res, os.path.relpath(path, REPO) if path and path.startswith(REPO) else path)
         self._update_verdict_banner(speak=True)
-        self.verdict.setToolTip(time.strftime("checked %H:%M:%S"))
         nf = sum(c["level"] == "fail" for c in res)
         nw = sum(c["level"] == "warn" for c in res)
-        self.msg("checks: %d FAIL, %d WARN, %d total" % (nf, nw, len(res)))
+        self.msg("checks: %d FAIL, %d WARN, %d total%s" % (nf, nw, len(res), ", full text in %s" % os.path.basename(path) if path else ""))
 
     def do_fix(self, key):
         if key == "motortest":
@@ -1572,7 +2084,11 @@ class Main(QtWidgets.QWidget):
                                 "from %s. Drone disarmed, on the ground?" % (
                                     "\n".join("%s = %g" % kv for kv in prof.items()), os.path.basename(pf.PROFILE))):
                 return
-        self.run_bg(title, lambda: fn(log=self.slog))
+
+        def done(ok, m):
+            self.msg("%s %s: %s" % (title, "OK" if ok else "FAILED", m))
+            self.view.show_action(None if ok else title, str(m))
+        self.run_bg(title, lambda: fn(log=self.slog), done)
 
     def do_motor_test(self):
         if not self.confirm("Motor test", "Each motor spins alone at 15 % for 2 s (motor 1, 2, 3, 4 = PX4 order).\n\n"
@@ -1860,13 +2376,13 @@ class Main(QtWidgets.QWidget):
                 ocv_s = " | OCV %.2f V/c%s" % (v_rest, " [sag-comp]" if sag_on else "")
             L["bat"].setText("%.2f V = %.2f V/cell (%dS), %s%s%s" % (bat_vv, per, cells, cur_s, rem_s, ocv_s))
             v_col = v_rest if (sag_on and v_rest is not None and per >= 3.35) else per
-            L["bat"].setStyleSheet("color:#43a047" if v_col >= 3.85 else ("color:#fb8c00" if v_col >= 3.70 else "color:#e53935"))
+            _css(L["bat"], "color:#43a047" if v_col >= 3.85 else ("color:#fb8c00" if v_col >= 3.70 else "color:#e53935"))
         elif v_fresh and fc:
             L["bat"].setText("no battery voltage (flight battery disconnected?)")
-            L["bat"].setStyleSheet("color:#e53935")
+            _css(L["bat"], "color:#e53935")
         else:
             L["bat"].setText("waiting for FC DDS telemetry" if running else "-")
-            L["bat"].setStyleSheet("color:#fb8c00" if running else "")
+            _css(L["bat"], "color:#fb8c00" if running else "")
 
         # 2. FC state / RC row (rich HTML badges)
         st_fc = fc.get("status") if (v_fresh and isinstance(fc.get("status"), dict)) else None
@@ -1929,7 +2445,7 @@ class Main(QtWidgets.QWidget):
 
             L["fc_state"].setText("%s %s %s %s %s" % (
                 arm_b, mode_b, rng_b, " ".join(f_badges), rc_b))
-            L["fc_state"].setStyleSheet("")
+            _css(L["fc_state"], "")
         elif v_fresh:
             L["fc_state"].setText(_pill("NO FC DDS", "#d32f2f") + " waiting for vehicle_status on TEL1")
         else:
@@ -1952,16 +2468,16 @@ class Main(QtWidgets.QWidget):
                     ratio = _num(esc.get("edt_v_ratio"))
                     r_s = (" V=%.2fx" % ratio) if ratio is not None else ""
                     L["esc"].setText("%s  [AM32 EDT drift suspect%s: temp unreliable]" % ("  ".join(parts), r_s))
-                    L["esc"].setStyleSheet("color:#0288d1")
+                    _css(L["esc"], "color:#0288d1")
                 else:
                     mc = _num(esc.get("max_c"))
                     L["esc"].setText("  ".join(parts) + ("  (max %.0f C)" % mc if mc is not None else ""))
-                    L["esc"].setStyleSheet("color:#e53935" if (mc is not None and mc >= 100) else (
+                    _css(L["esc"], "color:#e53935" if (mc is not None and mc >= 100) else (
                         "color:#fb8c00" if (mc is not None and mc >= 90) else (
                             "color:#43a047" if mc is not None else "")))
             else:
                 L["esc"].setText("no /fmu/out/esc_status over DDS" if v_fresh else "-")
-                L["esc"].setStyleSheet("")
+                _css(L["esc"], "")
 
         # 4. Autonomy / Offboard row + side panel label
         ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
@@ -2007,7 +2523,7 @@ class Main(QtWidgets.QWidget):
                 else:
                     detail = " | %s" % why_h
             elif not rdy.get("ok") and fails:
-                detail = " | wait: " + ", ".join(str(x) for x in fails[:3])
+                detail = " | wait: " + ", ".join(str(x) for x in fails)
             txt = "%s%s%s" % (ost, dry_s, detail)
             sc = ob.get("rc_rth") if isinstance(ob.get("rc_rth"), dict) else None
             if sc and sc.get("aux_index"):
@@ -2021,22 +2537,20 @@ class Main(QtWidgets.QWidget):
                     "#fb8c00" if ost == "HOLDING" else ("#43a047" if rdy.get("ok") else C_DIM)))
             if "autonomy" in L:
                 L["autonomy"].setText(txt)
-                L["autonomy"].setStyleSheet("color:%s" % col)
+                _css(L["autonomy"], "color:%s" % col)
             if "pad_toggle" in self.b:
                 pad_en = bool(rth_d.get("pad_guidance_enabled", False))
                 self.b["pad_toggle"].setText("Pad guide: ON" if pad_en else "Pad guide: OFF")
-                self.b["pad_toggle"].setStyleSheet("color:#43a047;font-weight:bold" if pad_en else "")
-            self.aut_lbl.setText(txt)
-            self.aut_lbl.setStyleSheet("color:%s;font-weight:bold" % col)
+                _css(self.b["pad_toggle"], "color:#43a047;font-weight:bold" if pad_en else "")
+            self._say_autonomy(txt, "color:%s;font-weight:bold" % col)
         else:
             if "autonomy" in L:
                 L["autonomy"].setText("offboard_node offline")
-                L["autonomy"].setStyleSheet("")
+                _css(L["autonomy"], "")
             if "pad_toggle" in self.b:
                 self.b["pad_toggle"].setText("Pad guide: -")
-                self.b["pad_toggle"].setStyleSheet("")
-            self.aut_lbl.setText("offboard_node offline (manual flight)")
-            self.aut_lbl.setStyleSheet("color:%s" % C_DIM)
+                _css(self.b["pad_toggle"], "")
+            self._say_autonomy("offboard_node offline (manual flight)", "color:%s" % C_DIM)
 
         # 4b. R&D Tech Stack status pills
         if "tech" in L:
@@ -2098,10 +2612,15 @@ class Main(QtWidgets.QWidget):
                 elif am_st == "searching" and chk > 0:
                     bits.append("checked %d" % chk)
                 note, _sure = map_note(am)
+                if not note and am.get("away"):
+                    note = "no lock: take-off spot not in the map?"
                 if note:
                     bits.append(note)
+                mp = v.get("map_place") if isinstance(v.get("map_place"), dict) else {}
+                if isinstance(mp.get("xy"), (list, tuple)) and len(mp["xy"]) == 2:      # to note down a point for a mission
+                    bits.append("here x %.2f y %.2f%s" % (mp["xy"][0], mp["xy"][1], "" if mp.get("sure") else " (not sure)"))
                 L["auto_map"].setText(" | ".join(bits))
-                L["auto_map"].setStyleSheet(
+                _css(L["auto_map"], 
                     "color:#fb8c00" if note else "color:#43a047" if am_st in ("matched", "ready") else (
                         "color:#0a84ff" if am_st == "updating" else (
                             "color:#fb8c00" if am_st in ("searching", "building") else "")))
@@ -2109,14 +2628,14 @@ class Main(QtWidgets.QWidget):
                 sm = v["self_map"]
                 L["auto_map"].setText("self-map: %s (%d scans, %d builds)" % (
                     sm.get("state", "?"), int(_num(sm.get("scans"), 0)), int(_num(sm.get("builds"), 0))))
-                L["auto_map"].setStyleSheet("color:#43a047" if sm.get("state") == "ready" else "color:#fb8c00")
+                _css(L["auto_map"], "color:#43a047" if sm.get("state") == "ready" else "color:#fb8c00")
             else:
                 L["auto_map"].setText("-" if not running else "waiting for lidar map state")
-                L["auto_map"].setStyleSheet("")
+                _css(L["auto_map"], "")
 
     def _refresh_live_table(self, fl):
         """Update live telemetry check rows in-place without resetting static USB parameter check rows."""
-        if not self.checks or self.table.rowCount() == 0 or not isinstance(fl, dict) or not fl:
+        if not self.checks or not isinstance(fl, dict) or not fl:
             return
         updates = {}
         v = fl.get("vio_px4") if isinstance(fl.get("vio_px4"), dict) else None
@@ -2197,8 +2716,8 @@ class Main(QtWidgets.QWidget):
             r = _num(o.get("rate_hz"), 0.0)
             lvl = "ok" if r >= 6 else ("warn" if r >= 3 else "fail")
             args_v = fl.get("vio_args") if isinstance(fl.get("vio_args"), dict) else {}
-            if not o.get("depth") or (args_v.get("lidar", True) and not o.get("lidar")):
-                lvl = "warn" if lvl == "ok" else lvl
+            if (o.get("depth_on", True) and not o.get("depth")) or (args_v.get("lidar", True) and not o.get("lidar")):
+                lvl = "fail"
             dhz = _num(o.get("depth_hz"))
             if dhz is not None and dhz < 3:
                 lvl = "warn" if lvl == "ok" else lvl
@@ -2237,7 +2756,7 @@ class Main(QtWidgets.QWidget):
                 else:
                     cells = max(1, int(_num(bat.get("cell_count"), 4)))
                     per = bat_vv / cells
-                    lvl = "ok" if per >= 3.85 else ("warn" if per >= 3.7 else "fail")
+                    lvl = "fail" if per > 4.3 else "ok" if per >= 3.85 else ("warn" if per >= 3.7 else "fail")     # > 4.3: wrong cell count
                     rem = _num(bat.get("remaining"))
                     pct_s = (", %.0f %%" % (rem if rem > 1.05 else rem * 100.0)) if (rem is not None and rem >= 0) else ""
                     armed_tbl = bool(st_fc and _age(st_fc) <= 3.5 and st_fc.get("arming_state") == 2)
@@ -2297,28 +2816,17 @@ class Main(QtWidgets.QWidget):
         if not updates:
             return
         lvl_changed = False
-        nrows = min(len(self.checks), self.table.rowCount())
-        for r in range(nrows):
-            nm = self.checks[r]["name"]
+        for r, c in enumerate(self.checks):
+            nm = c["name"]
             upd = updates.get(nm)
             if upd is None and nm.startswith("VIO -> FC"):
                 upd = updates.get("VIO -> FC")
-            if upd is None:
+            if upd is None or (c["level"], c["detail"]) == upd:
                 continue
-            lvl, det = upd
-            if self.checks[r]["level"] != lvl:
-                self.checks[r]["level"] = lvl
-                it0 = self.table.item(r, 0)
-                if it0 is not None:
-                    it0.setText(lvl.upper())
-                    it0.setForeground(QtGui.QColor(LEVEL_COL[lvl]))
-                lvl_changed = True
-            if self.checks[r]["detail"] != det:
-                self.checks[r]["detail"] = det
-                it2 = self.table.item(r, 2)
-                if it2 is not None:
-                    it2.setText(det)
-                self.table.resizeRowToContents(r)
+            lvl_changed |= c["level"] != upd[0]
+            c["level"], c["detail"] = upd
+            self.view.changed(r)
+        self.view.flush()
         if lvl_changed:
             self._update_verdict_banner(speak=False)
 
@@ -2328,16 +2836,17 @@ class Main(QtWidgets.QWidget):
         L = self.lbl
         if self.st is None:
             L["link"].setText("Jetson not reachable (radio 10.5.0.2 / cable 192.168.55.1 / 5G AP / Wi-Fi)")
-            L["link"].setStyleSheet("color:#e53935")
+            _css(L["link"], "color:#e53935")
             self.update_buttons()
             return
         st = self.st
         self._sync_lidar_maps(st)
-        scan_warn = self.link.name in ("wifi_ap", "wifi") and pf.gnome_settings_running()
+        scan_warn = self.fpoll.scan_warn
         L["link"].setText("%s, %.0f ms%s" % (
             self.link.name, _num(self.link.rtt, 0.0) * 1000,
-            " — close GNOME Settings (Wi-Fi scanning!)" if scan_warn else ""))
-        L["link"].setStyleSheet("color:#43a047" if (self.link.name in ("radio", "wifi_ap", "cable") and not scan_warn) else "color:#fb8c00")
+            " — close GNOME Settings (Wi-Fi scanning!)" if scan_warn else (
+                ". Jetson radio: %s" % st["radio"] if self.link.name == "radio" and st.get("radio") else "")))
+        _css(L["link"], "color:#43a047" if (self.link.name in ("radio", "wifi_ap", "cable") and not scan_warn) else "color:#fb8c00")
         sy = st.get("sys") if isinstance(st.get("sys"), dict) else {}
         L["jet"].setText("load %.1f, %s MB free, %.0f C, %s GB disk" % (
             _num(sy.get("load"), 0.0), sy.get("mem_mb"), _num(sy.get("temp_c"), 0.0), sy.get("disk_free_gb")))
@@ -2365,24 +2874,24 @@ class Main(QtWidgets.QWidget):
             L["rec"].setText("%s %s  %.0f / %d s, %.2f GB" % (
                 tag, rec.get("name", "?"), _num(rec.get("elapsed"), 0.0), int(_num(rec.get("max_s"), 0)),
                 _num(rec.get("bytes"), 0.0) / 1e9))
-            L["rec"].setStyleSheet("color:#e53935")
+            _css(L["rec"], "color:#e53935")
         else:
             last = rec.get("last") if isinstance(rec.get("last"), dict) else None
             idle_s = "auto-ready (on arm)" if rec.get("auto_log", self.rec_auto.isChecked()) else "off"
             L["rec"].setText(idle_s + ("  (last %s, %.0f s, %s)" % (
                 last.get("name", "?"), _num(last.get("duration_s"), 0.0), last.get("stop", "?")) if last else ""))
-            L["rec"].setStyleSheet("color:#43a047" if rec.get("auto_log", self.rec_auto.isChecked()) else "")
+            _css(L["rec"], "color:#43a047" if rec.get("auto_log", self.rec_auto.isChecked()) else "")
         args = st.get("vio_args") if isinstance(st.get("vio_args"), dict) else {}
         if not st.get("vio_running"):
             L["vio"].setText("not running: Start VIO (flight)")
-            L["vio"].setStyleSheet("color:#e53935")
+            _css(L["vio"], "color:#e53935")
         else:
             inited = (st.get("cam") if isinstance(st.get("cam"), dict) else {}).get("initialised")
             m_tag = (", map %s" % args["lidar_map"]) if args.get("lidar_map") else ""
             sup_tag = ", sup" if args.get("supervisor") else ""
             L["vio"].setText("%s%s%s, %s" % (args.get("mode", "bench"), sup_tag, m_tag,
                                              "initialised" if inited else "initialising: keep still"))
-            L["vio"].setStyleSheet("color:#43a047" if inited and args.get("mode") == "flight" else "color:#fb8c00")
+            _css(L["vio"], "color:#43a047" if inited and args.get("mode") == "flight" else "color:#fb8c00")
         self.update_buttons()
 
     def on_vio(self, v):
@@ -2444,7 +2953,7 @@ class Main(QtWidgets.QWidget):
         if not fl:
             self._update_fc_hud(None, running)
             L["fc"].setText(pos.detail)
-            L["fc"].setStyleSheet("color:#e53935" if running else "")
+            _css(L["fc"], "color:#e53935" if running else "")
             if running:
                 self._refresh_live_table({"running": True})
             self.stage.update()
@@ -2475,7 +2984,7 @@ class Main(QtWidgets.QWidget):
                     L["fc"].setText("%s: %s%s; %.1f Hz, publish lag %s, q %s%s%s%s, session %s" % (
                         pos.label, pos.detail, " hover_hold" if v.get("hover_hold") else "",
                         rate_v, lag, v.get("q"), why, std_s, lid_s, v.get("session")))
-                L["fc"].setStyleSheet("color:#43a047" if ok else "color:#fb8c00")
+                _css(L["fc"], "color:#43a047" if ok else "color:#fb8c00")
             a_xyz = _xyz(v.get("att_deg")) or (0.0, 0.0, 0.0)
             e_xyz = _xyz(v.get("ekf_pos"))
             e_xy = _xy(v.get("ekf_pos"))
@@ -2491,7 +3000,7 @@ class Main(QtWidgets.QWidget):
         else:
             if labels_due:
                 L["fc"].setText(pos.detail if running else "flight mode not running")
-                L["fc"].setStyleSheet("color:#e53935" if running else "")
+                _css(L["fc"], "color:#e53935" if running else "")
 
         o = fl.get("obstacles") if isinstance(fl.get("obstacles"), dict) else None
         sbins = _sanitize_bins(o.get("bins")) if (o and _age(o) < 2) else None
@@ -2511,7 +3020,7 @@ class Main(QtWidgets.QWidget):
                     o_rate, "on" if o.get("lidar") else "OFF", "on" if o.get("depth") else "OFF",
                     o.get("depth_hz", "-"), o.get("depth_in_hz", "-"),
                     "%d cm at %d deg" % (near, int(round(k * inc_d))) if near is not None else "-"))
-                L["obs"].setStyleSheet("color:#43a047" if o_rate >= 8 else "color:#fb8c00")
+                _css(L["obs"], "color:#43a047" if o_rate >= 8 else "color:#fb8c00")
             d_img = o.get("depth_img")
             if isinstance(d_img, str) and d_img and d_img != self._last_depth_b64:
                 try:
@@ -2534,10 +3043,10 @@ class Main(QtWidgets.QWidget):
             self.obs.note = "no data"
             if labels_due:
                 L["obs"].setText("no obstacle state")
-                L["obs"].setStyleSheet("color:#e53935" if running else "")
+                _css(L["obs"], "color:#e53935" if running else "")
 
         ob = fl.get("offboard") if isinstance(fl.get("offboard"), dict) else None
-        for v_key, v_text, v_prio, v_cd in self.voice_monitor.update(ob, v, now_m):
+        for v_key, v_text, v_prio, v_cd in self.voice_monitor.update(ob, v, now_m, o):
             if self.announcer.speak(v_key, v_text, priority=v_prio, cooldown_s=v_cd, now=now_m):
                 self.slog.write("voice", {"key": v_key, "text": v_text})
                 self.msg("voice: %s" % v_text)
@@ -2566,6 +3075,9 @@ class Main(QtWidgets.QWidget):
                 "belly_fps": round(self.belly.fps(), 1), "belly_stalls": self.belly.gaps(),
                 "ir_fps": round(self.ir.fps(), 1), "ir_stalls": self.ir.gaps(),
             }
+            if self._radio and self._radio["age"] is not None and self._radio["age"] <= 3:
+                slim["radio"] = {k: self._radio[k] for k in ("level", "rssi", "snr", "raw_loss", "recovered", "lost", "tunnel_lost")}
+                slim["radio"]["jetson"] = self.st.get("radio") if isinstance(self.st, dict) else None  # temperature, TX power, driver drops
             jclk = _num(fl.get("jetson_clock_s"))
             if jclk is not None:
                 slim["jetson_clock_skew_s"] = round(now - jclk, 2)
@@ -2646,12 +3158,29 @@ class Main(QtWidgets.QWidget):
         if pos_xyz is None or _age(v) > 2:
             self.msg("set home: no EKF position (VIO / DDS not running)")
             return
-        self._set_home(pos_xyz, "set by hand %s" % time.strftime("%H:%M:%S"))
+        why = "set by hand %s" % time.strftime("%H:%M:%S")
         ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
-        if isinstance(ob, dict) and _age(ob) < 3.5:
-            att = _xyz(v.get("att_deg")) or (0.0, 0.0, 0.0)
-            payload = {"n": pos_xyz[0], "e": pos_xyz[1], "d": pos_xyz[2], "yaw": math.radians(att[2])}
-            threading.Thread(target=lambda: self._post_jetson("/home/set", payload, timeout=2.0), daemon=True).start()
+        if not (isinstance(ob, dict) and _age(ob) < 3.5):
+            self._set_home(pos_xyz, why)
+            return
+        att = _xyz(v.get("att_deg")) or (0.0, 0.0, 0.0)
+        payload = {"n": pos_xyz[0], "e": pos_xyz[1], "d": pos_xyz[2], "yaw": math.radians(att[2])}
+
+        def _done_home(ok, msg):
+            # The drone refuses while a mission or RTH runs: the point on the map must not move then either
+            if ok:
+                self._set_home(pos_xyz, why)
+            else:
+                self.msg("set home refused: %s" % msg)
+
+        def post():                 # not run_bg(): that greys out every button, RTH and cancel too, until the answer is there
+            try:
+                r = self._post_jetson("/home/set", payload, timeout=2.0)
+                ok, msg = bool(r.get("ok")), r.get("msg") or r.get("state") or str(r)
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, "%s: %s" % (type(e).__name__, e)
+            self.done_sig.emit(("set home", ok, msg, _done_home))
+        threading.Thread(target=post, daemon=True).start()
 
     # ---------- painting (called by Stage.paintEvent)
     def _fresh(self):
@@ -2679,6 +3208,8 @@ class Main(QtWidgets.QWidget):
         fail_thr = 3.60 if armed else 3.70
         warn_thr = 3.70 if armed else 3.85
         lvl = "ok" if per >= warn_thr else ("warn" if per >= fail_thr else "fail")
+        if per > 4.3:       # wrong cell count: an empty 4S read as 3S looks full
+            lvl = "fail"
         return "%.1fV (%.2f/c)" % (vv, per), lvl
 
     def _esc_hud(self, fc):
@@ -2766,17 +3297,29 @@ class Main(QtWidgets.QWidget):
     def paint_main_overlay(self, g, r, name):
         note = {"belly": lambda: self._video_note(self.belly), "ir": lambda: self._video_note(self.ir),
                 "map": lambda: "north up", "radar": lambda: self.obs.note}[name]()
-        _chip(g, r.left() + 10, r.top() + 10, "%s   %s" % (Stage.TITLE[name], note), QtGui.QColor(0, 0, 0, 150),
+        note_r = _chip(g, r.left() + 10, r.top() + 10, "%s   %s" % (Stage.TITLE[name], note), QtGui.QColor(0, 0, 0, 150),
               "#ffffff", 13, False)
         warns = self._warnings()
         if warns:
-            x = r.center().x()
             fm = _font(g, 15, True)
-            total = sum(fm.horizontalAdvance(t) + 26 for t, _l in warns)
-            x -= total / 2.0
+            rows, room = [[]], r.width() - 2 * (note_r.right() - r.left() + 10)  # beside the title; what does not fit goes into rows below it
+            y = r.top() + 10
+            if sum(fm.horizontalAdvance(t) + 26 for t, _l in warns) > room:
+                y, room = note_r.bottom() + 8, r.width() - 20
+            used = 0.0
             for t, lvl in warns:
-                rr = _chip(g, x, r.top() + 10, t, LVL_HUD[lvl], "#ffffff" if lvl != "warn" else "#1a1200", 15, True)
-                x = rr.right() + 10
+                w = fm.horizontalAdvance(t) + 26
+                if rows[-1] and used + w > room:
+                    rows.append([])
+                    used = 0.0
+                rows[-1].append((t, lvl, w))
+                used += w
+            for row in rows:
+                x = r.center().x() - sum(w for _t, _l, w in row) / 2.0
+                for t, lvl, _w in row:
+                    rr = _chip(g, x, y, t, LVL_HUD[lvl], "#ffffff" if lvl != "warn" else "#1a1200", 15, True)
+                    x = rr.right() + 10
+                y = rr.bottom() + 6
 
     def paint_topbar(self, g, r, stage):
         grad = QtGui.QLinearGradient(0, r.top(), 0, r.bottom())
@@ -2809,7 +3352,7 @@ class Main(QtWidgets.QWidget):
         else:
             vt, vc = ("READY  %d warn" % nw) if nw else "READY", "#b35c00" if nw else "#1f7a3a"
         rr = _chip(g, x + 6, y, vt, vc, px=14, h=h)
-        stage.hits.append((rr, lambda: self.tabs.setCurrentIndex(0)))
+        stage.top_hits.append((rr, self.show_checks_tab))
         x = rr.right() + 8
         ob = (self.fl or {}).get("offboard") if isinstance(self.fl, dict) else None
         if isinstance(ob, dict) and _age(ob) < 3.5:
@@ -2847,7 +3390,7 @@ class Main(QtWidgets.QWidget):
                 elif am_st == "updating":
                     mt, mc = "MAP UPDATING", C_BLUE
                 else:
-                    mt, mc = "MAP %s" % am_st.upper(), "#b35c00"
+                    mt, mc = ("NO MAP: OTHER TAKE-OFF SPOT?" if am.get("away") else "MAP %s" % am_st.upper()), "#b35c00"
                 rr = _chip(g, x, y, mt, mc, px=13, h=h)
                 x = rr.right() + 8
 
@@ -3011,40 +3554,51 @@ class Main(QtWidgets.QWidget):
                               (ev_vel_lbl, "cs_ev_vel"), ("rng hgt", "cs_rng_hgt")) if ekf.get(k)]
         _text(g, r.left(), r.bottom() - 4, "EKF fuses: " + (", ".join(fus) if fus else "-"), C_DIM, 12, shadow=False)
 
-    def on_ir(self, data):
-        if self.irpoller.udp_recent(2.5):
+    def on_ir(self, img):
+        if self.irpoller.udp_recent(2.5) or img.isNull():
             return
-        img = QtGui.QImage.fromData(data)
-        if not img.isNull():
-            self.ir.http_img = img
-            self.ir.http_mono = time.monotonic()
-            self.stage.update()
+        self.ir.http_img = img
+        self.ir.http_mono = time.monotonic()
+        self.stage.update_view("ir")
 
     def _on_video(self):
         self.belly.take()
-        self.stage.update()
+        self.stage.update_view("belly")
 
     def _on_ir_video(self):
         self.ir.take()
         self.irpoller.mark_udp()
-        self.stage.update()
+        self.stage.update_view("ir")
+
+    _radio_t, _radio = -1e9, None
 
     def tick(self):
+        flying = self._fresh()[2].get("arming_state") == 2
+        if flying != self._flying:
+            self._flying = flying
+            if flying and self.view.big.isChecked():
+                self.view.big.setChecked(False)  # the buttons and the picture back
+            self.vsplit.arrange()
         belly_on = self.belly.active(2.0)
         ir_on = self.ir.active(2.5)
         ir_http = not ir_on and self.ir.http_img is not None and (time.monotonic() - self.ir.http_mono) < 4.0
-        s = wfb_local("video_rx")
+        now = time.monotonic()
+        if now - self._radio_t >= 1.0:      # the receiver writes one line per second
+            self._radio_t, self._radio = now, link_quality()
+        q = self._radio
+        radio_on = q["age"] is not None and q["age"] <= 3
         belly_s = "belly %s" % self._video_note(self.belly) if belly_on else "belly waiting (:5600)"
         ir_s = "IR %s" % self._video_note(self.ir) if ir_on else ("IR HTTP jpg" if ir_http else "IR waiting (:5601)")
-        if s is not None and s["age"] <= 3:
-            txt = "%s, %s | wfb %s dBm, %d pkt/s, lost %d" % (belly_s, ir_s, s["rssi"], s["packets"], s["lost"])
+        if radio_on:
+            txt = "%s, %s | %s%s" % (belly_s, ir_s, q["text"], (". " + q["advice"]) if q["advice"] else "")
         elif belly_on or ir_on or self.link.name != "none":
             via = self.link.name if self.link.name != "none" else "UDP"
             txt = "%s, %s via %s" % (belly_s, ir_s, via)
         else:
             txt = "no link / video (:5600/:5601) — 5 GHz Hotspot or Start radio link"
         self.lbl["video"].setText(txt)
-        self.lbl["video"].setStyleSheet("color:#43a047" if belly_on and ir_on else (
+        poor = radio_on and q["level"] in ("weak", "bad")
+        _css(self.lbl["video"], "color:#43a047" if belly_on and ir_on and not poor else (
             "color:#fb8c00" if (belly_on or ir_on or self.link.name != "none") else ""))
         self.update_buttons()
         self.stage.update()

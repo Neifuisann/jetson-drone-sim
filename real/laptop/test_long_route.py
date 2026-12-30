@@ -98,6 +98,36 @@ def test_waypoint_moves_only_within_the_slack_and_in_sight():
     assert q is None or q[0] < 3.0
 
 
+def crate(g):
+    wall(g, [(n, e) for n in np.arange(2.5, 3.51, .1) for e in np.arange(-0.5, 0.51, .1)])
+
+
+def test_waypoint_close_behind_a_crate_moves_away_from_it():
+    """SITL 2026-12-30: point 0.4 m behind a crate, nothing beside it in sight from in front. Hovered 30 s, then flew home."""
+    g = grid()
+    crate(g)
+    goal = (4.05, 0.0)
+    assert g.free_near(goal, (0.0, 0.0), 0.6) is None                       # the rule until then
+    q = g.free_near(goal, (0.0, 0.0), 0.6, 0.2)
+    assert q is not None and q[0] > goal[0] and np.hypot(q[0] - goal[0], q[1] - goal[1]) <= 0.6
+    assert not g.blocked[g.world_to_cell(*q)]
+    s = mn.AStarSearch(g, (0.0, 0.0), q, 0.25)
+    while s.advance(2000) == "running":
+        pass
+    assert s.status == "found" and not s.dead_end
+
+
+def test_waypoint_stays_unreachable_when_its_side_is_not_known():
+    g = grid()
+    crate(g)
+    assert g.free_near((3.4, 0.0), (0.0, 0.0), 0.6, 0.0) is None            # inside the crate
+    assert g.free_near((4.05, 0.0), (0.0, 0.0), 0.6, 0.6) is None           # 20 m flown, 0.6 m drift: it may be in front of it
+    g = grid()
+    wall(g, [(n, e) for n in (3.0, 4.2) for e in np.arange(-11.0, 11.0, .1)])   # between two walls, nowhere free
+    q = g.free_near((3.6, 0.0), (0.0, 0.0), 1.7, 0.1)
+    assert q is None or q[0] < 3.0                                          # never through a wall
+
+
 def test_goal_beyond_the_grid_is_approached():
     g = grid()
     path = g.plan_astar((0.0, 0.0), (0.0, 40.0))

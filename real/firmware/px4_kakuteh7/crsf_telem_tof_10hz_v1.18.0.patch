@@ -1,0 +1,305 @@
+diff --git a/boards/holybro/kakuteh7/src/board_config.h b/boards/holybro/kakuteh7/src/board_config.h
+index 99395ea..13b3ef1 100644
+--- a/boards/holybro/kakuteh7/src/board_config.h
++++ b/boards/holybro/kakuteh7/src/board_config.h
+@@ -124,6 +124,7 @@
+ #define HRT_TIMER_CHANNEL       1  /* use capture/compare channel 1 */
+ 
+ /* RC Serial port */
++#define BOARD_SUPPORTS_RC_SERIAL_PORT_OUTPUT
+ 
+ /* PWM input driver. Use FMU AUX5 pins attached to timer4 channel 2 */
+ 
+diff --git a/src/drivers/rc_input/crsf_telemetry.cpp b/src/drivers/rc_input/crsf_telemetry.cpp
+index fb557f8..214e9b6 100644
+--- a/src/drivers/rc_input/crsf_telemetry.cpp
++++ b/src/drivers/rc_input/crsf_telemetry.cpp
+@@ -65,6 +65,10 @@ bool CRSFTelemetry::update(const hrt_abstime &now)
+ 	case 3:
+ 		sent = send_flight_mode();
+ 		break;
++
++	case 4:
++		sent = send_baro_altitude();
++		break;
+ 	}
+ 
+ 	_last_update = now;
+@@ -75,22 +79,26 @@ bool CRSFTelemetry::update(const hrt_abstime &now)
+ 
+ bool CRSFTelemetry::send_battery()
+ {
+-	battery_status_s battery_status;
++	battery_status_s battery_status{};
+ 
+-	if (!_battery_status_sub.update(&battery_status)) {
++	if (!_battery_status_sub.copy(&battery_status) || battery_status.timestamp == 0) {
+ 		return false;
+ 	}
+ 
+-	uint16_t voltage = battery_status.voltage_v * 10;
+-	uint16_t current = battery_status.current_a * 10;
+-	int fuel = battery_status.discharged_mah;
+-	uint8_t remaining = battery_status.remaining * 100;
++	const uint16_t voltage = PX4_ISFINITE(battery_status.voltage_v)
++				 ? static_cast<uint16_t>(lroundf(math::constrain(battery_status.voltage_v * 10.0f, 0.0f, 65535.0f))) : 0;
++	const uint16_t current = PX4_ISFINITE(battery_status.current_a)
++				 ? static_cast<uint16_t>(lroundf(math::constrain(battery_status.current_a * 10.0f, 0.0f, 65535.0f))) : 0;
++	const int fuel = PX4_ISFINITE(battery_status.discharged_mah)
++			 ? static_cast<int>(lroundf(math::constrain(battery_status.discharged_mah, 0.0f, 16777215.0f))) : 0;
++	const uint8_t remaining = PX4_ISFINITE(battery_status.remaining)
++				  ? static_cast<uint8_t>(lroundf(math::constrain(battery_status.remaining * 100.0f, 0.0f, 100.0f))) : 0;
+ 	return crsf_send_telemetry_battery(_uart_fd, voltage, current, fuel, remaining);
+ }
+ 
+ bool CRSFTelemetry::send_gps()
+ {
+-	sensor_gps_s vehicle_gps_position;
++	sensor_gps_s vehicle_gps_position{};
+ 
+ 	if (!_vehicle_gps_position_sub.update(&vehicle_gps_position)) {
+ 		return false;
+@@ -98,9 +106,11 @@ bool CRSFTelemetry::send_gps()
+ 
+ 	int32_t latitude = static_cast<int32_t>(round(vehicle_gps_position.latitude_deg * 1e7));
+ 	int32_t longitude = static_cast<int32_t>(round(vehicle_gps_position.longitude_deg * 1e7));
+-	uint16_t groundspeed = vehicle_gps_position.vel_d_m_s / 3.6f * 10.f;
++	uint16_t groundspeed = PX4_ISFINITE(vehicle_gps_position.vel_m_s)
++			       ? static_cast<uint16_t>(lroundf(math::constrain(vehicle_gps_position.vel_m_s * 36.0f, 0.0f, 65535.0f))) : 0;
+ 	uint16_t gps_heading = math::degrees(vehicle_gps_position.cog_rad) * 100.f;
+-	uint16_t altitude = static_cast<int16_t>(round(vehicle_gps_position.altitude_msl_m + 1.0));
++	uint16_t altitude = PX4_ISFINITE(vehicle_gps_position.altitude_msl_m)
++			    ? static_cast<uint16_t>(round(math::constrain(vehicle_gps_position.altitude_msl_m + 1000.0, 0.0, 65535.0))) : 1000;
+ 	uint8_t num_satellites = vehicle_gps_position.satellites_used;
+ 
+ 	return crsf_send_telemetry_gps(_uart_fd, latitude, longitude, groundspeed,
+@@ -124,64 +134,123 @@ bool CRSFTelemetry::send_attitude()
+ 
+ bool CRSFTelemetry::send_flight_mode()
+ {
+-	vehicle_status_s vehicle_status;
++	vehicle_status_s vehicle_status{};
+ 
+-	if (!_vehicle_status_sub.update(&vehicle_status)) {
++	if (!_vehicle_status_sub.copy(&vehicle_status) || vehicle_status.timestamp == 0) {
+ 		return false;
+ 	}
+ 
+-	const char *flight_mode = "(unknown)";
++	const bool armed = (vehicle_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED);
++	const char *flight_mode = armed ? "Unknown" : "DIS:Unknown";
+ 
+ 	switch (vehicle_status.nav_state) {
+ 	case vehicle_status_s::NAVIGATION_STATE_MANUAL:
+-		flight_mode = "Manual";
++		flight_mode = armed ? "Manual" : "DIS:Man";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_ALTCTL:
+-		flight_mode = "Altitude";
++		flight_mode = armed ? "Altitude" : "DIS:Alt";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_ALTITUDE_CRUISE:
+-		flight_mode = "Altitude Cruise";
++		flight_mode = armed ? "AltCruise" : "DIS:AltCrs";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_POSCTL:
+-		flight_mode = "Position";
++		flight_mode = armed ? "Position" : "DIS:Pos";
++		break;
++
++	case vehicle_status_s::NAVIGATION_STATE_POSITION_SLOW:
++		flight_mode = armed ? "PosSlow" : "DIS:PosSlw";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_AUTO_RTL:
+-		flight_mode = "Return";
++		flight_mode = armed ? "Return" : "DIS:Return";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION:
+-		flight_mode = "Mission";
++		flight_mode = armed ? "Mission" : "DIS:Mission";
+ 		break;
+ 
+-	case vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER:
+-	case vehicle_status_s::NAVIGATION_STATE_DESCEND:
+ 	case vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF:
++		flight_mode = armed ? "Takeoff" : "DIS:Takeoff";
++		break;
++
++	case vehicle_status_s::NAVIGATION_STATE_AUTO_LOITER:
++		flight_mode = armed ? "Hold" : "DIS:Hold";
++		break;
++
+ 	case vehicle_status_s::NAVIGATION_STATE_AUTO_LAND:
+-	case vehicle_status_s::NAVIGATION_STATE_AUTO_FOLLOW_TARGET:
++		flight_mode = armed ? "Land" : "DIS:Land";
++		break;
++
+ 	case vehicle_status_s::NAVIGATION_STATE_AUTO_PRECLAND:
+-		flight_mode = "Auto";
++		flight_mode = armed ? "PrecLand" : "DIS:PrecLnd";
++		break;
++
++	case vehicle_status_s::NAVIGATION_STATE_DESCEND:
++		flight_mode = armed ? "Descend" : "DIS:Descend";
++		break;
++
++	case vehicle_status_s::NAVIGATION_STATE_AUTO_FOLLOW_TARGET:
++		flight_mode = armed ? "Follow" : "DIS:Follow";
++		break;
++
++	case vehicle_status_s::NAVIGATION_STATE_ORBIT:
++		flight_mode = armed ? "Orbit" : "DIS:Orbit";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_ACRO:
+-		flight_mode = "Acro";
++		flight_mode = armed ? "Acro" : "DIS:Acro";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_TERMINATION:
+-		flight_mode = "Terminate";
++		flight_mode = armed ? "Terminate" : "DIS:Term";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_OFFBOARD:
+-		flight_mode = "Offboard";
++		flight_mode = armed ? "Offboard" : "DIS:Offbrd";
+ 		break;
+ 
+ 	case vehicle_status_s::NAVIGATION_STATE_STAB:
+-		flight_mode = "Stabilized";
++		flight_mode = armed ? "Stabilized" : "DIS:Stab";
+ 		break;
+ 	}
+ 
+ 	return crsf_send_telemetry_flight_mode(_uart_fd, flight_mode);
+ }
++
++bool CRSFTelemetry::send_baro_altitude()
++{
++	vehicle_local_position_s local_pos{};
++
++	if (!_vehicle_local_position_sub.copy(&local_pos) || local_pos.timestamp == 0) {
++		return false;
++	}
++
++	float altitude_m = 0.0f;
++
++	if (local_pos.dist_bottom_valid && PX4_ISFINITE(local_pos.dist_bottom)) {
++		// PB04 ToF height above ground level (AGL)
++		altitude_m = math::constrain(local_pos.dist_bottom, 0.0f, 50.0f);
++
++	} else if (local_pos.z_valid && PX4_ISFINITE(local_pos.z)) {
++		// Fallback to EKF local altitude (-z in NED); keep alt_dm + 10000 in [0, 32767] (bit 15 = 0)
++		altitude_m = math::constrain(-local_pos.z, -1000.0f, 2276.0f);
++
++	} else {
++		return false;
++	}
++
++	const int32_t altitude_dm = static_cast<int32_t>(lroundf(altitude_m * 10.0f));
++	const uint16_t altitude_packed = static_cast<uint16_t>(math::constrain<int32_t>(altitude_dm + 10000, 0, 32767));
++
++	int16_t vertical_speed_cms = 0;
++
++	if (local_pos.v_z_valid && PX4_ISFINITE(local_pos.vz)) {
++		const float vz_up_cms = math::constrain(-local_pos.vz * 100.0f, -32767.0f, 32767.0f);
++		vertical_speed_cms = static_cast<int16_t>(lroundf(vz_up_cms));
++	}
++
++	return crsf_send_telemetry_baro_altitude(_uart_fd, altitude_packed, vertical_speed_cms);
++}
+diff --git a/src/drivers/rc_input/crsf_telemetry.h b/src/drivers/rc_input/crsf_telemetry.h
+index 910a0ec..92b2594 100644
+--- a/src/drivers/rc_input/crsf_telemetry.h
++++ b/src/drivers/rc_input/crsf_telemetry.h
+@@ -42,6 +42,7 @@
+ #include <uORB/Subscription.hpp>
+ #include <uORB/topics/battery_status.h>
+ #include <uORB/topics/vehicle_attitude.h>
++#include <uORB/topics/vehicle_local_position.h>
+ #include <uORB/topics/sensor_gps.h>
+ #include <uORB/topics/vehicle_status.h>
+ #include <drivers/drv_hrt.h>
+@@ -77,15 +78,17 @@ private:
+ 	bool send_gps();
+ 	bool send_attitude();
+ 	bool send_flight_mode();
++	bool send_baro_altitude();
+ 
+ 	uORB::Subscription _vehicle_gps_position_sub{ORB_ID(vehicle_gps_position)};
+ 	uORB::Subscription _battery_status_sub{ORB_ID(battery_status)};
+ 	uORB::Subscription _vehicle_attitude_sub{ORB_ID(vehicle_attitude)};
+ 	uORB::Subscription _vehicle_status_sub{ORB_ID(vehicle_status)};
++	uORB::Subscription _vehicle_local_position_sub{ORB_ID(vehicle_local_position)};
+ 
+ 	hrt_abstime _last_update{0};
+ 
+-	static constexpr int num_data_types{4}; ///< number of different telemetry data types
++	static constexpr int num_data_types{5}; ///< number of different telemetry data types
+ 	int _next_type{0};
+ 
+ 	int _uart_fd;
+diff --git a/src/lib/rc/crsf.cpp b/src/lib/rc/crsf.cpp
+index 383a0fb..86dcd0d 100644
+--- a/src/lib/rc/crsf.cpp
++++ b/src/lib/rc/crsf.cpp
+@@ -62,6 +62,7 @@
+ enum class crsf_frame_type_t : uint8_t {
+ 	gps = 0x02,
+ 	battery_sensor = 0x08,
++	baro_altitude = 0x09,
+ 	link_statistics = 0x14,
+ 	rc_channels_packed = 0x16,
+ 	attitude = 0x1E,
+@@ -79,6 +80,7 @@ enum class crsf_frame_type_t : uint8_t {
+ enum class crsf_payload_size_t : uint8_t {
+ 	gps = 15,
+ 	battery_sensor = 8,
++	baro_altitude = 4,
+ 	link_statistics = 10,
+ 	rc_channels = 22, ///< 11 bits per channel * 16 channels = 22 bytes.
+ 	attitude = 6,
+@@ -458,6 +460,17 @@ bool crsf_send_telemetry_attitude(int uart_fd, int16_t pitch, int16_t roll, int1
+ 	return write(uart_fd, buf, offset) == offset;
+ }
+ 
++bool crsf_send_telemetry_baro_altitude(int uart_fd, uint16_t altitude_packed, int16_t vertical_speed)
++{
++	uint8_t buf[(uint8_t)crsf_payload_size_t::baro_altitude + 4];
++	int offset = 0;
++	write_frame_header(buf, offset, crsf_frame_type_t::baro_altitude, (uint8_t)crsf_payload_size_t::baro_altitude);
++	write_uint16_t(buf, offset, altitude_packed);
++	write_uint16_t(buf, offset, static_cast<uint16_t>(vertical_speed));
++	write_frame_crc(buf, offset, sizeof(buf));
++	return write(uart_fd, buf, offset) == offset;
++}
++
+ bool crsf_send_telemetry_flight_mode(int uart_fd, const char *flight_mode)
+ {
+ 	const int max_length = 16;
+diff --git a/src/lib/rc/crsf.h b/src/lib/rc/crsf.h
+index 6840c68..25a0a0c 100644
+--- a/src/lib/rc/crsf.h
++++ b/src/lib/rc/crsf.h
+@@ -123,6 +123,15 @@ __EXPORT bool crsf_send_telemetry_gps(int uart_fd, int32_t latitude, int32_t lon
+  */
+ __EXPORT bool crsf_send_telemetry_attitude(int uart_fd, int16_t pitch, int16_t roll, int16_t yaw);
+ 
++/**
++ * Send telemetry Baro/ToF Altitude and Vertical Speed information (frame 0x09)
++ * @param uart_fd UART file descriptor
++ * @param altitude_packed Encoded altitude (bit 15 = 0: decimeters + 10000 dm offset; bit 15 = 1: meters)
++ * @param vertical_speed Vertical speed [cm/s] (positive up)
++ * @return true on success
++ */
++__EXPORT bool crsf_send_telemetry_baro_altitude(int uart_fd, uint16_t altitude_packed, int16_t vertical_speed);
++
+ /**
+  * Send telemetry Flight Mode information
+  * @param uart_fd UART file descriptor

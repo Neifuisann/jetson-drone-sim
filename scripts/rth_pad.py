@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""python3 scripts/rth_pad.py [--test] generates exact-size pad artwork.
+"""python3 scripts/rth_pad.py [--test] generates exact-size pad artwork, sheet A (take-off) and B (delivery).
 
 10 px/mm is 254 dpi. ID 45 has a white centre, leaving a quiet zone
 around 16. ID 23 extends coverage towards the rear camera at touchdown.
@@ -17,16 +17,26 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'real/jetson'))
-from sim.ap.course import aruco_img
-from pad import SIZES, BITS, Detector, LEVER, Q, C, rotation
+from pad import SIZES, SHEETS, BITS, BITS_B, Detector, LEVER, Q, C, rotation
 
 OUT = ROOT/'sim/rth'
 
 
-def artwork(size):
+CODES = {**BITS, **BITS_B}
+
+
+def marker(mid):
+    """6 x 6 cells, 255 white, black border."""
+    m = np.zeros((6, 6), np.uint8)
+    m[1:5, 1:5] = np.array(list(CODES[mid]), int).reshape(4, 4)*255
+    return m
+
+
+def artwork(size, sheet='A'):
     import cairo
     w, h, big, small, aux, dist = SIZES[size]
-    name = str(OUT/('pad_'+size))
+    name = str(OUT/('pad_'+size+('' if sheet == 'A' else '_'+sheet)))
+    ids = SHEETS[sheet]
     unit = 72/25.4
     pdf = cairo.PDFSurface(name+'.pdf', w*unit, h*unit)
     c = cairo.Context(pdf)
@@ -35,14 +45,18 @@ def artwork(size):
     c.paint()
     c.set_source_rgb(0, 0, 0)
     img = np.full((h*10, w*10), 255, np.uint8)
-    for mid, side, dy in [(45, big, 0), (16, small, 0), (23, aux, -dist)]:
-        m = aruco_img(mid, 6)
-        assert ''.join(map(str, (m[1:5, 1:5]//255).flat)) == BITS[mid]
+    for mid, side, dy in [(ids[0], big, 0), (ids[1], small, 0), (ids[2], aux, -dist)]:
+        m = marker(mid)
         x, y = (w-side)/2, (h-side)/2+dy
-        img[int(y*10):int(y*10)+side*10, int(x*10):int(x*10)+side*10] = aruco_img(mid, side*10)
+        img[int(y*10):int(y*10)+side*10, int(x*10):int(x*10)+side*10] = \
+            cv2.resize(m, (side*10, side*10), interpolation=cv2.INTER_NEAREST)
         for r, col in zip(*np.where(m == 0)):
             c.rectangle(x+col*side/6, y+r*side/6, side/6, side/6)
         c.fill()
+    if sheet != 'A':                    # for people: which sheet, and which edge points aft
+        c.set_font_size(9*w/297.)
+        c.move_to(12*w/297., h-7*w/297.)
+        c.show_text('%s - put this sheet at %s - this edge to the front' % (sheet, sheet))
     pdf.finish()
     Image.fromarray(img).save(name+'.png', dpi=(254, 254))
     return img
@@ -94,10 +108,10 @@ if __name__ == '__main__':
                     help='Regenerate sim/rth/pad_{A3,A4}.{pdf,png} even if present')
     args = ap.parse_args()
     cv2.setNumThreads(1)
-    for size in SIZES:
-        png = OUT / ('pad_' + size + '.png')
+    for size, sheet in [(s, k) for s in SIZES for k in SHEETS]:
+        png = OUT / ('pad_' + size + ('' if sheet == 'A' else '_' + sheet) + '.png')
         if args.generate or not args.test or not png.exists():
-            image = artwork(size)
+            image = artwork(size, sheet)
         else:
             image = cv2.imread(str(png), 0)
         if args.test:

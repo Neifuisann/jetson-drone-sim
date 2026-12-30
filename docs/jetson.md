@@ -69,6 +69,8 @@ The companion computer. Access and networking: [systems.md](systems.md). VIO on 
     (2026-12-04): settled in 1 write (`12.4 ms / gain 248`), 15.0 / 15.0 Hz, 80 % depth fill vs 36 % passive, 0 drops,
     tone-mapped `p05/p50/p95 = 48 / 93 / 134` (86 DN spread), `rs_ir_pub.py` 24.5 % of a core. Not yet checked: a
     walked loop or flight with the new defaults.
+- Which frame is clean comes from the camera's own label once it has proved right; the fill of the picture no longer overrules it (2026-12-24: 22 swaps in 5 of 18 flight-session logs had sent dotted pictures to OpenVINS for up to 45 s).
+  If the IR stops while depth goes on, the camera is reopened after 3 s and 30 pictures without IR. Neither has run on the real D430 yet: check `data/vio_live.log` at the first start after a sync.
 - Was on **USB 2 on purpose** (USB 3 not trusted under vibration). All four USB-A ports share one
   480 Mbit hub with the Wi-Fi card and the FC. Budget: 640x480 @ 15 fps IR pair + passive depth =
   18.4 MB/s, clean next to ~19 MB/s of Wi-Fi; the bus fails between ~37 and ~43 MB/s total and the
@@ -121,7 +123,7 @@ Measured 2026-12-08 (L4T R32.7.1, one 58 GB ext4 root on `mmcblk0p1`, Docker ove
   `data/.lidar_map_pick` by bench_ctl on every `/apply` that is not the autostart's own, if its file is still in
   `~/drone_ws/data`; until 2026-12-08 it started with no map, which left the 19:27 flight on VIO alone, and the
   first fix read `.vio_args.json`, which the mapless boot start had already overwritten with no map; override in
-  `~/drone_ws/vio_autostart.json` with the `/apply` keys). After a crash it re-applies the last settings (`data/.vio_args.json`), backoff
+  `~/drone_ws/vio_autostart.json` with the `/apply` keys). After a crash (seen gone 3 times in a row, about 4 s; no answer from Docker does not count) it re-applies the last settings (`data/.vio_args.json`), backoff
   30 / 60 / 120 s. It never starts a second VIO: it only acts when the `drone-ros-vio` container is not running.
   - Off without sudo: `touch ~/drone_ws/NO_AUTOSTART`. The boot depth supervisor (cron `@reboot`) now runs only
     when that file exists (old crontab: `~/drone_ws/crontab_backup_20261208.txt`). **Stop VIO** in the GUI/console writes
@@ -208,6 +210,22 @@ ssh jetson 'systemctl is-active drone-gpu-clock.service && cat /sys/class/devfre
 
 To remove the boot setting, disable the unit with `sudo systemctl disable --now drone-gpu-clock.service`
 on the Nano. The current minimum remains until reboot.
+
+### Cheaper data path (2026-12-30, on the laptop only: not on the Jetson, not flown)
+
+Measurements and what did not work: [journal/2026-12-30_cpu-budget.md](journal/2026-12-30_cpu-budget.md).
+
+| Change | Way back |
+|---|---|
+| `pos_supervisor`, `obstacle_px4`, `offboard_node`, `vio_view` run on `px4_cdr.LeanLoop` (plain timers) instead of rclpy's executor | `--poll-hz 0` (first three nodes); `vio_view` has none |
+| `rs_ir_pub.py` sends `/camera/infra1\|2/half` (320x240) and `/camera/depth/small` (160x120). The 640x480 topics are sent only while something listens (recorder, `depth_capture.py`, `rl_shadow.py`) | `vio_bench.sh --full-pics` |
+| OpenVINS gets the 320x240 pictures with `downsample_cameras: false`. It halved the 640x480 ones itself before, with the same result | `vio_bench.sh --full-pics` |
+| `belly_flow.py` tracks at half size when the floor allows it | `--scale 1` |
+| Flight bags without pictures no longer hold `/fmu_imu` (49 % of all messages) | record with pictures |
+| `sync.sh` builds the C++ kernels (`gpu/build_native.sh`) and installs them only when `gpu/selftest.py` finds the same results as NumPy | `touch ~/drone_ws/scripts/gpu/.no_native`, then run `build_native.sh` |
+
+Check on the Nano after the sync: `python3 ~/drone_ws/scripts/vio_cpu.py --seconds 60` disarmed with the stack initialised, once as is and
+once with `--full-pics`.
 
 ### Earlier CPU measurements
 

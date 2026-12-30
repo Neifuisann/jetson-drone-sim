@@ -25,7 +25,8 @@ then integral feedback holds scan_hz. If M-C changes nothing the node says so.
 
 Output (frame_id "laser", REP 103: x forward = the lidar's 0 degree mark, y left, angles
 counter-clockwise): one LaserScan per revolution, `bins` equal steps from -pi, the nearest echo
-per step, +inf where there was no echo. Stamped at the revolution's first packet;
+per step, +inf where there was no echo, nan where nothing was measured (a lost packet, or an echo
+nearer than range_min: something on the lens). Stamped at the revolution's first packet;
 time_increment is 0 (the lidar turns clockwise, so ranges are not in time order).
 A static transform parent_frame -> laser is published from the mount_* parameters.
 
@@ -40,12 +41,14 @@ Parameters (ros2 run ... --ros-args -p name:=value):
 Run in the container:  ~/drone_ws/run.sh python3 /scripts/ydlidar_s2.py
 """
 import errno
+import json
 import math
 import os
 import select
 import termios
 import threading
 import time
+import traceback
 
 import numpy as np
 import rclpy
@@ -56,6 +59,9 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
+
+
+LINK_DIR = "/dev/shm/drone_vio"      # .lidar_link.json, read by bench_ctl.py
 
 
 def open_serial(path, baud=115200):
@@ -181,6 +187,8 @@ class YdlidarS2(Node):
         self.rev_t = None                             # monotonic time of the last revolution start
         self.rev_stamp = None
         self.n_pkt = self.n_bad = self.n_rev = 0
+        self.link = [(0, 0)]                          # (packets, bad) once a second, the last 5 s
+        self.link_max = 0.0                           # worst share of bad packets since the start
         self.pts_rev = 0
         self.last_pkt = time.monotonic()
         self._new_rev()
@@ -193,6 +201,7 @@ class YdlidarS2(Node):
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
         self.create_timer(10.0, self._status)
+        self.create_timer(1.0, self._link_state)
 
     def _mount_tf(self, parent, mount, flip):
         t = TransformStamped()
@@ -291,7 +300,10 @@ class YdlidarS2(Node):
                     except Exception:
                         if not rclpy.ok():           # Ctrl-C: context gone mid-publish
                             return
-                        raise
+                        # going on is better than a dead thread in a live node: nothing would restart that
+                        self.get_logger().error("packet handling failed: %s" % traceback.format_exc()[-400:],
+                                                throttle_duration_sec=10.0)
+                        self.buf.clear()
             if now - self.last_pkt > 2.0:
                 self.get_logger().warn("no packets for 2 s on %s (lidar TX -> pin 10, 5 V, GND?)"
                                        % self.port, throttle_duration_sec=30.0)
@@ -410,27 +422,28 @@ class YdlidarS2(Node):
         d = ((s[:, off].astype(np.uint16) | (s[:, off + 1].astype(np.uint16) << 8)) >> 2).astype(np.float64)
         inten = s[:, 0].astype(np.float32) if per == 3 else np.zeros(lsn, np.float32)
         a = a0 + span * np.arange(lsn) / (lsn - 1) if lsn > 1 else np.full(1, a0)
-        ok = d > 0
-        if not ok.any():
-            return
-        d, a, inten = d[ok], a[ok], inten[ok]
+        no_echo = d == 0
         if self.corr:
-            a = a + np.degrees(np.arctan(21.8 * (155.3 - d) / (155.3 * d)))
+            df = np.where(no_echo, 1e9, d)            # no echo = far away
+            a = a + np.degrees(np.arctan(21.8 * (155.3 - df) / (155.3 * df)))
         r = d * 0.001
-        keep = r >= self.rmin
-        r, a, inten = r[keep], a[keep], inten[keep]
-        self.pts_rev += len(r)
         # Clockwise lidar degrees -> counter-clockwise radians, 0 = the lidar's front mark.
         ang = -np.radians(a)
         k = np.round((ang + math.pi) / self.inc).astype(np.int64) % self.nbins
+        # inf = measured, no echo. nan = not measured: a lost packet, or something nearer than range_min on the lens
+        far = k[no_echo]
+        self.ranges[far[np.isnan(self.ranges[far])]] = np.inf
+        keep = r >= max(self.rmin, 1e-6)
+        r, k, inten = r[keep], k[keep], inten[keep]
+        self.pts_rev += len(r)
         for kk, rr, ii in zip(k, r, inten):           # <= 80 per packet
-            if rr < self.ranges[kk]:
+            if not (self.ranges[kk] <= rr):           # also true for nan
                 self.ranges[kk] = rr
                 self.inten[kk] = ii
 
     def _new_rev(self):
         self.inc = 2 * math.pi / self.nbins
-        self.ranges = np.full(self.nbins, np.inf, np.float32)
+        self.ranges = np.full(self.nbins, np.nan, np.float32)
         self.inten = np.zeros(self.nbins, np.float32)
         self.pts_last = self.pts_rev
         self.pts_rev = 0
@@ -493,10 +506,27 @@ class YdlidarS2(Node):
             return
         self._pwm_set(self.pwm.duty + self.mc_dir * 4.0 * (self.target_hz - self.rev_hz) * min(dt, 0.5))
 
+    def _link_state(self):
+        """Share of damaged packets over 5 s for the console and the checks. On 2026-12-24 a loose wire damaged up to 94 % of them
+        in the air and none on the ground, and nothing said so. Never lets a full or missing /dev/shm stop the lidar."""
+        self.link = self.link[-5:] + [(self.n_pkt, self.n_bad)]
+        good, bad = (b - a for a, b in zip(self.link[0], self.link[-1]))
+        pct = 100.0 * bad / (good + bad) if good + bad >= 50 else (100.0 if bad > 5 else 0.0)
+        self.link_max = max(self.link_max, pct)
+        try:
+            if os.path.isdir(LINK_DIR):
+                tmp = os.path.join(LINK_DIR, ".lidar_link.tmp")
+                with open(tmp, "w") as f:
+                    f.write(json.dumps({"t": time.time(), "bad_pct": round(pct, 1), "max_pct": round(self.link_max, 1),
+                                        "packets": self.n_pkt, "bad": self.n_bad}))
+                os.replace(tmp, os.path.join(LINK_DIR, ".lidar_link.json"))
+        except OSError:
+            pass
+
     def _status(self):
         self.get_logger().info(
             "%.1f Hz, %d pts/rev, %d packets, %d bad, motor %s" % (
-                self.rev_hz if self.rev_t is not None else 0.0, self.pts_last, self.n_pkt, self.n_bad,
+                self.rev_hz if self.rev_t is not None else 0.0, self.pts_last if self.rev_t is not None else 0, self.n_pkt, self.n_bad,
                 "%.0f %%" % self.pwm.duty if self.pwm else "not controlled"))
 
     def close(self):

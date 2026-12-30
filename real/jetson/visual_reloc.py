@@ -1423,8 +1423,8 @@ class BellyBreadcrumbRelocalizer(object):
         self.runner = runner
         self.use_body_frame = bool(use_body_frame)
         self.k_lens = 1.3297131164201892
-        self.Q = np.array([[0.1597574672276621, -0.9871562954593373],
-                           [0.9871562954593373, 0.1597574672276621]], dtype=np.float64)
+        self.Q = np.array([[0.0033653, -0.9999943],     # belly_calib.json of 2026-12-24
+                           [0.9999943, 0.0033653]], dtype=np.float64)
         if calib_path is None:
             default_cal = os.path.join(os.path.dirname(os.path.abspath(__file__)), "belly_calib.json")
             if os.path.isfile(default_cal):

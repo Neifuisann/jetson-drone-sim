@@ -1,0 +1,6 @@
+# 2026-12-26, NOT APPLIED YET: hand the GPS (BLITZ M10 on TEL3) to the Jetson, without using it in the EKF.
+# On the bench the module answers: `gps status` = UBX, 115200 baud, 10 Hz, 0 satellites indoors. But `listener vehicle_gps_position` =
+# never published: PX4's sensors module only passes it on with SYS_HAS_GPS 1 (sensors.cpp:423), and uXRCE-DDS sends that topic.
+# EKF2_GPS_CTRL stays 0: Ekf::controlGpsFusion returns at once then (gps_control.cpp:44), so position and heading do not change.
+# Together with it: `sensor_gps 100 0` in /fs/microsd/etc/logging/logger_topics.txt, or the FC logs hold no GPS (SDLOG_PROFILE 0).
+1	1	SYS_HAS_GPS	1	6

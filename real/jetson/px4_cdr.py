@@ -485,8 +485,11 @@ class PolledSubs(object):
                 try:
                     cb(m)
                     delivered += 1
-                except Exception:
+                except Exception as e:      # one bad message must not cost the others, but say so
                     self.n_errors += 1
+                    if self.n_errors in (1, 100, 1000, 10000):
+                        print("PolledSubs: callback error %d on %s: %r"
+                              % (self.n_errors, getattr(sub, "topic_name", "?"), e), flush=True)
         finally:
             self._t, self._tid = prev_t, prev_tid
         self.n_msgs += delivered
@@ -496,3 +499,58 @@ class PolledSubs(object):
         self._active.clear()
         self._subs = []
         self._rx.destroy_node()
+
+
+class LeanLoop(object):
+    """Timers without the rclpy executor: `loop.create_timer(period, cb)` then `loop.spin()`.
+
+    Why: once every subscription is a PolledSubs, all that rclpy.spin(node) still does is run a few timers,
+    and it rebuilds its wait set in Python for each one. On the Nano that was 1.6-1.8 ms CPU per wake-up:
+    45 % of obstacle_px4.py, 58 % of offboard_node.py and vio_view.py, 20 % of pos_supervisor.py
+    (profiles of 2026-12-20). A sleep and a list of due times do the same job.
+
+    Same behaviour as an rclpy timer: first call one period after the start, a late timer runs once and then
+    keeps its old grid (no burst to catch up), and an exception in a callback ends spin(). Timers run on
+    CLOCK_MONOTONIC, so a clock step does not stop or hurry them. Everything runs on the calling thread.
+    The node is never spun: its parameter services do not answer. Not for --sim (/clock needs the executor).
+    """
+
+    SLACK = 0.001           # s: a timer due this soon runs now instead of costing one more wake-up
+
+    def __init__(self, node):
+        self._node = node
+        self._timers = []
+        self._stop = False
+        self.n_wakes = 0
+
+    def create_timer(self, period, cb, clock=None):         # clock: accepted so that a node can stand in for the loop
+        t = [None, max(1e-3, float(period)), cb]
+        self._timers.append(t)
+        return t
+
+    def destroy_timer(self, t):
+        self._timers = [x for x in self._timers if x is not t]
+
+    def stop(self):
+        self._stop = True
+
+    def step(self, now):
+        """Run what is due at `now`. Returns the next due time (None: no timers)."""
+        for t in list(self._timers):
+            if t[0] is None:
+                t[0] = now + t[1]
+            elif t[0] <= now + self.SLACK:
+                late = max(0.0, now - t[0])
+                t[0] += t[1] * (1.0 + late // t[1])
+                t[2]()
+        return min([t[0] for t in self._timers if t[0] is not None] or [None])
+
+    def spin(self):
+        import time
+        ok = self._node.context.ok
+        while ok() and not self._stop:
+            self.n_wakes += 1
+            nxt = self.step(time.monotonic())
+            d = (nxt - time.monotonic()) if nxt is not None else 0.1
+            if d > 0.0:
+                time.sleep(min(d, 0.1))         # 0.1 s: how long a shutdown can go unnoticed

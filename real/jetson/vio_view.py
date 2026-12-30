@@ -35,7 +35,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, Vector3Stamped
 from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 
-from px4_cdr import PolledSubs
+from px4_cdr import LeanLoop, PolledSubs
 from vio_watchdog import request_reset
 from depth_obstacle import parse_image  # CDR fast path: no Python Image object for 1.8 MB frames
 
@@ -232,8 +232,10 @@ def reset_openvins(st, reason):
 
     threading.Thread(target=kill, daemon=True).start()
 
-def make_node(st, fps, reset_speed, reset_dist):
+def make_node(st, fps, reset_speed, reset_dist, cam_topic="/camera/infra1/image_rect_raw", lean=False):
     node = rclpy.create_node("vio_view")
+    loop = LeanLoop(node) if lean else node
+    node.lean_loop = loop
     fps = max(float(fps), 0.1)
 
     def viewer_active(now=None):
@@ -338,30 +340,39 @@ def make_node(st, fps, reset_speed, reset_dist):
                 st.t_watch = now
             want = st.t_watch is not None and 0.0 <= (now - st.t_watch) < 5.0
         if want and sub_state["tracks"] is None:
-            sub_state["tracks"] = node.create_subscription(
-                Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
+            if lean:
+                sub_state["tracks"] = PolledSubs(node, depth=1)
+                sub_state["tracks"].subscribe(Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 1, raw=True, keep_all=False)
+            else:
+                sub_state["tracks"] = node.create_subscription(
+                    Image, "/ov_msckf/trackhist", lambda m: encode(m, "tracks"), 2, raw=True)
         elif not want and sub_state["tracks"] is not None:
-            node.destroy_subscription(sub_state["tracks"])
+            if lean:
+                sub_state["tracks"].close()
+            else:
+                node.destroy_subscription(sub_state["tracks"])
             sub_state["tracks"] = None
 
-    node.create_timer(0.5, sync_track_sub)
+    loop.create_timer(0.5, sync_track_sub)
     # Polled, not delivered: rclpy costs ~1.8 ms per message, and every 300 kB image was taken only to count it and to look at
     # one a second. This node used 14.8 % of a core in flight with nobody watching (2026-12-23). The camera rate now comes from
     # the 40-byte exposure message (one per frame); images are taken once a second, or at the viewer's rate while somebody watches.
     small, images = PolledSubs(node), PolledSubs(node, depth=1)
     small.subscribe(PoseWithCovarianceStamped, "/ov_msckf/poseimu", on_pose, 10, raw=True)
     small.subscribe(Vector3Stamped, "/camera/infra1/exposure", on_exposure, 10, raw=True)
-    images.subscribe(Image, "/camera/infra1/image_rect_raw", on_cam, 1, raw=True, keep_all=False)
+    images.subscribe(Image, cam_topic, on_cam, 1, raw=True, keep_all=False)
     img = {"t": -1e9}
 
     def poll():
         small.drain()
+        if lean and sub_state["tracks"] is not None:
+            sub_state["tracks"].drain()
         now = time.monotonic()
         if now - img["t"] >= (1.0 / fps if viewer_active(now) else 1.0) - 0.01:
             img["t"] = now
             images.drain()
 
-    node.create_timer(0.1, poll)
+    loop.create_timer(0.1, poll)
     return node
 
 
@@ -498,15 +509,16 @@ def main():
                     help="restart OpenVINS above this speed (m/s) for 0.5 s; 0 = never (hand-held bench: <2 m/s)")
     ap.add_argument("--reset-dist", type=float, default=30.0,
                     help="restart OpenVINS this far (m) from the start; 0 = never")
+    ap.add_argument("--cam-topic", default="/camera/infra1/image_rect_raw", help="left IR; vio_bench.sh gives /camera/infra1/half")
     a = ap.parse_args()
     rclpy.init()
     st = State()
-    node = make_node(st, a.fps, a.reset_speed, a.reset_dist)
+    node = make_node(st, a.fps, a.reset_speed, a.reset_dist, cam_topic=a.cam_topic, lean=True)
     srv = Server(("127.0.0.1", a.port), make_handler(st, a.fps))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print("vio_view on http://127.0.0.1:%d (ssh -N -L %d:localhost:%d jetson-wifi)" % (a.port, a.port, a.port), flush=True)
     try:
-        rclpy.spin(node)
+        node.lean_loop.spin()
     except (KeyboardInterrupt, Exception):
         pass
     finally:

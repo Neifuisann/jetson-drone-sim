@@ -24,7 +24,15 @@ The everyday ones are in [../CLAUDE.md](../CLAUDE.md). Each script has a usage b
 |---|---|
 | One bag through the real `pos_supervisor.py`, scored | `scripts/ros.sh python3 real/laptop/replay_bag_supervisor.py <bag> --truth <truth.npz> --out <dir>` |
 | Many bags, several code versions, repeated, one table | `scripts/ros.sh python3 real/laptop/analysis/replay_batch.py snapshot`, `run`, `table` |
+| CPU of the four Python nodes on a recorded or made-up flight, several code versions | `scripts/ros.sh python3 real/laptop/analysis/cpu_bench.py --src old=<dir> --src new=<dir>@4 --repeat 3` (`@4` = small pictures) |
+| Speed and accuracy of the belly tracker on flight video | `python3 real/laptop/analysis/belly_bench.py` (usage at its top) |
+| OpenVINS on a bag with other settings, or with the half-size pictures | `scripts/ros.sh python3 real/laptop/vio_offline.py ... --half` |
 | Which map or lock rule finds the right place | `scripts/ros.sh python3 real/laptop/analysis/maplock_sim.py --set 'name=map.npz,...' --loo <dir>` |
+| Was the belly camera turned on its mount | `python3 real/laptop/analysis/belly_angle.py` (no ROS needed) |
+| How well do the lidar pictures correct home (home picture, way-out pictures) | `scripts/ros.sh python3 real/laptop/analysis/trail_anchor_replay.py data_bench/lidar_truth_20261224` |
+| How far from the take-off spot did it really land, by the lidar | `scripts/ros.sh python3 real/laptop/analysis/landing_miss.py <bag>...` |
+| Name the take-off spots in a lidar map | `scripts/ros.sh python3 real/laptop/map_start.py <map.npz> --spot X Y --out <new.npz>` |
+| Did a map relock move the drone or the map | `scripts/ros.sh python3 real/laptop/analysis/relock_as_flown.py <bag>...` |
 | When would RTH start, why is it refused | `scripts/ros.sh python3 real/laptop/analysis/rth_replay.py <log.ulg> [--code <dir>]` |
 | False or missed moves of the SC switch | `scripts/ros.sh python3 real/laptop/analysis/sc_replay.py <log.ulg>...` |
 | Reference track of a flight | `scripts/ros.sh python3 real/laptop/lidar_truth.py <bag> <map.npz> <out.npz>` |
@@ -38,6 +46,9 @@ The everyday ones are in [../CLAUDE.md](../CLAUDE.md). Each script has a usage b
 | Do | Command |
 |---|---|
 | Check, then push the Jetson-side files | `real/jetson/sync.sh --check`, `real/jetson/sync.sh` (`--build` / `--vio` rebuild images) |
+| Map of a long way from one walk there and back (made-up data only so far) | `scripts/ros.sh python3 real/laptop/route_map.py <bag> --hall <map.npz> --out <new.npz>` |
+| Learn a new take-off spot from a flight (`after_flight.py` does it by itself) | `scripts/ros.sh python3 real/laptop/learn_spot.py <bag> --add` |
+| All of it in one step: backup, code, hall map, restarts, VIO | `real/laptop/install_drone.sh` (`--dry-run` shows what differs); drone disarmed |
 | Live VIO on the bench (detach it: [bench-vio.md](bench-vio.md)) | `ssh jetson 'cd ~/drone_ws && ./vio_bench.sh'` |
 | Record IMU + IR pair, fixed length | `ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --record 90'` |
 | On the drone: VIO, lidar and depth into the FC | `ssh jetson 'cd ~/drone_ws && ./vio_bench.sh --to-fc'` |

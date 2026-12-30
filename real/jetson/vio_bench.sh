@@ -104,6 +104,8 @@
 #             exp 12 ms -> gain 248 -> exp 16 ms); IR only: --rs "--no-depth"; raw linear Y8: add
 #             "--no-tone-map"; fixed exposure: --rs "--exposure 8000 --gain 160".
 # --profile-ir  Log IR worker queue, tone-map and publish wall times every 5 s.
+# --full-pics  640x480 pictures on every topic, as before 2026-12-30. The default gives the nodes 320x240 IR and
+#             160x120 depth (rs_ir_pub.py): the pixels they used anyway, a quarter and a sixteenth of the DDS traffic.
 # --warm-map-backend  Load the self-map numerical backend at supervisor startup.
 #                     Use with --px4 --supervisor --lidar and no saved map for timing comparisons.
 # --clean30   Disarmed USB 3 benchmark only. Passive 30 Hz IR, passive depth at most 15 Hz,
@@ -152,6 +154,7 @@ CLEAN30=0
 CLEAN30_TONE=
 PROFILE_IR=0
 WARM_MAP=
+SMALL_PICS=1
 OFFBOARD=1
 OFFBOARD_ARGS="--shadow-follow"
 CALIB_SET=0
@@ -179,6 +182,7 @@ while [ $# -gt 0 ]; do
 	--clean30) CLEAN30=1; shift ;;
 	--clean30-lut-only) CLEAN30=1; CLEAN30_TONE=" --tm-clahe 0"; shift ;;
 	--profile-ir) PROFILE_IR=1; shift ;;
+	--full-pics) SMALL_PICS=0; shift ;;
 	--warm-map-backend) WARM_MAP=--warm-map-backend; shift ;;
 	*) echo "unknown option $1" >&2; exit 1 ;;
 	esac
@@ -200,6 +204,7 @@ fi
 if [ "$CLEAN30" = 1 ]; then
 	RS_ARGS="--exposure 0 --ae-exp-max 14000 --no-alternate --fps 30 --half-depth$CLEAN30_TONE"
 fi
+case " $RS_ARGS " in *" --width "*|*" --height "*|*" --full-pics "*) SMALL_PICS=0 ;; esac
 if [ "$PROFILE_IR" = 1 ]; then RS_ARGS="$RS_ARGS --profile-ir"; fi
 if [ "$PX4" = 1 ] && [ "$LIDAR_MOUNT_SET" = 0 ]; then
 	# T810 layout (docs/drone-layout.md): S2 Pro axis 10 mm behind plate centre, scan plane +74.5 mm vs FC IMU ~+4.5 mm
@@ -311,22 +316,38 @@ exec docker run $TTY --init --rm --name drone-ros-vio "${ENTRY[@]}" \
 	-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 \
 	-e ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}" -e ROS_LOCALHOST_ONLY=1 -e ROT="$ROT" -e TIMESHIFT="$TIMESHIFT" -e REC="$REC" -e RS_ARGS="$RS_ARGS" -e VIEW_ARGS="$VIEW_ARGS" \
 	-e CALIB="$CALIB" -e KALIBR_FILE="$KALIBR_FILE" -e TOFC="$TOFC" -e LIDAR="$LIDAR" \
-	-e WARM_MAP="$WARM_MAP" \
+	-e WARM_MAP="$WARM_MAP" -e SMALL_PICS="$SMALL_PICS" \
 	-e CLEAN30="$CLEAN30" -e SHADOW="$SHADOW" -e PX4="$PX4" -e PX4_DEV="$PX4_DEV" -e OBSTACLES="$OBSTACLES" -e LIDAR_MAP="$LIDAR_MAP" -e LIDAR_MOUNT="$LIDAR_MOUNT" -e SUPERVISOR="$SUPERVISOR" -e FRESH_CAM="$FRESH_CAM" \
 	-e OFFBOARD="$OFFBOARD" -e OFFBOARD_ARGS="$OFFBOARD_ARGS" \
 	drone-ros:vio $([ -s "$ENVF" ] || echo bash) -c '
 set -e
+# keep CMD...: runs a helper node and starts it again 1 s after it dies (10 s after 5 quick deaths: a start costs ~2 s of a core).
+# Without the lidar or the obstacle feed the drone stops in the air. Ends with the stack: cleanup() below sends TERM to the whole group,
+# so to the node as well; a second one from here could cut the lidar short while it parks its motor.
+keep() {
+	(set +e; pid=; quick=0; trap "wait \$pid; exit 0" TERM INT
+	while true; do
+		t0=$SECONDS
+		"$@" & pid=$!
+		wait "$pid"
+		if [ $((SECONDS - t0)) -lt 10 ]; then quick=$((quick + 1)); else quick=0; fi
+		echo "NODE EXITED: $1 ${2:-} - restarting"
+		if [ "$quick" -ge 5 ]; then sleep 10; else sleep 1; fi
+	done) &
+}
 # The FC link (uXRCE agent / MAVLink) starts first, then the camera: the agent needs ~1 s for its
 # session and used to wait ~17 s behind the camera reset + calibration pass (boot 2026-12-08).
 if [ "$PX4" = 1 ]; then
 	# the DDS participant of the agent (Fast-DDS) stays on lo like the nodes here only with UXRCE_DDS_PTCFG 1 on the FC
-	# watchdog: no "session established" 15 s after a start = restart the agent (max 5 tries). 2026-12-03:
+	# watchdog: no "session established" 15 s after a start = restart the agent (5 times, then it is left waiting for the FC). 2026-12-03:
 	# one start sat 150 s with no session while the FC client was sending create_client (92 B in 4 s
 	# on the adapter); the next start connected at once. No IMU from the FC = OpenVINS never starts.
 	stty -F "$PX4_DEV" raw -echo 921600 2>/dev/null || true
 	RT=; chrt -f 50 true 2>/dev/null && RT="chrt -f 50"
 	: > /data/xrce_agent.log
-	(set +e; for try in 1 2 3 4 5 6; do
+	(set +e; try=0; while true; do
+		try=$((try + 1)); t0=$SECONDS
+		seen=$(stat -c %s /data/xrce_agent.log 2>/dev/null || echo 0)      # only what this agent writes counts
 		# real-time priority: before it creates any topic, the PX4 client waits for 500 timesync replies
 		# that each came back in < 10 ms (uxrce_dds_client.cpp + Timesync MAX_RTT_SAMPLE). With the camera,
 		# lidar and Python nodes all starting, a normal-priority agent took 46 s to get them (boot 2026-12-08).
@@ -334,20 +355,29 @@ if [ "$PX4" = 1 ]; then
 		apid=$!
 		for i in $(seq 15); do
 			sleep 1
-			grep -q "session established" /data/xrce_agent.log && break
+			tail -c +$((seen + 1)) /data/xrce_agent.log | grep -q "session established" && break
 			kill -0 "$apid" 2>/dev/null || break
 		done
-		if grep -q "session established" /data/xrce_agent.log || [ "$try" = 6 ]; then wait "$apid"; exit 0; fi
+		# With a session, or after 5 tries without one (FC off), it is left alone until it ends by itself; then the next one starts.
+		# Until 2026-12-24 the loop ended here: an agent that died in flight took position, setpoints and IMU away for good.
+		ok=0; tail -c +$((seen + 1)) /data/xrce_agent.log | grep -q "session established" && ok=1
+		if [ "$ok" = 1 ] || [ "$try" -ge 6 ]; then
+			wait "$apid"
+			echo "xrce agent: ended, starting it again" | tee -a /data/xrce_agent.log
+			[ "$ok" = 1 ] && try=0
+			[ $((SECONDS - t0)) -lt 5 ] && sleep 5
+			continue
+		fi
 		echo "xrce agent: no session after 15 s (or exited), restarting (try $try)" | tee -a /data/xrce_agent.log
 		kill -TERM "$apid" 2>/dev/null || true
 		for _w in 1 2 3 4; do kill -0 "$apid" 2>/dev/null || break; sleep 0.5; done
 		kill -KILL "$apid" 2>/dev/null || true
 		wait "$apid" 2>/dev/null || true
-	done; true) &
+	done) &
 	if [ -x /usr/local/bin/px4_imu_to_ros ]; then
-		/usr/local/bin/px4_imu_to_ros --source filtered &
+		keep /usr/local/bin/px4_imu_to_ros --source filtered
 	else
-		python3 /scripts/px4_imu_to_ros.py --source filtered &
+		keep python3 /scripts/px4_imu_to_ros.py --source filtered
 	fi
 elif [ "$TOFC" = 1 ]; then
 	python3 /scripts/fc_mavlink_imu.py --ros --quiet --udp 14600 --udp-bind 0.0.0.0 --dflog /data/fclog &
@@ -371,6 +401,14 @@ RS_ARR=()
 [ -n "$RS_ARGS" ] && read -ra RS_ARR <<< "$RS_ARGS"
 VIEW_ARR=()
 [ -n "$VIEW_ARGS" ] && read -ra VIEW_ARR <<< "$VIEW_ARGS"
+# Small pictures on DDS (rs_ir_pub.py docstring): on unless --full-pics or a camera size other than 640x480.
+DEPTH_TOPIC=()
+if [ "${SMALL_PICS:-0}" = 1 ]; then
+	VIEW_ARR+=(--cam-topic /camera/infra1/half)
+	DEPTH_TOPIC=(--depth-topic /camera/depth/small)
+else
+	RS_ARR+=(--full-pics)
+fi
 MOUNT_ARR=()
 [ -n "$LIDAR_MOUNT" ] && read -ra MOUNT_ARR <<< "$LIDAR_MOUNT"
 CAM_READY=/dev/shm/drone_vio/.camera_ready
@@ -404,7 +442,7 @@ SCAN_TOPIC=()
 FC_TOPICS=()
 if [ "$PX4" = 1 ]; then FC_TOPICS=(/fmu/out/vehicle_attitude /fmu/out/vehicle_local_position_v1 /fmu/out/vehicle_odometry); fi
 if [ "$LIDAR" = 1 ]; then
-	python3 /scripts/ydlidar_s2.py &
+	keep python3 /scripts/ydlidar_s2.py
 	SCAN_TOPIC=(/scan)
 fi
 # rs_ir_pub.py publishes exposure-compensated log tone-mapped IR by default (2026-12-04), so ir_tap
@@ -412,6 +450,7 @@ fi
 # when --no-tone-map is passed in RS_ARGS.
 IR_TAP_ARGS=(--raw)
 case " $RS_ARGS " in *[[:space:]]--no-tone-map[[:space:]]*) IR_TAP_ARGS=() ;; esac
+[ "${SMALL_PICS:-0}" = 1 ] && IR_TAP_ARGS+=(--topic /camera/infra1/half --src-width 320 --src-height 240)
 python3 /scripts/ir_tap.py ${IR_TAP_ARGS[@]+"${IR_TAP_ARGS[@]}"} &   # live IR to the hardware encoder in bench_ctl.py, then the laptop (docs/wfb-field.md)
 # images of the flight for offline vision work, in RAM until landing. On only with ~/drone_ws/data/.ir_ram (ir_ram_rec.py)
 if [ -f /data/.ir_ram ]; then nice -n 10 python3 /scripts/ir_ram_rec.py > /dev/shm/drone_vio/ir_rec.log 2>&1 & fi
@@ -434,12 +473,17 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		SUP_TECH=()
 		if [ "$RD_TECH" = 1 ]; then
 			SUP_TECH=(--online-cal --fusion-ekf)
-			case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) SUP_TECH+=(--depth-vlidar) ;; esac
+			case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) SUP_TECH+=(--depth-vlidar ${DEPTH_TOPIC[@]+"${DEPTH_TOPIC[@]}"}) ;; esac
 		fi
 		# Lidar odometry that takes the slow drift out of VIO (gauss_odom.py). Off until flown: no real flight has used it
 		# yet. Switch: touch / rm ~/drone_ws/data/.lidar_drift, then restart VIO.
 		if [ -f /data/.lidar_drift ]; then SUP_TECH+=(--lidar-drift); fi
-		python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} ${SUP_TECH[@]+"${SUP_TECH[@]}"} ${SHADOW:+"$SHADOW"} ${WARM_MAP:+"$WARM_MAP"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json &
+		# Belly camera speed mixed into the position while VIO carries it. Off until flown. Switch: touch / rm ~/drone_ws/data/.belly_drift.
+		if [ -f /data/.belly_drift ]; then SUP_TECH+=(--belly-drift); fi
+		# Lidar pictures on the way out, matched on the way back (trail_anchor.py): RTH in places without a map. Off until flown.
+		# Switch: touch / rm ~/drone_ws/data/.trail_anchor, then restart VIO.
+		if [ -f /data/.trail_anchor ]; then SUP_TECH+=(--trail-anchor); fi
+		keep python3 /scripts/pos_supervisor.py ${SUP_MAP[@]+"${SUP_MAP[@]}"} ${SUP_TECH[@]+"${SUP_TECH[@]}"} ${SHADOW:+"$SHADOW"} ${WARM_MAP:+"$WARM_MAP"} --init-topic /ov_msckf/init_state --log /data/vio_px4 --state-file /dev/shm/drone_vio/.vio_px4.json
 	else
 		POSE_TOPIC=/ov_msckf/poseimu
 		if [ -n "$LIDAR_MAP" ]; then
@@ -456,7 +500,7 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 			if [ "$RD_TECH" = 1 ]; then
 				case " $RS_ARGS " in *[[:space:]]--no-depth[[:space:]]*) ;; *) OBST+=(--floor-ransac) ;; esac
 			fi
-			python3 /scripts/obstacle_px4.py ${OBST[@]+"${OBST[@]}"} --state-file /dev/shm/drone_vio/.obstacles.json &
+			keep python3 /scripts/obstacle_px4.py ${OBST[@]+"${OBST[@]}"} ${DEPTH_TOPIC[@]+"${DEPTH_TOPIC[@]}"} --state-file /dev/shm/drone_vio/.obstacles.json
 		fi
 	fi
 	if [ "$OFFBOARD" = 1 ]; then
@@ -464,7 +508,8 @@ if [ "$PX4" = 1 ] && [ "$REC" -eq 0 ]; then
 		OFF_TECH=()
 		[ "$RD_TECH" = 1 ] && OFF_TECH=(--bat-sag-comp)
 		# shellcheck disable=SC2086
-		python3 /scripts/offboard_node.py $OFFBOARD_ARGS ${OFF_TECH[@]+"${OFF_TECH[@]}"} --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json &
+		# Starts again idle: no mission or RTH goes on by itself, home comes back from .offboard_flight.json (join_flight()).
+		keep python3 /scripts/offboard_node.py $OFFBOARD_ARGS ${OFF_TECH[@]+"${OFF_TECH[@]}"} --log /data/offboard --state-file /dev/shm/drone_vio/.offboard.json
 	fi
 fi
 if [ "$TOFC" = 1 ] && [ "$REC" -eq 0 ]; then
@@ -524,12 +569,28 @@ fi
 if [ "$TOFC" = 1 ] || [ "$PX4" = 1 ]; then
 	sed -i "s/^zupt_only_at_beginning: false/zupt_only_at_beginning: true/" "$OVCFG.tmp"
 fi
+if [ "${SMALL_PICS:-0}" = 1 ]; then
+	# the pictures come at half size already: same pixels, same intrinsics (test_lean_pipeline.py)
+	if python3 /scripts/rs_ir_pub.py --halve-calib /config/kalibr_imucam_chain.yaml /config/kalibr_imucam_half.yaml; then
+		sed -i "s/^relative_config_imucam: .*/relative_config_imucam: \"kalibr_imucam_half.yaml\"/; s/^downsample_cameras: .*/downsample_cameras: false/" "$OVCFG.tmp"
+	else
+		echo "WARNING: no half-size camera file, OpenVINS takes the 640x480 topics"
+	fi
+fi
 mv "$OVCFG.tmp" "$OVCFG"
 # vio_view.py requests a reset on divergence. vio_watchdog.py owns one child,
 # gives it 3 s after SIGINT and reaps it before this loop can launch another.
 # publish_*_tf:=false: stops 245 Hz x 3 unused /tf broadcasts in ROS2Visualizer::visualize_odometry.
 # max_camera_queue:=2: with sim/patches/openvins-low-latency.patch, drops stale queued stereo frames
 # instead of letting CPU spikes snowball into 500-1000 ms pose lag (harmless before image rebuild).
+# The state file of pos_supervisor.py is under 5 s old and says the FC is armed, and the FC said so itself less than 10 s ago
+fc_armed() {
+	local f=/dev/shm/drone_vio/.vio_px4.json
+	[ $(($(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0))) -lt 5 ] && python3 -c "
+import json, sys
+s = (json.load(open(sys.argv[1])).get(\"fc\") or {}).get(\"status\") or {}
+sys.exit(0 if s.get(\"arming_state\") == 2 and s.get(\"age\", 0) < 10 else 1)" "$f" 2>/dev/null
+}
 OV_RAPID=0
 while [ "$SHUTDOWN" = 0 ]; do
 	OV_T0=$SECONDS
@@ -544,8 +605,16 @@ while [ "$SHUTDOWN" = 0 ]; do
 	OV_PID=$!
 	wait "$OV_PID" || true
 	[ "$SHUTDOWN" = 0 ] || break
-	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again
-	kill -0 "$RS_PID" 2>/dev/null || { echo "rs_ir_pub.py exited: stopping"; exit 1; }
+	# no camera publisher = nothing to restart for: end the container, so vio-autostart starts it again. Not in flight:
+	# lidar, belly velocity, obstacles and RTH live here too, and the drone comes home without the camera.
+	if ! kill -0 "$RS_PID" 2>/dev/null; then
+		if fc_armed; then
+			echo "rs_ir_pub.py exited in flight: going on without the camera until disarmed"
+			while fc_armed; do sleep 2; done
+		fi
+		echo "rs_ir_pub.py exited: stopping"
+		exit 1
+	fi
 	if [ $((SECONDS - OV_T0)) -lt 3 ]; then
 		OV_RAPID=$((OV_RAPID + 1))
 	else

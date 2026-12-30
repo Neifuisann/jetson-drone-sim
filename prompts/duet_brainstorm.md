@@ -31,7 +31,7 @@ position source for PX4 EKF2. `rth.py` and `mission_nav.py` plan and fly, `offbo
 
 Read in this order:
 1. `CLAUDE.md`, `docs/README.md`, `docs/systems.md`, `docs/gotchas.md`
-2. `docs/handoff-2026-12-23.md`, `docs/flights.md`
+2. `docs/handoff-2026-12-24.md`, `docs/flights.md`
 3. `docs/lidar-loc.md`, `docs/vio-px4.md`, `docs/bench-vio.md`, `docs/reloc-twin.md`, `docs/rth-precision-land.md`, `docs/offboard-mission.md`, `docs/autonomy-plan.md`, `docs/rl-policy.md`, `docs/jetson.md`
 4. Evidence: `docs/journal/2026-12-22_map-lock-and-vio.md` (all of it, the latest numbers are in it), `docs/journal/2026-12-20_long-horizon-rd.md`, then the others
 5. Code: `real/jetson/pos_supervisor.py`, `rth.py`, `mission_nav.py`, `offboard_exec.py`, `real/loopclose/{scan_loc,gauss_odom,lc}.py`, `real/openvins_bench/`

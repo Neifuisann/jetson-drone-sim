@@ -150,6 +150,14 @@ python3 PX4-Autopilot/Tools/px_uploader.py --port /dev/serial/by-id/usb-Holybro_
   - Test on the laptop: `param_flash_test/run.sh`, PX4's own flash code on emulated flash. Erases after boot in 200 boots with 6 saves each: 200 with one sector, 0 with two
     (none up to 7 saves per boot; 66 at 8). Power cut at every write of a boot that has to erase: parameters lost at 1,306 of 1,308 points with one sector, 0 of 1,317 with two.
   - **Going back to an older image loses all parameters if they are in sector 14 at that time.** Dump them before any flash and restore them after.
+- `timesync_gains_v1.18.0.patch` (2026-12-30; **built, not flashed**): the clock filter of `uxrce_dds_client` uses final gains 0.05 / 0.01 instead of 0.003 / 0.003. It gets one sample per
+  second; with the stock gains FC time falls 7-11 ms behind the Jetson in the first 3-7 min ([journal](../../../docs/journal/2026-12-30_vio-first.md)). MAVLink's clock filter keeps the stock gains.
+  - Image to flash: `px4_v1.18.0_kakuteh7_port12_crsf_rx_timesync_gcc10_20261230.px4` (1,629,460 B, 72 B more) = the image on the FC plus only this. Without the patch the same tree
+    gives the flashed image back: 1,629,388 B, 19 bytes differ, all of them build dates.
+  - `..._crsf_rx_timesync_param2_gcc10_20261230.px4` (1,629,764 B) also holds `param_two_sectors_v1.18.0.patch`.
+  - Test on the laptop: `timesync_test/run.sh`, PX4's own `Timesync.cpp` with simulated clocks, 7 cases x 40 runs of 20 min: worst error 13.1 ms with the stock gains, 1.97 ms with the new ones.
+  - **Which telemetry is in it:** the FC runs the 10 Hz version (`crsf_telem_tof_10hz_v1.18.0.patch`, from commit `9a3473d`). `~/src/px4_v118_test` holds the 20 Hz one, never flown.
+    For an image like the one on the FC: take `param_two_sectors`, `timesync_gains`, `crsf_rx_overrun` and `crsf_telem_tof` out (`git apply -R`), then apply the 10 Hz patch, `crsf_rx_overrun` and `timesync_gains`.
 - `tko_xy_lock_v1.18.0.patch` (2026-12-14, on top of `mpc_xy_i_hdg_v1.18.0.patch`, i.e. the flashed `ihdg` tree;
   **built, not flashed**): new param `MPC_TKO_XY_LOCK` (bool, default 0 = stock). In the take-off climb below 1 m
   the horizontal trajectory stays at the lift-off point (zero velocity and acceleration) instead of re-seeding from

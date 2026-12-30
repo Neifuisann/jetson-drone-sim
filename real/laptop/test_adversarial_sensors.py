@@ -1393,15 +1393,15 @@ class TestConfirmedBugsObstaclePx4(unittest.TestCase):
             pub_after_jump_lidar[0] = len(h.published) - n_before
 
         def driver_depth(h):
-            dep = np.full((60, 80), 1500, dtype=np.uint16)
-            raw_d = _build_cdr1_image(60, 80, "16UC1", dep.tobytes())
-            h.subs["/camera/depth/image_rect_raw"](raw_d)
+            def pic(k):  # a live camera never sends the same picture twice (obstacle_px4.same_picture)
+                return _build_cdr1_image(60, 80, "16UC1", np.full((60, 80), 1500 + k, dtype=np.uint16).tobytes())
+            h.subs["/camera/depth/image_rect_raw"](pic(0))
             n_before = len(h.published)
             self.assertEqual(n_before, 1)
             h.clock_ns[0] -= int(442595.0 * 1e9)
-            for _ in range(10):
+            for k in range(10):
                 h.clock_ns[0] += int(0.15 * 1e9)
-                h.subs["/camera/depth/image_rect_raw"](raw_d)
+                h.subs["/camera/depth/image_rect_raw"](pic(1 + k % 2))
             pub_after_jump_depth[0] = len(h.published) - n_before
 
         _run_obstacle_px4_harness(["--no-depth"], driver_lidar)
@@ -1410,6 +1410,19 @@ class TestConfirmedBugsObstaclePx4(unittest.TestCase):
             min(pub_after_jump_lidar[0], pub_after_jump_depth[0]), 5,
             "BUG-OB-1: backward clock jump deadlocked obstacle_px4 -> lidar_pubs=%d depth_pubs=%d after jump!" % (
                 pub_after_jump_lidar[0], pub_after_jump_depth[0]))
+
+    def test_frozen_depth_picture_is_not_published(self):
+        """2026-12-24: the last picture sent again and again is no picture; the first new one counts again."""
+        def driver(h):
+            def send(mm):
+                h.clock_ns[0] += int(0.15 * 1e9)
+                h.subs["/camera/depth/image_rect_raw"](
+                    _build_cdr1_image(60, 80, "16UC1", np.full((60, 80), mm, dtype=np.uint16).tobytes()))
+                return len(h.published)
+            n = send(1500)
+            self.assertEqual([send(1500) for _ in range(10)], [n] * 10)
+            self.assertEqual(send(1502), n + 1)
+        _run_obstacle_px4_harness(["--no-lidar"], driver)
 
     def test_bug_ob02a_nan_attitude_turns_all_lidar_walls_clear(self):
         """[CRITICAL] obstacle_px4.py:76-86:

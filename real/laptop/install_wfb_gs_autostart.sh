@@ -14,7 +14,11 @@
 # re-enumerated every ~3 s for 20 s and then dropped off USB: a per-plug start would have restarted the
 # link 7 times. Unplugging leaves the supervisor waiting ("no RTL8812 card: waiting"), which costs nothing.
 # The service reads the key of the user who ran this installer (~/.config/wfb/gs.key, made by
-# real/laptop/wfb_build_jetson.sh) and uses wfb_gs.sh's defaults: channel 165, MCS 1, link id 7669.
+# real/laptop/wfb_build_jetson.sh) and uses wfb_gs.sh's defaults (channel 165, MCS 3, link id 7669) or /etc/default/wfb-gs.
+# The udev rule also tells NetworkManager to leave the card alone. Without it the card fell out of monitor mode 2-5 s
+# after the supervisor had set it up on 4 of 7 plug-ins on 2026-12-23 (NetworkManager is the likely cause), and the
+# link started twice.
+# "wfb_gs.sh stop" still hands the card to NetworkManager.
 set -e
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 U=${SUDO_USER:?run with sudo from your own account}
@@ -58,7 +62,7 @@ EOF
 
 cat > "$RULE" <<EOF
 # wfb-ng radio on the laptop: start the ground end when its interface appears (install_wfb_gs_autostart.sh)
-ACTION=="add", SUBSYSTEM=="net", DRIVERS=="rtl88x2eu|8812eu|rtl88xxau", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wfb-gs.service"
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="rtl88x2eu|8812eu|rtl88xxau", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wfb-gs.service", ENV{NM_UNMANAGED}="1"
 EOF
 
 systemctl daemon-reload
@@ -69,6 +73,10 @@ if [ -f /run/wfb-gs/supervisor.pid ] && ps -p "$(cat /run/wfb-gs/supervisor.pid)
    && ! systemctl -q is-active wfb-gs.service; then
   echo "stopping the hand-started supervisor $(cat /run/wfb-gs/supervisor.pid)"
   kill "$(cat /run/wfb-gs/supervisor.pid)" || true; sleep 1
+fi
+# Already running: "start" would leave the old wfb_gs.sh in memory (2026-12-24: installed at 18:22, the supervisor was still the one of the day before)
+if systemctl -q is-active wfb-gs.service; then
+  systemctl restart wfb-gs.service; echo "restarted wfb-gs.service with the current script"
 fi
 for i in /sys/class/net/*; do
   case "$(basename "$(readlink "$i/device/driver" 2>/dev/null)")" in

@@ -54,6 +54,13 @@ def wrap_pi(a):
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def vec_norm(v):
+    """float(np.linalg.norm(v)), the same bits, at a third of the cost for a short float64 vector (about 30 calls per RTH tick)."""
+    if type(v) is np.ndarray and v.ndim == 1 and v.dtype.char == 'd':
+        return math.sqrt(v.dot(v))
+    return float(np.linalg.norm(v))
+
+
 # ======================================================================
 # Smooth Velocity & Jerk-Continuous Braking Filter
 # ======================================================================
@@ -115,10 +122,10 @@ class SmoothVelocityFilter(object):
             j_lim = jerk_xy
 
         err = vd[:2] - self.v[:2]
-        err_n = float(np.linalg.norm(err))
+        err_n = vec_norm(err)
         max_da = j_lim * dt
 
-        if err_n <= 1e-4 and float(np.linalg.norm(self.a[:2])) <= max_da:
+        if err_n <= 1e-4 and vec_norm(self.a[:2]) <= max_da:
             self.v[:2] = vd[:2]
             self.a[:2] = 0.0
         else:
@@ -132,19 +139,19 @@ class SmoothVelocityFilter(object):
                 a_req = np.zeros(2, dtype=np.float64)
 
             da = a_req - self.a[:2]
-            dan = float(np.linalg.norm(da))
+            dan = vec_norm(da)
             if dan > max_da:
                 self.a[:2] += da * (max_da / dan)
             else:
                 self.a[:2] = a_req
 
             dv_step = self.a[:2] * dt
-            dv_n = float(np.linalg.norm(dv_step))
+            dv_n = vec_norm(dv_step)
             # Prevent overshoot while keeping acceleration continuous (bounded by max_da).
             if err_n > 1e-6 and float(np.dot(dv_step, err)) > 0.0 and dv_n > err_n:
                 a_exact = err / dt
                 da_ex = a_exact - self.a[:2]
-                da_ex_n = float(np.linalg.norm(da_ex))
+                da_ex_n = vec_norm(da_ex)
                 if da_ex_n <= max_da * 1.05:
                     self.v[:2] = vd[:2]
                     self.a[:2] = a_exact
@@ -152,7 +159,7 @@ class SmoothVelocityFilter(object):
                     # Smoothly step along bounded jerk rather than snapping self.a[:2] -> 0
                     self.v[:2] += dv_step * (err_n / dv_n)
                     # Blend acceleration toward 0 without violating j_lim
-                    a_nrm = float(np.linalg.norm(self.a[:2]))
+                    a_nrm = vec_norm(self.a[:2])
                     if a_nrm > max_da:
                         self.a[:2] *= (a_nrm - max_da) / a_nrm
                     else:
@@ -644,7 +651,7 @@ class CbfQpSafetyFilter(object):
             is_unk = is_unk_arr if has_unk else None
 
         r_m = np.where(is_unk, np.inf, b * 0.01) if has_unk else (b * 0.01)
-        if np.all(r_m == 0):
+        if (r_m == 0).all():
             return np.zeros(2, dtype=np.float64), True, False, True
 
         conflict = []
@@ -660,7 +667,7 @@ class CbfQpSafetyFilter(object):
             r_m = np.where(m_arr & (r_m >= eff_rs), np.inf, r_m)
 
         sp_nom = math.hypot(vn_nom, ve_nom)
-        near_r = float(np.min(r_m)) if (not has_unk or np.any(np.isfinite(r_m))) else 99.0
+        near_r = float(r_m.min()) if (not has_unk or np.isfinite(r_m).any()) else 99.0
         if sp_nom <= 1e-4 and (not has_dyn) and near_r >= eff_rs and (not has_unk):
             return np.zeros(2, dtype=np.float64), False, False, False
         if sp_nom <= 1e-4 and not has_dyn and near_r < eff_rs:
@@ -680,7 +687,7 @@ class CbfQpSafetyFilter(object):
             uh_n = vn_nom / sp_nom
             uh_e = ve_nom / sp_nom
             along = ux * uh_n + uy * uh_e
-            if np.any(is_unk & (along > 0.92)):
+            if (is_unk & (along > 0.92)).any():
                 return np.zeros(2, dtype=np.float64), True, True, True
 
         static_lines = self._build_lines_from_rays(ux, uy, r_m, vmax_f, standoff=eff_rs)

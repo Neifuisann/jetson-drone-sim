@@ -17,6 +17,9 @@ the solved pose as the reference. About 1-2 s per pass on one core, so 15 flight
     scored on a map it helped to build: such numbers come out too good
   - "right" = within 2.0 m and 0.4 rad of the reference. This finds wrong places (5-14 m off), not small errors
   - --starts: keyframes skipped at the beginning. The first lock depends on where the first probe falls, so use 3 or more
+  - too kind: its keyframes are several scans joined (54-183 points), the node gets single scans (17-54 % under 24 points in most
+    flights, and those are not used for the search). With the node's own scans 1 of 50 locks was wrong where this shows 0. Those
+    scans, and the script that reads them: data_bench/map_raw_scans_20261224 (raw.py, dump.sh; journal 2026-12-22 section 28)
   - results do not depend on timing. The node on real time is replay_batch.py
 """
 import argparse

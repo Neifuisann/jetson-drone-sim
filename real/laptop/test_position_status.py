@@ -71,6 +71,7 @@ class ConsoleTest(unittest.TestCase):
         w.lbl = {name: MagicMock() for name in ("fc", "fc_state", "bat", "ekf", "obs")}
         w.st, w.position = {"vio_running": True}, None
         w._t_table = w._t_labels = w.last_log_t = 0
+        w._radio = None     # no wfb radio
         w.table.rowCount.return_value = 2
         w.checks = [dict(level="ok", name=n, detail="") for n in ("VIO -> FC", "EKF vs VIO position")]
         w._fresh = lambda: ui.Main._fresh(w)

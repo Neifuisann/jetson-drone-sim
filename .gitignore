@@ -72,3 +72,6 @@ docs/HUONG_DAN_DU_AN_JETSON_DRONE.pdf
 
 # Local backups of the desktop launcher
 real/laptop/*.desktop.*
+
+# pictures drawn by real/laptop/vio_diag_plot.py and SITL runs
+diag_plots/

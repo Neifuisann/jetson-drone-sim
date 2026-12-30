@@ -26,14 +26,21 @@ done
 [ -f "$H/wfb/drone.key" ] || { echo "missing $H/wfb/drone.key"; exit 1; }
 
 [ -f /etc/default/wfb-link ] || cat > /etc/default/wfb-link <<'EOF'
-# wfb-ng field link (wfb_drone.sh, belly_cam.sh). The laptop must use the same channel/link id.
-WFB_CHANNEL=165
-WFB_MCS=1
-WFB_LINK_ID=7669
-BELLY_SIZE=1280x720
-BELLY_FPS=30
-BELLY_KBPS=3000
+# wfb-ng field link (wfb_drone.sh, belly_cam.sh). Only what is set here differs from the defaults at the top of
+# those two scripts, so an update of a default reaches the drone. (Until 2026-12-24 this file repeated the values and
+# pinned WFB_MCS=1.) Channel and link id must be the same on the laptop: /etc/default/wfb-gs.
+#WFB_CHANNEL=165
+#WFB_LINK_ID=7669
+#WFB_MCS=3
+#WFB_VIDEO_K=8
+#WFB_VIDEO_N=12
+#WFB_VIDEO_T=1
+#WFB_TXPOWER=1000
+#BELLY_KBPS=2000
 EOF
+if grep -E '^(WFB_MCS|WFB_GI|WFB_VIDEO_|WFB_CHANNEL|WFB_LINK_ID|WFB_TXPOWER)' /etc/default/wfb-link; then
+  echo "^ set in /etc/default/wfb-link: these win over the defaults of wfb_drone.sh. Delete the lines you do not need."
+fi
 
 cat > /etc/systemd/system/wfb-link.service <<EOF
 [Unit]

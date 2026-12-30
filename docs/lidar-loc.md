@@ -20,8 +20,15 @@ Pre-flight fails if it is missing or if `hall_ba_20261222.npz` lies beside it. A
    be the best over all of them, and both their mean fit and the take-off scan's fit must be >= 0.10. The place held now is scored in the same way. These scans are dropped when
    the EKF frame changes (landing, position or heading reset).
 4. Both windows must give the same place within 0.8 m and 0.15 rad.
+   On a map from one flight only, a place within 1.2 m of that flight's take-off spot needs a fit of 0.25 (2026-12-24, not flown, journal section 33): 209 instead of 176 right locks in 366 tries, 17 instead of 16 wrong.
 5. The lock is checked again every 5 s until one check agrees at least 1.5 m from where it locked. Until then nothing is written into the saved map. Every second check
    searches a much fuller map than the one in use, if there is one, and a match there replaces it.
+
+6. **A lock that is lost and found again elsewhere** normally moves the position. It moves the map instead when the jump is over 0.5 m, further than the drone can have drifted since the last fix
+   (at most 10 s ago), and the belly speed of the last 15 s says the position was right (`--lidar-relock-keep-m`, 2026-12-24, not flown, journal section 42).
+
+7. **The take-off must fit** (2026-12-25, not flown, journal section 44): if the map file names take-off spots (`real/laptop/map_start.py`), a place counts only if this flight would have started at one of them.
+   The hall repeats every 14 m; this removed 6 of 6 wrong locks on 9 new bags. A flight from any other spot gets no map position.
 
 15 flights, `hall_merged_20261220.npz`, two start times, steps of 0.5 s: right place 4,088 -> 4,524, wrong place 490 -> 66, wrong locks 3 of 36 -> 0 of 29. Still weak: a first
 lock with a wrong heading. **Hover still for 15 s after take-off, without yawing.** The far end of flight #14, about 14 m out, is outside every map: there VIO and belly
@@ -146,6 +153,22 @@ python3 real/laptop/lidar_odom_eval.py <truth.npz>... --prior ekf --max-kf 50   
 The 5 s line in `vio_live.log` then has `drift ok:30 err=0.09 moved=0.52`: scans used, metres between lidar and VIO, metres taken
 out so far. `nospeed` = no speed source, `nomatch` = too few wall points, `far` = more than 3 m apart, `idle` = VIO not in use.
 
+### Belly speed against VIO's drift (2026-12-30, off by default, not flown)
+
+`--belly-drift` (Jetson: `touch ~/drone_ws/data/.belly_drift`): while VIO is the position source, 0.6 of the belly camera's speed goes into the position. Replays of five flights without lidar: 95th percentile 1.92 -> 1.63 m
+([journal](journal/2026-12-30_vio-first.md)).
+
+### Way home in a place without a map: pictures of the way out (2026-12-24, off by default)
+
+`trail_anchor.py`, `pos_supervisor.py --trail-anchor`. Gives RTH the drift of the EKF anywhere within 1.8 m of the way out, not only over home. Used only if no saved lidar map has been the
+position source since arming (a map built in the same flight and lidar odometry do not count). **Not flown.** Evidence: [journal section 30](journal/2026-12-22_map-lock-and-vio.md).
+
+```bash
+ssh jetson 'touch ~/drone_ws/data/.trail_anchor'    # on (rm = off), then restart VIO
+```
+
+State: `trail_anchor` in `.vio_px4.json` (`ok`, `err_n`, `err_e`, `n_kf`, `n_fix`). First check on the Nano: `pos_timing_*.csv`, the lidar thread must keep up with the scans.
+
 ## 2. Lidar + depth -> PX4 collision prevention (`real/jetson/obstacle_px4.py`)
 
 - **Lidar**: one horizontal slice, 360 deg, no echo = clear to 8 m. Beams that would meet the floor
@@ -174,6 +197,9 @@ out so far. `nospeed` = no speed source, `nomatch` = too few wall points, `far` 
   publish on both scans and depth (halves PX4 `data_age` sawtooth without adding depth CPU), and yaw-stabilized
   `ObstacleFilter` (`--obs-alpha 0.45`, `--obs-hold 0.6 s` through braking-tilt dropouts, `--obs-release 2.5 m/s`;
   fast attack on approaching obstacles, never latches `801 CLEAR` on `UNKNOWN` or release).
+  Since 2026-12-24 (not flown) an unmeasured bin keeps its last value for 0.6 s (0.35 s when clear) and is then unknown; it used to count up to 8 m. A lidar silent for 0.5 s
+  makes its bins unknown at once. `--lidar-pair 0.15`: two neighbouring beams within 0.15 m are an object, so a 5 cm post 1.5 m away is seen in 91 % of directions (was 0 %),
+  8 cm at 2 m in 100 % (was 18 %). A depth picture with under 2 % of its pixels filled counts as no picture.
 - **Merge**: per 5 deg bin, the nearer of the known values, into one `/fmu/in/obstacle_distance`
   (BODY_FRD, 72 bins). PX4 keeps one obstacle map, and two senders on that topic would overwrite each
   other's bins.

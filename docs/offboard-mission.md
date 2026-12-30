@@ -11,7 +11,7 @@ Current state (`2026-12-16`): implemented, offline-verified (`12/12` unit checks
 | `real/jetson/offboard_node.py` | ROS 2 / uXRCE-DDS node wrapper (`drone-ros:vio` Humble or laptop Jazzy SITL), `/dev/shm/drone_vio/.offboard.json` atomic 5 Hz status writer, and loopback HTTP IPC on `127.0.0.1:14680` for `bench_ctl.py` / `flight_console.py` (Python 3.6 clean). |
 | `sim/missions/*.json` | Example general-purpose indoor missions: `indoor_square_rth.json`, `inspect_deliver_rth.json`, `obstacle_corridor_rth.json`. |
 | `scripts/mission_test.py` | Fast offline unit + 10-scenario closed-loop kinematic & fault-injection suite (`~5 s` for 2 repeats). |
-| `scripts/mission_sitl_test.py` | Real PX4 v1.18 + Gazebo Harmonic 8.x closed-loop SITL runner (5 scenarios + `--dds-only` live `offboard_node.py` + `MicroXRCEAgent` smoke test). |
+| `scripts/mission_sitl_test.py` | Real PX4 v1.18 + Gazebo Harmonic 8.x closed-loop SITL runner (14 scenarios, each must also reach its waypoints; sensors go through the drone's own `obstacle_px4.py` functions; `MISSION_TRACE=1` saves every step + `--dds-only` live `offboard_node.py` + `MicroXRCEAgent` smoke test). |
 | `scripts/mission_score.py` | Batch scorer for both offline and Gazebo SITL JSON outputs (exit `0` iff all checks, clearance, contact, and landing gates pass). |
 
 ## Architecture & Shared Contract (#8)
@@ -40,8 +40,8 @@ Defaults are anchored to the Dec 14-15 Kakute H7 PX4 v1.18 flight logs (`fc_2026
 | Instant pilot takeover | Cancel in `0` ticks (`0.000 s`) on `sticks_moving`, stick `> 0.16`, stick rate `>= 1.0 /s` (`MAN_OVERRIDE_SPD=1.0`), SB move, or unexpected `nav_state` change; immediately stops streaming setpoints (`0` extra setpoints). Since 2026-12-19 a stick takeover or console cancel while the FC is still in Offboard also sends one `DO_SET_MODE` Position (`1, 3, 0`); an SB flip never does (the FC may still report Offboard on that tick, and Position would overwrite the pilot's Land) | Without the mode command PX4 kept flying the last setpoint (up to `0.55 m/s`, sticks ignored) for `COM_OF_LOSS_T=1.0 s` before its own `COM_OBL_RC_ACT=0` fallback. Requires explicit new `/mission/start` or `/rth/start` after cancellation. |
 | Battery low / critical | Voltage-primary EMA (`tau=1.5 s`, `3.0 s` debounce): entry `>= 3.75 V/cell`, auto-RTH `< 3.60 V/cell`, critical land `< 3.50 V/cell`; `use_battery_rem_gate=False`; mission budget `<= 270 s` (`4.5 min`) | `log13` `BAT1_A_PER_V=19.8` under-reported true `21 A` hover draw ~3x, making `battery.remaining` read `50%` at `14.14 V` (`3.54 V/cell`). |
 | ESC temperature | **Telemetry-only by default** (`esc_thermal_gate_enabled=False`); opt-in thresholds `warn=90 C`, `entry=95 C`, `rth=105 C`; ignores `edt_suspect=True` readings | Stock AM32 v2.22 on MicoAir 70A F421 had uncalibrated `22-33 C` jitter and floating-pin ADC drift (`111 C` / `21.8 V` at `5.3 A/motor`); reads `pos_supervisor.py` `fc.esc.{max_c,temps_c,edt_suspect}` and never false-blocks on drifted sensors. |
-| VIO / EKF health | Fresh `source == "lidar"` with `lag_ms <= 200 ms` is healthy even when OpenVINS `q < 50`; `source == "vio"` requires `q >= 50` (brief dips cap speed to `0.35 m/s`); sustained `source == "none"` / stale / degraded (`> 5.0 s`), `not xy_valid`, or EKF reset (`> 0.30 m` or `> 0.50 m/s`) forces safe `HOLDING` / abort | `log13`/`sess229` showed `vio_q < 50` on `11-25%` of flight while rank-3 lidar ICP + EKF stayed solid; hard aborts reserved for real outages or EKF jumps. |
-| Kinematic obstacle shield | Independent velocity brake along all 72 bins: `v_max = sqrt((a*tau)^2 + 2*a*room) - a*tau`, `hard_stop_obs_m=0.85 m` (`0.40 m` swept + `0.45 m` clearance), `obs_delay_s=0.25 s`, `brake_accel_ms2=1.20 m/s^2` (`< MPC_ACC_HOR=1.5`) | PX4 `CollisionPrevention` (`CP_DIST=0.70 m`) does **not** run in Offboard mode; this shield enforces safe stopping distance independently of the planner. |
+| VIO / EKF health | Fresh `source == "lidar"` with `lag_ms <= 200 ms` is healthy even when OpenVINS `q < 50`; `source == "vio"` requires `q >= 50` (brief dips cap speed to `0.35 m/s`); sustained `source == "none"` / stale / degraded (`> 5.0 s`), `not xy_valid`, or EKF reset (`> 0.30 m`, `> 0.50 m/s` or a turn `> 5 deg`) forces safe `HOLDING` / abort. A position step of at most 1.0 m under an unbroken source goes on by itself after 3 s (`reset_resume_*`). Late messages: stand still, go on after 1 s of fresh data, hold after 10 s (`late_hold_s`) | `log13`/`sess229` showed `vio_q < 50` on `11-25%` of flight while rank-3 lidar ICP + EKF stayed solid; hard aborts reserved for real outages or EKF jumps. |
+| Kinematic obstacle shield | Independent velocity brake along all 72 bins: `v_max = min(room / T, v + 3.0 (room - v T))` with `v` the real speed, `T = 0.68 s` (measured response) `+ 0.35 s` (scan and transport) + age of the bins, `room` = distance - `hard_stop_obs_m=0.85 m` (`0.40 m` swept + `0.45 m` clearance) | PX4 `CollisionPrevention` (`CP_DIST=0.70 m`) does **not** run in Offboard mode; this shield enforces safe stopping distance independently of the planner. |
 | Velocity / yaw clamps | `|v_xy| <= 0.85 m/s`, `v_up <= 0.50 m/s`, `v_dn <= 0.30 m/s`, `|yaw_rate| <= 20 deg/s` | Inside Kakute H7 `MPC_XY_VEL_MAX=1.0`, `MPC_Z_VEL_MAX_UP=0.7`, `MPC_LAND_SPEED=0.30`, `MPC_MAN_Y_MAX=20 deg/s`. |
 | Geofence | Soft inward velocity clamp within `0.50 m` of cylinder radius; auto-RTH (`geofence_action="rth"`) beyond `radius + 0.60 m`; AGL clamped to `[0.25, 3.0] m` | Mission `geofence.radius_m` can only tighten, never widen, the executive hard limit. |
 
@@ -49,11 +49,17 @@ Defaults are anchored to the Dec 14-15 Kakute H7 PX4 v1.18 flight logs (`fc_2026
 
 Missions are JSON (or YAML when `PyYAML` is installed) validated by `validate_mission()`:
 
+- `frame: "map"` (2026-12-25, not flown): points are `x`, `y` in metres of the saved lidar map named in `"map"`, `yaw_deg` counts clockwise from the map's x axis. **Use it for A to B:** the EKF's heading is off by -8 to +8 deg from
+  flight to flight, 4 m beside a point 30 m out in the other frames. Starts only when the drone knows its place in that map for sure; flies on with the last known place if the map goes silent; goes home if the map moves the waypoint by over 3 m.
+  Beyond the part of the hall that is in the map there are no fixes, so B has to be inside it. To get B: hold the drone over B by hand or in hover and read "here x .. y .." in the console row "Lidar map". Example: `sim/missions/deliver_map_rth.json`.
 - `frame`: `"home_heading"` (`n` = forward, `e` = right of the nose at arming; `yaw_deg` and `dwell_at_deg` count from that nose), `"home_ned"` (arming `HomeRecord` as origin, EKF axes, default) or `"local_ned"`. Use `home_heading` in the hall: EKF north is the nose at boot, and 4 of 14 armings on 2026-12-20..23 had the nose 150-180 deg away from it.
+- **Narrowest opening: 2.0 m** (door in a thin wall, kinematic runs of 2026-12-24: 2.0 m 8 of 8, 1.9 m 0 of 12, 1.6 m 0 of 8). The drone is 0.81 m wide with its props and the last guard keeps
+  0.95 m from its centre to anything (`reactive_hard_m`). At 1.7-1.9 m it flies up to the door, waits and comes home after about 35 s. No route through ordinary doors.
 - A `goto` point less than 0.95 m from a wall (0.70 m in narrow passages) cannot be reached: the drone goes to the nearest free spot in sight, at most
   0.60 m away (`wp_near_wall_m`, since 2026-12-23), and reports "waypoint N is in or too near a wall, moved X m". Before, it waited 30 s and flew home:
   SITL `vio_px4_flythru4` gave up a waypoint 1.2 m from a wall; replaying its positions and obstacles with the new code finds a way 1.3 s after the
   first "no clear A* path". Walls are marked up to 0.5 m too near, so keep delivery points 1.5 m or more from walls.
+  Since 2026-12-30 a point close *behind* an obstacle moves too, to the nearest free spot on its own side (not flown): from in front of a crate nothing beside such a point is in sight, so the drone waited 30 s and flew home. Only while the possible drift (3 % of the way flown) is smaller than the gap between the point and the obstacle; else, and for a point inside an obstacle, it stays unreachable.
 - `defaults`: `speed_ms` (`0.60`), `accel_ms2` (`0.75`), `jerk_ms3` (`2.20`), `z_speed_ms` (`0.35`), `yaw_rate_deg_s` (`16.0`), `accept_radius_m` (`0.25`), `accept_alt_m` (`0.15`), `accept_yaw_deg` (`10.0`), `yaw_policy` (`"face_target" | "fixed" | "hold"`), `timeout_s` (`60.0`), `abort_policy` (`"rth" | "hold" | "land"`).
 - `geofence`: `radius_m`, `min_agl_m`, `max_agl_m`.
 - `tasks` (ordered list):
@@ -61,6 +67,11 @@ Missions are JSON (or YAML when `PyYAML` is installed) validated by `validate_mi
   - `hover` / `dwell`: `duration_s`, optional `n`, `e`, `agl`, `yaw_deg`.
   - `yaw_scan` / `inspect`: `dwell_at_deg` (list of target headings) or `sweep_deg`, `dwell_s`, `yaw_rate_deg_s`.
   - `deliver_hover` / `payload_hook`: descends/settles (`settle_s`) at target `agl`, invokes `payload_hook(task, obs)` once (`action_name`, `hook_params`), holds for `duration_s`.
+    With `"marker": "B"` it delivers only over the printed sheet B ([A3](../sim/rth/pad_A3_B.pdf), [A4](../sim/rth/pad_A4_B.pdf); written 2026-12-24, not flown):
+    it looks 1 s, then turns up to 200 deg on the spot at 15 deg/s, which shows the belly camera a disc of 1.3-1.5 m around the waypoint without
+    flying sideways. Sheet seen: goes over it, and delivers after 8 fixes in a row within 0.12 m. Not seen: nothing is delivered and
+    `abort_policy` applies (RTH), with the reason "not seen" or "seen but refused (why)". Works without `--enable-pad-guidance`.
+    Example: `sim/missions/deliver_marker_rth.json`.
   - `rth`: hands off to `OffboardExecutive` RTH (`height_m`, `use_breadcrumbs`).
   - `land`: requests PX4 `AUTO.LAND` after `settle_s`.
 
@@ -79,8 +90,14 @@ Blocked way and people (2026-12-23, journal `2026-12-22_map-lock-and-vio.md` sec
 `abort_policy`. Giving way to a moving person never brings the centre nearer than 0.62 m to a wall. After a position drop-out of more than 5 s a held mission
 goes on by itself after 3 s on a healthy source (`mission_resume_ok_s`), so **a holding drone may start moving again**; taking over with the sticks or the mode
 switch still ends the mission.
+Doors (2026-12-24, journal section 38): in 640 random halls 617 flights arrive (before 600), in 61 s instead of 75 s; every hall with a way of 2.0 m or more is passed. A way with a smaller margin is taken
+when it is 3 m shorter (`squeeze_saves_m`) or when the full margin ends in front of a wall; after 10 s without progress in such a gap it goes back to the full margin for 30 s (`shortcut_pause_s`).
+A way round more than 15 m longer than straight is not taken (`detour_max_extra_m`), nor does the drone go more than 15 m further from the waypoint than the nearest it has been: the drone waits, then follows `abort_policy`. The search runs over
+several ticks, status `plan`: "searching", "way found", "no way". Home cannot be moved while a mission or RTH runs. Since 2026-12-24, section 35, not flown.
 If PX4 itself leaves Offboard (VIO, lidar and belly velocity all gone for about 7 s) the mission is cancelled and stays so. `--vel-aid-mission` (off) lets a
 mission creep on for up to 30 s on belly velocity instead of holding.
+
+People are found in the raw lidar turns since 2026-12-24 (`people_track.py` inside `obstacle_px4.py`, off with `--no-people`; journal section 41, not flown). Without it the planner's own tracker on the 72 sectors runs.
 
 Test it all together: `scripts/vio_px4_test.sh --exec --people "..." --route ...` flies the real `offboard_node.py`; 6 of 6 round trips of 220 m.
 
@@ -93,7 +110,7 @@ OPENBLAS_NUM_THREADS=1 python3 scripts/mission_test.py --out /tmp/mission-offlin
 python3 scripts/mission_score.py /tmp/mission-offline
 ```
 
-### 2. Real PX4 v1.18 + Gazebo Harmonic SITL (5 scenarios x 2 repeats)
+### 2. Real PX4 v1.18 + Gazebo Harmonic SITL (14 scenarios x 2 repeats, about 2 min each)
 
 Requires a staged PX4 v1.18 SITL build (`/dev/shm/px4_v118_build` or `~/src/px4_v118_test/build/px4_sitl_default`):
 

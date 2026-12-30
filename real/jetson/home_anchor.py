@@ -28,6 +28,7 @@ to the executive, which shifts RTH's home by it (home_true_in_ekf = home_ekf + e
 Python 3.6, numpy + scan_loc only (no scipy on the Jetson).
 """
 import math
+import os
 
 import numpy as np
 
@@ -43,7 +44,7 @@ DEFAULTS = {
     "match_radius_m": 1.5,     # m (EKF - lock): RTH 3's EKF was 1.1-1.2 m off at home; farther out the fit is biased
     "match_max_speed": 0.35,   # m/s: reject fast-approach smeared scans (sess262 locked at 0.52-0.55 m/s)
     "match_hz": 4.0,           # Hz: ICP ~6-12 ms on the Nano -> < 5 % of a core while near home
-    "search_xy_m": 1.5,        # m: covers the 1.1 m error of RTH 3 plus margin
+    "search_xy_m": 2.5,        # m: as max_err_m. A wider search costs 0.1 ms more
     "search_yaw_deg": 12.0,    # deg: EKF yaw was 5-8 deg off on return in all 3 flights
     "search_period_s": 2.0,
     "win_s": 0.8,              # s of scans merged by EKF odometry: one S2 scan has only 20-40 wall hits here
@@ -58,7 +59,11 @@ DEFAULTS = {
     "lock_n": 3,
     "lock_window_s": 3.0,
     "lock_agree_m": 0.25,
-    "max_err_m": 1.60,         # RTH map_max_offset_m is 1.5 m; a bigger "error" is more likely a bad match
+    # m. Was 1.6 until 2026-12-24: flight #19.2 came home 1.84 m off, the picture said so (about 100 points fit, none at the EKF's place),
+    # 20 of 22 fixes were thrown away and it landed there. 38 bags, drone put 1.4-2.0 / 2.0-2.6 m beside home: right lock in 21 / 28 %
+    # with 1.6 m, 68 / 58 % with 2.6 m; wrong locks 9.1 / 3.4 % -> 5.2 / 2.2 %. Not 3.0 yet: flight #17.2 matched 2.9 m off, the
+    # pilot estimated 1.2-1.5 m, and which of the two is right is open (landing_miss.py; measure the next one with a tape).
+    "max_err_m": 2.60,
     "stale_s": 8.0,            # status ok only while a fix is this recent
 }
 
@@ -96,6 +101,7 @@ class HomeScanAnchor(object):
 
     def reset(self):
         self.grid = None
+        self.pts = None             # its points, for save()
         self.centre = None          # (N, E) of the snapshot in the EKF frame
         self.t_air0 = None
         self.lift_ne = None
@@ -161,7 +167,7 @@ class HomeScanAnchor(object):
             return "capture_short"
         P = np.vstack(self._pts)
         self.grid = self._build(P, res=0.05, min_hits=2)
-        self._pts = []
+        self._pts, self.pts = [], P
         self.centre = self.lift_ne
         return "ready"
 
@@ -170,6 +176,31 @@ class HomeScanAnchor(object):
         if self.grid is None and self.t_air0 is not None:
             return self._finish_capture()
         return "ready" if self.grid is not None else "none"
+
+    def save(self, path, armed_time):
+        """Keep the picture of this flight in a file (RAM), for a program that has to start again in the air."""
+        if self.pts is None or not armed_time:
+            return False
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            np.savez(f, pts=self.pts.astype(np.float32), centre=np.array(self.centre, float), armed_time=np.array(int(armed_time)))
+        os.replace(tmp, path)
+        return True
+
+    def load(self, path, armed_time):
+        """The picture of the running flight back from the file; False when it is of another flight. An EKF reset meanwhile does no harm:
+        the matching measures how far the EKF is from the picture anyway, up to max_err_m."""
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                P, c, at = np.asarray(z["pts"], float), z["centre"], int(z["armed_time"])
+        except Exception:  # noqa: BLE001 - no file, or half of one
+            return False
+        if not armed_time or at != int(armed_time) or P.ndim != 2 or len(P) < 30 or not (np.isfinite(P).all() and np.isfinite(c).all()):
+            return False
+        self.reset()
+        self.grid, self.pts = self._build(P, res=0.05, min_hits=2), P
+        self.centre = self.lift_ne = (float(c[0]), float(c[1]))
+        return True
 
     # ---- match ----
     def _merge(self, t, L, n, e, yaw):

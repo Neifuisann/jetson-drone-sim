@@ -55,6 +55,7 @@ from nav_primitives import (
     LidarBystanderTracker,
     OrcaDynamicFilter,
     SmoothVelocityFilter,
+    vec_norm,
 )
 
 UNKNOWN_CM = 65535
@@ -66,6 +67,7 @@ RTH_DEFAULTS = {
     'plan_margin_m': 0.16,
     'soft_standoff_m': 1.85,
     'min_standoff_m': 1.04,
+    'side_relief': True, 'side_floor_m': 1.00,   # _side_relief(): a wall beside the way does not brake, down to this distance
     # Way back along the breadcrumbs: a wall seen at a shallow angle is marked up to 0.5 m inside a 3 m corridor. When no plan
     # keeps min_standoff_m, or only one that is a long way round, try these margins too. The first squeeze_near_m must still keep
     # 0.92 m, and the 20 Hz shield does not change: it is the far marks that may be wrong (2026-12-23, as in mission_nav.py).
@@ -100,7 +102,8 @@ RTH_DEFAULTS = {
     'acquire_timeout_s': 4.0,
     'pad_lost_timeout_s': 2.0,
     'map_lost_timeout_s': 1.5,
-    'pad_max_offset_m': 0.85,
+    # A sheet further from the drone than this is no fix. The same number as the gate for our own sheet (offboard_exec.py takes it from here).
+    'pad_max_offset_m': 2.5,
     'range_jump_m': 0.12,
     'recover_climb_m': 0.30,
     'recover_timeout_s': 1.6,
@@ -108,10 +111,20 @@ RTH_DEFAULTS = {
     'grid_ttl_s': 30.0,
     'replan_period_s': 0.45,
     'block_hold_s': 2.0,
+    # Landing spot: a sector that is unknown now counts as clear when it was measured clear this long ago or less and the drone has hardly moved.
+    # After spot_wait_long_s of waiting the longer time counts. 2026-12-24 (first flight): a loose lidar wire damaged up to 68 % of the packets.
+    # All 72 sectors were never known in the same tick for long, RTH held for good in the first tick over home and hovered there for 110 s.
+    'spot_mem_s': 5.0, 'spot_mem_long_s': 15.0, 'spot_wait_long_s': 10.0, 'spot_mem_move_m': 0.40,
+    # Something is really there: wait this long (a person walks away), then hold for good as before. No wait when only the depth memory knows
+    # it (a low table behind the drone): that memory ends after grid_ttl_s and the drone would then land on the table.
+    'spot_block_hold_s': 15.0,
+    # Only sight is missing: after this long turn slowly, so that a side the drone cannot see from this heading is seen from another one
+    'spot_turn_after_s': 3.0,
     # No detour found: hover, look 50 deg to both sides and plan again this long before holding for good. It was
     # block_hold_s until 2026-12-23: in SITL RTH then hovered for ever 57 m from home at a bend that was open a few seconds
     # later. Longer than grid_ttl_s, so marks of somebody who has left run out first. Climbing over still starts after 2 s.
     'dead_end_patience_s': 34.0,
+    'crumb_skip_after_s': 8.0, 'crumb_skip_m': 3.0, 'crumb_skip_max_m': 9.0,   # no progress: aim 3 m further along, at most 9 m
     'stagnation_timeout_s': 36.0,
     # Home blocked: an obstacle closer to home than min_standoff_m (the planner's smallest radius) makes home
     # unreachable. Fly to the nearest point within home_blocked_r_max_m of home that is >= standoff_m + 0.05 m
@@ -198,6 +211,7 @@ RTH_DEFAULTS = {
     'align_timeout_s': 25.0,
     'max_climb_over_h_m': 2.20,
     'climb_over_step_m': 0.80,
+    'breadcrumb_wall_reach_m': 0.60,   # reach of a breadcrumb that lies closer than standoff_m to a wall
     'breadcrumb_reach_m': 0.35,
     # The position drifts 1-3 % of the way, so after a long flight the breadcrumb line lies beside the drone, maybe in a
     # wall. Then it aims this share of the way flown since the crumb was laid (at most ahead_max) further along the line
@@ -220,6 +234,14 @@ RTH_DEFAULTS = {
     'soft_weight': 4.0,
     'max_expansions': 3500,
     'plan_horizon_m': 10.0,
+    # Second look when no way was found: the normal search sees 4 m to each side, so an 8 m wide wall was "route blocked" (2026-12-24).
+    # 140 cells = 28 m. Up to 9000 cells, about 0.6 s on the Nano on the worker thread, while the drone hovers.
+    # 0 = off; not used where it may climb over, and no longer than wide_look_s without getting nearer home than at its start.
+    'wide_look_s': 30.0,
+    'wide_pad_m': 9.0,
+    'wide_max_cells': 140,
+    'wide_max_expansions': 9000,
+    'wide_max_extra_m': 12.0,       # no way that much longer than straight: the battery check did not count it. A 16 m wall 4 m ahead: 11 m
     # Background A* (2026-12-19). On the Jetson Nano with VIO running (load ~7) one step() took up to
     # 0.68 s on the sess257 sensor stream and 0.91 s in clutter (p50 84 ms), all of it in plan(): a failed
     # plan runs 4 attempts x 3500 expansions. offboard_node steps RTH inside its single 20 Hz rclpy timer,
@@ -234,7 +256,7 @@ RTH_DEFAULTS = {
     # 0.19 m from EKF home and landed ~1.1 m from the take-off spot. pos_supervisor matches return scans
     # to the scans taken while hovering after take-off and publishes the EKF error; offboard_exec passes it as
     # obs['home_shift'] (N, E m) and RTH aims at home + shift. Frozen once the Tier 3 descent starts.
-    'home_shift_max_m': 1.60,
+    'home_shift_max_m': 3.00,      # offboard_exec passes at most 1.6 m from the home picture, 3 m from the pictures of the way out
     # In 'acquire' (before descending) with home farther than this: back to 'return' and fly there at cruise
     # speed. Tier 3 lands only within clear_home_max_err_m (0.30 m) and centring creeps at land_xy_speed_ms
     # (0.14 m/s), so a 1.2 m correction arriving on arrival would otherwise stop with 'no pad or map' (hold).
@@ -243,6 +265,18 @@ RTH_DEFAULTS = {
     # the Tier 3 descent. Flight #12 RTH 2 locked 2.4 s after arrival (0.37 m correction), RTH 3 at arrival.
     'home_anchor_wait_s': 3.0,
     'home_shift_deadband_m': 0.08,
+    # The map says the EKF is further off than this and the EKF has not taken it yet (obs['map_owed_m']): stay over home, at most
+    # map_owed_wait_s in all. Flight #17 (2026-12-23) began its descent with 1.7 m owed and landed 1.2-1.5 m off.
+    'map_owed_max_m': 0.30,
+    # Pad guidance on, no sheet in view from home, and home may be further off than this (obs['pos_err_m']): turn once on the spot before
+    # landing without it. The belly picture reaches 1.48 m per metre of height to the sides and 0.61 m ahead and behind, so a turn
+    # shows the whole disc. 15 deg/s: VIO loses its features above 15-30 deg/s. A full circle, not the 200 deg that would do: it ends at the
+    # heading where all sectors were known clear, else the landing check stops (SITL sitl_home_drift, 2026-12-24).
+    'pad_search_err_m': 0.70,
+    'pad_search_turn_deg': 360.0,
+    'pad_search_rate_deg_s': 15.0,
+    'pad_search_max_s': 60.0,    # from the first tick of the turn, ways back to home included; two full turns take 48 s
+    'map_owed_wait_s': 15.0,
     # Fly while turning (2026-12-23). RTH stood still until the nose pointed along the way, so that the depth camera leads:
     # 52 s in the 4 RTHs of 18:49-18:55 at 14 deg/s. For most of that time the camera had already seen the ground ahead. Over
     # ground it has seen clear, or the drone has flown over (SeenGround), RTH now moves with any heading at fly_turn_speed_ms or
@@ -264,7 +298,7 @@ RTH_DEFAULTS = {
 # Precompute 72 unit-bin angles in body FRD (bin 0 ahead, CW positive).
 # RealSense D430 horizontal FOV is 87 deg (+-43.5 deg).
 _BIN_ANGLES = np.arange(NB, dtype=np.float64) * (math.pi / 36.0)
-_DEPTH_CONE_MASK = (_BIN_ANGLES <= math.radians(44.0)) | (_BIN_ANGLES >= math.radians(316.0))
+_DEPTH_CONE_MASK = ((_BIN_ANGLES <= math.radians(44.0)) | (_BIN_ANGLES >= math.radians(316.0))).tolist()
 
 
 def wrap(a):
@@ -272,7 +306,7 @@ def wrap(a):
 
 
 def limit(v, speed):
-    n = float(np.linalg.norm(v))
+    n = vec_norm(v)
     if n <= 1e-9 or speed <= 0.0:
         return np.zeros_like(v, dtype=np.float64)
     return np.asarray(v, dtype=np.float64) * min(1.0, float(speed) / n)
@@ -287,22 +321,21 @@ def corridor_clearance(dirs, bins, clear, u, standoff):
     """
     along = dirs.dot(u)
     unk = (bins == UNKNOWN_CM)
-    if np.any(unk & (along > 0.85)):
+    if (unk & (along > 0.85)).any():
         return 0.0, True
-    known = (~unk) & (along > 0.01)
-    if not np.any(known):
+    # All 72 bins at once and one selection: cheaper than selecting twice
+    perp = np.abs(dirs[:, 0] * u[1] - dirs[:, 1] * u[0]) * clear
+    tube = np.flatnonzero((along > 0.01) & (perp < standoff) & ~unk)
+    if not tube.size:
         return 8.0, False
-    d = clear[known]
-    a = along[known]
-    perp = np.abs(dirs[known, 0] * u[1] - dirs[known, 1] * u[0]) * d
-    in_tube = perp < standoff
-    if not np.any(in_tube):
-        return 8.0, False
-    dt = d[in_tube]
-    at = a[in_tube]
-    pt = perp[in_tube]
-    s_vals = dt * at - np.sqrt(np.maximum(0.0, standoff * standoff - pt * pt))
-    return float(np.min(s_vals)), False
+    pt = perp[tube]
+    s_vals = clear[tube] * along[tube] - np.sqrt(np.maximum(0.0, standoff * standoff - pt * pt))
+    return float(s_vals.min()), False
+
+
+def unknown_ahead(dirs, bins, u):
+    """The second value of corridor_clearance() alone."""
+    return bool(((bins == UNKNOWN_CM) & (dirs.dot(u) > 0.85)).any())
 
 
 def corridor_clearance_multi(dirs, bins, clear, U, standoff):
@@ -571,12 +604,12 @@ class SeenGround(object):
         if len(self.cells) > 20000:
             self.cells = {c: v for c, v in self.cells.items() if v[0] >= cut}
 
-    def clear_ahead(self, t, pos, u, look_m, h):
-        """True if the drone's width along unit vector u was seen clear for look_m from pos."""
+    def clear_ahead(self, t, pos, u, look_m, h, half_m=0.30):
+        """True if 2 * half_m (default: the drone's width) along unit vector u was seen clear for look_m from pos."""
         x, y, ux, uy = float(pos[0]), float(pos[1]), float(u[0]), float(u[1])
         cut = float(t) - self.ttl_s
         for d in np.arange(0.40, max(0.40, float(look_m)) + 0.01, 0.20).tolist():
-            for s in (-0.30, 0.0, 0.30):
+            for s in (-half_m, 0.0, half_m):
                 c = self.cells.get((int(round((x + ux * d - uy * s) / self.RES)), int(round((y + uy * d + ux * s) / self.RES))))
                 if c is None or c[0] < cut or h < c[1] - self.down_m:
                     return False
@@ -588,7 +621,7 @@ def point_along(cur, wps, dist):
     p, left = np.asarray(cur, dtype=np.float64), float(dist)
     for w in wps:
         w = np.asarray(w, dtype=np.float64)
-        d = float(np.linalg.norm(w - p))
+        d = vec_norm(w - p)
         if d >= left:
             return p + (w - p) * (left / max(d, 1e-9))
         left -= d
@@ -632,6 +665,7 @@ class _ObstacleMap(object):
         res = self.res
         px, py = float(pos[0]), float(pos[1])
         rad_to_bin = 36.0 / math.pi
+        bins, clear = np.asarray(bins).tolist(), np.asarray(clear).tolist()     # read one by one below: a list is much faster
 
         # 1. Exact angular-bin clearing + TTL expiry over existing cells.
         #    Checks each stored cell against the 5-deg bin that covers its azimuth,
@@ -658,8 +692,8 @@ class _ObstacleMap(object):
                 k = int(round((ang_rel % (2.0 * math.pi)) * rad_to_bin)) % NB
                 if bins[k] == UNKNOWN_CM:
                     continue
-                if dc < float(clear[k]) - 0.25:
-                    if bool(_DEPTH_CONE_MASK[k]) or not depth_seen:
+                if dc < clear[k] - 0.25:
+                    if _DEPTH_CONE_MASK[k] or not depth_seen:
                         drop.append(key)
             for key in drop:
                 del self.cells[key]
@@ -668,16 +702,16 @@ class _ObstacleMap(object):
         #    Cells beyond 2.0 m require 2 hits to filter 1-frame speckles; near hits
         #    (<= 2.0 m) become active immediately for safety.
         angles = yaw + _BIN_ANGLES
-        ca = np.cos(angles)
-        sa = np.sin(angles)
+        ca = np.cos(angles).tolist()
+        sa = np.sin(angles).tolist()
         for k in range(NB):
             if bins[k] == UNKNOWN_CM:
                 continue
-            d = float(clear[k])
+            d = clear[k]
             if not (0.15 < d < 7.85):
                 continue
-            cn, ce = float(ca[k]), float(sa[k])
-            in_depth = bool(_DEPTH_CONE_MASK[k])
+            cn, ce = ca[k], sa[k]
+            in_depth = _DEPTH_CONE_MASK[k]
             hx = px + d * cn
             hy = py + d * ce
             c = (int(round(hx / res)),
@@ -757,10 +791,14 @@ class _ObstacleMap(object):
 
     def drop_near(self, p, r):
         """Forget every cell within r of p (home, while it is too far away to judge: home_blocked_judge_m)."""
-        x0, y0, r2 = float(p[0]), float(p[1]), float(r) * float(r)
-        for c in [c for c, v in self.cells.items()
-                  if ((v[4] if len(v) >= 6 else c[0] * self.res) - x0) ** 2
-                  + ((v[5] if len(v) >= 6 else c[1] * self.res) - y0) ** 2 < r2]:
+        x0, y0, r2, res = float(p[0]), float(p[1]), float(r) * float(r), self.res
+        far = 1.01 * float(r)       # most cells are further off in x alone: that costs no squares
+        drop = []
+        for c, v in self.cells.items():
+            dx = (v[4] if len(v) >= 6 else c[0] * res) - x0
+            if -far < dx < far and dx ** 2 + ((v[5] if len(v) >= 6 else c[1] * res) - y0) ** 2 < r2:
+                drop.append(c)
+        for c in drop:
             del self.cells[c]
 
     def carve_dynamic_trail(self, trail_pts, extra_r=0.28):
@@ -962,7 +1000,7 @@ class _ObstacleMap(object):
 
     def _los_clear(self, dist, ox, oy, p0, p1, hard_r):
         seg = p1 - p0
-        length = float(np.linalg.norm(seg))
+        length = vec_norm(seg)
         if length < 1e-6:
             return True
         n_steps = max(2, int(math.ceil(length / (0.65 * self.res))))
@@ -980,7 +1018,7 @@ class _ObstacleMap(object):
         return True
 
     def plan(self, start, goal, hard_r, soft_r, soft_weight=4.0,
-             max_expansions=3500, horizon_m=10.0):
+             max_expansions=3500, horizon_m=10.0, pad=4.0, max_cells=76):
         """Plan an obstacle-free 2D path from start to goal (or horizon subgoal).
 
         Returns (waypoints_list_of_ndarray, status) where status is
@@ -989,7 +1027,7 @@ class _ObstacleMap(object):
         start = np.asarray(start, dtype=np.float64)
         goal = np.asarray(goal, dtype=np.float64)
         vec = goal - start
-        total_d = float(np.linalg.norm(vec))
+        total_d = vec_norm(vec)
         if total_d < 0.15:
             return [goal], 'ok'
         if total_d > horizon_m:
@@ -997,7 +1035,7 @@ class _ObstacleMap(object):
         else:
             plan_goal = goal
 
-        dist, ox, oy = self._build_field(start, plan_goal, soft_r)
+        dist, ox, oy = self._build_field(start, plan_goal, soft_r, pad, max_cells)
         rows, cols = dist.shape
         sr = max(0, min(rows - 1, int(round(start[0] / self.res)) - ox))
         sc = max(0, min(cols - 1, int(round(start[1] / self.res)) - oy))
@@ -1227,6 +1265,28 @@ def _effective_corridor_standoff(dirs, bins, clear, standoff, min_standoff):
     return best_mid, narrow
 
 
+def _side_relief(dirs, bins, clear, u, standoff, floor_r):
+    """Ranges for the shield while flying past something closer than the standoff: (bins, clear).
+
+    With 1.02 m to a wall and 1.20 m wanted, the wall points diagonally ahead are inside 1.20 m too, and the shield let RTH creep
+    at 0.02-0.2 m/s for 15 s behind a 2.24 m gap (PX4 SITL 2026-12-23). What lies more than 45 deg off the way may come as close as
+    it is now, but never closer than floor_r. What lies ahead keeps the full standoff."""
+    known = bins != UNKNOWN_CM
+    side = known & (dirs.dot(np.asarray(u, dtype=np.float64)) < 0.70)
+    if not np.any(side):
+        return bins, clear
+    near = float(np.min(clear[side]))
+    if near >= standoff + 0.08 or near < floor_r:
+        return bins, clear
+    add = float(standoff) - max(float(floor_r), min(float(standoff), near - 0.08))
+    if add <= 0.0:
+        return bins, clear
+    c2, b2 = clear.copy(), bins.copy()
+    c2[side] += add
+    b2[side] = np.minimum(b2[side] + int(round(100.0 * add)), UNKNOWN_CM - 1)
+    return b2, c2
+
+
 def _way_m(cur, wps):
     p = np.vstack([np.asarray(cur, dtype=np.float64)[None, :2]] + [np.asarray(w, dtype=np.float64)[None, :2] for w in wps])
     return float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
@@ -1286,14 +1346,49 @@ def _swap_plan(cur, old, new, tgt):
     Without the second case one bad plan stuck: RTH turned its back on the way home for 25 s while every new plan was right
     (SITL 2026-12-23)."""
     a, b = np.asarray(old[0], dtype=np.float64)[:2] - cur, np.asarray(new[0], dtype=np.float64)[:2] - cur
-    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    na, nb = vec_norm(a), vec_norm(b)
     if na < 0.10 or nb < 0.10 or float(np.dot(a, b)) / (na * nb) > 0.5:
         return True
-    lo, ln = [_way_m(cur, w) + float(np.linalg.norm(np.asarray(w[-1], dtype=np.float64)[:2] - tgt)) for w in (old, new)]
+    lo, ln = [_way_m(cur, w) + vec_norm(np.asarray(w[-1], dtype=np.float64)[:2] - tgt) for w in (old, new)]
     return ln < 0.67 * lo
 
 
 def plan_with_fallbacks(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
+    """_plan_near(), and only if that finds no way the same search over a wider area."""
+    near = wps, status = _plan_near(omap, cur, plan_tgt, goal_pos, has_crumb, cfg)
+    short = status == 'ok' and _ends_short(cur, wps, plan_tgt, cfg['plan_horizon_m'])
+    if (status != 'ok' or short) and cfg.get('wide_pad_m'):
+        for hard_r in (cfg['standoff_m'] + cfg['plan_margin_m'], cfg['min_standoff_m']):
+            wps, status = omap.plan(cur, plan_tgt, hard_r, cfg['soft_standoff_m'], soft_weight=cfg['soft_weight'],
+                                    max_expansions=cfg['wide_max_expansions'], horizon_m=cfg['plan_horizon_m'],
+                                    pad=cfg['wide_pad_m'], max_cells=cfg['wide_max_cells'])
+            if status == 'ok' and wps and not _ends_short(cur, wps, plan_tgt, cfg['plan_horizon_m']):
+                a, b = [np.asarray(q, dtype=np.float64)[:2] for q in (cur, plan_tgt)]
+                rest = vec_norm(np.asarray(wps[-1], dtype=np.float64)[:2] - b)
+                if _way_m(cur, wps) + rest <= vec_norm(a - b) + cfg['wide_max_extra_m']:
+                    break
+            wps, status = [], 'dead_end'
+    return near if short and status != 'ok' else (wps, status)
+
+
+def _ends_short(cur, wps, tgt, horizon_m):
+    """With the target beyond horizon_m plan() also calls it a way when it only got 0.6 m nearer. In front of a wide wall such a stub took
+    turns with the way round: RTH swung to and fro for 30 s and gave up (home 14-20 m away, 2026-12-24)."""
+    a, b = [np.asarray(q, dtype=np.float64)[:2] for q in (cur, tgt)]
+    d = float(np.linalg.norm(b - a))
+    if d <= horizon_m or not wps:
+        return False
+    return float(np.linalg.norm(np.asarray(wps[-1], dtype=np.float64)[:2] - a - (b - a) * (horizon_m / d))) > 1.8
+
+
+def _beyond(wps, corners, pad):
+    """The way leaves the area of the normal search: pad metres round the corners."""
+    c = np.array([np.asarray(q, dtype=np.float64)[:2] for q in corners])
+    w = np.array([np.asarray(q, dtype=np.float64)[:2] for q in wps])
+    return bool(np.any(w < c.min(axis=0) - pad - 0.2) or np.any(w > c.max(axis=0) + pad + 0.2))
+
+
+def _plan_near(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
     """_plan_ladder(), and along the breadcrumbs also the squeeze margins when that finds nothing or a long way round."""
     wps, status = _plan_ladder(omap, cur, plan_tgt, goal_pos, has_crumb, cfg)
     if not has_crumb or not cfg.get('squeeze_margins_m'):
@@ -1345,7 +1440,7 @@ def _plan_ladder(omap, cur, plan_tgt, goal_pos, has_crumb, cfg):
         # Drift moved the breadcrumb line sideways, so this crumb is too close to a wall: aim beside it (2026-12-23).
         q = omap.nearest_reachable_free_point(plan_tgt, cur, cfg['min_standoff_m'], cfg['min_standoff_m'],
                                               max(1.2, float(cfg.get('crumb_side_m', 0.0)) + 0.5))
-        if q is not None and float(np.linalg.norm(q - cur)) > 0.25:
+        if q is not None and vec_norm(q - cur) > 0.25:
             wps, status = omap.plan(cur, q, max(0.92, cfg['min_standoff_m'] - 0.08), cfg['soft_standoff_m'],
                                     soft_weight=cfg['soft_weight'] * 2.5, **kw)
     if status != 'ok' and has_crumb:
@@ -1507,7 +1602,6 @@ class Return(object):
         self.fallback = False
         self._ekf_home_fallback = False
         self._landing_tier = None
-        self.block = None
         self.arrival = None
         self.lock = None
         self.lost = None
@@ -1519,6 +1613,8 @@ class Return(object):
         # with index 0 = home (0, 0) and index -1 = outbound start.
         self._rel_crumbs = []
         self._crumb_idx = -1
+        self._still = None              # (time, position, heading) since when the drone stands still
+        self._skip_from = None          # metres from home along the breadcrumbs where a blocked one was skipped
         self._crumb_side = 0.0          # metres the drone is beside the breadcrumb line (drift)
         self._crumb_way = np.zeros(1)   # metres from home along the breadcrumbs, per breadcrumb
         if breadcrumbs:
@@ -1549,18 +1645,31 @@ class Return(object):
         self._home_shift_locked = False
         self._acquire_home_shift = None
         self._home_pending = False        # snapshot matching but not locked yet
+        self._map_owed_m = 0.0            # map correction the EKF has not taken yet
+        self._owed_t = None               # over home since, with a correction owed
+        self._pos_err_m = 0.0             # how far off home may be (offboard_exec.PositionError)
+        self._srch_yaw = None             # last yaw of the turn that looks for the sheet
+        self._srch_rad = 0.0
+        self._srch_t = None               # the search began
+        self._step_t = None               # last time step() ran
         with _WORKER_LOCK:
             _OWNER_SEQ[0] += 1
             self._plan_owner = _OWNER_SEQ[0]  # unique per Return (id() can be reused after GC)
         self._detour_announced = False
         self._dead_end_t = None
+        self._wide_t, self._wide_d = None, 0.0      # start of the wide look, distance to home then
         self._best_goal_dist = None
         self._last_progress_t = None
         self._recover_verify_t = None
         self._climb_target = None
         self._climb_start_t = None
         self._align_start_t = None
-        self._detour_unk_t = None
+        self._unk_t = self._unk_last = None         # unknown ahead: since when, last tick of it
+        self._unk_said = False
+        self._spot_seen = None                      # landing spot memory: per compass sector (time, clear m, N, E)
+        self._spot_wait_t = self._spot_wait_last = None
+        self._spot_wait_h = self._spot_blk_t = None
+        self._spot_said = -1e9
         self._spot_clear_since = None
         self._spot_clear_n = 0
         self._fallback_start_t = None
@@ -1647,9 +1756,9 @@ class Return(object):
 
     def _note_plan(self, cur, wps, tgt):
         d = np.asarray(wps[0], dtype=np.float64)[:2] - cur
-        n = float(np.linalg.norm(d))
+        n = vec_norm(d)
         if n > 0.10:
-            self._plan_last = (d / n, _way_m(cur, wps) + float(np.linalg.norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt)))
+            self._plan_last = (d / n, _way_m(cur, wps) + vec_norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt))
             self._turn_back_t = None
 
     def _turns_back(self, t, cur, wps, tgt):
@@ -1658,7 +1767,7 @@ class Return(object):
         if wait <= 0.0 or self._plan_last is None:
             return False
         u, length = self._plan_last
-        way = _way_m(cur, wps) + float(np.linalg.norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt))
+        way = _way_m(cur, wps) + vec_norm(np.asarray(wps[-1], dtype=np.float64)[:2] - tgt)
         # by its first 0.6 m: the first waypoint can be one cell away
         if float(np.dot(u, point_along(cur, wps, 0.60) - cur)) >= 0.0 or way < 1.5 * length + 1.0:
             return False
@@ -1672,7 +1781,7 @@ class Return(object):
         Evaluates [-45..+45 deg] candidates in one vectorized corridor_clearance_multi() call and
         strictly enforces >= standoff clearance so the 20 Hz safety shield never deadlocks on corners.
         """
-        n_v = float(np.linalg.norm(step_vec))
+        n_v = vec_norm(step_vec)
         if n_v < 1e-4 or spd <= 1e-3:
             return limit(step_vec * 0.90, spd)
         u_goal = step_vec / n_v
@@ -1685,7 +1794,7 @@ class Return(object):
         U = np.column_stack((u_goal[0] * ca - u_goal[1] * sa,
                              u_goal[0] * sa + u_goal[1] * ca))
         s_arr, unk_arr = corridor_clearance_multi(dirs, bins_arr, clear, U, standoff)
-        prev_n = float(np.linalg.norm(self._prev_vxy))
+        prev_n = vec_norm(self._prev_vxy)
         prev_u = (self._prev_vxy / prev_n) if prev_n > 0.05 else u_goal
         best_j = -1
         best_score = -1e9
@@ -1752,11 +1861,11 @@ class Return(object):
                 pts.append(arr - origin)
         if len(pts) >= 2:
             # Ensure index 0 is home (0, 0).
-            if float(np.linalg.norm(pts[0])) > 0.20:
+            if vec_norm(pts[0]) > 0.20:
                 pts.insert(0, np.zeros(2, dtype=np.float64))
             self._rel_crumbs = pts
             self._crumb_idx = len(pts) - 1
-            self._crumb_way = np.concatenate([[0.0], np.cumsum([float(np.linalg.norm(b - a)) for a, b in zip(pts, pts[1:])])])
+            self._crumb_way = np.concatenate([[0.0], np.cumsum([vec_norm(b - a) for a, b in zip(pts, pts[1:])])])
 
     def _way_left(self, cur, distance):
         """Metres still to fly home along the breadcrumbs (straight line without them). Progress is measured on this: a
@@ -1765,7 +1874,7 @@ class Return(object):
         k = self._crumb_idx
         if not self._rel_crumbs or k <= 0:
             return distance
-        return float(np.linalg.norm(self._rel_crumbs[k] - cur)) + float(self._crumb_way[k])
+        return vec_norm(self._rel_crumbs[k] - cur) + float(self._crumb_way[k])
 
     def _emit(self, msg):
         if not self.events or self.events[-1] != msg:
@@ -1817,7 +1926,7 @@ class Return(object):
         if k > 0 and ahead > self.cfg['breadcrumb_reach_m']:
             # Which crumb is the drone level with? Aim at the one `ahead` metres further along.
             lo = max(0, k - 10)
-            d = [float(np.linalg.norm(c - cur)) for c in self._rel_crumbs[lo:k + 1]]
+            d = [vec_norm(c - cur) for c in self._rel_crumbs[lo:k + 1]]
             n = lo + int(np.argmin(d))
             if d[n - lo] <= max(self.cfg['breadcrumb_drift_max_m'],
                                 min(self.cfg['breadcrumb_drift_cap_m'], self.cfg['breadcrumb_drift_max_pct'] * since)):
@@ -1825,8 +1934,16 @@ class Return(object):
                 while k > 0 and self._crumb_way[n] - self._crumb_way[k] < ahead:
                     k -= 1
                 self._crumb_idx = min(k, self._crumb_idx)
-        while self._crumb_idx > 0 and float(np.linalg.norm(self._rel_crumbs[self._crumb_idx] - cur)) < self.cfg['breadcrumb_reach_m']:
+        while self._crumb_idx > 0 and vec_norm(self._rel_crumbs[self._crumb_idx] - cur) < self.cfg['breadcrumb_reach_m']:
             self._crumb_idx -= 1
+        # A breadcrumb laid closer to a wall than RTH may fly cannot be reached. Beside it is enough, else RTH stops there and gives
+        # up (2026-12-23, simulated room: way out 0.95 m from a wall, 8 of 8 RTHs ended in "route blocked").
+        if self._crumb_idx > 0 and vec_norm(self._rel_crumbs[self._crumb_idx] - cur) < self.cfg['breadcrumb_wall_reach_m']:
+            pts = self._map._hit_centres(real_only=True)
+            while (pts is not None and self._crumb_idx > 0
+                    and vec_norm(self._rel_crumbs[self._crumb_idx] - cur) < self.cfg['breadcrumb_wall_reach_m']
+                    and self._map.clearance_at(self._rel_crumbs[self._crumb_idx], pts) < standoff):
+                self._crumb_idx -= 1
         # Try shortcutting to an earlier breadcrumb (closer to home) if directly clear
         # (lowest index = closest to home wins; all candidates checked in one vectorised pass).
         if self._crumb_idx > 0:
@@ -1868,6 +1985,130 @@ class Return(object):
             return np.array([0.0, 0.0, -self.cfg['climb_speed_ms'], 0.0], dtype=np.float64)
         return self.stop(reason_detail)
 
+    def forget_obstacles(self, step_ne=(0.0, 0.0)):
+        """After a step of the position estimate the marks lie beside the walls, and the error the lidar pictures measured at home has
+        grown by the step. Kept as it was, RTH landed 0.6 m beside home after the EKF had gone back to its source (2026-12-24)."""
+        if self._home_shift_locked:
+            self._home_shift = self._home_shift + np.array(step_ne, dtype=np.float64)
+        self._map.cells.clear()
+        self._detour_wps = []
+        self._plan_seq += 1             # a plan still being worked on is from the old map
+
+    def _rebase_after_gap(self, t):
+        """step() was not called for a while (position lost: offboard_exec holds, then goes on): that time counts for no timer.
+        After 45 s RTH resumed and gave up in the same tick, 'route blocked (stagnation)' (2026-12-24)."""
+        gap = 0.0 if self._step_t is None else t - self._step_t
+        self._step_t = t
+        if gap <= 1.0:
+            return
+        for a in ('arrival', 'lost', 'map_lost', 'until', '_dead_end_t', '_wide_t', '_last_progress_t', '_recover_verify_t', '_climb_start_t',
+                  '_align_start_t', '_fallback_start_t', '_home_wp_t', '_home_wait_t', '_home_blk_since', '_owed_t',
+                  '_turn_back_t', '_stall_t', '_srch_t'):
+            if getattr(self, a, None) is not None:
+                setattr(self, a, getattr(self, a) + gap)
+        self._still = None
+        self._spot_clear_since, self._spot_clear_n = None, 0        # look at the spot again
+        self.prev_h = None                                          # it may have sunk or climbed a little: no range edge
+        self._prev_vxy = np.zeros(2, dtype=np.float64)              # it stood still
+        self._vel_filt.reset(np.zeros(3, dtype=np.float64))
+
+    def _wait_unknown(self, t):
+        """The way ahead is not measured: stand still, and go on as soon as it is. Until 2026-12-24 RTH held for good after block_hold_s: on the
+        second flight that day it stopped 4.9 m from home, had full sight again 6 s later and still did not move."""
+        if self._unk_last is None or not 0.0 <= t - self._unk_last <= 1.0:
+            self._unk_t, self._unk_said = t, False
+        else:
+            self._shift_timers(t - self._unk_last)      # no progress while it cannot see is no stagnation
+        self._unk_last = t
+        self._still = None
+        if not self._unk_said and t - self._unk_t > self.cfg['block_hold_s']:
+            self._unk_said = True
+            self._emit('forward sector unknown: waiting until the way ahead is measured')
+
+    def _shift_timers(self, dt):
+        for a in ('_last_progress_t', '_dead_end_t', '_wide_t', '_home_wp_t', '_home_wait_t', '_fallback_start_t'):
+            if getattr(self, a, None) is not None:
+                setattr(self, a, getattr(self, a) + dt)
+
+    def _spot_clear(self, t, cur, yaw, bins_arr, clear, live):
+        """(ok, nearest) for the landing spot. ok: every sector is clear by standoff_m, measured now or a short time ago
+        (spot_mem_s). nearest: (m, body deg, seen now) of the nearest thing closer than that, None when only sight is missing.
+        live: the bins without the depth memory."""
+        need = self.cfg['standoff_m']
+        known = bins_arr != UNKNOWN_CM
+        if self._spot_seen is None:
+            self._spot_seen = np.full((NB, 4), -1e9)
+        mem = self._spot_seen
+        if mem[:, 0].max() > t + 0.05:                  # the clock went back
+            mem[:] = -1e9
+        idx = (np.arange(NB) + int(round(math.degrees(yaw) / (360.0 / NB)))) % NB
+        k = idx[known]
+        mem[k, 0], mem[k, 1], mem[k, 2], mem[k, 3] = t, clear[known], cur[0], cur[1]
+        waited = 0.0 if self._spot_wait_t is None else t - self._spot_wait_t
+        age = self.cfg['spot_mem_long_s'] if waited > self.cfg['spot_wait_long_s'] else self.cfg['spot_mem_s']
+        m = mem[idx]
+        moved = np.hypot(m[:, 2] - cur[0], m[:, 3] - cur[1])
+        ok = (t - m[:, 0] <= age) & (moved <= self.cfg['spot_mem_move_m']) & (m[:, 1] - moved >= need)
+        close = np.flatnonzero(known & (clear < need))
+        near = None
+        if close.size:
+            j = int(close[np.argmin(clear[close])])
+            near = (float(clear[j]), int(round(j * 360.0 / NB)), bool(np.all(live[close] * 0.01 < need)))
+        return bool(ok.all()), near
+
+    def _wait_spot(self, t, h, near):
+        """Hover over home, height kept, until the landing spot is seen clear."""
+        if self._spot_wait_last is None or not 0.0 <= t - self._spot_wait_last <= 1.0:
+            self._spot_wait_t, self._spot_wait_h = t, h
+        else:
+            self._shift_timers(t - self._spot_wait_last)
+        self._spot_wait_last = t
+        if near is None:
+            self._spot_blk_t = None
+        elif self._spot_blk_t is None or t < self._spot_blk_t:
+            self._spot_blk_t = t
+        if near and (not near[2] or t - self._spot_blk_t > self.cfg['spot_block_hold_s']):
+            return self.stop('landing spot blocked: something %.1f m away at %d deg' % near[:2])
+        if t - self._spot_wait_t > 1.0 and not 0.0 <= t - self._spot_said <= 20.0:
+            self._spot_said = t
+            self._emit('landing spot not clear, waiting: ' + (
+                'something %.1f m away at %d deg' % near[:2] if near else 'the lidar does not see all around'))
+        self._prev_vxy = np.zeros(2, dtype=np.float64)
+        up = max(self._spot_wait_h, self.cfg['fallback_min_hover_h_m']) if self.phase == 'acquire' else self._spot_wait_h
+        turn = near is None and t - self._spot_wait_t > self.cfg['spot_turn_after_s'] and h >= self.cfg['fallback_min_hover_h_m']
+        return np.array([0.0, 0.0, float(np.clip(0.6 * (h - up), -0.20, 0.20)),
+                         math.radians(self.cfg['pad_search_rate_deg_s']) if turn else 0.0], dtype=np.float64)
+
+    def _pad_goal(self, fix):
+        """(N, E) from the drone to the sheet, None without a usable fix."""
+        try:
+            g = np.array([float(fix['n']), float(fix['e'])], dtype=np.float64) if fix and fix.get('locked') else None
+        except (KeyError, TypeError, ValueError):
+            return None
+        if g is None or not np.isfinite(g).all() or vec_norm(g) > self.cfg['pad_max_offset_m']:
+            return None
+        return g
+
+    def _search_time_left(self, t):
+        return self._srch_t is None or t - self._srch_t < self.cfg['pad_search_max_s']
+
+    def _search_turn(self, t, v, yaw, goal, dirs, bins_arr, clear):
+        """One tick of the turn on the spot that looks for the sheet (pad_search_*)."""
+        cfg = self.cfg
+        if self._srch_t is None or t < self._srch_t:
+            self._srch_t = t
+        if self._srch_yaw is None:
+            self._emit('home may be %.1f m off and no sheet in view: turning once to look for it' % self._pos_err_m)
+        else:
+            self._srch_rad += max(0.0, (yaw - self._srch_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+        self._srch_yaw = yaw
+        v[:2] = limit(goal * 0.8, cfg['land_xy_speed_ms'])
+        v[2] = 0.0
+        v, _, _ = self._apply_safety_shield(v, dirs, bins_arr, clear, cfg['standoff_m'])
+        v[3] = math.radians(cfg['pad_search_rate_deg_s'])
+        self._prev_vxy = v[:2].copy()
+        return v
+
     def _apply_safety_shield(self, v, dirs, bins, clear, standoff,
                              yaw=None, cur=None, dynamic_obs=None, mask_bins=None,
                              vmax=None):
@@ -1877,11 +2118,10 @@ class Return(object):
         (opposing-wall midpoint yield + dynamic C3BF/ORCA half-planes).
         """
         cfg = self.cfg
-        speed = float(np.linalg.norm(v[:2]))
+        speed = vec_norm(v[:2])
         if speed > 1e-3:
             u = v[:2] / speed
-            s_unk_chk, blocked_unk_pre = corridor_clearance(dirs, bins, clear, u, standoff)
-            if blocked_unk_pre:
+            if unknown_ahead(dirs, bins, u):
                 v[:2] = 0.0
                 return v, 0.0, True
 
@@ -1904,7 +2144,7 @@ class Return(object):
             v[:2] = v_xy_out
             if _emerg and float(np.min(np.where(bins != UNKNOWN_CM, clear, np.inf))) < standoff - 0.10:
                 v[2] = 0.0
-            sp_out = float(np.linalg.norm(v[:2]))
+            sp_out = vec_norm(v[:2])
             if sp_out > 1e-3:
                 s_max, blk_unk = corridor_clearance(dirs, bins, clear, v[:2] / sp_out, standoff)
                 return v, s_max, bool(unk_cbf or blk_unk)
@@ -1918,7 +2158,7 @@ class Return(object):
                 inside = known & (clear < standoff)
                 weights = (standoff - clear[inside])[:, None]
                 push = -np.sum(dirs[inside] * weights, axis=0)
-                pn = float(np.linalg.norm(push))
+                pn = vec_norm(push)
                 if pn > 1e-6:
                     u_push = push / pn
                     s_push, unk_push = corridor_clearance(dirs, bins, clear, u_push, standoff * 0.85)
@@ -1976,6 +2216,7 @@ class Return(object):
                     return self.stop('stale or invalid inputs')
         except (TypeError, ValueError, IndexError):
             return self.stop('stale or invalid inputs')
+        self._rebase_after_gap(t)
         if t < self._last_plan_t:
             self._last_plan_t = -1e9
         if self._prev_t is not None and t < self._prev_t - 0.5:
@@ -1987,10 +2228,10 @@ class Return(object):
             self._vel_filt.reset(self._prev_vxy.tolist() + [0.0])
         # Rebase any active timer stamped in the future so backward clock jumps
         # (e.g. -500 s NTP/FC reboot) never trap acquire / timeout / recovery timers.
-        for _attr in ('arrival', 'block', '_dead_end_t', '_last_progress_t',
+        for _attr in ('arrival', '_dead_end_t', '_wide_t', '_last_progress_t',
                       'lost', 'map_lost', '_recover_verify_t',
                       '_climb_start_t', '_align_start_t', '_spot_clear_since',
-                      '_fallback_start_t', '_detour_unk_t'):
+                      '_fallback_start_t'):
             _tv = getattr(self, _attr, None)
             if _tv is not None and _tv > t + 0.05:
                 setattr(self, _attr, t)
@@ -2067,7 +2308,7 @@ class Return(object):
         cur = -home_vec  # Current position in continuous EKF home frame.
         goal_vec = np.asarray(mapped if mapped is not None else home_vec, dtype=np.float64)[:2]
         goal_pos = cur + goal_vec  # Target home point in current EKF frame.
-        distance = float(np.linalg.norm(goal_vec))
+        distance = vec_norm(goal_vec)
         self.last_home_dist = distance
 
         # Track moving bystanders BEFORE updating _map so confirmed walking humans are
@@ -2182,10 +2423,12 @@ class Return(object):
         # Not below fallback_min_hover_h_m: there an uncentred drone holds (low-altitude rule), never flies about.
         shift_changed = (
             self._acquire_home_shift is not None
-            and float(np.linalg.norm(self._home_shift - self._acquire_home_shift)) > 0.05
+            and vec_norm(self._home_shift - self._acquire_home_shift) > 0.05
         )
+        # Not while the turn has the sheet in view: it steers to the sheet, this rule back to home, to and fro for minutes (2026-12-24).
+        pad = self._pad_goal(fix)
         if (self.phase == 'acquire' and not self._t3_desc and self.lock is None
-                and not self._pos_blind_active
+                and not self._pos_blind_active and not (self._srch_yaw is not None and pad is not None)
                 and (distance > cfg['home_reshift_m']
                      or (shift_changed and distance > cfg['clear_home_max_err_m']))
                 and h >= cfg['fallback_min_hover_h_m']):
@@ -2213,9 +2456,8 @@ class Return(object):
             self.last_corridor_mode = 'narrow' if is_narrow_corr else 'open'
             # Home blocked (see RTH_DEFAULTS home_blocked_*): navigate to a free waiting point near home instead.
             self._map.drop_shadows_near(goal_pos, standoff + cfg['plan_margin_m'] + 0.20)
-            if float(np.linalg.norm(goal_pos - cur)) > cfg['home_blocked_judge_m'] and not self._home_blk_active:
+            if vec_norm(goal_pos - cur) > cfg['home_blocked_judge_m'] and not self._home_blk_active:
                 self._map.drop_near(goal_pos, cfg['min_standoff_m'] + cfg['home_blocked_exit_margin_m'])
-            hits = self._map._hit_centres()
             # Blocked = a real measured return inside min_standoff_m of home.
             home_clr = self._map.clearance_at(goal_pos, self._map._hit_centres(real_only=True))
             blk_r = cfg['min_standoff_m'] + (cfg['home_blocked_exit_margin_m'] if self._home_blk_active else 0.0)
@@ -2228,7 +2470,7 @@ class Return(object):
                                       or t - self._home_blk_since >= cfg['home_blocked_enter_s'])):
                 need = standoff + 0.05
                 wp = self._home_wait_pt
-                if wp is None or self._map.clearance_at(wp, hits) < need:
+                if wp is None or self._map.clearance_at(wp) < need:
                     if cfg['async_plan']:
                         worker = _plan_worker()
                         got_w = worker.take_wait_spot(self._plan_owner)
@@ -2236,8 +2478,8 @@ class Return(object):
                         wp_ready = False
                         if got_w is not None:
                             _wseq, pg, pc, pwp, _werr = got_w
-                            if (_wseq == self._wait_spot_seq and float(np.linalg.norm(pg - goal_pos)) <= 0.60
-                                    and float(np.linalg.norm(pc - cur)) <= 1.00):
+                            if (_wseq == self._wait_spot_seq and vec_norm(pg - goal_pos) <= 0.60
+                                    and vec_norm(pc - cur) <= 1.00):
                                 wp_found = pwp
                                 wp_ready = True
                         if wp_ready:
@@ -2275,24 +2517,24 @@ class Return(object):
                     self._best_goal_dist = None
                     self._last_progress_t = t
                     self._emit('home blocked: obstacle %.2f m from home (< %.2f m), waiting %.2f m from home'
-                               % (home_clr, cfg['min_standoff_m'], float(np.linalg.norm(wp - goal_pos))))
-                wait_dist = float(np.linalg.norm(wp - goal_pos))
+                               % (home_clr, cfg['min_standoff_m'], vec_norm(wp - goal_pos)))
+                wait_dist = vec_norm(wp - goal_pos)
                 home_pos = goal_pos
                 goal_pos = wp
                 goal_vec = wp - cur
-                distance = float(np.linalg.norm(goal_vec))
+                distance = vec_norm(goal_vec)
                 if self._home_wp_best is None or distance < self._home_wp_best - 0.10 or t < self._home_wp_t:
                     self._home_wp_best = distance
                     self._home_wp_t = t
                 elif distance >= 0.25 and t - self._home_wp_t >= cfg['home_blocked_stuck_s']:
                     return self.stop('home blocked: obstacle %.2f m from home, no way to a free spot near it; '
                                      'holding %.2f m from home'
-                                     % (home_clr, float(np.linalg.norm(cur - home_pos))))
+                                     % (home_clr, vec_norm(cur - home_pos)))
                 if distance < 0.25:
                     # Face home while waiting: only the forward depth cone can erase depth-seen cells (a person
                     # who walked away), and the wait only counts once home is in view. Freeze yaw if blind.
                     hv = home_pos - cur
-                    yerr = wrap(math.atan2(hv[1], hv[0]) - yaw) if float(np.linalg.norm(hv)) > 0.2 else 0.0
+                    yerr = wrap(math.atan2(hv[1], hv[0]) - yaw) if vec_norm(hv) > 0.2 else 0.0
                     if pos_blind:
                         v[3] = 0.0
                     else:
@@ -2365,6 +2607,34 @@ class Return(object):
                     return self._handle_dead_end(
                         t, h, overhead, 'route blocked (stagnation / dead end)')
 
+                # Standing in front of a blocked breadcrumb: the plan "beside it" ends 0.2 m away and counts as a way, so the way round
+                # was never looked for and RTH gave up (person standing in a 2.2 m gap, simulated 2026-12-23: 0 of 20 came home).
+                # Aim at a breadcrumb further along; the planner then goes round, if there is a way it knows.
+                # Only while it stands still: 8 s without moving 0.5 m or turning 15 deg (looking around in a dead end is standing still).
+                if (self._still is None or t < self._still[0] or vec_norm(cur - self._still[1]) > 0.5
+                        or (self._dead_end_t is None and abs(wrap(yaw - self._still[2])) > math.radians(15.0))):
+                    self._still = (t, cur.copy(), yaw)
+                if (self._rel_crumbs and self._crumb_idx > 0 and not self._home_blk_active
+                        and t - self._still[0] > cfg['crumb_skip_after_s']):
+                    k, way_c = self._crumb_idx, self._crumb_way
+                    if self._skip_from is None or self._skip_from - way_c[k] > cfg['crumb_skip_max_m'] + 3.0:
+                        self._skip_from = float(way_c[k])
+                    while k > 0 and way_c[self._crumb_idx] - way_c[k] < cfg['crumb_skip_m']:
+                        k -= 1
+                    # Home itself is near and the breadcrumbs lead a long way round to it: aim at home, not back at the route.
+                    if distance <= cfg['plan_horizon_m'] - 1.0 and distance < 0.7 * way_c[self._crumb_idx]:
+                        k = 0
+                    if k == 0 or self._skip_from - way_c[k] <= cfg['crumb_skip_max_m']:
+                        self._emit('breadcrumb blocked for %.0f s, aiming %.1f m further along'
+                                   % (t - self._still[0], way_c[self._crumb_idx] - way_c[k]))
+                        self._still = None
+                        self._crumb_idx = k
+                        self._last_progress_t = t
+                        self._best_goal_dist = None
+                        self._detour_wps = []
+                        self._last_plan_t = -1e9
+                        self._dead_end_t = None
+
                 # Determine current high-level target (breadcrumb or home).
                 crumb_wp = None
                 if self._rel_crumbs and self._crumb_idx >= 0:
@@ -2372,7 +2642,7 @@ class Return(object):
                         cur, goal_pos, dirs, bins_arr, clear, standoff)
                 nav_target = crumb_wp if crumb_wp is not None else goal_pos
                 direct_vec = nav_target - cur
-                direct_dist = float(np.linalg.norm(direct_vec))
+                direct_dist = vec_norm(direct_vec)
 
                 # Check whether the direct swept corridor to nav_target is clear
                 # in BOTH live bins and the persistent obstacle map.
@@ -2403,15 +2673,11 @@ class Return(object):
 
                 # Decide between direct return/retrace and A* detour.
                 if direct_unk:
-                    # Unknown forward sector: freeze forward motion, wait before holding.
+                    # Unknown forward sector: freeze forward motion and wait.
                     self._detour_wps = []
-                    if self.block is None:
-                        self.block = t
-                    elif t - self.block > cfg['block_hold_s']:
-                        return self.stop('forward sector unknown')
+                    self._wait_unknown(t)
                     step_target = nav_target
                 elif direct_clear:
-                    self.block = None
                     self._dead_end_t = None
                     self._detour_wps = []
                     step_target = nav_target
@@ -2419,16 +2685,15 @@ class Return(object):
                         self.phase = 'retrace' if (crumb_wp is not None and self._crumb_idx > 0) else 'return'
                 else:
                     # Obstacle blocks direct corridor -> plan A* detour!
-                    self.block = None
                     # Drop reached detour waypoints.
                     while (self._detour_wps
-                           and float(np.linalg.norm(self._detour_wps[0] - cur)) < cfg['detour_reach_m']):
+                           and vec_norm(self._detour_wps[0] - cur) < cfg['detour_reach_m']):
                         self._detour_wps.pop(0)
                     # Near a waypoint with the one after it in the clear: round the corner instead of flying up to it.
                     if cfg['fly_while_turning'] and len(self._detour_wps) > 1:
                         d2 = self._detour_wps[1] - cur
-                        n2 = float(np.linalg.norm(d2))
-                        if float(np.linalg.norm(self._detour_wps[0] - cur)) < 0.80 and n2 > 0.10:
+                        n2 = vec_norm(d2)
+                        if vec_norm(self._detour_wps[0] - cur) < 0.80 and n2 > 0.10:
                             s2, unk2 = corridor_clearance(dirs, bins_arr, clear, d2 / n2, eff_standoff)
                             if (not unk2 and s2 >= min(n2 - 0.05, 2.8)
                                     and self._map.segment_clear(cur, self._detour_wps[1], eff_standoff, max_dist=n2)):
@@ -2441,7 +2706,7 @@ class Return(object):
                     leg_blocked = not self._detour_wps
                     if self._detour_wps:
                         d_wp = self._detour_wps[0] - cur
-                        dw_n = float(np.linalg.norm(d_wp))
+                        dw_n = vec_norm(d_wp)
                         if dw_n > 0.10:
                             sw, sw_unk = corridor_clearance(dirs, bins_arr, clear, d_wp / dw_n, leg_standoff)
                             map_blk = not self._map.segment_clear(cur, self._detour_wps[0], leg_map_r, max_dist=dw_n)
@@ -2455,27 +2720,32 @@ class Return(object):
                     # Plan with grid-quantization margin (+0.16 m) so waypoints stay
                     # strictly outside the 20 Hz reactive safety shield.
                     plan_tgt = goal_pos if crumb_wp is None else nav_target
+                    # Where it may climb over, that comes before a long way round through ground nobody has seen
+                    if self._wide_t is not None and distance < self._wide_d - 1.0:
+                        self._wide_t = None
+                    wide_over = self._wide_t is not None and t - self._wide_t > cfg['wide_look_s']
+                    no_wide = {'wide_pad_m': 0} if wide_over or (overhead and h + 0.15 < cfg['max_climb_over_h_m']) else {}
                     result = None
                     if cfg['async_plan']:
                         worker = _plan_worker()
                         got = worker.take(self._plan_owner)
                         if got is not None:
                             _seq, p_cur, p_tgt, p_wps, p_status = got
-                            if (_seq == self._plan_seq and float(np.linalg.norm(p_cur - cur)) <= cfg['plan_accept_m']
-                                    and float(np.linalg.norm(p_tgt - plan_tgt)) <= 0.30):
+                            if (_seq == self._plan_seq and vec_norm(p_cur - cur) <= cfg['plan_accept_m']
+                                    and vec_norm(p_tgt - plan_tgt) <= 0.30):
                                 result = (p_wps, p_status)
                         if (leg_blocked or periodic) and not worker.busy(self._plan_owner):
                             self._last_plan_t = t
                             self._plan_seq += 1
                             worker.submit(self._plan_owner, self._plan_seq, self._map, cur, plan_tgt, goal_pos,
-                                          crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side))
+                                          crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side, **no_wide))
                         if result is None and leg_blocked:
                             # Waiting for the background planner: hover (never fly a blocked leg).
                             self._detour_wps = []
                             plan_stalled = True
                     elif leg_blocked or periodic:
                         self._last_plan_t = t
-                        result = plan_with_fallbacks(self._map, cur, plan_tgt, goal_pos, crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side))
+                        result = plan_with_fallbacks(self._map, cur, plan_tgt, goal_pos, crumb_wp is not None, dict(cfg, crumb_side_m=self._crumb_side, **no_wide))
                     if result is not None:
                         wps, status = result
                         if status != 'ok' or not wps:
@@ -2485,7 +2755,7 @@ class Return(object):
                                 self._dead_end_t = t
                             waited = t - self._dead_end_t
                             if waited >= cfg['block_hold_s'] and (
-                                    waited >= cfg['dead_end_patience_s']
+                                    waited >= (min(5.0, cfg['dead_end_patience_s']) if wide_over else cfg['dead_end_patience_s'])
                                     or (overhead and h + 0.15 < cfg['max_climb_over_h_m'])):
                                 return self._handle_dead_end(
                                     t, h, overhead, 'route blocked (no clear detour)')
@@ -2494,6 +2764,8 @@ class Return(object):
                                 plan_stalled = True
                         else:
                             self._dead_end_t = None
+                            if self._wide_t is None and _beyond(wps, (cur, plan_tgt, goal_pos), 4.0):
+                                self._wide_t, self._wide_d = t, distance
                             # Hysteresis: on a periodic refresh while current leg is still clear,
                             # do not flip to the opposite side of a symmetric obstacle.
                             if leg_blocked and self._turns_back(t, cur, wps, plan_tgt):
@@ -2513,12 +2785,12 @@ class Return(object):
 
                 coasting = False
                 if self.phase == 'detour' or not direct_clear:
-                    waiting = float(np.linalg.norm(step_target - cur)) <= 0.05 and not direct_unk
+                    waiting = vec_norm(step_target - cur) <= 0.05 and not direct_unk
                     if not waiting:
                         self._stall_t = None
                     elif self._stall_t is None or t < self._stall_t:
                         self._stall_t = t
-                    vn = float(np.linalg.norm(self._prev_vxy))
+                    vn = vec_norm(self._prev_vxy)
                     if (waiting and cfg['fly_while_turning'] and self._dead_end_t is None and not pos_blind
                             and t - self._stall_t <= cfg['plan_coast_s'] and vn > 0.10):
                         # The planner needs 0.1-0.3 s: braking to zero each time made RTH jerk. Go on as long as the lidar sees
@@ -2529,7 +2801,7 @@ class Return(object):
                 else:
                     self._stall_t = None
                 step_vec = step_target - cur
-                step_dist = float(np.linalg.norm(step_vec))
+                step_dist = vec_norm(step_vec)
                 if coasting:
                     v[:2] = limit(self._prev_vxy, cfg['plan_coast_ms'])
                 if (step_dist <= 0.05 and not pos_blind and self._dead_end_t is not None
@@ -2590,7 +2862,7 @@ class Return(object):
                             if left > step_dist > 0.05:
                                 step_vec = step_vec * (left / step_dist)
                             la = point_along(cur, way, cfg['yaw_lookahead_m']) - cur
-                            if float(np.linalg.norm(la)) > 0.40:
+                            if vec_norm(la) > 0.40:
                                 wanted = math.atan2(la[1], la[0])
                             elif (len(way) == 1 and step_dist < 0.40
                                     and abs(wrap(travel_bearing - yaw)) < cfg['face_yaw_tol_rad']):
@@ -2737,19 +3009,27 @@ class Return(object):
         #     h >= 0.50 m, and |home_vec| <= 0.35 m (home_reshift_m) -> center at >= 0.55 m and
         #     descend/commit straight to continuous AUTO_LAND on EKF home once <= 0.30 m (clear_home_max_err_m).
         if self.phase in ('acquire', 'descend'):
-            all_clear = bool(np.all((bins_arr != UNKNOWN_CM) & (clear >= cfg['standoff_m'])))
+            all_clear, spot_near = self._spot_clear(t, cur, yaw, bins_arr, clear, np.asarray(bins, dtype=np.int64))
+            if (not all_clear and self.phase == 'acquire' and self._srch_yaw is not None and self.lock is None and not self.fallback
+                    and self._srch_rad < math.radians(2.0 * cfg['pad_search_turn_deg']) and self._search_time_left(t)
+                    and h >= cfg['fallback_min_hover_h_m']):
+                # The turn passes headings with an unknown or close sector. No descent there: go on turning, over the sheet once it is seen.
+                self._spot_clear_since = None
+                self._spot_clear_n = 0
+                return self._search_turn(t, v, yaw, pad if pad is not None else home_vec, dirs, bins_arr, clear)
             if not all_clear:
                 self._spot_clear_since = None
                 self._spot_clear_n = 0
                 if (self._t3_desc and self._ekf_home_fallback
-                        and float(np.linalg.norm(home_vec)) <= cfg['clear_home_max_err_m']):
+                        and vec_norm(home_vec) <= cfg['clear_home_max_err_m']):
                     # Spot was checked clear from cruise height and the descent is under way: a return
                     # appearing now (floor, a person stepping in) is not a reason to hover low. Land.
                     self._emit('clearance changed during the descent at %.2f m: landing' % h)
                     self.phase = 'land'
                     self._prev_vxy = np.zeros(2, dtype=np.float64)
                     return np.zeros(4, dtype=np.float64)
-                return self.stop('descent clearance unknown or obstructed')
+                return self._wait_spot(t, h, spot_near)
+            self._spot_wait_last = self._spot_blk_t = None
             if self._spot_clear_since is None or t < self._spot_clear_since:
                 self._spot_clear_since = t
                 self._spot_clear_n = 1
@@ -2759,19 +3039,11 @@ class Return(object):
             mapped_vec = None
             if mapped is not None:
                 mv = np.asarray(mapped, dtype=np.float64)[:2]
-                if np.isfinite(mv).all() and float(np.linalg.norm(mv)) <= cfg['map_max_offset_m']:
+                if np.isfinite(mv).all() and vec_norm(mv) <= cfg['map_max_offset_m']:
                     mapped_vec = mv
 
-            if not self.fallback and fix and fix.get('locked'):
-                if 'n' not in fix or 'e' not in fix or fix['n'] is None or fix['e'] is None:
-                    return self.stop('implausible pad fix')
-                try:
-                    land_goal = np.array([float(fix['n']), float(fix['e'])], dtype=np.float64)
-                except (TypeError, ValueError):
-                    return self.stop('implausible pad fix')
-                max_pad_off = min(1.35, max(cfg['pad_max_offset_m'], 1.35 * h))
-                if not np.isfinite(land_goal).all() or float(np.linalg.norm(land_goal)) > max_pad_off:
-                    return self.stop('implausible pad fix')
+            if not self.fallback and pad is not None:
+                land_goal = pad
                 self.lost = None
                 self._landing_tier = 'pad'
                 if self.lock is None:
@@ -2802,6 +3074,10 @@ class Return(object):
                   and h < cfg['clear_home_min_h_m']):
                 # Never hover/linger below 0.50 m optical-flow floor waiting for a missing pad.
                 return self.stop('altitude too low for no-pad hover')
+            elif (self.phase == 'acquire' and self._pad_available and not self.fallback
+                  and self._pos_err_m > cfg['pad_search_err_m'] and h >= cfg['fallback_min_hover_h_m']
+                  and self._srch_rad < math.radians(cfg['pad_search_turn_deg']) and self._search_time_left(t)):
+                return self._search_turn(t, v, yaw, mapped_vec if mapped_vec is not None else home_vec, dirs, bins_arr, clear)
             elif mapped_vec is not None and not self._ekf_home_fallback:
                 # Tier 2: Takeoff lidar-map fallback (no low-altitude hover < 0.55 m).
                 self.map_lost = None
@@ -2820,7 +3096,7 @@ class Return(object):
                     if (t - self.map_lost) <= cfg['map_lost_timeout_s']:
                         self._prev_vxy = np.zeros(2, dtype=np.float64)
                         return v
-                home_err = float(np.linalg.norm(home_vec))
+                home_err = vec_norm(home_vec)
                 t3_max_err = max(cfg['clear_home_max_err_m'], cfg['home_reshift_m'])
                 in_t3_range = (
                     home_err <= cfg['clear_home_max_err_m']
@@ -2844,7 +3120,7 @@ class Return(object):
                     return self.stop('no pad or map')
 
             v[:2] = limit(land_goal * 0.9, cfg['land_xy_speed_ms'])
-            land_err = float(np.linalg.norm(land_goal))
+            land_err = vec_norm(land_goal)
             spot_ok = self._spot_verified(t)
             fb_timed_out = (self._fallback_start_t is not None
                             and (t - self._fallback_start_t) > cfg['fallback_center_timeout_s'])
@@ -2852,6 +3128,14 @@ class Return(object):
                 # Tier 3: center at safe height (>= 0.55 m) and commit directly to AUTO_LAND
                 # without ever lingering in low hover where optical flow degrades.
                 v[2] = 0.0
+                if self._map_owed_m > cfg['map_owed_max_m'] and not self._t3_desc and h >= cfg['fallback_min_hover_h_m']:
+                    if self._owed_t is None or t < self._owed_t:
+                        self._owed_t = t
+                        self._emit('map says the position is %.1f m off: waiting over home until that is taken in' % self._map_owed_m)
+                    if t - self._owed_t < cfg['map_owed_wait_s']:
+                        self._fallback_start_t = t          # centring has its own time after this
+                        self._prev_vxy = v[:2].copy()
+                        return v
                 if (self._home_pending and not self._t3_desc and self.arrival is not None
                         and (t - self.arrival) < cfg['home_anchor_wait_s'] and h >= cfg['fallback_min_hover_h_m']):
                     # Lidar home snapshot still matching: hold over home a moment rather than commit to a descent
@@ -2958,12 +3242,17 @@ class Return(object):
             and self.phase in ('face', 'retrace', 'return', 'detour', 'align')
         )
         shield_st = eff_standoff if self.phase in ('face', 'retrace', 'return', 'detour') else cfg['standoff_m']
+        sh_bins, sh_clear = bins_arr, clear
+        v_n = vec_norm(v[:2])
+        if (cfg['side_relief'] and v_n > (0.0 if self.phase == 'align' else 0.05) and not self._dyn_obs_now
+                and self.phase in ('face', 'retrace', 'return', 'detour', 'align')):
+            sh_bins, sh_clear = _side_relief(dirs, bins_arr, clear, v[:2] / v_n, shield_st, cfg['side_floor_m'])
         # Guard unknown sectors before smoothing, then filter with SmoothVelocityFilter
         # (gentle jerk-limited deceleration slew replaces hard instant zero-snap), then
         # enforce the final CBF-QP + ORCA + Dynamic C3BF shield (always runs last).
         v_raw_xy = v[:2].copy()
         v_sh_pre, s_max, blocked_unk = self._apply_safety_shield(
-            v.copy(), dirs, bins_arr, clear, shield_st,
+            v.copy(), dirs, sh_bins, sh_clear, shield_st,
             yaw=yaw, cur=cur,
             dynamic_obs=(self._dyn_obs_now if allow_dyn_evade else None),
             mask_bins=(self._dyn_bin_mask if allow_dyn_evade else None),
@@ -2976,7 +3265,7 @@ class Return(object):
             dyn_active = bool(allow_dyn_evade and np.linalg.norm(v_sh_pre[:2] - v_raw_xy) > 0.05)
             eff_acc = max(cfg['max_accel_xy_ms2'], 1.45) if dyn_active else cfg['max_accel_xy_ms2']
             eff_jerk = max(cfg['max_jerk_xy_ms3'], 6.0) if dyn_active else cfg['max_jerk_xy_ms3']
-            emerg_br = bool(dyn_active or (float(np.linalg.norm(v_sh_pre[:2])) + 0.12 < float(np.linalg.norm(self._prev_vxy))))
+            emerg_br = bool(dyn_active or (vec_norm(v_sh_pre[:2]) + 0.12 < vec_norm(self._prev_vxy)))
             # Keep v[3] direct (unfiltered) so instantaneous PAMPC yaw scaling ratios stay exact.
             v_sm, _ = self._vel_filt.step(
                 np.array([v_sh_pre[0], v_sh_pre[1], v_sh_pre[2]], dtype=np.float64),
@@ -2988,7 +3277,7 @@ class Return(object):
             v[2] = v_sh_pre[2]
             # Final safety projection (strictly last; preserves jerk smoothness when already safe).
             v, s_max, blocked_unk = self._apply_safety_shield(
-                v, dirs, bins_arr, clear, shield_st,
+                v, dirs, sh_bins, sh_clear, shield_st,
                 yaw=yaw, cur=cur,
                 dynamic_obs=(self._dyn_obs_now if allow_dyn_evade else None),
                 mask_bins=(self._dyn_bin_mask if allow_dyn_evade else None),
@@ -2996,20 +3285,15 @@ class Return(object):
             )
         else:
             v = v_sh_pre
-            if float(np.linalg.norm(v[:2])) > float(np.linalg.norm(self._prev_vxy)):
+            if vec_norm(v[:2]) > vec_norm(self._prev_vxy):
                 dv = v[:2] - self._prev_vxy
                 max_dv = cfg['max_accel_xy_ms2'] * dt
-                dv_n = float(np.linalg.norm(dv))
+                dv_n = vec_norm(dv)
                 if dv_n > max_dv:
                     v[:2] = self._prev_vxy + dv * (max_dv / dv_n)
         self._prev_vxy = v[:2].copy()
         if blocked_unk and self.phase in ('face', 'retrace', 'return', 'detour'):
-            if self._detour_unk_t is None or t < self._detour_unk_t:
-                self._detour_unk_t = t
-            elif (t - self._detour_unk_t) > cfg['block_hold_s']:
-                return self.stop('forward sector unknown')
-        else:
-            self._detour_unk_t = None
+            self._wait_unknown(t)
         return v
 
     def _update_home_shift(self, t, shift, pending):
@@ -3022,13 +3306,13 @@ class Return(object):
             s = np.array([float(shift[0]), float(shift[1])], dtype=np.float64)
         except (TypeError, ValueError, IndexError):
             return
-        if not np.isfinite(s).all() or float(np.linalg.norm(s)) > self.cfg['home_shift_max_m']:
+        if not np.isfinite(s).all() or vec_norm(s) > self.cfg['home_shift_max_m']:
             return
-        jump = float(np.linalg.norm(s - self._home_shift))
+        jump = vec_norm(s - self._home_shift)
         if self._home_shift_locked and jump < self.cfg['home_shift_deadband_m']:
             return
         if jump > 0.05:
-            self._emit('home corrected by the lidar home snapshot: N %+.2f E %+.2f m' % (s[0], s[1]))
+            self._emit('home corrected by the lidar pictures: N %+.2f E %+.2f m' % (s[0], s[1]))
         if jump > 0.30:
             # Remembered obstacle cells are in the old (drifted) home frame: drop them, live bins still guard.
             self._map.cells.clear()
@@ -3070,9 +3354,20 @@ class Return(object):
             self._seen, self._seen_shared = obs['seen_ground'], True
             self._seen_pos = np.array([float(pos_ned[0]), float(pos_ned[1])])
         self._update_home_shift(t, obs.get('home_shift'), obs.get('home_pending'))
+        perr = obs.get('pos_err_m')
+        self._pos_err_m = float(perr) if perr is not None and np.isfinite(perr) else 0.0
+        owed = obs.get('map_owed_m')
+        self._map_owed_m = float(owed) if owed is not None and np.isfinite(owed) else 0.0
         if home_vec is not None:
             # home_true - pos_true = (home - pos_ekf) + (pos_ekf - pos_true)
             home_vec = home_vec + self._home_shift
+
+        people = obs.get('dynamic_obs')
+        if people is not None:
+            # they come in the EKF frame; step() counts from home, with the home shift taken in
+            people = [] if home_vec is None else [
+                dict(p, pn=float(p['pn']) - float(pos_ned[0]) - float(home_vec[0]), pe=float(p['pe']) - float(pos_ned[1]) - float(home_vec[1]))
+                for p in people if isinstance(p, dict) and p.get('pn') is not None and p.get('pe') is not None]
 
         if obs.get('vio_required', True):
             pos_src = obs.get('vio_source')
@@ -3094,7 +3389,7 @@ class Return(object):
             vio_quality=vio_q,
             n_feat=obs.get('vio_n_feat'),
             ir_tex=obs.get('ir_tex'),
-            dynamic_obs=obs.get('dynamic_obs'),
+            dynamic_obs=people,
             vel_aided=bool(obs.get('vel_aided', False)),
         )
 

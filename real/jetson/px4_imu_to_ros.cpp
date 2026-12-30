@@ -8,6 +8,7 @@
 //                                -> linear accel interpolation at each gyro timestamp_sample, FRD -> FLU
 //   --source combined:           /fmu/out/sensor_combined -> FRD -> FLU
 //   --offset-from-clock:         SITL mode: measure PX4-to-ROS /clock offset once and remove it
+//   --no-clock-trim:             publish PX4's stamps as they come (see ClockTrim; the Python version has no trim)
 //
 // Built in Dockerfile.vio (and testable locally on Jazzy):
 //   g++ -O3 -std=c++17 real/jetson/px4_imu_to_ros.cpp -o px4_imu_to_ros ...
@@ -26,6 +27,71 @@
 #include <px4_msgs/msg/sensor_combined.hpp>
 #include <px4_msgs/msg/vehicle_acceleration.hpp>
 #include <px4_msgs/msg/vehicle_angular_velocity.hpp>
+
+// Takes the slow error of PX4's clock sync out of the IMU stamps.
+// Why: PX4 v1.18 takes one time-sync sample per second, but its filter (Timesync.cpp, gains 0.003) was made for about ten.
+// The FC's crystal runs 40-60 ppm off the Jetson's, so the offset falls behind: right at start-up, 7-11 ms too late after
+// 3-7 min, right again after 20 min. All 43 recordings of 2026-12-16..24 show it: IMU data "arrives" up to 9 ms before it was
+// measured. OpenVINS then has 20-24 ms between camera and gyro where Kalibr found 9.8 (docs/calibration.md).
+// How: a message cannot arrive sooner than its transport takes. The smallest (arrival - stamp) of the last 10 s is
+// that transport time (kTransportUs) plus the clock error, and load on the Jetson only delays messages, it does not lower
+// the smallest one much. The trim follows with at most 2 ms/s so that the stamps never step.
+// An error over 50 ms is no drift (a clock was set): no trim then.
+class ClockTrim {
+public:
+  static constexpr int64_t kTransportUs = 3000;  // bags right after start-up: 3.4-4.6 ms, less the hop to the recorder
+  static constexpr int64_t kMaxUs = 50000;
+  static constexpr int64_t kSlewUsPerS = 2000;
+  static constexpr size_t kSeconds = 10;
+
+  // arrival and stamp of one message, us on the same clock -> what to add to the stamp, us
+  int64_t update(int64_t arrival_us, int64_t stamp_us) {
+    const int64_t lat = arrival_us - stamp_us;
+    const int64_t sec = arrival_us / 1000000;
+    if (!has_sec_ || sec < sec_ || sec > sec_ + 5) {  // first message, a pause, or a clock that was set
+      mins_.clear();
+      has_sec_ = true;
+      sec_ = sec;
+      cur_ = lat;
+      last_us_ = arrival_us;
+    } else if (sec != sec_) {
+      mins_.push_back(cur_);
+      while (mins_.size() > kSeconds) {
+        mins_.pop_front();
+      }
+      sec_ = sec;
+      cur_ = lat;
+    } else if (lat < cur_) {
+      cur_ = lat;
+    }
+    int64_t goal = 0;
+    if (mins_.size() >= 3) {
+      int64_t lo = mins_.front();
+      for (const int64_t m : mins_) {
+        lo = m < lo ? m : lo;
+      }
+      goal = lo - kTransportUs;
+      if (goal > kMaxUs || goal < -kMaxUs) {
+        goal = 0;
+      }
+    } else {
+      goal = trim_us();
+    }
+    const int64_t dt = arrival_us > last_us_ ? arrival_us - last_us_ : 0;
+    last_us_ = arrival_us;
+    const double step = static_cast<double>(kSlewUsPerS) * 1e-6 * static_cast<double>(dt < 100000 ? dt : 100000);
+    const double err = static_cast<double>(goal) - trim_;
+    trim_ += err > step ? step : (err < -step ? -step : err);
+    return trim_us();
+  }
+  int64_t trim_us() const { return static_cast<int64_t>(trim_); }
+
+private:
+  std::deque<int64_t> mins_;
+  bool has_sec_ = false;
+  int64_t sec_ = 0, cur_ = 0, last_us_ = 0;
+  double trim_ = 0.0;
+};
 
 struct Sample3 {
   uint64_t t_us;
@@ -52,9 +118,10 @@ inline bool valid_raw_us(uint64_t t_us) {
 
 class Px4ImuNode : public rclcpp::Node {
 public:
-  Px4ImuNode(const std::string &source, bool offset_from_clock)
+  Px4ImuNode(const std::string &source, bool offset_from_clock, bool clock_trim = true)
       : Node("px4_imu_to_ros"),
         offset_from_clock_(offset_from_clock),
+        clock_trim_(clock_trim && !offset_from_clock),
         has_offset_(!offset_from_clock) {
     rclcpp::QoS qos(rclcpp::KeepLast(50));
     qos.best_effort();
@@ -84,6 +151,7 @@ public:
               n_out_++;
             }
           });
+      // sensor_combined stays untrimmed: it is not used on the drone
     } else {
       sub_gyro_ = create_subscription<px4_msgs::msg::VehicleAngularVelocity>(
           "/fmu/out/vehicle_angular_velocity", qos,
@@ -120,6 +188,7 @@ public:
             }
             last_gyro_t_us_ = t;
             has_last_gyro_ = true;
+            trim_clock_locked(t);
             gyro_.push_back({t, gx, gy, gz});
             while (gyro_.size() > kMaxGyroQueue) {
               gyro_.pop_front();
@@ -227,6 +296,20 @@ private:
     return false;
   }
 
+  void trim_clock_locked(uint64_t t_us) {
+    if (!clock_trim_) {
+      return;
+    }
+    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::system_clock::now().time_since_epoch()).count();
+    trim_us_ = trim_.update(now_us, static_cast<int64_t>(t_us));
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_trim_log_ >= std::chrono::seconds(60)) {
+      last_trim_log_ = now;
+      RCLCPP_INFO(get_logger(), "FC clock error taken out of the IMU stamps: %.1f ms", static_cast<double>(-trim_us_) / 1e3);
+    }
+  }
+
   void reset_stream_state_locked(const char *tag, uint64_t back_us) {
     gyro_.clear();
     has_last_gyro_ = false;
@@ -305,7 +388,7 @@ private:
       }
       return false;
     }
-    const int64_t ros_us = t_i64 - offset_us_;
+    const int64_t ros_us = t_i64 - offset_us_ + trim_us_;
     if (ros_us < 0) {
       n_drop_stamp_++;
       if (should_warn_locked()) {
@@ -358,6 +441,10 @@ private:
 
   std::mutex mtx_;
   bool offset_from_clock_ = false;
+  bool clock_trim_ = true;
+  ClockTrim trim_;
+  int64_t trim_us_ = 0;
+  std::chrono::steady_clock::time_point last_trim_log_{};
   bool has_offset_ = true;
   int64_t offset_us_ = 0;
   bool has_acc_prev_ = false;
@@ -385,6 +472,7 @@ private:
 int main(int argc, char **argv) {
   std::string source = "filtered";
   bool offset_from_clock = false;
+  bool clock_trim = true;
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
     if (arg == "--ros-args") {
@@ -398,6 +486,8 @@ int main(int argc, char **argv) {
       source = argv[++i];
     } else if (arg == "--offset-from-clock") {
       offset_from_clock = true;
+    } else if (arg == "--no-clock-trim") {
+      clock_trim = false;
     }
   }
   if (source != "filtered" && source != "combined") {
@@ -406,7 +496,7 @@ int main(int argc, char **argv) {
     return 2;
   }
   rclcpp::init(argc, argv);
-  auto node = std::make_shared<Px4ImuNode>(source, offset_from_clock);
+  auto node = std::make_shared<Px4ImuNode>(source, offset_from_clock, clock_trim);
   rclcpp::spin(node);
   rclcpp::shutdown();
   return 0;

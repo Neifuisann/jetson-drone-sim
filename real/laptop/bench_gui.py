@@ -61,11 +61,15 @@ def video_pipe(port, jitter_ms=None):
     stream's RTP times are a perfect 15 fps count (rawvideoparse) while ir_tap.py sends whenever the
     loaded Nano lets it, and 802.11 retries hold packets back. Each thrown-away packet broke the picture
     until the next I-frame (IR: 1 s). wfb_rx and the Wi-Fi relay both deliver in order, so nothing needs
-    reordering. Bursty test on 2026-12-12 (docs/flight-console.md): see the "Video" section.
+    reordering. Measured again on 2026-12-24 (video_bench.py): this pipe adds 4 ms (p50) and 5-10 ms (p99) from a
+    frame's last packet to cap.read(); a jitterbuffer changes nothing on a jittery link that keeps the order, and only
+    helps when packets overtake each other (1 % of them 3 ms late: 46 % bad pictures without, 3 % with 20 ms). It is
+    there for such a link, without drop-on-latency. max-threads=1: one frame per thread of extra delay otherwise
+    (4 frame threads: +98 ms).
     output-corrupt=false: a frame the decoder had to patch is skipped (short freeze) instead of shown
     as grey smear."""
     jitter_ms = VIDEO_JITTER_MS if jitter_ms is None else jitter_ms
-    jb = ("rtpjitterbuffer latency=%d drop-on-latency=true ! " % jitter_ms) if jitter_ms > 0 else ""
+    jb = ("rtpjitterbuffer latency=%d ! " % jitter_ms) if jitter_ms > 0 else ""
     return ('udpsrc port=%d buffer-size=1048576 '
             'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96" '
             '! %srtph264depay ! h264parse ! avdec_h264 max-threads=1 output-corrupt=false '

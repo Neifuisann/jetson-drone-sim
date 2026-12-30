@@ -3526,7 +3526,7 @@ class TestHomeAnchorFlight12(unittest.TestCase):
         ctrl, pos, log = self._rth_run(d)
         self.assertEqual(ctrl.phase, "land", ctrl.reason)
         self.assertLess(np.hypot(*pos), 0.32, pos)
-        self.assertTrue(any("lidar home snapshot" in e for e in ctrl.events))
+        self.assertTrue(any("lidar pictures" in e for e in ctrl.events))
 
     def test_rth_late_lock_in_acquire_flies_back_instead_of_holding(self):
         for d in ((-1.15, 0.25), (-0.23, 0.30)):
@@ -4013,4 +4013,10 @@ class TestFlight14Console(unittest.TestCase):
         self.assertEqual(pf.hall_map_verdict(["auto_map_1.npz"])[0], pf.FAIL)
         self.assertEqual(pf.hall_map_verdict([h, o])[0], pf.FAIL)
         self.assertEqual(pf.hall_map_verdict(["a%d.npz" % i for i in range(5)] + [h])[0], pf.FAIL)
+        self.assertEqual(pf.hall_map_verdict([h], "1", "2")[0], pf.WARN)       # the copy without the take-off spot
+        self.assertEqual(pf.hall_map_verdict([h], "2", "2")[0], pf.OK)
+        self.assertEqual(pf.hall_map_verdict([h], None, "2")[0], pf.OK)
+        with mock.patch.object(pf, "ssh", return_value=(0, "%s\nauto_map_1.npz\nabc  %s\n" % (h, h))), \
+                mock.patch.object(pf, "HALL_MAP_FILE", __file__):
+            self.assertEqual(pf.hall_map_check()["level"], pf.WARN)
 

@@ -47,7 +47,7 @@ sys.path.insert(0, str(ROOT))
 import mission_nav as mn  # noqa: E402
 import offboard_exec as oe  # noqa: E402
 from depth_obstacle import Obstacles  # noqa: E402
-from obstacle_px4 import lidar_bins, merge, rebin_depth  # noqa: E402
+from obstacle_px4 import ObstacleFilter, lidar_bins, merge, persist_depth, rebin_depth  # noqa: E402
 from pad import Detector, rotation  # noqa: E402
 from scan_loc import GridMap, icp  # noqa: E402
 from sim.ap.course import box_link  # noqa: E402
@@ -58,11 +58,29 @@ RADIUS = 0.40
 SITL_CASES = [
     "sitl_patrol_rth",
     "sitl_obstacle_detour",
+    "sitl_crate_far",           # goal 12 m away behind a 1 m crate: "unreachable" until 2026-12-24
     "sitl_inspect_deliver",
+    "sitl_marker_near",         # deliver over sheet B (SHEET_B_OFF)
+    "sitl_marker_1m",
+    "sitl_marker_none",
+    "sitl_sudden_obstacle",
+    "sitl_home_drift",
+    "sitl_home_drift_ahead",
+    "sitl_home_drift_nosheet",
+    "sitl_home_picture",        # 1.84 m off, no sheet, the lidar picture of the take-off says so over home: flight #19.2
     "sitl_pilot_override",
     "sitl_low_bat_rth",
+    "sitl_lidar_wire",          # patrol + RTH with 40-93 % of the lidar packets lost, as flown on 2026-12-24
     "sitl_hall_forward",        # sim/missions/hall_forward_6m.json, armed with the nose at 175 deg (START_YAW_DEG)
 ]
+# Delivery over sheet B: metres (north, east) from the waypoint to where the sheet really lies = the position error at B. None: no sheet there
+SHEET_B_OFF = {"sitl_marker_near": (0.3, -0.4), "sitl_marker_1m": (-0.8, 0.7), "sitl_marker_none": None}
+# Coming home with a wrong position: what the drone believes drifts by this (north, east) m from 5 to 25 s after the start. No lidar map,
+# pad guidance on, sheet A at home. Second value: the sheet is there
+HOME_DRIFT = {"sitl_home_drift": ((0.9, -0.8), True), "sitl_home_drift_ahead": ((-0.95, -0.74), True),       # out of the belly picture
+              "sitl_home_drift_nosheet": ((0.9, -0.8), False), "sitl_home_picture": ((1.3, -1.3), False)}
+# On the way back, once faster than 0.8 m/s, something stands this far ahead for 6 s (only in the obstacle sectors, 0.3 s late like the real lidar)
+SUDDEN_M = {"sitl_sudden_obstacle": 1.8}
 START_YAW_DEG = {"sitl_hall_forward": 175.0}    # nose at take-off, deg from north; other cases 0
 
 # Active Kakute H7 PX4 v1.18 parameters from Dec 15 log13 (#12)
@@ -122,12 +140,17 @@ def sitl_boxes(case):
         [2.75, -5.5, 5.8, 0.05, 3.0],
         [2.75, 5.5, 5.8, 0.05, 3.0],
     ]
+    if case == "sitl_crate_far":        # 18 x 14 m
+        room = [[-3.0, 0.0, 0.05, 7.0, 3.0], [15.0, 0.0, 0.05, 7.0, 3.0], [6.0, -7.0, 9.05, 0.05, 3.0], [6.0, 7.0, 9.05, 0.05, 3.0]]
     if case == "sitl_hall_forward":     # the long way of the room lies in front of the nose
         for w in room:
             w[0] = -w[0]
     extra = {
         "sitl_obstacle_detour": [
             [2.6, 0.15, 0.25, 0.85, 2.2],
+        ],
+        "sitl_crate_far": [
+            [4.5, 0.0, 0.5, 0.5, 2.2],
         ],
     }.get(case, [])
     return np.array(room + extra, dtype=float)
@@ -166,6 +189,22 @@ def sitl_mission(case):
                 {"type": "rth", "height_m": 1.05, "use_breadcrumbs": True},
             ],
         }
+    if case == "sitl_crate_far":
+        m = dict(sitl_mission("sitl_patrol_rth"), id=case, name="SITL far goal behind a crate + RTH")
+        m["geofence"] = dict(m["geofence"], radius_m=16.0)
+        return dict(m, tasks=[{"type": "goto", "n": 12.0, "e": 0.0, "agl": 1.05}, m["tasks"][-1]])
+    if case in SUDDEN_M:
+        m = dict(sitl_mission("sitl_patrol_rth"), id=case)
+        return dict(m, tasks=[{"type": "goto", "n": 6.3, "e": 0.0, "agl": 1.05}, m["tasks"][-1]])
+    if case in HOME_DRIFT:
+        return dict(sitl_mission("sitl_patrol_rth"), id=case)
+    if case == "sitl_lidar_wire":
+        return dict(sitl_mission("sitl_patrol_rth"), id=case)
+    if case in SHEET_B_OFF:
+        m = sitl_mission("sitl_inspect_deliver")
+        del m["tasks"][1]
+        m["tasks"][1]["marker"] = "B"
+        return dict(m, id=case, name="SITL deliver over sheet B")
     if case == "sitl_inspect_deliver":
         return {
             "id": "sitl_inspect_deliver",
@@ -221,11 +260,21 @@ def write_sitl_world(world_dir, case):
         w.remove(inc)
     room = ET.SubElement(w, "model", name="room")
     ET.SubElement(room, "static").text = "true"
-    room.append(ET.fromstring(box_link("floor", 0.0, -2.75 if case == "sitl_hall_forward" else 2.75, -0.05, 11.5, 12.0, 0.1, floor_tex)))
+    if case == "sitl_crate_far":
+        floor = box_link("floor", 0.0, 6.0, -0.05, 14.5, 18.5, 0.1, floor_tex)
+    else:
+        floor = box_link("floor", 0.0, -2.75 if case == "sitl_hall_forward" else 2.75, -0.05, 11.5, 12.0, 0.1, floor_tex)
+    room.append(ET.fromstring(floor))
     for i, (n, e, a, b, h) in enumerate(sitl_boxes(case)):
         room.append(ET.fromstring(box_link("obs%d" % i, e, n, h / 2.0, b * 2.0, a * 2.0, h, wall_tex)))
-    room.append(ET.fromstring(box_link(
-        "pad", 0.0, 0.0, 0.0005, 0.420, 0.297, 0.001, ROOT / "sim/rth/pad_A3.png", False, -np.pi / 2.0)))
+    if HOME_DRIFT.get(case, (0, True))[1]:
+        room.append(ET.fromstring(box_link(
+            "pad", 0.0, 0.0, 0.0005, 0.420, 0.297, 0.001, ROOT / "sim/rth/pad_A3.png", False, -np.pi / 2.0)))
+    if SHEET_B_OFF.get(case):
+        wp = sitl_mission(case)["tasks"][0]
+        room.append(ET.fromstring(box_link(
+            "pad_b", wp["e"] + SHEET_B_OFF[case][1], wp["n"] + SHEET_B_OFF[case][0], 0.0005, 0.420, 0.297, 0.001,
+            ROOT / "sim/rth/pad_A3_B.png", False, -np.pi / 2.0)))
     sdf_path = world_dir / (wname + ".sdf")
     tree.write(sdf_path)
     return wname, sdf_path
@@ -270,6 +319,8 @@ class GzSensors(object):
         self.frames = {}
         self.obj = sitl_boxes(case)
         self.nearest = 99.0
+        self.wps = [(tk["n"], tk["e"]) for tk in sitl_mission(case)["tasks"] if "n" in tk and "e" in tk]
+        self.wp_near = [99.0] * len(self.wps)       # how near the drone came to each waypoint (home_ned)
         self.contacts = 0
         self.origin = None
         self.touch = None
@@ -298,6 +349,7 @@ class GzSensors(object):
         self.gt_z = float(p.z)
         clr = clearance_m(xy, self.obj)
         self.nearest = min(self.nearest, clr)
+        self.wp_near = [min(d, math.hypot(xy[0] - w[0], xy[1] - w[1])) for d, w in zip(self.wp_near, self.wps)]
         if clr <= 0.0:
             self.contacts += 1
         if self.origin is None:
@@ -315,30 +367,50 @@ class GzSensors(object):
         return dict(self.frames)
 
 
+class Perception:
+    """The chain of obstacle_px4.py with its defaults: lidar + depth -> persist -> merge -> ObstacleFilter (without the doorway guard).
+
+    Until 2026-12-24 this file had its own rule: "no depth return" was set to 6.0 m, exactly the range limit, so rounding made it 5.99 m or
+    unknown at random, and unknown then beat a clear lidar. The drone stopped at every flicker. The drone's own code takes a clear lidar
+    for clear: no sector was unknown in 12 flights, about 1100 s in the air (obstacle_distance in the FC logs of 2026-12-22 and -23)."""
+
+    def __init__(self):
+        self.filt = ObstacleFilter(max_cm=800, alpha=0.45, hold_s=0.6, release_cms=250.0)
+        self.prev = self.prev_yaw = None
+        self.bad = 0.0                                  # share of lidar packets that arrive damaged
+        self.rng, self.bad_scan = np.random.default_rng(5), (None, None)
+
+    def _damage(self, r, stamp):
+        """nan for the arcs of lost packets: 14 per turn (ydlidar_s2.py, 85 packets/s at 6 Hz), new ones for every scan."""
+        if self.bad_scan[0] != stamp:
+            self.bad_scan = (stamp, self.rng.random(14) < self.bad)
+        return np.where(self.bad_scan[1][np.arange(len(r)) * 14 // len(r)], np.nan, r)
+
+    def __call__(self, data, h, roll, pitch, yaw=None, t=None):
+        scan = data["scan"][1]
+        r = np.asarray(scan.ranges, dtype=float)
+        a, da = float(scan.angle_min), float(scan.angle_step)
+        points = scan_cloud(r, -a - da * np.arange(len(r)))
+        if self.bad > 0.0:
+            r = self._damage(r, data["scan"][0])
+        lid = lidar_bins(r, a, da, roll, pitch, h, kth=3, floor_margin=0.25, pair_m=0.15)
+        depth = data["depth"][1]
+        d = np.frombuffer(depth.data, np.float32).reshape(depth.height, depth.width)
+        du = np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0).astype(np.uint16)
+        fx = depth.width / (2.0 * math.tan(math.radians(43.5)))
+        ob = Obstacles(fx, fx, depth.width / 2.0, depth.height / 2.0, depth.width, depth.height, step=2, cam_dz=0.22)
+        raw = rebin_depth(ob.distances(du, roll, pitch, h), ob.off, ob.inc, ob.n, 600)
+        if t is None:
+            return points, merge(lid, raw)
+        dy = 0.0 if self.prev_yaw is None else math.degrees(oe.wrap_pi(yaw - self.prev_yaw))
+        dep = persist_depth(raw, self.prev, dy)
+        self.prev, self.prev_yaw = raw, yaw
+        return points, np.asarray(self.filt.update(merge(lid, dep), yaw, t, lidar_u16=lid), dtype=np.uint16)
+
+
 def perception_from_gz(data, h, roll, pitch):
-    scan = data["scan"][1]
-    r = np.asarray(scan.ranges, dtype=float)
-    a, da = float(scan.angle_min), float(scan.angle_step)
-    points = scan_cloud(r, -a - da * np.arange(len(r)))
-    lid = lidar_bins(r, a, da, roll, pitch, h)
-    depth = data["depth"][1]
-    d = np.frombuffer(depth.data, np.float32).reshape(depth.height, depth.width)
-    # Gazebo Harmonic depth outputs +inf beyond far clip (6 m = clear space, NOT a blind hole!)
-    du = np.where(
-        np.isposinf(d),
-        6000.0,
-        np.where(np.isfinite(d) & (d > 0.0), np.minimum(d * 1000.0, 65535.0), 0.0),
-    ).astype(np.uint16)
-    fx = depth.width / (2.0 * math.tan(math.radians(43.5)))
-    ob = Obstacles(fx, fx, depth.width / 2.0, depth.height / 2.0, depth.width, depth.height,
-                   step=2, cam_dz=0.22)
-    dep = rebin_depth(ob.distances(du, roll, pitch, h), ob.off, ob.inc, ob.n, 600)
-    fused = merge(lid, dep)
-    # Empty horizontal lidar cannot resolve a depth hole below its plane
-    forward = np.arange(-7, 8)
-    blind = forward[(dep[forward] == 65535) & (lid[forward] > 800)]
-    fused[blind] = 65535
-    return points, fused
+    """One picture and scan without memory (rl_px4_sitl_bench.py)."""
+    return Perception()(data, h, roll, pitch)
 
 
 # PX4 MAVLink custom main/sub mode -> VehicleStatus.nav_state mapping
@@ -707,6 +779,7 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             require_rc=True,
             require_cmd_ack=True,
             geofence_radius_m=12.0,
+            pad_guidance_enabled=case in HOME_DRIFT and case != "sitl_home_picture",
         )
         ex = oe.OffboardExecutive(config=ex_cfg, transport=tr)
         # Feed disarmed -> armed transition at takeoff spot
@@ -740,15 +813,23 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
         hook_calls = []
 
         def payload_hook(task, obs):
-            hook_calls.append({"t": round(float(obs["t"]), 2), "action": task["action_name"]})
+            hook_calls.append({"t": round(float(obs["t"]), 2), "action": task["action_name"], "gt": sensors.gt_xy.tolist()})
             return "ok"
 
         nav_ctrl = mn.MissionNav(mission, payload_hook=payload_hook)
         det = Detector("A3", pinhole=True)
+        det_b = Detector("A3", pinhole=True)
+        det_b.want = "B"
+        next_b = -1.0
+        gates = {}
+        sudden = {"p": None, "t": None, "near": 99.0, "vmax": 0.0, "v": 0.0, "hist": []}
+        picture_t = None
         home_map = None
         mapped = None
         fix = None
         bins = np.full(72, 800, dtype=np.uint16)
+        see = Perception()
+        wps, wp_est = [], []        # waypoints from home (north, east), and how near the drone came by its own position
         next_scan = -1.0
         next_img = -1.0
         started = False
@@ -775,8 +856,10 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             R = rotation(a.roll, a.pitch, a.yaw)
 
             # Update perception at ~10 Hz (scan + depth + HomeMap) and 5 Hz (pad)
+            if case == "sitl_lidar_wire" and ex.active_mode == "rth":
+                see.bad = 0.93 if t % 12.0 < 4.0 else 0.45
             if data["scan"][0] >= next_scan:
-                pts, bins = perception_from_gz(data, h, a.roll, a.pitch)
+                pts, bins = see(data, h, a.roll, a.pitch, a.yaw, t)
                 next_scan = data["scan"][0] + 0.08
                 rel_xy = np.array([lp.x - ex.home["n"], lp.y - ex.home["e"]], dtype=float)
                 if home_map is None and h >= 0.85:
@@ -792,6 +875,24 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
                     g = g[:, :, 0] if g.shape[2] == 1 else cv2.cvtColor(g, cv2.COLOR_RGB2GRAY)
                     fix = det.update(g, h, R, stamp_g)
                     next_img = stamp_g + 0.19
+                    if case in HOME_DRIFT:              # as offboard_node.py does it, with the time of the picture
+                        ex.update_pad_fix(t, fix)
+                        gates[ex._pad_gate_reason.split(":")[0]] = gates.get(ex._pad_gate_reason.split(":")[0], 0) + 1
+
+            if ex.wants_marker():
+                stamp_g, img_g = data["grey"]
+                if stamp_g >= next_b:
+                    g = np.frombuffer(img_g.data, np.uint8).reshape(img_g.height, img_g.width, -1)
+                    g = g[:, :, 0] if g.shape[2] == 1 else cv2.cvtColor(g, cv2.COLOR_RGB2GRAY)
+                    fb = det_b.update(g, h, R, stamp_g)
+                    ex.update_marker_fix(t, fb)
+                    if os.environ.get("MARKER_DUMP"):
+                        cv2.imwrite("%s/%07.2f.png" % (os.environ["MARKER_DUMP"], t), g)
+                        print("%.2f h %.2f rp %.1f %.1f yaw %.0f true %s fix %s gate %s" % (
+                            t, h, math.degrees(a.roll), math.degrees(a.pitch), math.degrees(a.yaw), np.round(sensors.gt_xy, 2),
+                            fb and (fb["ids"], round(fb["n"], 2), round(fb["e"], 2), fb["frames"]),
+                            ex._pad_gate.evaluate(ex._marker_fix, t, t, a.roll, a.pitch, h, sheet="B")[1]))
+                    next_b = stamp_g + 0.19
 
             # Scenario fault injections
             v_cell = 4.02
@@ -816,15 +917,48 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             ex.update_status(t, oe.ARMING_STATE_ARMED if state["armed"] else oe.ARMING_STATE_DISARMED,
                              state["nav_state"], False, True)
             ex.update_land_detected(t, landed=(state["landed_state"] == 1), ground_contact=(h < 0.25))
+            off = (0.0, 0.0)
+            if case in HOME_DRIFT and mission_active_t is not None:
+                g = max(0.0, min(1.0, (t - mission_active_t - 5.0) / 20.0))
+                off = (HOME_DRIFT[case][0][0] * g, HOME_DRIFT[case][0][1] * g)
+                mapped = None
             ex.update_local_position(
-                t, lp.x, lp.y, lp.z, lp.vx, lp.vy, lp.vz, a.yaw,
+                t, lp.x + off[0], lp.y + off[1], lp.z, lp.vx, lp.vy, lp.vz, a.yaw,
                 xy_valid=True, z_valid=True, v_xy_valid=True, v_z_valid=True,
                 dist_bottom=h, dist_bottom_valid=math.isfinite(h),
             )
+            if mission_active_t is not None:
+                p_est = (lp.x + off[0] - ex.home["n"], lp.y + off[1] - ex.home["e"])
+                wp_est = [min(d, math.hypot(p_est[0] - w[0], p_est[1] - w[1])) for d, w in zip(wp_est, wps)]
+            ex.update_attitude(t, a.roll, a.pitch)      # on the drone: att_deg of .vio_px4.json
             ex.update_rc(t, roll=rc_roll, pitch=0.0, yaw=0.0, throttle=0.0, valid=True, sticks_moving=sticks_moving)
             ex.update_battery(t, voltage_v=v_cell * 4.0, remaining=0.75, cell_count=4, connected=True, warning=0)
+            if case in SUDDEN_M and ex.state == oe.STATE_ACTIVE_RTH:
+                sp = math.hypot(lp.vx, lp.vy)
+                sudden["vmax"] = max(sudden["vmax"], sp)
+                if sudden["p"] is None and sp > 0.8:
+                    sudden.update(p=sensors.gt_xy + SUDDEN_M[case] * np.array([lp.vx, lp.vy]) / sp, t=t, v=sp)
+                bins = np.array(bins)
+                if sudden["p"] is not None and t - sudden["t"] < 6.0:
+                    d = sudden["p"] - sensors.gt_xy
+                    sudden["near"] = min(sudden["near"], float(np.hypot(*d)))
+                    sudden["hist"].append((t, float(np.hypot(*d)), math.atan2(d[1], d[0]) - a.yaw))
+                    old = [x for x in sudden["hist"] if x[0] <= t - 0.3]
+                    if old:
+                        k0 = int(round(math.degrees(old[-1][2]) / 5.0))
+                        for k in (k0 - 1, k0, k0 + 1):
+                            bins[k % 72] = min(int(bins[k % 72]), int(old[-1][1] * 100))
             ex.update_obstacles(t, bins)
-            ex.update_rth_perception(mapped=mapped, pad_fix=fix, overhead_clear=True)
+            if case == "sitl_home_picture" and mission_active_t is not None:        # home_anchor.py: looks within 1.5 m, 3 fixes for a lock
+                near = math.hypot(lp.x + off[0] - ex.home["n"], lp.y + off[1] - ex.home["e"]) < 1.5 and off[0] == HOME_DRIFT[case][0][0]
+                picture_t = (picture_t or t) if near or picture_t else None
+                seen = picture_t is not None and t - picture_t > 1.5
+                ex.update_home_anchor(t, dict(ok=seen, ready=True, inside=near, err_n=off[0] if seen else None, err_e=off[1] if seen else None,
+                                              lock_age_s=0.1, snap_age_s=0.1))
+            if case in HOME_DRIFT:
+                ex._overhead_clear = True
+            else:
+                ex.update_rth_perception(mapped=mapped, pad_fix=fix, overhead_clear=True)
             if state["last_ack"] is not None:
                 ex.update_command_ack(t, state["last_ack"][0], state["last_ack"][1])
                 state["last_ack"] = None
@@ -834,6 +968,11 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
                 if not ok:
                     raise RuntimeError("OffboardExecutive rejected mission start: %s" % msg)
                 started = True
+                hy0 = ex.home["yaw"] if mission.get("frame") == "home_heading" else 0.0
+                wps = [(k["n"] * math.cos(hy0) - k["e"] * math.sin(hy0), k["n"] * math.sin(hy0) + k["e"] * math.cos(hy0))
+                       for k in mission["tasks"] if "n" in k and "e" in k]
+                wp_est = [99.0] * len(wps)
+                trace = []      # MISSION_TRACE=1: every step of the mission, for replaying the planner
                 entry_t0 = t
 
             hy = ex.home["yaw"]
@@ -841,6 +980,11 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             tic = time.perf_counter()
             ex.step(t)
             cpu_ms.append((time.perf_counter() - tic) * 1000.0)
+            if os.environ.get("MISSION_TRACE") and ex.state == oe.STATE_ACTIVE_MISSION:
+                nv, ac = ex.mission_ctrl, getattr(ex, "_last_mission_action", None) or {}
+                trace.append(dict(t=t, x=lp.x, y=lp.y, vx=lp.vx, vy=lp.vy, yaw=a.yaw, h=h, bins=np.array(bins).tolist(), phase=getattr(nv, "phase", ""),
+                                  plan=getattr(nv, "_plan_note", ""), det=len(getattr(nv, "_detour_path", [])),
+                                  margin=nv.grid.margin_m if nv.grid is not None else 0.0, act={k: v for k, v in ac.items() if isinstance(v, (int, float, str, bool))}))
 
             if ex.state == oe.STATE_ACTIVE_MISSION and mission_active_t is None:
                 mission_active_t = t
@@ -869,6 +1013,8 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             tick_mav(0.1)
 
         sess.copy_ulog(out_dir / ("%s_%d.ulg" % (case, rep)))
+        if started and trace:
+            (out_dir / ("%s_%d.trace.json" % (case, rep))).write_text(json.dumps(trace))
         landed = (not state["armed"]) and (sensors.touch is not None)
         land_err = float(sensors.touch) if landed else None
 
@@ -892,6 +1038,31 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
                       and abs(oe.wrap_pi(math.radians(yaw0 - START_YAW_DEG[case]))) < math.radians(15.0)
                       and 5.5 <= fwd_m <= 6.6 and land_err is not None and land_err <= 0.35)
             note = "nose=%.0f deg forward=%.2f m land_err=%.3f m entry=%.2f s" % (yaw0, fwd_m, land_err or -1.0, entry_s or -1.0)
+        elif case in SUDDEN_M:
+            passed = (landed and ex.state == oe.STATE_IDLE and sensors.contacts == 0 and sudden["near"] >= 0.70 and land_err <= 0.35)
+            note = "at %.2f m/s something appeared %.1f m ahead: closest %.2f m (centre), top speed %.2f m/s" % (
+                sudden["v"], SUDDEN_M[case], sudden["near"], sudden["vmax"])
+        elif case in HOME_DRIFT:
+            d = math.hypot(*HOME_DRIFT[case][0])
+            # without a sheet the drone lands where it believes home is, and SITL's GPS position is itself 0.1-0.7 m from the truth
+            # (EKF against ground truth at touchdown): 7 runs on 2026-12-24 landed 0.17-0.41 m further off than the shift alone
+            want = land_err is not None and land_err <= (0.30 if HOME_DRIFT[case][1] else 0.70 if case == "sitl_home_picture" else d + 0.60)
+            passed = landed and ex.state == oe.STATE_IDLE and sensors.contacts == 0 and sensors.nearest >= 0.45 and want
+            note = "position %.2f m wrong at home, tier %s" % (d, ex._last_rth_landing_tier)
+            print("\n".join(str(e) for e in list(ex.events)[-14:]), gates)
+        elif case in SHEET_B_OFF:
+            back = landed and ex.state == oe.STATE_IDLE and sensors.contacts == 0 and sensors.nearest >= 0.45 and land_err <= 0.35
+            if SHEET_B_OFF[case] is None:
+                passed = back and not hook_calls
+                note = "delivered %d times without a sheet, land_err=%.3f m" % (len(hook_calls), land_err or -1.0)
+            else:
+                wp = mission["tasks"][0]
+                miss = math.hypot(hook_calls[0]["gt"][0] - wp["n"] - SHEET_B_OFF[case][0],
+                                  hook_calls[0]["gt"][1] - wp["e"] - SHEET_B_OFF[case][1]) if hook_calls else 99.0
+                passed = back and len(hook_calls) == 1 and miss <= 0.20
+                note = "sheet %.2f m from the waypoint, delivered %.3f m from its centre, land_err=%.3f m" % (
+                    math.hypot(*SHEET_B_OFF[case]), miss, land_err or -1.0)
+            print("\n".join(e if isinstance(e, str) else str(e) for e in ex.events if "arker" in str(e)))
         elif case == "sitl_inspect_deliver":
             passed = (landed and ex.state == oe.STATE_IDLE and len(hook_calls) == 1
                       and sensors.contacts == 0 and sensors.nearest >= 0.45
@@ -903,10 +1074,19 @@ def run_sitl_case(px4_build, case, rep, out_dir, instance=5):
             note = "land_err=%.3f m entry=%.2f s bc=%d" % (
                 land_err or -1.0, entry_s or -1.0, len(ex.breadcrumbs.points))
 
+        # A mission that gives up and lands well at home is no pass (until 2026-12-24 it was): the drone must have been at each waypoint,
+        # by its own position (what the planner can be blamed for). wp_true_m = by the simulator, with the drift of the position added.
+        if case not in ("sitl_pilot_override", "sitl_low_bat_rth"):
+            if wp_est and max(wp_est) > 0.50:
+                passed = False
+                note += " NOT REACHED: %.1f m short of a waypoint" % max(wp_est)
+                print("\n".join(str(e) for e in list(ex.events)[-14:]))
         return {
             "engine": "px4-v118-gazebo",
             "case": case,
             "rep": int(rep),
+            "wp_nearest_m": [round(float(x), 3) for x in wp_est],
+            "wp_true_m": [round(float(x), 3) for x in sensors.wp_near],
             "passed": bool(passed),
             "landed": bool(landed),
             "land_err_m": round(land_err, 4) if land_err is not None else None,

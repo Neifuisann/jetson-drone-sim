@@ -83,18 +83,24 @@ def feature_counts(path, t0, t1):
 
 
 def belly_packets(path, calib, t0, t1, lat=0.06, fps=15.0):
-    """Logged per-frame velocities -> the image motion belly_flow.py would have sent (inverse of BellyVel.on_frame)."""
+    """Logged per-frame velocities -> the image motion belly_flow.py would have sent (inverse of BellyVel.on_frame).
+    The velocity was the motion over the time step used then: column dt, or in logs before 2026-12-24 the time since the frame before, rounded
+    to whole periods of the 30 fps camera. Until 2026-12-24 this took 1/15 s for all: wrong for the 9-29 % of frames that came early or late."""
     c = json.load(open(calib))
     k, Ag, Q, lev = float(c["k"]), np.array(c["Ag"]), np.array(c["Q"]), np.array(c["lever_wz"])
-    dt, out = 1.0 / fps, []
+    out, t_last = [], None
     for r in csv.DictReader(open(path)):
         try:
             t, vf, vr, gx, gy, gz, h, nin = (float(r[x]) for x in ("t_capture", "vf", "vr", "gx", "gy", "gz", "h", "nin"))
         except (ValueError, TypeError):
             continue
+        gap, t_last = (t - t_last if t_last is not None else 1.0 / fps), t
+        if not 0.02 < gap < 0.2:            # frames left out of the log: not the time between two pictures
+            gap = 1.0 / fps
+        dt, dt_raw = float(r.get("dt") or round(gap * 30.0) / 30.0), float(r.get("dt_raw") or gap)
         if t0 - 1 <= t <= t1 + 1 and h > 0.05:
             d = Q.dot(np.array([vf, vr]) + gz * lev) * k * dt / h + Ag.dot(np.array([gx, gy]) * dt)
-            out.append((t + lat, {"t": t + lat, "dt": dt, "dx": d[0], "dy": d[1], "dyaw": 0.0, "nin": int(nin), "seq": len(out)}))
+            out.append((t + lat, {"t": t + lat, "dt": dt_raw, "dx": d[0], "dy": d[1], "dyaw": 0.0, "nin": int(nin), "seq": len(out)}))
     return out
 
 
@@ -162,6 +168,12 @@ def run(a):
             sys.exit("pos_supervisor.py stopped at start, see %s/node.log" % out)
         time.sleep(0.1)
     time.sleep(1.0)
+    # The Jetson records from take-off on, but its supervisor ran before that and saw the arming. Without it the replayed one would think
+    # it was started in the air and take no home picture (2026-12-24).
+    m = VehicleStatus()
+    m.timestamp, m.arming_state, m.nav_state = int(time.time() * 1e6), 1, 2
+    pubs[T_STATUS].publish(m)
+    time.sleep(0.5)
     shift = time.time() + 0.5 - t0
     s_us, tr = int(round(shift * 1e6)), open(out + "/ekf.csv", "w")
     tr.write("t,x,y,cx,cy,armed\n")

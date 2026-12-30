@@ -38,7 +38,7 @@ CFG = os.path.join(ROOT, "real", "openvins_bench")
 L, R, EXP = "/camera/infra1/image_rect_raw", "/camera/infra2/image_rect_raw", "/camera/infra1/exposure"
 
 
-def make_config(out, sets=(), calib="imucam_kalibr_drone_20261202.yaml"):
+def make_config(out, sets=(), calib="imucam_kalibr_drone_20261202.yaml", timeshift=None):
     s = open(os.path.join(CFG, "estimator_config.yaml")).read()
     base = ["relative_config_imu=\"imu_kakute_20261204.yaml\"", "gravity_mag=9.81", "histogram_method=\"NONE\"",
             "zupt_only_at_beginning=true"]
@@ -49,7 +49,10 @@ def make_config(out, sets=(), calib="imucam_kalibr_drone_20261202.yaml"):
             raise SystemExit("%s: %d lines in estimator_config.yaml" % (k, n))
     open(os.path.join(out, "estimator_config.yaml"), "w").write(s)
     shutil.copy(os.path.join(CFG, "imu_kakute_20261204.yaml"), out)
-    shutil.copy(os.path.join(CFG, calib), os.path.join(out, "kalibr_imucam_chain.yaml"))
+    c = open(os.path.join(CFG, calib)).read()
+    if timeshift is not None:
+        c = re.sub(r"(timeshift_cam_imu:).*", lambda m: "%s %.5f" % (m.group(1), timeshift), c)
+    open(os.path.join(out, "kalibr_imucam_chain.yaml"), "w").write(c)
     return os.path.join(out, "estimator_config.yaml")
 
 
@@ -153,9 +156,19 @@ def feed(bag, pipe, tone=None, t0=None, t1=None, prep=None, dark=None, toned=Fal
 
 
 def run(bag, out, sets=(), tone_map=False, binary="vio_offline", t0=None, t1=None, prep=None, dark=None,
-        toned=False, seed=0):
+        toned=False, seed=0, timeshift=None, half=False):
+    if half:            # what vio_bench.sh flies since 2026-12-30: rs_ir_pub.py halves the pictures, not OpenVINS
+        import cv2
+        import rs_ir_pub
+        prep = lambda a, b, *_e: (cv2.pyrDown(a), cv2.pyrDown(b))      # noqa: E731
+        sets = list(sets) + ["downsample_cameras=false"]
     with tempfile.TemporaryDirectory() as td:
-        p = subprocess.Popen([binary, make_config(td, sets), out], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        cfg = make_config(td, sets, timeshift=timeshift)
+        if half:
+            c = os.path.join(td, "kalibr_imucam_chain.yaml")
+            s = rs_ir_pub.halve_calib(open(c).read())
+            open(c, "w").write(s)
+        p = subprocess.Popen([binary, cfg, out], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         tone = None
         if tone_map:
             import rs_ir_pub
@@ -167,6 +180,9 @@ def run(bag, out, sets=(), tone_map=False, binary="vio_offline", t0=None, t1=Non
             pass
         if p.wait() != 0:
             raise SystemExit("vio_offline ended with code %s" % p.returncode)
+    with open(out) as f:
+        if sum(1 for _ in zip(range(3), f)) < 3:
+            raise SystemExit("%s: no VIO at all. Does the bag hold %s? Most flights are recorded without images" % (bag, L))
 
 
 def read(path):
@@ -233,19 +249,21 @@ def main():
     q.add_argument("bag")
     q.add_argument("out")
     q.add_argument("--set", action="append", default=[], metavar="key=value")
+    q.add_argument("--timeshift", type=float, help="s, camera to IMU time in place of the calibration file's (vio_bench.sh TIMESHIFT)")
     q.add_argument("--tone-map", action="store_true")
     q.add_argument("--from", dest="t0", type=float)
     q.add_argument("--to", dest="t1", type=float)
     q.add_argument("--dark", type=float, help="replay the scene with this share of its light (0.6 = flight #13)")
     q.add_argument("--seed", type=int, default=0, help="noise of --dark; run a few to see the spread")
     q.add_argument("--toned", action="store_true", help="with --dark: the recording already has the log curve (>= 2026-12-04)")
+    q.add_argument("--half", action="store_true", help="pictures halved before OpenVINS (/camera/infra1|2/half), not by it")
     q.add_argument("--bin", default="vio_offline")
     q = sub.add_parser("score")
     q.add_argument("truth")
     q.add_argument("csv", nargs="+")
     a = ap.parse_args()
     if a.cmd == "run":
-        run(a.bag, a.out, a.set, a.tone_map, a.bin, a.t0, a.t1, None, a.dark, a.toned, a.seed)
+        run(a.bag, a.out, a.set, a.tone_map, a.bin, a.t0, a.t1, None, a.dark, a.toned, a.seed, a.timeshift, a.half)
     else:
         show(a.truth, a.csv)
 

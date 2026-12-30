@@ -32,6 +32,9 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           Since 2026-12-19 the two frames must also agree on the range (+-max(30 cm, 25 %)), else the bin is
           unknown and the lidar decides: sess257 was held at x = -5.8 m facing a sunlit doorway by depth bins
           jumping 83 / 152 / 283 cm frame to frame while the lidar saw 10 m ahead.
+  --lidar-pair 0.15  two neighbouring beams within 0.15 m of each other count as an object, whatever is behind them. With the 3rd-nearest beam alone
+          a 5 cm post in front of a wall was the wall until under 0.5 m, beside and behind the drone where the depth camera does not look
+          (2026-12-24, not flown). 0 = off.
   --lidar-kth 3 + --lidar-rmin 0.50 (--sim 0.15) + --lidar-persist 2 + ObstacleFilter (--obs-alpha 0.45, --obs-hold 0.6 s, --obs-release 2.5 m/s)
           3rd-nearest (median) of ~5 lidar beams per 5-deg bin; rmin 0.50 m clears T810 arm/mast/prop self-hits
           (log32 2026-12-19 CP#7: 1 single scan at t=289.93 s grazed the rear mast at 180-183 deg / 37-47 cm,
@@ -42,6 +45,9 @@ Why the depth & filtering defaults (updated 2026-12-02 after log67_flight.ulg & 
           during straight approaches; 0.6 s asymmetric hold + fast attack prevents braking-tilt limit cycles when
           the fixed 2D lidar pitches/rolls above an edge like crate_tall (106 -> 801 cm snap). Use --obs-hold 0
           --obs-alpha 1 to bypass filtering.
+          A bin nobody measures any more keeps its last value for the hold (0.35 s when it was clear: two lidar turns, one lost packet
+          blanks 5-6 bins for a turn), then it is unknown. Until 2026-12-24 it counted up to 8 m instead, and with a dead lidar the drone
+          flew on into the wall. A lidar silent for 0.5 s makes its bins unknown at once.
 --poll-hz 25  vehicle_attitude + vehicle_local_position (50 Hz each) are queued on an unspun node and the
           newest of each is taken 25 times a second (px4_cdr.PolledSubs) instead of 100 executor wake-ups/s
           at 1.82 ms CPU each on the Nano (2026-12-12). 0 = per-message callbacks; --sim always uses those.
@@ -73,11 +79,15 @@ CLEAR = UNKNOWN - 1
 NB, INC = 72, 5.0
 _LB_CACHE = {}
 _LB_CACHE_MAX = 32
+_RB_CACHE = {}
 
 
 def lidar_bins(ranges, a0, da, roll, pitch, hagl, yaw_off=0.0, mount_z=0.07, rmin=0.15, rmax=8.0,
-               floor_margin=0.15, kth=2):
-    """LaserScan ranges -> 72 uint16 cm, bin 0 ahead, clockwise positive. kth nearest echo per bin."""
+               floor_margin=0.15, kth=2, pair_m=0.0):
+    """LaserScan ranges -> 72 uint16 cm, bin 0 ahead, clockwise positive. kth nearest echo per bin.
+
+    pair_m > 0: two neighbouring beams within pair_m of each other are an object too, even with a wall behind them (a thin post fills
+    one or two beams of a 5 deg bin, and the kth nearest is then the wall). It only ever makes a bin nearer."""
     if not (math.isfinite(roll) and math.isfinite(pitch) and math.isfinite(hagl) and
             math.isfinite(a0) and math.isfinite(da) and math.isfinite(yaw_off) and
             math.isfinite(rmin) and math.isfinite(rmax) and math.isfinite(floor_margin) and rmax > 0.0):
@@ -121,7 +131,32 @@ def lidar_bins(ranges, a0, da, roll, pitch, hagl, yaw_off=0.0, mount_z=0.07, rmi
             k_idx = max(0, int(kth) - 1)
             idx = start[ok] + np.minimum(k_idx, cnt[ok] - 1)
             out[ok] = np.clip(rs[idx] * 100, 0, rmax * 100).astype(np.int64)
+            if pair_m > 0.0 and n > 1:
+                q = np.full(n, np.inf)
+                q[np.flatnonzero(echo)[keep]] = np.hypot(xe[keep], ye[keep])
+                with np.errstate(invalid="ignore"):         # inf - inf = nan = not a pair
+                    near = np.abs(np.diff(q)) <= pair_m
+                    ends = bool(abs(n * abs(da) - 2.0 * math.pi) < 1.5 * abs(da) and abs(q[0] - q[-1]) <= pair_m)
+                two = np.zeros(n, bool)
+                two[1:] |= near
+                two[:-1] |= near
+                two[0] |= ends
+                two[-1] |= ends
+                if two.any():
+                    np.minimum.at(out, b[two], np.clip(q[two] * 100, 0, rmax * 100).astype(np.int64))
     return out
+
+
+def level_scan(ranges, a0, da, roll, pitch, hagl, yaw_off=0.0, mount_z=0.17, rmin=0.5, floor_margin=0.25):
+    """LaserScan -> (angle clockwise from the nose 0..2 pi, range) for people_track.py. NaN = not measured: a lost packet, the drone's
+    own arms (nearer than rmin) or the floor. roll, pitch as for lidar_bins."""
+    r = np.array(ranges, np.float64)
+    a = a0 + da * np.arange(r.size) + yaw_off
+    echo = np.isfinite(r) & (r > 0.0)
+    f = np.where(echo, r, 0.0)
+    z = -math.sin(pitch) * f * np.cos(a) + math.cos(pitch) * math.sin(roll) * f * np.sin(a)
+    r[echo & ((f < rmin) | (z + hagl + mount_z <= floor_margin))] = np.nan
+    return (-a) % (2.0 * math.pi), r
 
 
 def rebin_depth(d2, off_deg, inc_deg, n, rmax_cm):
@@ -134,8 +169,13 @@ def rebin_depth(d2, off_deg, inc_deg, n, rmax_cm):
     n_eff = len(v)
     if n_eff <= 0:
         return out
-    b = np.floor(((off_deg + np.arange(n_eff, dtype=np.float64) * inc_deg) % 360.0) / INC + 0.5).astype(np.int64) % NB
-    n_sub = np.bincount(b, minlength=NB)
+    key = (float(off_deg), float(inc_deg), n_eff)
+    if key not in _RB_CACHE:                # which bin each one falls in only depends on the camera's field of view
+        if len(_RB_CACHE) >= _LB_CACHE_MAX:
+            _RB_CACHE.clear()
+        b = np.floor(((off_deg + np.arange(n_eff, dtype=np.float64) * inc_deg) % 360.0) / INC + 0.5).astype(np.int64) % NB
+        _RB_CACHE[key] = (b, np.bincount(b, minlength=NB))
+    b, n_sub = _RB_CACHE[key]
     is_unk = (v == UNKNOWN)
     is_clr = (~is_unk) & (v > rmax_cm)
     is_obs = (~is_unk) & (~is_clr)
@@ -152,17 +192,12 @@ def _cluster_widths(bins, clear_val=CLEAR, agree_cm=35, agree_frac=0.25):
     """Contiguous circular run length of range-consistent obstacle bins per 5-deg bin (length NB)."""
     n = len(bins)
     w = np.zeros(n, dtype=np.int32)
-    is_obs = np.zeros(n, dtype=bool)
-    vals = np.empty(n, dtype=np.int64)
-    for i in range(n):
-        v = int(bins[i])
-        vals[i] = v
-        if 0 < v < clear_val:
-            is_obs[i] = True
-    if not is_obs.any():
+    vals = [int(v) for v in (bins.tolist() if hasattr(bins, "tolist") else bins)]     # lists: read one by one below
+    is_obs = [0 < v < clear_val for v in vals]
+    if not any(is_obs):
         return w
     # Adjacency between i and (i+1)%n when both are obstacles with mutually agreeing range
-    adj = np.zeros(n, dtype=bool)
+    adj = [False] * n
     for i in range(n):
         j = (i + 1) % n
         if is_obs[i] and is_obs[j]:
@@ -170,7 +205,7 @@ def _cluster_widths(bins, clear_val=CLEAR, agree_cm=35, agree_frac=0.25):
             tol = max(int(agree_cm), int(float(agree_frac) * float(mn)))
             if abs(vals[i] - vals[j]) <= tol:
                 adj[i] = True
-    if adj.all():
+    if all(adj):
         w[:] = n
         return w
     # Find a break point so circular wrap-around is handled cleanly in one linear pass
@@ -267,6 +302,9 @@ class DepthDoorwayGuard(object):
         if len(out) != NB or raw_curr is None or len(raw_curr) != NB:
             self.last_rejected = 0
             return out
+        # The loops below read every bin one by one: Python ints from a list, not numpy scalars
+        raw_curr = [int(v) for v in (raw_curr.tolist() if hasattr(raw_curr, "tolist") else raw_curr)]
+        out_l = out.tolist()
         if dyaw_deg is not None and math.isfinite(float(dyaw_deg)):
             self._yaw_accum += float(dyaw_deg)
             shift = int(round(self._yaw_accum / INC))
@@ -305,8 +343,8 @@ class DepthDoorwayGuard(object):
             if lh is not None and lh[0] < cutoff:
                 self.last_harm[k] = None
                 lh = None
-            rc = int(raw_curr[k])
-            rp = int(prev_snap[k])
+            rc = raw_curr[k]
+            rp = prev_snap[k]
             if rc != UNKNOWN:
                 c_obs = (0 < rc < CLEAR)
                 p_obs = (0 < rp < CLEAR)
@@ -325,7 +363,7 @@ class DepthDoorwayGuard(object):
                 nbr_match = False
                 if c_obs and not (c_harm and p_harm):
                     for d_n in (-1, 1):
-                        rn = int(prev_snap[(k + d_n) % NB])
+                        rn = prev_snap[(k + d_n) % NB]
                         if 0 < rn < CLEAR and abs(rn - rc) <= self.jump_cm:
                             nbr_match = True
                             break
@@ -350,7 +388,7 @@ class DepthDoorwayGuard(object):
                         # If adjacent bin now holds the obstacle range (pole yaw sway in open room), do not count.
                         swayed_out = False
                         for d_n in (-1, 1):
-                            rn_c = int(raw_curr[(k + d_n) % NB])
+                            rn_c = raw_curr[(k + d_n) % NB]
                             if 0 < rn_c < CLEAR and abs(rn_c - rp) <= self.jump_cm:
                                 swayed_out = True
                                 break
@@ -370,8 +408,8 @@ class DepthDoorwayGuard(object):
                 vx_b, vy_b = vx_f, vy_f
         decay = math.exp(-dt / self.ego_decay_tau_s) if (dt > 0.0 and self.ego_decay_tau_s > 0.0) else 1.0
         for k in range(NB):
-            rv = int(out[k])
-            rc = int(raw_curr[k])
+            rv = out_l[k]
+            rc = raw_curr[k]
             fresh_harm = (self.harmonic_lo_cm <= rc <= self.harmonic_hi_cm)
             if not (self.harmonic_lo_cm <= rv <= self.harmonic_hi_cm):
                 if fresh_harm:
@@ -401,12 +439,12 @@ class DepthDoorwayGuard(object):
                     self.ego_adv[k] = 0.0
 
         # 3. Evaluate narrow-spike variance (a) and lidar cross-check + continuity/ego-motion/wide-osc (b)
-        cluster_w = _cluster_widths(out)
+        cluster_w = None        # worked out for the first bin that needs it; no bin has been changed before that
         has_lid = (lidar is not None and len(lidar) == NB)
         has_vc = (vert_cont is not None and len(vert_cont) == NB)
         n_rej = 0
         for k in range(NB):
-            rv = int(out[k])
+            rv = out_l[k]
             if not (0 < rv < CLEAR):
                 continue
             in_harm = (self.harmonic_lo_cm <= rv <= self.harmonic_hi_cm)
@@ -417,6 +455,8 @@ class DepthDoorwayGuard(object):
             n_jumps = len(dq)
             n_large = sum(1 for item in dq if item[1] > self.wide_jump_cm)
             is_steady = (self.steady_cnt[k] >= self.steady_frames)
+            if cluster_w is None:
+                cluster_w = _cluster_widths(out_l)
             cw = int(cluster_w[k])
             ego_fail = False
             if self.ego_r0[k] is not None and self.ego_adv[k] >= self.ego_min_adv_m:
@@ -516,10 +556,11 @@ class ObstacleFilter:
 
     def __init__(self, max_cm=800, alpha=0.45, hold_s=0.6, release_cms=250.0, snap_cm=20.0,
                  doorway_guard=True, ego_min_adv_m=0.35, ego_res_m=0.25,
-                 ego_min_speed_mps=0.25, ego_decay_tau_s=1.5):
+                 ego_min_speed_mps=0.25, ego_decay_tau_s=1.5, clear_hold_s=0.35):
         self.max_cm = float(max_cm)
         self.alpha = float(alpha)
         self.hold_s = float(hold_s)
+        self.clear_hold_s = min(float(clear_hold_s), self.hold_s)
         self.release_cms = float(release_cms)
         self.snap_cm = float(snap_cm)
         self.doorway_guard = bool(doorway_guard)
@@ -537,7 +578,8 @@ class ObstacleFilter:
         self._last_mono = None
         self.last_ego_released = 0
 
-    def update(self, obs_u16, yaw_rad, t, vel_body=None, lidar_u16=None):
+    def update(self, obs_u16, yaw_rad, t, vel_body=None, lidar_u16=None, lidar_lost=False):
+        """lidar_lost: the lidar is expected but silent, so a bin the depth camera does not know is unknown at once."""
         obs_l = obs_u16.tolist() if hasattr(obs_u16, "tolist") else obs_u16
         n_obs = len(obs_l)
         max_cm = self.max_cm
@@ -628,14 +670,10 @@ class ObstacleFilter:
             mv = m[i]
             fresh_obs = bool(math.isfinite(ov) and 0.0 <= ov < unk_thr)
             if not fresh_obs:
-                # Unknown observation: clear immediately if mem > max_cm, else release linearly once hold_s expired
-                if mv > max_cm:
+                # Unknown observation: the last value for a short time, then unknown. Never further than it was measured.
+                if lidar_lost or (t_val - ts[i]) >= (self.clear_hold_s if mv > max_cm else hold_s):
                     mv = unk
                     m[i] = unk
-                elif (t_val - ts[i]) >= hold_s:
-                    nxt = mv + step_rel
-                    mv = unk if nxt > max_cm else nxt
-                    m[i] = mv
             else:
                 # Known observation: fast attack / EMA tracking / delayed smooth release
                 if mv >= unk_thr or (mv > max_cm and ov <= max_cm) or ov < (mv - snap_cm):
@@ -650,6 +688,9 @@ class ObstacleFilter:
                     nxt = mv + step_rel
                     mv = ov if ov < nxt else nxt
                     m[i] = mv
+                if mv > max_cm:
+                    mv = m[i] = ov              # clear, and seen just now
+                    ts[i] = t_val
             # Ego-compensated range-rate doorway guard: release frozen harmonic phantom (0.70-3.20 m)
             # immediately when co-located 2D lidar sees clear >= 7.0 m and drone advances >= 0.25 m/s
             # toward it. ONLY accumulate eadv on fresh non-UNKNOWN frames (ov < unk_thr), and decay
@@ -697,9 +738,32 @@ class ObstacleFilter:
         return np.array(out, dtype=np.uint16)
 
 
-def write_state(path, st, bins, lidar_ok, depth_ok, max_cm=800):
-    """Small JSON for bench_ctl.py (5 Hz); never let a full disk or a race stop the obstacle feed."""
-    now = time.time()
+def same_picture(st, du):
+    """True when this depth picture is the one before: the camera or its driver hangs and repeats the last frame.
+
+    A live D430 never does that: in 116 pairs of frames of a still desk (data_bench/depth_cap) at least 67 % of the pixels changed.
+    An empty picture (all 0) is not judged here. Not for the simulator, its depth has no noise."""
+    n = max(1, du.shape[1] // 40)          # 16 at 640 x 480, 4 at the 160 x 120 of /camera/depth/small: the same pixels
+    s = du[::n, ::n].copy()
+    old, st["depth_sample"] = st.get("depth_sample"), s
+    return bool(old is not None and old.shape == s.shape and s.any() and np.array_equal(old, s))
+
+
+def too_few(du, frac=0.02):
+    """True for a picture with depth in under 2 % of its pixels (lens covered, dark, IR sensor dead): it sees nothing, so it is no picture.
+
+    In 211 log lines of flights #12 and #15-#17 the fill (mean of about 1 s) was never under 14 % in the air, and 4 % at the lowest at any
+    time. Not for the simulator, where open space has no depth."""
+    n = max(1, du.shape[1] // 80)
+    s = du[::n, ::n]
+    return bool(np.count_nonzero(s) < frac * s.size)
+
+
+def write_state(path, st, bins, lidar_ok, depth_ok, max_cm=800, age_s=0.0):
+    """Small JSON for bench_ctl.py and offboard_node.py; never let a full disk or a race stop the obstacle feed.
+
+    age_s: how old the bins are; "t" is the time of the bins, so that a repeated picture does not look new."""
+    now = time.time() - max(0.0, age_s)
     now_m = time.monotonic()
     win = min(2.0, max(now_m - st["t0"], 0.2))
     for k in ("h_state", "h_lidar", "h_depth_in", "h_depth"):
@@ -721,6 +785,15 @@ def write_state(path, st, bins, lidar_ok, depth_ok, max_cm=800):
             min_cm = val
             min_deg = int(round(idx * INC))
     o = {"t": now, "bins": bins_i, "inc_deg": INC, "lidar": lidar_ok, "depth": depth_ok,
+         "depth_on": bool(st.get("depth_on")),       # expected at all; offboard_exec.py slows down when it goes silent
+         "lidar_on": bool(st.get("lidar_on")),       # the same for the lidar; the console says it when it goes silent
+         # of the 15 sectors ahead, how many the depth camera itself knows (logged only: no limit measured yet)
+         "depth_front": (None if not depth_ok or st.get("depth") is None
+                         else int(np.count_nonzero(np.asarray(st["depth"])[np.arange(-7, 8)] != UNKNOWN))),
+         "depth_same": st.get("depth_same", 0),      # pictures dropped because they repeated the one before
+         "depth_few": st.get("depth_few", 0),        # pictures dropped because they were almost empty
+         # walking people as offsets from the drone; None = not followed, the planners then use their own tracker
+         "people": st.get("people") if lidar_ok else None, "people_age": round(max(0.0, now - st.get("t_people_w", now)), 3),
          "min_cm": min_cm, "min_deg": min_deg, "max_gap_ms": max_gap_ms,
          "rate_hz": round(len(st["h_state"]) / win, 1),
          "lidar_hz": round(len(st["h_lidar"]) / win, 1),
@@ -736,7 +809,7 @@ def write_state(path, st, bins, lidar_ok, depth_ok, max_cm=800):
             os.makedirs(d, exist_ok=True)
         tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w") as f:
-            json.dump(o, f)
+            f.write(json.dumps(o))      # json.dump() uses the slow pure-Python encoder
         os.replace(tmp, path)
     except OSError:
         pass
@@ -748,6 +821,7 @@ def main():
     ap.add_argument("--no-lidar", action="store_true")
     ap.add_argument("--lidar-yaw", type=float, default=0.0, help="deg, lidar 0 mark from the nose, CCW")
     ap.add_argument("--lidar-kth", type=int, default=3, help="kth nearest beam per 5-deg lidar bin (3 = median)")
+    ap.add_argument("--lidar-pair", type=float, default=0.15, help="m: two neighbouring beams this close together are an object too (0 = off)")
     ap.add_argument("--lidar-rmin", type=float, default=None,
                     help="m, min lidar obstacle range (drone 0.50 clears T810 arm/mast/prop self-hits; --sim 0.15)")
     ap.add_argument("--lidar-persist", type=int, default=2,
@@ -775,6 +849,8 @@ def main():
     ap.add_argument("--rate", type=float, default=20.0,
                     help="max OBSTACLE_DISTANCE publish rate, Hz: only a gate, so each new depth (~7.5 Hz) or "
                          "lidar (~6 Hz) result goes out (12 Hz dropped most lidar scans on the Nano: 6-7 Hz to PX4)")
+    ap.add_argument("--depth-topic", default="/camera/depth/image_rect_raw",
+                    help="vio_bench.sh gives /camera/depth/small: every 4th pixel, the ones used here anyway, 38 kB instead of 614 kB")
     ap.add_argument("--depth-rate", type=float, default=10.0, help="max depth processing rate, Hz")
     ap.add_argument("--fx", type=float, default=385.0)
     ap.add_argument("--above", type=float, default=0.5)
@@ -792,6 +868,9 @@ def main():
     ap.add_argument("--sim", action="store_true", help="use /clock; depth in metres (32FC1)")
     ap.add_argument("--poll-hz", type=float, default=25.0,
                     help="Hz, take attitude / local position from a timer, not per message (0 = off; not in --sim)")
+    ap.add_argument("--sim-depth-off", default="", help="--sim only: drop depth images while this file exists (D430 failure test)")
+    ap.add_argument("--no-people", dest="people", action="store_false",
+                    help="do not follow walking people in the lidar turns (people_track.py); the planners then use their own tracker")
     ap.add_argument("--state-file", default="", help="write a small JSON state for the laptop console")
     a = ap.parse_args()
     if a.lidar_z is None:
@@ -812,7 +891,7 @@ def main():
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import Image, LaserScan
     from px4_msgs.msg import ObstacleDistance, VehicleAttitude, VehicleLocalPosition
-    from px4_cdr import AttitudeParser, LocalPositionParser, PolledSubs
+    from px4_cdr import AttitudeParser, LeanLoop, LocalPositionParser, PolledSubs
 
     rclpy.init()
     node = rclpy.create_node("obstacle_px4", parameter_overrides=[Parameter("use_sim_time", value=a.sim)])
@@ -820,6 +899,9 @@ def main():
                      history=HistoryPolicy.KEEP_LAST, depth=1)
     pub = node.create_publisher(ObstacleDistance, "/fmu/in/obstacle_distance", qos)
     poll = PolledSubs(node) if (a.poll_hz > 0 and not a.sim) else None
+    # scans and depth pictures: every message, looked for 50 times a second (at most 20 ms late), without the executor
+    sense = PolledSubs(node, depth=2) if poll is not None else None
+    loop = LeanLoop(node) if poll is not None else node
     # the poll rate is the decimation when polling (the newest message per drain)
     dec_att, dec_lpos = (0.0, 0.0) if poll is not None else (0.04, 0.05)
     att_parser = AttitudeParser(VehicleAttitude)
@@ -828,9 +910,11 @@ def main():
           "vn": None, "ve": None, "t_vel": -1e9,
           "lidar": None, "prev_lidar": None,
           "prev_lidar_yaw": None, "t_lidar": -1e9, "depth": None,
+          "depth_on": not a.no_depth, "lidar_on": not a.no_lidar,
           "prev_depth": None, "prev_depth_yaw": None, "t_depth": -1e9, "t_pub": -1e9, "n": 0,
           "off_us": 0 if not a.sim else None, "off_n": 0, "off_max": -1e18,
-          "t_att_w": -1e9, "t_lpos_w": -1e9,
+          "t_att_w": -1e9, "t_lpos_w": -1e9, "ne": None, "ne_rst": None, "t_ne": -1e9, "people": None,
+          "h_yaw": collections.deque(maxlen=60),
           "t_state": -1e9, "t_prev": -1e9, "prev_b64": None, "last_bins": None, "t0": time.monotonic(),
           "last_pub_m": None,
           "h_state": collections.deque(maxlen=400), "h_lidar": collections.deque(maxlen=400),
@@ -842,6 +926,31 @@ def main():
     d_guard = DepthDoorwayGuard() if a.doorway_guard else None
     if not a.no_depth:
         from depth_obstacle import Obstacles, parse_image
+
+    ptrack = None
+    if a.people and a.state_file and not a.no_lidar:
+        from people_track import PeopleTracker
+        ptrack = PeopleTracker()
+
+    def track_people(m, t):
+        """Walking people around the drone, as offsets from the drone (m north, m east): the reader adds its own position."""
+        if st["yaw"] is None or st["ne"] is None or not 0.0 <= t - st["t_ne"] < 0.5 or len(st["h_yaw"]) < 2 or not len(m.ranges):
+            st["people"] = None
+            return
+        ang, r = level_scan(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"], st["hagl"],
+                            math.radians(a.lidar_yaw), a.lidar_z, a.lidar_rmin, a.floor_margin)
+        # the lidar turns clockwise and sends the turn when it is complete: a beam ahead is one turn old, one just before the nose is new
+        turn = float(m.scan_time) if 0.05 < m.scan_time < 0.4 else (0.0 if a.sim else 0.165)
+        h = np.array(st["h_yaw"])
+        y = np.interp(t - turn * (1.0 - ang / (2.0 * math.pi)), h[:, 0], np.unwrap(h[:, 1]))
+        rst = (st["ne_rst"], st["hdg_rst"])
+        if st.get("people_rst") != rst:         # the position or heading jumped: old places are somewhere else now
+            st["people_rst"] = rst
+            ptrack.reset()
+        pn, pe = st["ne"]
+        st["people"] = [{"id": p["id"], "dn": round(p["pn"] - pn, 2), "de": round(p["pe"] - pe, 2), "vn": round(p["vn"], 2),
+                         "ve": round(p["ve"], 2), "r": round(p["r"], 2)} for p in ptrack.update(t, (pn, pe), 0.0, ang + y, r)]
+        st["t_people_w"] = time.time()
 
     def body_vel(t_now):
         if (st["yaw"] is None or st["vn"] is None or st["ve"] is None
@@ -880,6 +989,11 @@ def main():
         st["roll"] = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
         st["pitch"] = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
         st["yaw"] = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        if ptrack is not None:
+            t = now_s()
+            if st["h_yaw"] and t < st["h_yaw"][-1][0]:
+                st["h_yaw"].clear()
+            st["h_yaw"].append((t, st["yaw"]))
 
     def on_lpos(raw):
         w_now = time.monotonic()
@@ -890,6 +1004,8 @@ def main():
         except (ValueError, IndexError, Exception):
             return
         st["t_lpos_w"] = w_now
+        st["ne"] = (float(tup[6]), float(tup[7])) if tup[2] and math.isfinite(tup[6]) and math.isfinite(tup[7]) else None
+        st["ne_rst"], st["hdg_rst"], st["t_ne"] = tup[9], tup[14], now_s()
         if tup[15] and math.isfinite(tup[16]) and tup[16] >= 0.0:
             st["hagl"] = tup[16]
         if tup[4] and math.isfinite(tup[10]) and math.isfinite(tup[11]):
@@ -904,7 +1020,7 @@ def main():
         # FRD roll/pitch -> FLU for the levelling: roll same sign, pitch opposite (nose up positive in FLU y)
         raw_lid = lidar_bins(m.ranges, m.angle_min, m.angle_increment, st["roll"], -st["pitch"],
                              st["hagl"], math.radians(a.lidar_yaw), a.lidar_z, rmin=a.lidar_rmin,
-                             floor_margin=a.floor_margin, kth=a.lidar_kth)
+                             floor_margin=a.floor_margin, kth=a.lidar_kth, pair_m=a.lidar_pair)
         dyaw_deg = 0.0
         if st["yaw"] is not None and st["prev_lidar_yaw"] is not None:
             dy = st["yaw"] - st["prev_lidar_yaw"]
@@ -913,9 +1029,17 @@ def main():
         st["prev_lidar"] = raw_lid
         st["prev_lidar_yaw"] = st["yaw"]
         st["t_lidar"] = t
+        if ptrack is not None:
+            try:
+                track_people(m, t)
+            except (ValueError, IndexError, TypeError, FloatingPointError) as e:     # never cost an obstacle message
+                st["people"] = None
+                node.get_logger().warn("people_track: %r" % (e,), throttle_duration_sec=10.0)
         publish()
 
     def on_depth(raw):
+        if a.sim and a.sim_depth_off and os.path.exists(a.sim_depth_off):
+            return
         st["h_depth_in"].append(time.monotonic())
         t = now_s()
         if t < st["t_depth"]:
@@ -943,6 +1067,9 @@ def main():
                 return
         except (ValueError, IndexError, TypeError, Exception):
             return
+        if not a.sim and same_picture(st, du):
+            st["depth_same"] = st.get("depth_same", 0) + 1
+            return                      # like no picture: after 0.5 s "depth" goes false and offboard_exec.py slows down
         if want_prev:
             st["t_prev"] = t
             st["depth_stamp"] = _stamp
@@ -951,6 +1078,9 @@ def main():
             st["prev_b64"] = (base64.b64encode(small.tobytes()).decode(), small.shape[1], small.shape[0])
         if not want_proc:
             return
+        if not a.sim and too_few(du):
+            st["depth_few"] = st.get("depth_few", 0) + 1
+            return                      # like no picture, see same_picture above
         if st.get("ob") is None or st.get("ob_shape") != (h, w):
             # --fx is for 640 x 480; other sizes scale it (the sim's 424 x 240 at 87 deg: fx 223)
             fx = a.fx * w / 640.0 if not a.sim else (w / 2.0) / math.tan(math.radians(43.5))
@@ -1028,7 +1158,8 @@ def main():
             return
         merged = merge(lid, dep)
         if filt is not None:
-            merged = filt.update(merged, st["yaw"], t, vel_body=body_vel(t), lidar_u16=lid)
+            merged = filt.update(merged, st["yaw"], t, vel_body=body_vel(t), lidar_u16=lid,
+                                 lidar_lost=lid is None and not a.no_lidar)
         msg = ObstacleDistance()
         msg.timestamp = int(t * 1e6 + st["off_us"])
         msg.frame = ObstacleDistance.MAV_FRAME_BODY_FRD
@@ -1056,17 +1187,25 @@ def main():
         poll.subscribe(VehicleAttitude, "/fmu/out/vehicle_attitude", on_att, qos, raw=True, keep_all=False)
         for name in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
             poll.subscribe(VehicleLocalPosition, name, on_lpos, qos, raw=True, keep_all=False)
-        node.create_timer(1.0 / a.poll_hz, poll.drain)
+        loop.create_timer(1.0 / a.poll_hz, poll.drain)
+        loop.create_timer(1.0 / max(50.0, a.poll_hz), sense.drain)
     else:
         node.create_subscription(VehicleAttitude, "/fmu/out/vehicle_attitude", on_att, qos, raw=True)
         for name in ("/fmu/out/vehicle_local_position", "/fmu/out/vehicle_local_position_v1"):
             node.create_subscription(VehicleLocalPosition, name, on_lpos, qos, raw=True)
+    sense_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=2)
     if not a.no_lidar:
-        node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
+        if sense is not None:
+            sense.subscribe(LaserScan, "/scan", on_scan, sense_qos, keep_all=False)
+        else:
+            node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
     if not a.no_depth:
-        node.create_subscription(Image, "/camera/depth/image_rect_raw", on_depth, qos_profile_sensor_data, raw=True)
+        if sense is not None:
+            sense.subscribe(Image, a.depth_topic, on_depth, sense_qos, raw=True, keep_all=False)
+        else:
+            node.create_subscription(Image, a.depth_topic, on_depth, qos_profile_sensor_data, raw=True)
         if a.no_lidar:
-            node.create_timer(1.0 / a.rate, publish)
+            loop.create_timer(1.0 / a.rate, publish)
 
     def report():
         lid = st["lidar"]
@@ -1086,19 +1225,23 @@ def main():
             return
         st["t_state"] = w_now
         write_state(a.state_file, st, st["last_bins"],
-                    0.0 <= t - st["t_lidar"] < 0.5, 0.0 <= t - st["t_depth"] < 0.5)
+                    0.0 <= t - st["t_lidar"] < 0.5, 0.0 <= t - st["t_depth"] < 0.5, age_s=t - st["t_pub"])
 
     from rclpy.clock import Clock, ClockType
-    node.create_timer(5.0, report, clock=Clock(clock_type=ClockType.STEADY_TIME))
+    loop.create_timer(5.0, report, clock=Clock(clock_type=ClockType.STEADY_TIME))
     if a.state_file:
-        node.create_timer(0.1, on_state_timer, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        loop.create_timer(0.1, on_state_timer, clock=Clock(clock_type=ClockType.STEADY_TIME))
     try:
-        rclpy.spin(node)
+        if poll is not None:
+            loop.spin()
+        else:
+            rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         if poll is not None:
             poll.close()
+            sense.close()
         node.destroy_node()
 
 

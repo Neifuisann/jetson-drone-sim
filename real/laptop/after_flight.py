@@ -17,6 +17,7 @@ What it does, in this order; a step that fails is named at the end and does not 
      clock, which the console logs next to the laptop's. rsync only adds, nothing is removed on either side
   3. flight_catalog.py: docs/flights.md and data_bench/flights.json
   4. flight_report.py per flight -> data_bench/flight_sessions/<session>/report_<log>.txt, its FAIL and WARN lines on screen
+  5. learn_spot.py: a flight from a new take-off spot adds that spot to the hall map on this laptop, when it is sure
 Nothing is copied while the Jetson records or the FC is armed: copying a bag then stalls the Nano.
 Left to do by hand: one line per flight in docs/flights_notes.json (what happened), which this prints ready to fill in.
 """
@@ -132,7 +133,7 @@ def step_jetson(a, ses, flights):
 
 
 def step_report(a, ses, flights):
-    n = 0
+    n, broken = 0, []
     for x in flights:
         if not x.get("ulog"):
             continue
@@ -150,13 +151,32 @@ def step_report(a, ses, flights):
         for ln in (r.stdout + r.stderr).splitlines():
             if re.search(r"\bFAIL\b|\bWARN\b|Traceback", ln):
                 print("     " + ln.strip()[:170])
+        if r.returncode and "Traceback" in r.stderr:  # cut short: no FAIL line in it means nothing
+            broken.append(x["log"])
+    if broken:
+        return False, "flight_report.py crashed on %s: that report is not complete" % ", ".join(broken)
     return bool(n) or a.dry_run, "%d reports" % n if n else "no FC log for this session yet"
+
+
+def step_spots(a, flights):
+    """A take-off from a new spot is learned into the laptop's hall map (learn_spot.py); without it the drone gets no map there."""
+    import preflight
+    bags = [os.path.join(cat.REPO, os.path.expanduser(b)) for x in flights for b in x["bags"]]
+    if not bags:
+        return True, "no bags of these flights here yet"
+    if not os.path.exists(preflight.HALL_MAP_FILE):
+        return False, "no hall map at %s" % cat.rel(preflight.HALL_MAP_FILE)
+    if a.dry_run:
+        return True, "would look for the take-off spot of %d bags" % len(bags)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "learn_spot.py")] + bags + ["--add"], capture_output=True, text=True)
+    print("  " + r.stdout.strip().replace("\n", "\n  "))
+    return r.returncode == 0, "%d bags looked at" % len(bags) if r.returncode == 0 else r.stderr.strip().splitlines()[-1][:200]
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--session", help="folder name under data_bench/flight_sessions")
-    ap.add_argument("--skip", nargs="*", default=[], choices=["fc", "jetson", "report"])
+    ap.add_argument("--skip", nargs="*", default=[], choices=["fc", "jetson", "report", "spots"])
     ap.add_argument("--any-link", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
@@ -188,6 +208,7 @@ def main():
     else:
         mine = [x for x in cat.write_all(print)["flights"] if x["session"] == ses]
     step("report", lambda: step_report(a, ses, mine))
+    step("spots", lambda: step_spots(a, mine))
     print("flights:")
     for x in mine:
         print("  %s  %s  armed %.0f s  log %s  bags %s" % (cat.hms(x["wall"]), x.get("flight", "no number"), x["len"], x["log"] or "none",
