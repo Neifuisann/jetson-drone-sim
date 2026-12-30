@@ -1,0 +1,16 @@
+(footprint "Bulk"
+	(version 20241229)
+	(generator "pcbnew")
+	(layer "F.Cu")
+	(attr smd)
+	(pad "1" smd rect
+		(at -2.5 0)
+		(size 3.4 4)
+		(layers "F.Cu" "F.Mask")
+	)
+	(pad "2" smd rect
+		(at 2.5 0)
+		(size 3.4 4)
+		(layers "F.Cu" "F.Mask")
+	)
+)

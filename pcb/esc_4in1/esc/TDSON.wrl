@@ -1,0 +1,12 @@
+#VRML V2.0 utf8
+# Nominal envelope only. Not for machining.
+Transform { translation 0 0 0.216535 children [ Shape { appearance Appearance { material Material { diffuseColor .095 .103 .112 } } geometry Box { size 2.40157 2.00787 0.354331 } } ] }
+Transform { translation -0.901575 0.748031 0.396063 children [ Shape { appearance Appearance { material Material { diffuseColor .6 .6 .58 } } geometry Box { size 0.137795 0.137795 0.00393701 } } ] }
+Transform { translation -1.14567 -0.75 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation -1.14567 -0.25 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation -1.14567 0.25 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation -1.14567 0.75 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation 1.14567 -0.75 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation 1.14567 -0.25 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation 1.14567 0.25 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }
+Transform { translation 1.14567 0.75 0.0472441 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 0.228346 0.173228 0.0866142 } } ] }

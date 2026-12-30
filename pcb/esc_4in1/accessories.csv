@@ -1,0 +1,17 @@
+Item,Qty,Unit,Connection,Specification,Status
+ESC1,1,cable,ESC J1 to FC J4,JST GH 8P to GH 8P pin for pin,Verify pin 1
+POWER1,1,cable,PDB J21 to FC J2,JST GH 6P to GH 6P pin for pin,FC branch only
+Sensor link,1,cable,ESC J2 to PDB J23,JST GH 4P to GH 4P pin for pin,Required for ESC CUR and TMP100
+Instrument bus,1,cable,PDB J22 to FC J12,JST GH 4P to GH 4P pins 2 to 4,Leave pin 1 open
+4S extension,2,cable,PDB J25 and J26,GH 5P to actual Ovonic mate,Verify physical pack and cumulative polarity
+Tap safety resistor,10,each,In 4S extension near pack,2.20 kohm 0.1% 0.25 W,Required on every wire including B-
+Main battery cable,2,pair,PDB J1 J2 and J3 J4,DC fuse and precharge per pack,Size for single pack fault and load
+DC link cable,4,pair,PDB J5-J12 to ESC J3-J10,Short paired conductors with strain relief,Size by current and temperature
+Bulk capacitor,2,each,PDB J13 J14,35 V low ESR 5 mm pitch,1000 uF starting estimate only
+Dump resistor assembly,1,set,PDB J15 J16,Low inductance pulse resistor plus thermal protection,Unresolved until brake energy is known
+Cooler,1,set,PDB J24,Pi 5 active cooler plus independent clamp,Measure base and verify plug
+Heat spreader,1,each,ESC front,Trial aluminium 2 mm see mechanical/spreader.dxf,Check wire and solder clearance
+Insulating thermal pad,24,locations,ESC front,One contact per MOSFET,Select thickness after measurement
+Stack hardware,4,sets,All H1-H4,M3 insulated post with compression stop,Measure clearances
+SWD probe,1,fixture,ESC J14 J18 J22 J26,6 spring pins pitch 1.5 mm,Use one at a time
+Drive disable,4,bridges,ESC TP1-TP4,2 spring pins pitch 1.5 mm,Fit all during SWD

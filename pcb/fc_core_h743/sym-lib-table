@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "fc_core")(type "KiCad")(uri "${KIPRJMOD}/libs/fc_core.kicad_sym")(options "")(descr "FC core H743 symbols"))
+)

@@ -1,0 +1,5 @@
+#VRML V2.0 utf8
+# Nominal envelope only. Not for machining.
+Transform { translation 0 0 0.177165 children [ Shape { appearance Appearance { material Material { diffuseColor .46 .28 .16 } } geometry Box { size 5.90551 3.05118 0.19685 } } ] }
+Transform { translation -2.16535 0 0.0787402 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 1.5748 3.05118 0.15748 } } ] }
+Transform { translation 2.16535 0 0.0787402 children [ Shape { appearance Appearance { material Material { diffuseColor .62 .64 .67 } } geometry Box { size 1.5748 3.05118 0.15748 } } ] }

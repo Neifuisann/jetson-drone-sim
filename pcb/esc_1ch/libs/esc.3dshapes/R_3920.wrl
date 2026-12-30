@@ -1,0 +1,5 @@
+#VRML V2.0 utf8
+# shunt 3920, 10 x 5 x 1.4 mm, minh hoa
+Transform { translation 0.00000 0.00000 0.29528 children Shape { appearance Appearance { material Material { diffuseColor 0.55 0.42 0.30 specularColor 0.3 0.3 0.3 shininess 0.3 } } geometry Box { size 1.96850 1.96850 0.51181 } } }
+Transform { translation -1.47638 0.00000 0.27559 children Shape { appearance Appearance { material Material { diffuseColor 0.78 0.78 0.76 specularColor 0.3 0.3 0.3 shininess 0.3 } } geometry Box { size 0.98425 2.00787 0.55118 } } }
+Transform { translation 1.47638 0.00000 0.27559 children Shape { appearance Appearance { material Material { diffuseColor 0.78 0.78 0.76 specularColor 0.3 0.3 0.3 shininess 0.3 } } geometry Box { size 0.98425 2.00787 0.55118 } } }

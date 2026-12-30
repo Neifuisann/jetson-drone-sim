@@ -1,0 +1,34 @@
+--- a/Inc/targets.h
++++ b/Inc/targets.h
+@@ -883,6 +883,18 @@
+ #define USE_SERIAL_TELEMETRY
+ #endif
+ 
++#ifdef MACHIMITO_F421
++#define FIRMWARE_NAME "MACHIMITO   "
++#define FILE_NAME "MACHIMITO_F421"
++#define HARDWARE_GROUP_AT_E    // TIM15 PA2. A=PA10/PB1 B=PA9/PB0 C=PA8/PA7.
++#define HARDWARE_GROUP_AT_540  // PA5 PA4 PA0 versus PA1
++#define DEAD_TIME 75           // preliminary 625 ns at 120 MHz
++#define USE_SERIAL_TELEMETRY   // PB6 USART1 TX, PA14 remains SWCLK
++#define TARGET_VOLTAGE_DIVIDER 110
++#define NO_CURRENT_SENSE       // current goes to FC only, PA6 tied to GND
++#define NO_TEMP_LIMIT          // uncalibrated die, use external TMP100 for monitoring
++#endif
++
+ #ifdef F4A_4IN1_F421
+ #define FIRMWARE_NAME "F4A 4in1    "
+ #define FILE_NAME "F4A_4IN1_F421"
+--- a/Mcu/f421/Src/peripherals.c
++++ b/Mcu/f421/Src/peripherals.c
+@@ -74,6 +74,10 @@
+ {
+     crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
+     crm_periph_clock_enable(CRM_CMP_PERIPH_CLOCK, TRUE);
++#ifdef MACHIMITO_F421
++    gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_PINS_0);
++    gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_PINS_4);
++#endif
+     gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_PINS_1);
+     gpio_mode_QUICK(GPIOA, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_PINS_5);
+     NVIC_SetPriority(ADC1_CMP_IRQn, 0);
