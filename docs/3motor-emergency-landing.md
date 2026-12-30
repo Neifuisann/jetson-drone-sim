@@ -53,6 +53,15 @@ system as built on 2026-12-07.
 | `FT_3MOT_IMP_G / ATT_LIM` | `3.3` / `85` | default | `g0` / `deg` | Fallback impact disarm threshold & 3-motor attitude failsafe limit |
 | `CA_R0..3_SLEW` | `0.0` | **`0.08`** | `s` | Normal 4-motor slew-rate limit (auto-bypassed to `0` on motor fault) |
 
+## Tools (in this repo since 2026-12-30)
+
+- `scripts/test_3motor_land.sh` (`--list`, `--dry-run --tier tier4`, `--case <id>`): the SITL runs of the table below, one at a time. Cases and scoring in `scripts/e2e_3motor/`.
+- `scripts/render_3motor_gazebo.py`, `scripts/plot_3motor_diag.py`: films and plots of a run. `scripts/sysid/`: motor and inertia numbers from flight logs, the detector replayed on them, flight log67 repeated in Gazebo
+  (`SIM_GZ_FAIL_HOOK.patch` is what makes a motor fail in the simulator).
+- They need PX4 v1.17 SITL built with `3motor_ftc_v1.17.0_kakuteh7.patch` and the hook patch, in a checkout of its own (it was `~/Desktop/jetson_wt_3motor`); the plain `PX4-Autopilot` here does not have them.
+  Without that build 41 of the 43 tests in `test_e2e_3motor_unit.py` pass and 2 fail (2026-12-30, the same in both checkouts: they look for the patched simulator). `scripts/test.sh` leaves this file out.
+  The SITL runs themselves were not repeated.
+
 ## Verification summary (frozen Cycle 5f, `m5_tier4_final`: `39/39 PASS`)
 
 All offline ULog replays (`data_bench/fclog/log67, 79, 80, 82, 83, 85, 86`) and closed-loop Gazebo `t810_loaded_full` (`3.087 kg`, PB04 + baro + vibration) runs were executed inside worktree `/home/neifui/Desktop/jetson_wt_3motor` (`logs/3motor_land/m5_tier4_final/report.md`, `32/32` PX4 `ctest`, `43/43` harness unit tests, `0/3,312` FP sweep).

@@ -1,0 +1,378 @@
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+index f556817..8b5020c 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.cpp
+@@ -77,11 +77,46 @@ bool GZMixingInterfaceESC::updateOutputs(uint16_t outputs[MAX_ACTUATORS], unsign
+ 	}
+ 
+ 	if (active_output_count > 0) {
++		const hrt_abstime now = hrt_absolute_time();
++		const float dt = (_last_fail_update_us > 0) ? math::constrain((now - _last_fail_update_us) * 1e-6f, 0.f, 0.05f) : 0.f;
++		_last_fail_update_us = now;
++		const int fail_mot = _sim_gz_fail_mot.get();
++		const float fail_scale = sqrtf(math::constrain(_sim_gz_fail_lvl.get(), 0.f, 1.f));
++		const float fail_tau = math::max(_sim_gz_fail_tau.get(), 0.f);
++
+ 		gz::msgs::Actuators rotor_velocity_message;
+ 		rotor_velocity_message.mutable_velocity()->Resize(active_output_count, 0);
+ 
+ 		for (unsigned i = 0; i < active_output_count; i++) {
+-			rotor_velocity_message.set_velocity(i, outputs[i]);
++			_last_cmd_outputs[i] = outputs[i];
++			const int motor_num = static_cast<int>(_mixing_output.outputFunction(i))
++					      - static_cast<int>(OutputFunction::Motor1) + 1;
++			double vel = static_cast<double>(outputs[i]);
++
++			if (fail_mot > 0 && motor_num == fail_mot) {
++				const float target = static_cast<float>(outputs[i]) * fail_scale;
++
++				if (!_fail_active[i]) {
++					_fail_omega[i] = static_cast<float>(outputs[i]);
++					_fail_active[i] = true;
++				}
++
++				if (fail_tau > 1e-4f && _fail_omega[i] > target) {
++					const float alpha = dt / (fail_tau + dt);
++					_fail_omega[i] += alpha * (target - _fail_omega[i]);
++
++				} else {
++					_fail_omega[i] = target;
++				}
++
++				vel = static_cast<double>(_fail_omega[i]);
++
++			} else {
++				_fail_active[i] = false;
++				_fail_omega[i] = static_cast<float>(outputs[i]);
++			}
++
++			rotor_velocity_message.set_velocity(i, vel);
+ 		}
+ 
+ 		if (_actuators_pub.Valid()) {
+@@ -110,13 +145,23 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
+ 
+ 	esc_status_s esc_status{};
+ 	esc_status.esc_count = actuators.velocity_size();
++	const int fail_mot = _sim_gz_fail_mot.get();
++	const bool leak_tel = (_sim_gz_fail_tel.get() != 0);
++
++	for (int i = 0; i < actuators.velocity_size() && i < esc_status_s::CONNECTED_ESC_MAX; i++) {
++		const int motor_num = static_cast<int>(_mixing_output.outputFunction(i))
++				      - static_cast<int>(OutputFunction::Motor1) + 1;
++		double reported_vel = actuators.velocity(i);
++
++		if (!leak_tel && fail_mot > 0 && motor_num == fail_mot) {
++			reported_vel = static_cast<double>(_last_cmd_outputs[i]);
++		}
+ 
+-	for (int i = 0; i < actuators.velocity_size(); i++) {
+ 		esc_status.esc[i].timestamp = hrt_absolute_time();
+-		esc_status.esc[i].esc_rpm = actuators.velocity(i);
++		esc_status.esc[i].esc_rpm = reported_vel;
+ 		esc_status.esc_online_flags |= 1 << i;
+ 
+-		if (actuators.velocity(i) > 0) {
++		if (reported_vel > 0) {
+ 			esc_status.esc_armed_flags |= 1 << i;
+ 		}
+ 	}
+diff --git a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+index 5ffe105..668de5f 100644
+--- a/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
++++ b/src/modules/simulation/gz_bridge/GZMixingInterfaceESC.hpp
+@@ -34,6 +34,7 @@
+ #pragma once
+ 
+ #include <lib/mixer_module/mixer_module.hpp>
++#include <mathlib/mathlib.h>
+ 
+ #include <gz/msgs.hh>
+ #include <gz/transport.hh>
+@@ -84,4 +85,15 @@ private:
+ 
+ 	uORB::Publication<esc_status_s> _esc_status_pub{ORB_ID(esc_status)};
+ 
++	uint16_t _last_cmd_outputs[MAX_ACTUATORS] {};
++	float _fail_omega[MAX_ACTUATORS] {};
++	bool _fail_active[MAX_ACTUATORS] {};
++	hrt_abstime _last_fail_update_us{0};
++
++	DEFINE_PARAMETERS(
++		(ParamInt<px4::params::SIM_GZ_FAIL_MOT>) _sim_gz_fail_mot,
++		(ParamFloat<px4::params::SIM_GZ_FAIL_LVL>) _sim_gz_fail_lvl,
++		(ParamFloat<px4::params::SIM_GZ_FAIL_TAU>) _sim_gz_fail_tau,
++		(ParamInt<px4::params::SIM_GZ_FAIL_TEL>) _sim_gz_fail_tel
++	)
+ };
+diff --git a/src/modules/simulation/gz_bridge/parameters.c b/src/modules/simulation/gz_bridge/parameters.c
+index 0616da5..760648a 100644
+--- a/src/modules/simulation/gz_bridge/parameters.c
++++ b/src/modules/simulation/gz_bridge/parameters.c
+@@ -105,3 +105,266 @@ PARAM_DEFINE_INT32(SIM_GZ_EN_ODOM, 1);
+  * @value 1 Enabled
+  */
+ PARAM_DEFINE_INT32(SIM_GZ_EN_GPS, 1);
++
++/**
++ * Simulated propeller vibration on the accelerometer
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables. Added for matching the sim to a real drone's vibration.
++ *
++ * @unit m/s^2
++ * @min 0
++ * @max 30
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_ACC, 0.0f);
++
++/**
++ * Simulated propeller vibration on the gyro
++ *
++ * Per-motor amplitude of a tone at each motor's rotation rate, at 700 rad/s; grows with
++ * speed squared. 0 disables.
++ *
++ * @unit rad/s
++ * @min 0
++ * @max 2
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GYR, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, fast part
++ *
++ * Pressure offset the barometer heads for within about 3 s at hover throttle (scaled by mean
++ * motor command / 0.5). Negative reads as higher altitude. 0 disables. The real drone's
++ * barometer (Nov 2026 logs) drops about 5 hPa right after take-off.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_F, 0.0f);
++
++/**
++ * Simulated barometer drift while flying, slow part
++ *
++ * Pressure offset the barometer heads for with a 40 s time constant at hover throttle (scaled
++ * by mean motor command / 0.5). 0 disables. The real drone's barometer drifts about another
++ * 10 hPa over the first two minutes of a hover.
++ *
++ * @unit hPa
++ * @min -50
++ * @max 50
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_BARO_DRF_S, 0.0f);
++
++/**
++ * Simulated propeller vibration: frequency scale
++ *
++ * Multiplies the vibration tone frequency (normally the sim motor's rotation rate). The sim's
++ * motor speeds are chosen for thrust, so this moves the tones to the real motors' frequency.
++ *
++ * @min 0.2
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_FSCL, 1.0f);
++
++/**
++ * Simulated propeller vibration: second harmonic
++ *
++ * Amplitude of a tone at twice the rotation rate (blade pass of a 2-blade prop), relative to
++ * the rotation-rate tone. 0 disables.
++ *
++ * @min 0
++ * @max 5
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_H2, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: send the sensor's own gyro
++ *
++ * 1: each flow message carries an integrated gyro (delta_angle) like the real MTF-01P, so PX4
++ * compensates rotation with it (EKF2_OF_GYR_SRC 0). 0: no gyro in the message (stock sim; PX4
++ * uses its own gyro, perfectly in time).
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_OF_GYRO, 0);
++
++/**
++ * Simulated MTF-01P flow: image delay
++ *
++ * The flow image is published this long after it was taken, stamped on arrival like the real
++ * MAVLink receiver does. Real MTF-01P (Kakute H7 logs 2026-11-25): 36 ms behind the FC gyro.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_IDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: gyro delay
++ *
++ * Age of the gyro integral sent with each flow message (needs SIM_OF_GYRO 1). Real MTF-01P:
++ * 6 ms behind the FC gyro, i.e. ~30 ms ahead of its own image.
++ *
++ * @unit ms
++ * @min 0
++ * @max 200
++ * @decimal 1
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_GDLY, 0.0f);
++
++/**
++ * Simulated MTF-01P flow: scale error
++ *
++ * Multiplies the simulated flow. Real MTF-01P reads ~1.12x (Flight 1, 2026-11-25), which
++ * SENS_FLOW_SCALE 0.90 corrects on the real drone.
++ *
++ * @min 0.5
++ * @max 2
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_SCALE, 1.0f);
++
++/**
++ * Simulated flow sensor: quantisation step
++ *
++ * Rounds each flow sample (after SIM_OF_SCALE) to whole counts of this many radians, like the
++ * MTF-01P, whose flow comes in steps of 0.00213 rad per 20 ms frame (sess140 log101: 0.001917 rad
++ * after SENS_FLOW_SCALE 0.9), i.e. 0.107 rad/s per count at 50 Hz. 0 = off.
++ *
++ * @min 0
++ * @max 0.01
++ * @decimal 5
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_QUANT, 0.0f);
++
++/**
++ * Simulated flow sensor: extra white noise
++ *
++ * Gaussian noise added to each flow sample, in rad/s (sigma of the rate over the sample's window),
++ * before SIM_OF_QUANT. The Gazebo flow is cleaner than the MTF-01P (hover residual ~0.05 vs ~0.09
++ * rad/s robust sigma, 2026-11-29). 0 = off.
++ *
++ * @min 0
++ * @max 1
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_OF_NOISE, 0.0f);
++
++/**
++ * Simulated propeller vibration: x (forward) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AXW, 0.7f);
++
++/**
++ * Simulated propeller vibration: y (right) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AYW, 0.8f);
++
++/**
++ * Simulated propeller vibration: z (down) accel weight
++ *
++ * Multiplies SIM_VIB_ACC on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_AZW, 1.0f);
++
++/**
++ * Simulated propeller vibration: yaw gyro weight
++ *
++ * Multiplies SIM_VIB_GYR on this axis. Default is the PX4 drone's (Nov 2026) axis split.
++ *
++ * @min 0
++ * @max 3
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_VIB_GZW, 0.4f);
++
++/**
++ * Simulated Gazebo failed motor index (1..4, 0 = none)
++ *
++ * Overrides the specified motor's velocity sent to Gazebo without informing
++ * ControlAllocator or FailureDetector, testing sensorless fault detection.
++ *
++ * @min 0
++ * @max 8
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_GZ_FAIL_MOT, 0);
++
++/**
++ * Simulated Gazebo failed motor remaining thrust fraction
++ *
++ * Fraction of commanded thrust retained by SIM_GZ_FAIL_MOT (0.0 = total loss,
++ * 0.2 = 20% thrust; mapped via sqrt(level) to rotor angular velocity).
++ *
++ * @min 0.0
++ * @max 1.0
++ * @decimal 2
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_GZ_FAIL_LVL, 0.0f);
++
++/**
++ * Simulated Gazebo failed motor spin-down time constant
++ *
++ * First-order rotor velocity coast-down time constant after failure onset.
++ *
++ * @unit s
++ * @min 0.0
++ * @max 2.0
++ * @decimal 3
++ * @group Simulation
++ */
++PARAM_DEFINE_FLOAT(SIM_GZ_FAIL_TAU, 0.175f);
++
++/**
++ * Expose Gazebo motor failure in simulated esc_status telemetry
++ *
++ * 0 (default): esc_status echoes commanded speed so PX4 stays blind (sensorless).
++ * 1: esc_status reports true degraded Gazebo rotor speed.
++ *
++ * @boolean
++ * @group Simulation
++ */
++PARAM_DEFINE_INT32(SIM_GZ_FAIL_TEL, 0);
++
